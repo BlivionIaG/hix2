@@ -604,6 +604,49 @@ fn extractHintsStreamingFallback(allocator: std.mem.Allocator, body: []const u8,
     }
 }
 
+fn countMediaTokensRaw(body: []const u8) struct { requires_vision: bool, media_tokens: u64 } {
+    var img_count: u64 = 0;
+    var vid_count: u64 = 0;
+    var aud_count: u64 = 0;
+    var i: usize = 0;
+    while (i < body.len) : (i += 1) {
+        if (body[i] != '"') continue;
+        const rest = body[i..];
+        if (std.mem.startsWith(u8, rest, "\"image_url\"") or
+            std.mem.startsWith(u8, rest, "\"input_image\""))
+        {
+            img_count +|= 1;
+            i += 10;
+        } else if (std.mem.startsWith(u8, rest, "\"video_url\"") or
+            std.mem.startsWith(u8, rest, "\"input_video\""))
+        {
+            vid_count +|= 1;
+            i += 10;
+        } else if (std.mem.startsWith(u8, rest, "\"input_audio\"") or
+            std.mem.startsWith(u8, rest, "\"audio_url\""))
+        {
+            aud_count +|= 1;
+            i += 10;
+        } else if (std.mem.startsWith(u8, rest, "\"image\"")) {
+            img_count +|= 1;
+            i += 6;
+        } else if (std.mem.startsWith(u8, rest, "\"video\"")) {
+            vid_count +|= 1;
+            i += 6;
+        } else if (std.mem.startsWith(u8, rest, "\"audio\"")) {
+            aud_count +|= 1;
+            i += 6;
+        }
+    }
+    const media_tokens = img_count *| ESTIMATED_TOKENS_PER_IMAGE +|
+        vid_count *| ESTIMATED_TOKENS_PER_VIDEO +|
+        aud_count *| ESTIMATED_TOKENS_PER_AUDIO;
+    return .{
+        .requires_vision = (img_count > 0 or vid_count > 0),
+        .media_tokens = media_tokens,
+    };
+}
+
 /// Extracts routing hints from an OpenAI or Anthropic JSON request body.
 /// Uses the exact same `Wyhash(0, key)` hash as `openai_anthropic.zig:promptCacheKeyHash`.
 pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) PromptHints {
@@ -614,7 +657,13 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
     var budget = BudgetAllocator{ .child = allocator, .limit = parse_limit };
     var parsed = std.json.parseFromSlice(std.json.Value, budget.allocator(), body, .{}) catch {
         extractHintsStreamingFallback(allocator, body, &hints);
-        hints.estimated_prompt_tokens = @max(@as(u64, 1), body.len / 4);
+        const media = countMediaTokensRaw(body);
+        if (media.requires_vision) hints.requires_vision = true;
+        // Prefer media-aware allowance over raw base64 body length when media is present.
+        hints.estimated_prompt_tokens = if (media.media_tokens > 0)
+            media.media_tokens
+        else
+            @max(@as(u64, 1), body.len / 4);
         return hints;
     };
     defer parsed.deinit();
@@ -943,7 +992,7 @@ pub fn formatHostPortAlloc(allocator: std.mem.Allocator, host: []const u8, port:
 pub const CORS_HEADERS =
     "Access-Control-Allow-Origin: *\r\n" ++
     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ++
-    "Access-Control-Allow-Headers: authorization, content-type, content-encoding, x-request-id, x-session-id, anthropic-version, anthropic-beta, x-api-key\r\n" ++
+    "Access-Control-Allow-Headers: authorization, content-type, content-encoding, x-request-id, x-session-id, anthropic-version, anthropic-beta, x-api-key, api-key, x-auth-token, x-access-token\r\n" ++
     "Access-Control-Expose-Headers: Stencil-Cost-Usd, X-Request-Id\r\n";
 
 pub fn buildJsonErrorResponse(
@@ -1251,4 +1300,11 @@ test "extractHintsStreamingFallback preserves stream, max_tokens, and vision hin
     try std.testing.expectEqual(@as(u64, 321), hints.max_output_tokens);
     try std.testing.expectEqual(std.hash.Wyhash.hash(0, "k1"), hints.prompt_cache_key_hash.?);
     try std.testing.expect(hints.requires_vision);
+
+    const media_aud = countMediaTokensRaw("{\"input_audio\":{\"data\":\"AAAA\"}}");
+    try std.testing.expect(!media_aud.requires_vision);
+    try std.testing.expectEqual(ESTIMATED_TOKENS_PER_AUDIO, media_aud.media_tokens);
+    try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "api-key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "x-auth-token") != null);
+    try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "x-access-token") != null);
 }
