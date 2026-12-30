@@ -1531,7 +1531,7 @@ pub const MtpRuntime = struct {
                     const n_vis_max: u32 = @min(seq_len_total / i_comp, (tile_pos + tile_m) / i_comp);
                     used_base_scores.* = true;
                     if (n_vis_max > max_sel) {
-                        const is_metal_decode = rk.k.is_metal and (tile_m <= 4 or i_h != 4);
+                        const is_metal_decode = rk.k.is_metal and (tile_m <= 8 or i_h != 4);
                         const score_grid: [3]u32 = if (is_metal_decode)
                             .{ (n_vis_max + 255) / 256, tile_m, 1 }
                         else

@@ -3716,9 +3716,9 @@ kernel void hix2_qwen4_qsa_idx_topk_f16(
 }
 
 // Split/tiled QSA indexer scoring (`q_idx @ k_comp^T` summed over ReLU heads):
-// - Decode/small-M (`m_tokens <= 4`): grid (ceil(n_vis_max / 256), m_tokens, 1), block 256.
-//   Spreads the 16K..65K compressed-key scan across all 64 M5U GPU cores (~1000 GB/s vs 5 GB/s!).
-// - Prefill (`m_tokens > 4`, Metal 4 NAX, idx_n_heads == 4): grid (ceil(n_vis_max / 64), ceil(m_tokens / 32), 1), block 256.
+// - Decode/small-M (`m_tokens <= 8`): strided grid (grid.x >= 1, m_tokens, 1), block 256.
+//   Spreads the 16K..65K compressed-key scan across all 64 M5U GPU cores with full coverage.
+// - Prefill (`m_tokens > 8`, Metal 4 NAX, idx_n_heads == 4): grid (ceil(n_vis_max / 64), ceil(m_tokens / 32), 1), block 256.
 //   Uses matmul2d(32, 64, 64) to reuse k_comp across 32 query tokens (32x less DRAM traffic!).
 // Reuses Hix2Qwen4QsaIdxTopkArgs and existing `qsa_scores` scratch (zero ABI/alloc changes).
 kernel void hix2_qwen4_qsa_idx_score_gemm_f16(
@@ -3736,7 +3736,7 @@ kernel void hix2_qwen4_qsa_idx_score_gemm_f16(
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-    if (args.m_tokens <= 4u || args.idx_n_heads != 4u) {
+    if (args.m_tokens <= 8u || args.idx_n_heads != 4u) {
         const uint32_t t = bg.y;
         if (t >= args.m_tokens) return;
         const uint32_t p = (bidir && args.seq_len_total > 0u) ? (args.seq_len_total - 1u) : (args.pos_start + t);
