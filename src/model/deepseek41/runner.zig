@@ -9243,6 +9243,9 @@ pub const Runner = struct {
                     }
                 }
             }
+            if (steer_post_active) {
+                try self.submitSteerSite(parity_graph, cur_seg, steer_ctx, .post_layer, li, m_tokens);
+            }
             if (capture_resid) {
                 if (self.resid_capture) |*rc| {
                     const rk0_c = &self.ranks[0];
@@ -9251,9 +9254,6 @@ pub const Runner = struct {
                     const dst_va = rc.dev_buf.va + @as(u64, li) * row_bytes;
                     try self.device.submitCopyAsync(rk0_c.q, dst_va, src_va, row_bytes, null);
                 }
-            }
-            if (steer_post_active) {
-                try self.submitSteerSite(parity_graph, cur_seg, steer_ctx, .post_layer, li, m_tokens);
             }
             has_prev = true;
         }
