@@ -25,7 +25,8 @@ pub const inv_sqrt128: f32 = 0.08838834764831845;
 
 /// Vectorized 16-byte (`uint4`) device copy with scalar `u32` tail.
 /// Matches `hix2_copy_bytes_u32` semantics (requires 16-byte aligned `src`/`dst`).
-/// Grid: (min(max(ceil(count_u32 / 4 / 256), 1), 1024), 1, 1), Block: (256, 1, 1).
+/// One `uint4` per global thread (zero overlap across CTAs; `ast.loop` requires constant step).
+/// Grid: (max(ceil(count_u32 / 4 / 256), 1), 1, 1), Block: (256, 1, 1).
 pub fn buildCopyBytesU32(allocator: std.mem.Allocator) !ast.Kernel {
     const block_threads: u32 = 256;
 
@@ -44,19 +45,18 @@ pub fn buildCopyBytesU32(allocator: std.mem.Allocator) !ast.Kernel {
     );
     const vec_cnt_d = try b.declVar("vec_cnt", .u32, false, try b.bin(.shr, try b.param(p_count), try b.constU32(2)));
     const tail_base_d = try b.declVar("tail_base", .u32, false, try b.bin(.shl, try b.varRef(vec_cnt_d.var_id), try b.constU32(2)));
+    const tail_cnt_d = try b.declVar("tail_cnt", .u32, false, try b.bin(.sub, try b.param(p_count), try b.varRef(tail_base_d.var_id)));
 
-    const iv = try b.addLoopIterVar("i", .u32);
-    const v_ld = try b.declVar("v", .vec4_u32, false, try b.loadGlobalVec4(p_src, try b.varRef(iv), .nontemporal));
-    const v_st = try b.storeGlobalVec4(p_dst, try b.varRef(iv), try b.varRef(v_ld.var_id), .nontemporal);
-    const vec_loop = try b.loop(iv, try b.varRef(tid_g_d.var_id), try b.varRef(vec_cnt_d.var_id), try b.constU32(block_threads), &.{ v_ld.stmt_id, v_st });
+    const v_ld = try b.declVar("v", .vec4_u32, false, try b.loadGlobalVec4(p_src, try b.varRef(tid_g_d.var_id), .nontemporal));
+    const v_st = try b.storeGlobalVec4(p_dst, try b.varRef(tid_g_d.var_id), try b.varRef(v_ld.var_id), .nontemporal);
+    const if_vec = try b.ifStmt(try b.bin(.lt, try b.varRef(tid_g_d.var_id), try b.varRef(vec_cnt_d.var_id)), &.{ v_ld.stmt_id, v_st }, &.{});
 
-    const it = try b.addLoopIterVar("t", .u32);
-    const t_start = try b.bin(.add, try b.varRef(tail_base_d.var_id), try b.varRef(tid_g_d.var_id));
-    const t_ld = try b.declVar("tv", .u32, false, try b.loadGlobal(p_src, try b.varRef(it), .cached));
-    const t_st = try b.storeGlobal(p_dst, try b.varRef(it), try b.varRef(t_ld.var_id), .cached);
-    const tail_loop = try b.loop(it, t_start, try b.param(p_count), try b.constU32(block_threads), &.{ t_ld.stmt_id, t_st });
+    const t_idx_d = try b.declVar("t_idx", .u32, false, try b.bin(.add, try b.varRef(tail_base_d.var_id), try b.varRef(tid_g_d.var_id)));
+    const t_ld = try b.declVar("tv", .u32, false, try b.loadGlobal(p_src, try b.varRef(t_idx_d.var_id), .cached));
+    const t_st = try b.storeGlobal(p_dst, try b.varRef(t_idx_d.var_id), try b.varRef(t_ld.var_id), .cached);
+    const if_tail = try b.ifStmt(try b.bin(.lt, try b.varRef(tid_g_d.var_id), try b.varRef(tail_cnt_d.var_id)), &.{ t_idx_d.stmt_id, t_ld.stmt_id, t_st }, &.{});
 
-    return try b.finish(&.{ tid_g_d.stmt_id, vec_cnt_d.stmt_id, tail_base_d.stmt_id, vec_loop, tail_loop });
+    return try b.finish(&.{ tid_g_d.stmt_id, vec_cnt_d.stmt_id, tail_base_d.stmt_id, tail_cnt_d.stmt_id, if_vec, if_tail });
 }
 
 /// In-place vocabulary bitmasking for FP32 logits (bit-exact `0xFF800000u` = `-inf`).
