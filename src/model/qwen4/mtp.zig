@@ -58,6 +58,7 @@ pub const MtpChainGraphKey = struct {
     use_sparse_mask: u8,
     all_q4_lm: u8,
     advance_len: u8 = 0,
+    restore_ring: u8 = 0,
     split_cnts: [MAX_MTP_DRAFT]u8 = @splat(0),
 };
 
@@ -3678,6 +3679,7 @@ pub const MtpRuntime = struct {
         target_s_vas: []const u64,
         pos_start: u32,
         next_k: usize,
+        restore_ring: bool,
         out_toks: []u32,
     ) !bool {
         if (tokens.len == 0 or tokens.len > MAX_VERIFY_ROWS) return false;
@@ -3726,6 +3728,7 @@ pub const MtpRuntime = struct {
             .use_sparse_mask = 0,
             .all_q4_lm = if (all_q4_lm) 1 else 0,
             .advance_len = @intCast(adv_len),
+            .restore_ring = if (restore_ring) 1 else 0,
         };
         var pos_arr: [MAX_MTP_DRAFT]u32 = @splat(0);
         var len_arr: [MAX_MTP_DRAFT]u32 = @splat(1);
@@ -3789,6 +3792,17 @@ pub const MtpRuntime = struct {
                 tokens.len * @as(usize, HCH) * 2,
                 false,
             );
+            // slot 4: restore saved indexer ring inside graph preamble so replayGraph stays on Metal 4 fast path
+            if (restore_ring) {
+                try rr.prepareD2DCopyDescEx(
+                    engine.device,
+                    4,
+                    rr.idx_ring_save[sl_idx].va,
+                    rr.idx_k_ring[sl_idx].va,
+                    rr.idx_k_ring[sl_idx].size,
+                    false,
+                );
+            }
             if (tail_sample_only) {
                 const tail_s_src = rk.scratch.s.va + @as(u64, adv_len - 1) * @as(u64, HCH) * 2;
                 const tail_inj_src = rk.scratch.hc_inj.va + @as(u64, adv_len - 1) * @as(u64, HC) * 2;
@@ -3866,8 +3880,11 @@ pub const MtpRuntime = struct {
                 const mw = &(rk.w.mtp.?);
                 sub_out_vas[r] = rk.scratch.sub_out.va;
 
-                // Snapshot target_s -> target_s_gather (slot 1)
+                // Snapshot target_s -> target_s_gather (slot 1) and optionally restore indexer ring (slot 4)
                 try rr.launchD2DCopySlot(engine.device, rk.q, rk.k.batch_copy_u32, 1, tokens.len * @as(usize, HCH) * 2, q_pipe);
+                if (restore_ring) {
+                    try rr.launchD2DCopySlot(engine.device, rk.q, rk.k.batch_copy_u32, 4, rr.idx_k_ring[sl_idx].size, q_par);
+                }
 
                 try submitMtpEmbedAndFc(engine, rk, rr, rr.tok_ids_host.va, rr.target_s_gather.va, adv_len);
                 try forward.submitHcSublayerIn(engine, rk, mw.attn_hc, adv_len, false);
@@ -5192,7 +5209,19 @@ pub const MtpRuntime = struct {
         const saved_req_id = ms.last_req_id;
         const slot_alive = try spec.driver.emitAndRecordTokens(engine, sl, saved_req_id, draft_toks[0..k_draft], n_accepted, bonus_or_fix_tok, &emit_toks);
 
-        if (k_draft > 1) {
+        const next_rem_toks: usize = sl.sampling.max_tokens -| sl.generated_count;
+        const next_rem_seq: usize = engine.cfg.max_seq_len -| (sl.history.items.len + 1);
+        const next_max_room: usize = @min(next_rem_toks, next_rem_seq);
+        const next_zero_replay = engine.supportsVerifyMegakernelForSlot(sl, self.max_draft_cap + 1) or slotSupportsBankedVerify(engine, sl);
+        const next_k: usize = if (!slot_alive or k0_verify or can_k0_verify_tail or next_max_room <= 1 or sl.processed_pos + (@as(usize, self.max_draft_cap) + 1) + 2 >= engine.cfg.max_seq_len)
+            0
+        else
+            @intCast(ms.peekAdaptiveK(1, self.max_draft_cap, next_zero_replay, next_max_room));
+        const try_fused_post = slot_alive and !k0_verify and !can_k0_verify_tail and !is_stoch and next_k > 1 and engine.cfg.enable_graphs and self.ranks[0].qsa_kvstream == null;
+        const prefer_mega = try_fused_post and engine.cfg.enable_megakernel and (self.ranks[0].mtp_mega_state_buf != null);
+        const try_fused_graph = try_fused_post and !prefer_mega;
+        var ring_restored = false;
+        if (k_draft > 1 and !try_fused_graph) {
             for (0..w) |r| {
                 const rk = engine.rankAt(r);
                 const rr = &self.ranks[r];
@@ -5208,6 +5237,7 @@ pub const MtpRuntime = struct {
                     q_pipe,
                 );
             }
+            ring_restored = true;
         }
         for (self.ranks) |*rr| rr.kv_pager.truncateSequence(sl.slot_idx, local_pos_before);
 
@@ -5217,39 +5247,54 @@ pub const MtpRuntime = struct {
                 var advanced_mega = false;
                 var fused_draft_toks: [MAX_MTP_DRAFT]u32 = @splat(0);
                 var fused_k: usize = 0;
-                const next_rem_toks: usize = sl.sampling.max_tokens -| sl.generated_count;
-                const next_rem_seq: usize = engine.cfg.max_seq_len -| (sl.history.items.len + 1);
-                const next_max_room: usize = @min(next_rem_toks, next_rem_seq);
-                const next_zero_replay = engine.supportsVerifyMegakernelForSlot(sl, self.max_draft_cap + 1) or slotSupportsBankedVerify(engine, sl);
-                const next_k: usize = if (next_max_room <= 1 or sl.processed_pos + (@as(usize, self.max_draft_cap) + 1) + 2 >= engine.cfg.max_seq_len)
-                    0
-                else
-                    @intCast(ms.peekAdaptiveK(1, self.max_draft_cap, next_zero_replay, next_max_room));
-                if (!is_stoch and next_k > 1 and engine.cfg.enable_graphs and self.ranks[0].qsa_kvstream == null) {
-                    if (try self.mtpAdvanceAndDraftMega(
-                        engine,
-                        sl.slot_idx,
-                        emit_toks[0..commit_n],
-                        target_s_vas[0..w],
-                        @intCast(local_pos_before),
-                        next_k,
-                        &fused_draft_toks,
-                    )) {
-                        advanced_mega = true;
-                        d0 = fused_draft_toks[0];
-                        fused_k = next_k;
-                    } else if (try self.mtpAdvanceAndDraftGraph(
-                        engine,
-                        sl.slot_idx,
-                        emit_toks[0..commit_n],
-                        target_s_vas[0..w],
-                        @intCast(local_pos_before),
-                        next_k,
-                        &fused_draft_toks,
-                    )) {
-                        advanced_mega = true;
-                        d0 = fused_draft_toks[0];
-                        fused_k = next_k;
+                if (try_fused_post) {
+                    if (prefer_mega) {
+                        if (try self.mtpAdvanceAndDraftMega(
+                            engine,
+                            sl.slot_idx,
+                            emit_toks[0..commit_n],
+                            target_s_vas[0..w],
+                            @intCast(local_pos_before),
+                            next_k,
+                            &fused_draft_toks,
+                        )) {
+                            advanced_mega = true;
+                            d0 = fused_draft_toks[0];
+                            fused_k = next_k;
+                        }
+                    }
+                    if (!advanced_mega) {
+                        if (try self.mtpAdvanceAndDraftGraph(
+                            engine,
+                            sl.slot_idx,
+                            emit_toks[0..commit_n],
+                            target_s_vas[0..w],
+                            @intCast(local_pos_before),
+                            next_k,
+                            k_draft > 1 and !ring_restored,
+                            &fused_draft_toks,
+                        )) {
+                            advanced_mega = true;
+                            ring_restored = true;
+                            d0 = fused_draft_toks[0];
+                            fused_k = next_k;
+                        } else if (k_draft > 1 and !ring_restored) {
+                            for (0..w) |r| {
+                                const rk = engine.rankAt(r);
+                                const rr = &self.ranks[r];
+                                try rr.submitD2DCopy(
+                                    engine.device,
+                                    rk.q,
+                                    rk.k.batch_copy_u32,
+                                    4,
+                                    rr.idx_ring_save[sl.slot_idx].va,
+                                    rr.idx_k_ring[sl.slot_idx].va,
+                                    rr.idx_k_ring[sl.slot_idx].size,
+                                    q_pipe,
+                                );
+                            }
+                            ring_restored = true;
+                        }
                     }
                 }
                 if (!advanced_mega and !is_stoch) {
