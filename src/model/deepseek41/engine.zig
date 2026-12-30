@@ -1777,6 +1777,12 @@ pub const DeepSeek41Engine = struct {
         return first_skipped_ready orelse ((last_batched_idx + 1) % n);
     }
 
+    pub fn effectiveCkptInterval(orig_prompt_len: usize, base_interval: usize) usize {
+        if (base_interval == 0) return 0;
+        if (orig_prompt_len <= 131_072) return @min(base_interval, @as(usize, 2048));
+        return base_interval;
+    }
+
     fn stepPrefillTurn(self: *DeepSeek41Engine) !bool {
         const n = self.slots.len;
         for (0..n) |off| {
@@ -1785,36 +1791,38 @@ pub const DeepSeek41Engine = struct {
             if (!sl.in_use or sl.processed_pos >= sl.orig_prompt_len) continue;
             const rem = sl.orig_prompt_len - sl.processed_pos;
             const has_dec = self.hasReadyDecode();
-            // Keep dual-stage FITQ2 prefill engaged (>= 256 tokens in runner.zig) during mixed mode
-            // so slow non-staged chunks (128 tok @ 89 tok/s) never take longer than staged 256 tok @ 247 tok/s.
-            const fitq2_dual_stage = if (self.rn.ranks[0].w.fitq2_pager) |pager| pager.canUsePrefillDualStage() else false;
-            const min_mixed_chunk: u32 = if (fitq2_dual_stage) 256 else MIXED_PREFILL_MIN_CHUNK;
-            var chunk = computeAdaptivePrefillChunkEx(
+            // On RAM-offloaded MoE (FITQ2/HI2/TrellisMX), every prefill chunk pays a fixed
+            // multi-second PCIe cold-expert sweep (~4.2s measured on FITQ2 TP=4 35GiB RAM pool).
+            // Shrinking mixed chunks below max_chunk multiplies PCIe sweeps and stalls total wall
+            // time by 4.3x (1221s vs ~285s on mixed_64k, 124s vs ~58s on c4_shared_64k).
+            // Only shrink mixed chunks when weights are resident (zero PCIe sweep per chunk).
+            const has_cold_moe_sweep = (self.rn.ranks[0].w.fitq2_pager != null) or self.w.has_offloaded_moe;
+            const eff_has_dec = has_dec and !has_cold_moe_sweep;
+            var chunk = computeAdaptivePrefillChunk(
                 rem,
                 self.cfg.max_chunk,
-                has_dec,
+                eff_has_dec,
                 self.prefill_ms_per_tok_ema,
                 MIXED_PREFILL_TARGET_MS,
-                min_mixed_chunk,
             );
-            const save_ckpts = (self.host_prefix_cache.max_bytes > 0 and !sl.kv.kv_ring_active and self.host_prefix_cache.ckpt_interval > 0);
+            const eff_ckpt_interval = effectiveCkptInterval(sl.orig_prompt_len, self.host_prefix_cache.ckpt_interval);
+            const save_ckpts = (self.host_prefix_cache.max_bytes > 0 and !sl.kv.kv_ring_active and eff_ckpt_interval > 0);
             if (save_ckpts) {
-                chunk = alignChunkToCheckpoint(sl.processed_pos, chunk, self.host_prefix_cache.ckpt_interval);
+                chunk = alignChunkToCheckpoint(sl.processed_pos, chunk, eff_ckpt_interval);
             }
             const toks = sl.history.items[sl.processed_pos .. sl.processed_pos + chunk];
             const start_pos = sl.processed_pos;
             const next_pos = sl.processed_pos + chunk;
             const next_hint: ?ds41_runner.EngramPrefetchHint = if (rem > chunk) blk_nh: {
-                const raw_next = computeAdaptivePrefillChunkEx(
+                const raw_next = computeAdaptivePrefillChunk(
                     rem - chunk,
                     self.cfg.max_chunk,
-                    has_dec,
+                    eff_has_dec,
                     self.prefill_ms_per_tok_ema,
                     MIXED_PREFILL_TARGET_MS,
-                    min_mixed_chunk,
                 );
                 const next_chunk = if (save_ckpts)
-                    alignChunkToCheckpoint(next_pos, raw_next, self.host_prefix_cache.ckpt_interval)
+                    alignChunkToCheckpoint(next_pos, raw_next, eff_ckpt_interval)
                 else
                     raw_next;
                 break :blk_nh .{
@@ -1848,7 +1856,7 @@ pub const DeepSeek41Engine = struct {
 
             if (save_ckpts and
                 sl.processed_pos < sl.orig_prompt_len and
-                (sl.processed_pos % self.host_prefix_cache.ckpt_interval) == 0 and
+                (sl.processed_pos % eff_ckpt_interval) == 0 and
                 sl.pending_ckpts.items.len < MAX_PENDING_PREFIX_CHECKPOINTS)
             {
                 if (WindowCheckpoint.capture(self.allocator, self.device, &sl.kv, sl.processed_pos)) |ck| {
@@ -3124,6 +3132,10 @@ test "deepseek41 computeAdaptivePrefillChunk and alignChunkToCheckpoint prevent 
     try std.testing.expectEqual(@as(usize, 196), DeepSeek41Engine.alignChunkToCheckpoint(3900, 512, 4096));
     try std.testing.expectEqual(@as(usize, 6), DeepSeek41Engine.alignChunkToCheckpoint(4090, 128, 4096));
     try std.testing.expectEqual(@as(usize, 128), DeepSeek41Engine.alignChunkToCheckpoint(4100, 128, 4096));
+    try std.testing.expectEqual(@as(usize, 2048), DeepSeek41Engine.effectiveCkptInterval(65_536, 4096));
+    try std.testing.expectEqual(@as(usize, 2048), DeepSeek41Engine.effectiveCkptInterval(131_072, 4096));
+    try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.effectiveCkptInterval(200_000, 4096));
+    try std.testing.expectEqual(@as(usize, 0), DeepSeek41Engine.effectiveCkptInterval(65_536, 0));
 }
 
 test "deepseek41 HostPrefixCache supports exact reuse, divergent-suffix checkpoint reuse, salt isolation, key affinity, and LRU eviction" {
