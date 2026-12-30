@@ -3837,31 +3837,34 @@ static inline void fitq2_gemv_a8_nax8_gsk_128db_impl(
         buf ^= 1u;
     }
 
-    if (tid >= 64u) return;
     if (sk == 1u) {
-        #pragma unroll
-        for (uint16_t i = 0; i < CAP; ++i) {
-            auto coord = cT.get_multidimensional_index(i);
-            const uint32_t lm = uint32_t(coord[1]);
-            const uint32_t ln = uint32_t(coord[0]);
-            const uint32_t col = n0 + ln;
-            if (lm < m_tokens && col < desc->r_total && col < args.out_stride) {
-                fitq2_store_elem(args.out_va, uint64_t(lm) * args.out_stride + col, args.out_f32, acc[i] * eff_sc[col]);
+        if (tid < 64u) {
+            #pragma unroll
+            for (uint16_t i = 0; i < CAP; ++i) {
+                auto coord = cT.get_multidimensional_index(i);
+                const uint32_t lm = uint32_t(coord[1]);
+                const uint32_t ln = uint32_t(coord[0]);
+                const uint32_t col = n0 + ln;
+                if (lm < m_tokens && col < desc->r_total && col < args.out_stride) {
+                    fitq2_store_elem(args.out_va, uint64_t(lm) * args.out_stride + col, args.out_f32, acc[i] * eff_sc[col]);
+                }
             }
         }
         return;
     }
 
     device atomic_uint* partial_u = reinterpret_cast<device atomic_uint*>(args.sorted_ids_va);
-    device atomic_uint* p_plane = partial_u + uint64_t(tg_id.y) * uint64_t(m_tokens) * uint64_t(desc->r_total);
-    #pragma unroll
-    for (uint16_t i = 0; i < CAP; ++i) {
-        auto coord = cT.get_multidimensional_index(i);
-        const uint32_t lm = uint32_t(coord[1]);
-        const uint32_t ln = uint32_t(coord[0]);
-        const uint32_t col = n0 + ln;
-        if (lm < m_tokens && col < desc->r_total) {
-            atomic_store_explicit(&p_plane[uint64_t(lm) * desc->r_total + col], as_type<uint32_t>(acc[i]), memory_order_relaxed);
+    if (tid < 64u) {
+        device atomic_uint* p_plane = partial_u + uint64_t(tg_id.y) * uint64_t(m_tokens) * uint64_t(desc->r_total);
+        #pragma unroll
+        for (uint16_t i = 0; i < CAP; ++i) {
+            auto coord = cT.get_multidimensional_index(i);
+            const uint32_t lm = uint32_t(coord[1]);
+            const uint32_t ln = uint32_t(coord[0]);
+            const uint32_t col = n0 + ln;
+            if (lm < m_tokens && col < desc->r_total) {
+                atomic_store_explicit(&p_plane[uint64_t(lm) * desc->r_total + col], as_type<uint32_t>(acc[i]), memory_order_relaxed);
+            }
         }
     }
 
@@ -3869,7 +3872,7 @@ static inline void fitq2_gemv_a8_nax8_gsk_128db_impl(
     const uint32_t n_b32 = (desc->r_total + 31u) >> 5;
     const uint32_t b128 = b32 >> 2;
     const uint32_t col_u = b128 * 128u + lane * 4u;
-    hix2_metal::kir_metal_fitq2_nax8_gsk_reduce_unrot(
+    hix2_metal::kir_metal_fitq2_nax8_gsk_reduce_unrot<128u>(
         partial_u, ctr, eff_sc, b32, n0, m_tokens, desc->r_total, sk, tid, s_last, do_unrot,
         [&](uint32_t lm, uint32_t col, float val) {
             if (col < args.out_stride) {
