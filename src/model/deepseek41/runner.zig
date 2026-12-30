@@ -4026,7 +4026,8 @@ pub const Runner = struct {
         var out_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
         for (self.ranks, 0..) |*rk, ri| {
             if (do_combine_first) {
-                try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
+                const mhc_gy: u32 = if (self.is_metal) (h + 255) / 256 else (h + 511) / 512;
+                try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, mhc_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
                     .res_va = rk.res_va,
                     .delta_va = rk.delta_va,
                     .gates_va = cur_gates_vas[ri],
@@ -7930,7 +7931,8 @@ pub const Runner = struct {
                             });
                         } else {
                             if (!attn_p1_pre_mix) {
-                                try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
+                                const mhc_gy = if (self.is_metal) (h + 255) / 256 else (h + 1023) / 1024;
+                                try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, mhc_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
                                     .res_va = sub_res_va,
                                     .prev_gates_va = if (has_prev) sub_prev_gates_va else 0,
                                     .out_va = sub_layer_in_va,
@@ -8927,7 +8929,8 @@ pub const Runner = struct {
                         const sub_x_sc_va = rk.x_sc_va + @as(u64, ffn_m0) * 4;
 
                         if (!attn_ar_mhc_fused and !shard_mhc_ffn) {
-                            try self.sub(rk, rk.k.mhc_combine, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
+                            const mhc_gy = if (self.is_metal) (h + 255) / 256 else (h + 511) / 512;
+                            try self.sub(rk, rk.k.mhc_combine, .{ sm, mhc_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
                                 .res_va = sub_res_va,
                                 .delta_va = sub_delta_va,
                                 .gates_va = sub_gates_va,
@@ -9031,7 +9034,8 @@ pub const Runner = struct {
                             });
                         } else {
                             if (!ffn_p1_pre_mix) {
-                                try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
+                                const mhc_gy = if (self.is_metal) (h + 255) / 256 else (h + 1023) / 1024;
+                                try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, mhc_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
                                     .res_va = sub_res_va,
                                     .prev_gates_va = sub_gates_va,
                                     .out_va = sub_layer_in_va,
@@ -9371,7 +9375,8 @@ pub const Runner = struct {
                         const sub_norm_va = rk.norm_out_va + @as(u64, ffn_m0) * h * 2;
                         const sub_x_i8_va = rk.x_i8_va + @as(u64, ffn_m0) * h;
                         const sub_x_sc_va = rk.x_sc_va + @as(u64, ffn_m0) * 4;
-                        try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
+                        const mhc_gy = if (self.is_metal) (h + 255) / 256 else (h + 1023) / 1024;
+                        try self.sub(rk, rk.k.mhc_pre_mix, .{ sm, mhc_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcPreMixArgs{
                             .res_va = sub_res_va,
                             .prev_gates_va = sub_gates_va,
                             .out_va = sub_layer_in_va,
@@ -10329,8 +10334,9 @@ pub const Runner = struct {
                 if (do_prof) try profTick.tick(self, &p_acc, 12, &t_ph, use_gpu_ts, &ts_len);
 
                 if (!ffn_ar_mhc_fused) {
+                    const mhc_gy = if (self.is_metal) (h + 255) / 256 else (h + 511) / 512;
                     for (self.ranks, 0..) |*rk, ri| {
-                        try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, (h + 255) / 256, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
+                        try self.sub(rk, rk.k.mhc_combine, .{ m_tokens, mhc_gy, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MhcCombineArgs{
                             .res_va = rk.res_va,
                             .delta_va = rk.delta_va,
                             .gates_va = cur_prev_gates_vas[ri],
