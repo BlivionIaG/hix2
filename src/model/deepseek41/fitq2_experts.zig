@@ -99,9 +99,11 @@ pub fn compactResidencyEnabled() bool {
     return util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_compact_residency) orelse "1");
 }
 
+pub const legacy_wide_loan_hot_experts: u32 = 8;
+
 pub fn hotLoanSlots() u32 {
     const env = util.env;
-    return if (env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_wide_loan) orelse "1")) abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS else 2;
+    return if (env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_wide_loan) orelse "1")) legacy_wide_loan_hot_experts else 2;
 }
 
 pub fn prefillBankSlots(cold: usize, layers: usize) usize {
@@ -111,7 +113,8 @@ pub fn prefillBankSlots(cold: usize, layers: usize) usize {
 
 fn slotsForLoan(cold: usize, layers: usize) usize {
     // The two prefill banks form one contiguous scratch region during decode.
-    const slots = DecodeStage.max_slots + layers * abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS;
+    // Preserve the existing 8-slot wide-loan budget until Phase C2 opts into wider banks.
+    const slots = DecodeStage.max_slots + layers * legacy_wide_loan_hot_experts;
     return @max(cold, (slots + 1) / 2);
 }
 
