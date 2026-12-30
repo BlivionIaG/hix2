@@ -487,6 +487,35 @@ __device__ __forceinline__ void qwen4_fitq2_plain8_gemm_wave_m(
     }
 }
 
+template <typename Fn>
+__device__ __forceinline__ bool qwen4_fitq2_try_stage_x_lds(
+    uint32_t tot_tasks,
+    uint32_t wave,
+    uint32_t lane,
+    uint4* lds_x_buf,
+    uint32_t lds_x_cap_u4,
+    bool uniform_x_i8,
+    Fn&& resolve_m_task,
+    uint32_t& out_kt) {
+    out_kt = 0u;
+    if (!uniform_x_i8 || lds_x_buf == nullptr || tot_tasks == 0u) return false;
+    uint64_t d0 = 0ull, xi0 = 0ull, xs0 = 0ull, ov0 = 0ull, oo0 = 0ull, xr0 = 0ull, or0 = 0ull;
+    uint32_t os0 = 0u, b0 = 0u, m0 = 0u;
+    bool f0 = false;
+    resolve_m_task(0u, d0, xi0, xs0, ov0, os0, oo0, f0, b0, m0, xr0, or0);
+    const uint32_t kt0 = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(d0)->k_cols >> 4;
+    const uint32_t tot_x4 = m0 * kt0;
+    if (xi0 == 0ull || kt0 == 0u || tot_x4 > lds_x_cap_u4) return false;
+    G_CPTR(uint4) src_x4 = reinterpret_cast<G_CPTR(uint4)>(xi0);
+    const uint32_t tid = wave * 32u + lane;
+    for (uint32_t i = tid; i < tot_x4; i += static_cast<uint32_t>(kQwen4MegaWaves) * 32u) {
+        lds_x_buf[i] = src_x4[i];
+    }
+    __syncthreads();
+    out_kt = kt0;
+    return true;
+}
+
 template <uint32_t MaxM, bool IdentityRows = false, typename Fn>
 __device__ __forceinline__ void qwen4_fitq2_gemm_wave_m_dispatch(
     uint32_t tot_tasks,
@@ -496,31 +525,13 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_m_dispatch(
     uint32_t lane,
     Fn&& resolve_m_task,
     uint4* lds_x_buf = nullptr,
-    uint32_t lds_x_cap_u4 = 0u) {
-    uint64_t staged_xi8 = 0ull;
-    uint32_t staged_kt = 0u;
-    const uint4* staged_ptr = nullptr;
-    if constexpr (IdentityRows) {
-        if (lds_x_buf != nullptr && tot_tasks > 0u) {
-            uint64_t d0 = 0ull, xi0 = 0ull, xs0 = 0ull, ov0 = 0ull, oo0 = 0ull, xr0 = 0ull, or0 = 0ull;
-            uint32_t os0 = 0u, b0 = 0u, m0 = 0u;
-            bool f0 = false;
-            resolve_m_task(0u, d0, xi0, xs0, ov0, os0, oo0, f0, b0, m0, xr0, or0);
-            const uint32_t kt0 = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(d0)->k_cols >> 4;
-            const uint32_t tot_x4 = m0 * kt0;
-            if (xi0 != 0ull && kt0 > 0u && tot_x4 <= lds_x_cap_u4) {
-                G_CPTR(uint4) src_x4 = reinterpret_cast<G_CPTR(uint4)>(xi0);
-                const uint32_t tid = wave * 32u + lane;
-                for (uint32_t i = tid; i < tot_x4; i += static_cast<uint32_t>(kQwen4MegaWaves) * 32u) {
-                    lds_x_buf[i] = src_x4[i];
-                }
-                __syncthreads();
-                staged_xi8 = xi0;
-                staged_kt = kt0;
-                staged_ptr = lds_x_buf;
-            }
-        }
-    }
+    uint32_t lds_x_cap_u4 = 0u,
+    bool uniform_x_i8 = false) {
+    uint32_t out_kt = 0u;
+    const bool use_staged_x = IdentityRows && qwen4_fitq2_try_stage_x_lds(
+        tot_tasks, wave, lane, lds_x_buf, lds_x_cap_u4, uniform_x_i8, resolve_m_task, out_kt);
+    const uint4* const use_lds = use_staged_x ? lds_x_buf : nullptr;
+    const uint32_t staged_kt = use_staged_x ? out_kt : 0u;
     const uint32_t tot_halves = tot_tasks * 2u;
     const uint32_t total_waves = mega_ctas * static_cast<uint32_t>(kQwen4MegaWaves);
     const uint32_t g_wave = cta * static_cast<uint32_t>(kQwen4MegaWaves) + wave;
@@ -534,7 +545,6 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_m_dispatch(
         resolve_m_task(unit, d_va, xi8, xsc, ova, ostride, ooff, f32, blk, m_act, xrp, orp);
         G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(d_va);
         const uint32_t code = desc->code;
-        const uint4* use_lds = (staged_ptr != nullptr && xi8 == staged_xi8 && (desc->k_cols >> 4) == staged_kt) ? staged_ptr : nullptr;
         if (code == HIX2_FITQ_CODE_V2_PLAIN8) {
             qwen4_fitq2_plain8_gemm_wave_m<MaxM, IdentityRows>(
                 desc, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
@@ -557,7 +567,7 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_m_dispatch(
 
 // Same-CTA Split-K dispatcher for FITQ 2.0 sliced megakernels (gdn_qkv/z, qsa_q/k/v, o_proj, lm_head).
 // Writes partials directly into caller-provided tile_f32[kQwen4MegaWaves][MaxM][32] LDS (zero extra VGPRs, 1 barrier).
-// Optionally stages unit 0's quantized activations into caller-provided lds_x_buf (smem.sk.v6_non_soa.x_i8, 0 extra LDS).
+// Optionally stages quantized activations into caller-provided lds_x_buf (smem.sk.v6_non_soa.x_i8, 0 extra LDS).
 // Use StaticSplits=0 for adaptive 8/4/2/1, StaticSplits=4 or 8 to keep GDN/QSA slices compact (<128 KiB, 0 s_getpc).
 template <uint32_t MaxM, bool IdentityRows = true, bool AllowPlain8 = true, uint32_t StaticSplits = 0u, typename Fn>
 __device__ __forceinline__ void qwen4_fitq2_gemm_sk_slice_dispatch(
@@ -569,31 +579,12 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_sk_slice_dispatch(
     uint32_t lane,
     Fn&& resolve_m_task,
     uint4* lds_x_buf = nullptr,
-    uint32_t lds_x_cap_u4 = 0u) {
-    uint64_t staged_xi8 = 0ull;
+    uint32_t lds_x_cap_u4 = 0u,
+    bool uniform_x_i8 = false) {
+    constexpr bool kAllowSkLds = IdentityRows && (MaxM <= 6u);
     uint32_t staged_kt = 0u;
-    const uint4* staged_ptr = nullptr;
-    if constexpr (IdentityRows) {
-        if (lds_x_buf != nullptr && tot_tasks > 0u) {
-            uint64_t d0 = 0ull, xi0 = 0ull, xs0 = 0ull, ov0 = 0ull, oo0 = 0ull, xr0 = 0ull, or0 = 0ull;
-            uint32_t os0 = 0u, b0 = 0u, m0 = 0u;
-            bool f0 = false;
-            resolve_m_task(0u, d0, xi0, xs0, ov0, os0, oo0, f0, b0, m0, xr0, or0);
-            const uint32_t kt0 = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(d0)->k_cols >> 4;
-            const uint32_t tot_x4 = m0 * kt0;
-            if (xi0 != 0ull && kt0 > 0u && tot_x4 <= lds_x_cap_u4) {
-                G_CPTR(uint4) src_x4 = reinterpret_cast<G_CPTR(uint4)>(xi0);
-                const uint32_t tid = wave * 32u + lane;
-                for (uint32_t i = tid; i < tot_x4; i += static_cast<uint32_t>(kQwen4MegaWaves) * 32u) {
-                    lds_x_buf[i] = src_x4[i];
-                }
-                __syncthreads();
-                staged_xi8 = xi0;
-                staged_kt = kt0;
-                staged_ptr = lds_x_buf;
-            }
-        }
-    }
+    const bool use_staged_x = kAllowSkLds && qwen4_fitq2_try_stage_x_lds(
+        tot_tasks, wave, lane, lds_x_buf, lds_x_cap_u4, uniform_x_i8, resolve_m_task, staged_kt);
     const uint32_t tot_halves = tot_tasks * 2u;
     const uint32_t s_shift = (StaticSplits == 8u) ? 3u
         : ((StaticSplits == 4u) ? 2u
@@ -624,25 +615,26 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_sk_slice_dispatch(
             resolve_m_task(unit, d_va, xi8, xsc, ova, ostride, ooff, f32, blk, m_act, xrp, orp);
             G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(d_va);
             const uint32_t code = desc->code;
-            const uint4* use_lds = (staged_ptr != nullptr && xi8 == staged_xi8 && (desc->k_cols >> 4) == staged_kt) ? staged_ptr : nullptr;
+            const uint4* use_lds = (kAllowSkLds && use_staged_x) ? lds_x_buf : nullptr;
+            const uint32_t use_kt = kAllowSkLds ? staged_kt : 0u;
             if (AllowPlain8 && code == HIX2_FITQ_CODE_V2_PLAIN8) {
                 qwen4_fitq2_plain8_gemm_wave_m<MaxM, IdentityRows>(
                     desc, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
-                    sk_part, s_splits, use_lds, staged_kt);
+                    sk_part, s_splits, use_lds, use_kt);
             } else {
                 float* my_acc = (StaticSplits > 1u || s_shift > 0u) ? &tile_f32[wave][0][lane] : nullptr;
                 if (code == HIX2_FITQ_CODE_FQ6) {
                     qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ6, MaxM, IdentityRows, 32u>(
                         desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
-                        use_lds, staged_kt, sk_part, s_splits, my_acc, nullptr);
+                        use_lds, use_kt, sk_part, s_splits, my_acc, nullptr);
                 } else if (hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) {
                     qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4LoId, MaxM, IdentityRows, 32u>(
                         desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
-                        use_lds, staged_kt, sk_part, s_splits, my_acc, nullptr);
+                        use_lds, use_kt, sk_part, s_splits, my_acc, nullptr);
                 } else if (hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4HiId>(code)) {
                     qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4HiId, MaxM, IdentityRows, 32u>(
                         desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
-                        use_lds, staged_kt, sk_part, s_splits, my_acc, nullptr);
+                        use_lds, use_kt, sk_part, s_splits, my_acc, nullptr);
                 }
                 do_red = ((StaticSplits > 1u || s_shift > 0u) && sk_part == 0u);
             }
