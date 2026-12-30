@@ -2658,8 +2658,8 @@ pub fn measureModelFootprintIoEx(
     else
         null;
     defer if (heat_order) |order| order.deinit();
-    const lpt_perms = if (plan.moe_is_ep and tp_world > 1)
-        try loadFitq2LptPerms(allocator, io, model_path, &mc, tp_world, expert_profile_path, expert_profile_save_path)
+    const lpt_perms = if (plan.moe_is_ep and plan.moe_ep_world > 1)
+        try loadFitq2LptPerms(allocator, io, model_path, &mc, plan.moe_ep_world, expert_profile_path, expert_profile_save_path)
     else
         null;
     defer if (lpt_perms) |lp| lp.deinit();
@@ -3214,8 +3214,8 @@ pub fn loadFromPathEx(
     if (qmode == .fitq2) {
         const heat_order = try loadFitq2HeatOrder(allocator, io, model_path, fitq2_expert_plans.len, mc.n_routed_experts);
         defer if (heat_order) |order| order.deinit();
-        if (plan.moe_is_ep and tp_world > 1) {
-            fitq2_lpt_perms = try loadFitq2LptPerms(allocator, io, model_path, &mc, tp_world, opts.expert_profile, opts.expert_profile_save);
+        if (plan.moe_is_ep and plan.moe_ep_world > 1) {
+            fitq2_lpt_perms = try loadFitq2LptPerms(allocator, io, model_path, &mc, plan.moe_ep_world, opts.expert_profile, opts.expert_profile_save);
         }
         if (fitq2_lpt_perms) |lp| {
             if (tp_rank == 0) {
