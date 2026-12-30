@@ -977,6 +977,10 @@ pub const Ds41Kernels = struct {
     sparse_mla_rkv_5b: ?hal.KernelDesc = null,
     sparse_mla_rkv_4b: ?hal.KernelDesc = null,
     sparse_mla_rkv_hi4: ?hal.KernelDesc = null,
+    sparse_mla_mqa8_splitk_premat: ?hal.KernelDesc = null,
+    sparse_mla_mqa8_splitk_i8_premat: ?hal.KernelDesc = null,
+    materialize_selected_kv_f16: ?hal.KernelDesc = null,
+    materialize_selected_kv_i8: ?hal.KernelDesc = null,
     sparse_mla_splitk_reduce: ?hal.KernelDesc = null,
     mla_kv_resolve_meta: ?hal.KernelDesc = null,
     mla_kv_copy_misses: ?hal.KernelDesc = null,
@@ -1191,6 +1195,10 @@ pub const Ds41Kernels = struct {
                 .sparse_mla_mqa8_splitk_i8 = "hix2_ds41_sparse_mla_mqa8_splitk_i8",
                 .sparse_mla_mqa8_splitk_ring = "hix2_ds41_sparse_mla_mqa8_splitk_ring",
                 .sparse_mla_mqa8_splitk_i8_ring = "hix2_ds41_sparse_mla_mqa8_splitk_i8_ring",
+                .sparse_mla_mqa8_splitk_premat = "hix2_ds41_sparse_mla_mqa8_splitk_premat",
+                .sparse_mla_mqa8_splitk_i8_premat = "hix2_ds41_sparse_mla_mqa8_splitk_i8_premat",
+                .materialize_selected_kv_f16 = "hix2_ds41_materialize_selected_kv_f16",
+                .materialize_selected_kv_i8 = "hix2_ds41_materialize_selected_kv_i8",
                 .sparse_mla_splitk_reduce = "hix2_ds41_sparse_mla_splitk_reduce",
             }, .allow_missing);
             try kernel_bundle.loadOptionalInto(&out, device, moe_mod, .{
@@ -1490,6 +1498,15 @@ pub const RankState = struct {
     o_va: u64,
     mla_part_o_va: u64,
     mla_part_lse_va: u64,
+    mat_kv_va: u64 = 0,
+    mat_kv_valid: bool = false,
+    mat_kv_kv_ptr: usize = 0,
+    mat_kv_owner: usize = 0,
+    mat_kv_sel_va: u64 = 0,
+    mat_kv_pos: u32 = 0,
+    mat_kv_m: u32 = 0,
+    mat_kv_k: u32 = 0,
+    mat_kv_is_i8: bool = false,
     grouped_va: u64,
     delta_va: u64,
     comp_kv_tmp_va: u64,
@@ -2486,6 +2503,9 @@ pub const Runner = struct {
         const mla_part_m: usize = @max(@as(usize, 8), mtp_mod.MAX_DRAFT_BLOCK + 1);
         tot += mla_max_sk * mla_part_m * n_heads_loc * @as(usize, mc.head_dim) * 4 + 256; // mla_part_o
         tot += mla_max_sk * mla_part_m * n_heads_loc * 8 + 256; // mla_part_lse
+        if (!is_metal and tp_world == 4 and mc.head_dim == 512) {
+            tot += 8 * 512 * 512 * 2 + 256; // #307 mat_kv scratch (4 MiB/rank)
+        }
         tot += verify_cap * 4 + 64 + 256; // next_tok
         if (has_engram) {
             const n_hash_cols: usize = (@max(mc.engram_max_ngram_size, 2) - 1) * @max(mc.engram_n_heads, 1);
@@ -2802,6 +2822,10 @@ pub const Runner = struct {
             const mla_part_m: usize = @max(@as(usize, 8), mtp_mod.MAX_DRAFT_BLOCK + 1);
             const mla_part_o_va: u64 = (try arena.alloc(mla_max_sk * mla_part_m * n_heads_loc * mc.head_dim * 4, 256)).va;
             const mla_part_lse_va: u64 = (try arena.alloc(mla_max_sk * mla_part_m * n_heads_loc * 8, 256)).va;
+            const mat_kv_va: u64 = if (!is_metal and tp_world == 4 and mc.head_dim == 512)
+                (try arena.alloc(8 * 512 * 512 * 2, 256)).va
+            else
+                0;
             const grouped_va = (try arena.alloc(m * o_tot_loc * 2, 256)).va;
             const delta_va = (try arena.alloc(m * h * 2, 256)).va;
             const comp_kv_tmp_va = (try arena.alloc(m * mc.head_dim * 2, 256)).va;
@@ -2998,6 +3022,7 @@ pub const Runner = struct {
                 .o_va = o_va,
                 .mla_part_o_va = mla_part_o_va,
                 .mla_part_lse_va = mla_part_lse_va,
+                .mat_kv_va = mat_kv_va,
                 .grouped_va = grouped_va,
                 .delta_va = delta_va,
                 .comp_kv_tmp_va = comp_kv_tmp_va,
@@ -7007,14 +7032,68 @@ pub const Runner = struct {
                     try self.sub(rk, rk.k.sparse_mla_splitk_reduce.?, .{ n_heads_loc, slot_m, 1 }, .{ 256, 1, 1 }, red_args);
                 }
             } else {
+                if (li == 0) rk.mat_kv_valid = false;
                 const split_k: u32 = selectMlaSplitK(rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k);
                 const eff_split_k: u32 = if (slot_m <= 8) split_k else 1;
                 const use_i8_mla = rkv.main_kv_is_i8 and rk.k.sparse_mla_mqa8_splitk_i8 != null;
+                var mat_consumers: usize = 0;
+                if (kv_owner_opt) |ko| {
+                    const idx_slot = lay.index_source_slot;
+                    for (rk.w.layers) |l2| {
+                        if (l2.kv_source_slot == ko and l2.index_source_slot == idx_slot) mat_consumers += 1;
+                    }
+                }
+                const mat_k_opt = if (use_i8_mla) rk.k.materialize_selected_kv_i8 else rk.k.materialize_selected_kv_f16;
+                const premat_k_opt = if (use_i8_mla) rk.k.sparse_mla_mqa8_splitk_i8_premat else rk.k.sparse_mla_mqa8_splitk_premat;
+                const use_premat = (!can_record_patch and
+                    kv_owner_opt != null and
+                    sel_base_va != 0 and
+                    idx_topk <= 512 and
+                    mat_k_opt != null and
+                    premat_k_opt != null and
+                    shouldMaterializeSharedKv(self.is_metal, self.ranks.len, slot_m, slot_pos + slot_m, mat_consumers, head_dim, rk.mat_kv_va != 0));
+                if (use_premat) {
+                    const ko = kv_owner_opt.?;
+                    const kv_ptr: usize = @intFromPtr(slot_kv);
+                    const hit = rk.mat_kv_valid and
+                        rk.mat_kv_kv_ptr == kv_ptr and
+                        rk.mat_kv_owner == ko and
+                        rk.mat_kv_sel_va == sel_base_va and
+                        rk.mat_kv_pos == slot_pos and
+                        rk.mat_kv_m == slot_m and
+                        rk.mat_kv_k == idx_topk and
+                        rk.mat_kv_is_i8 == use_i8_mla;
+                    if (!hit) {
+                        const mat_args = abi.Hix2Ds41MatKvArgs{
+                            .src_kv_va = rkv.main_kv_vas[ko],
+                            .selected_va = sel_base_va,
+                            .out_kv_va = rk.mat_kv_va,
+                            .res_va = 0,
+                            .m_tokens = slot_m,
+                            .selected_k = idx_topk,
+                            .selected_stride = idx_topk,
+                            .head_dim = head_dim,
+                            .n_src_rows = 0,
+                            .n_slots = 0,
+                            .pad0 = 0,
+                            .pad1 = 0,
+                        };
+                        try self.sub(rk, mat_k_opt.?, .{ idx_topk, slot_m, 1 }, .{ 128, 1, 1 }, mat_args);
+                        rk.mat_kv_valid = true;
+                        rk.mat_kv_kv_ptr = kv_ptr;
+                        rk.mat_kv_owner = ko;
+                        rk.mat_kv_sel_va = sel_base_va;
+                        rk.mat_kv_pos = slot_pos;
+                        rk.mat_kv_m = slot_m;
+                        rk.mat_kv_k = idx_topk;
+                        rk.mat_kv_is_i8 = use_i8_mla;
+                    }
+                }
                 const mqa_args = abi.Hix2Ds41SparseMlaMqaArgs{
                     .q_va = slot_q_va,
                     .window_va = win_layer_va,
                     .recent_kv_va = slot_kv_va,
-                    .main_kv_va = if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0,
+                    .main_kv_va = if (use_premat) rk.mat_kv_va else if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0,
                     .selected_va = sel_base_va,
                     .sink_va = lay.attn_sink_va,
                     .out_va = slot_o_va,
@@ -7033,7 +7112,12 @@ pub const Runner = struct {
                     .scale = mla_scale,
                     .pad0 = if (use_i8_mla) abi.HIX2_DS41_MLA_FLAG_MAIN_KV_I8 else 0,
                 };
-                const mqa_k = if (use_i8_mla) rk.k.sparse_mla_mqa8_splitk_i8.? else rk.k.sparse_mla_mqa8_splitk.?;
+                const mqa_k = if (use_premat)
+                    premat_k_opt.?
+                else if (use_i8_mla)
+                    rk.k.sparse_mla_mqa8_splitk_i8.?
+                else
+                    rk.k.sparse_mla_mqa8_splitk.?;
                 try self.sub(rk, mqa_k, .{ (n_heads_loc + 7) / 8, slot_m, eff_split_k }, .{ 256, 1, 1 }, mqa_args);
                 if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_mqa_pos });
                 if (eff_split_k > 1) {
@@ -8074,6 +8158,7 @@ pub const Runner = struct {
                     // 3. Publish compressed main_kv & index_k if kv_source (projection batched; KV publish per slot)
                     if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 1, &t_ph, use_gpu_ts, &ts_len);
                     if (lay.is_kv_source) {
+                        rk.mat_kv_valid = false;
                         const owner = lay.kv_source_slot.?;
                         const comp = lay.compressor.?;
                         if (!fitq2_comp_batched) {
@@ -8262,6 +8347,7 @@ pub const Runner = struct {
                     }
                     if (lay0_idx.is_index_source and max_c_rows0 > 0) {
                         for (self.ranks, 0..) |*rk, ri| {
+                            rk.mat_kv_valid = false;
                             const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
                             const active_graph: *const ?aql_graph.AqlGraph = if (parity_graph) |pg| &pg.ranks[ri].segs[if (ri == 0) cur_seg else 0] else &null_graph;
                             const can_record_patch = (patches_out != null);
