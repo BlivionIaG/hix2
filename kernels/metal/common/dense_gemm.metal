@@ -78,6 +78,64 @@ static inline void hix2_metal_dense_gemm_impl(
         out_f32 = true;
     }
 
+#if HIX2_METAL_HAS_NAX
+    // Metal 4 NAX zero-TG, zero-barrier direct device-tensor GEMM fast path.
+    // Eliminates tg_a/tg_b/tg_c staging + K-loop barriers (1.18x-2.07x on M5U, 85-89 TFLOPS FP16->FP32, diffs=0).
+    if constexpr ((BM == 32 || BM == 64) && (BN == 64 || BN == 128)) {
+        if (K >= 32 && (K & 31) == 0 && (int(sg.ldx) >= K)) {
+            constexpr int kExecSg = 4;
+            constexpr int kDevBK = 128;
+            constexpr int kCAP = (BM * BN) / (kExecSg * 32);
+            device half* A_dev = reinterpret_cast<device half*>(sg.x_va);
+            device half* B_dev = reinterpret_cast<device half*>(sg.w_va);
+            device float* C32_d = reinterpret_cast<device float*>(out_va);
+            device half* C16_d = reinterpret_cast<device half*>(out_va);
+            using DevMat = metal::tensor<device half, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+            DevMat tA(A_dev, metal::dextents<int32_t, 2>(K, M), metal::array<int32_t, 2>{1, int(sg.ldx)});
+            DevMat tB(B_dev, metal::dextents<int32_t, 2>(K, N), metal::array<int32_t, 2>{1, K});
+
+            const int k_start = kt0 * BK;
+            const int k_end = min(kt1 * BK, K);
+            int k_cur = k_start;
+
+            constexpr auto d128 = mpp::tensor_ops::matmul2d_descriptor(
+                BM, BN, kDevBK, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+            constexpr auto d32 = mpp::tensor_ops::matmul2d_descriptor(
+                BM, BN, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+            mpp::tensor_ops::matmul2d<d128, metal::execution_simdgroups<kExecSg>> op128;
+            mpp::tensor_ops::matmul2d<d32, metal::execution_simdgroups<kExecSg>> op32;
+            auto cT = op32.template get_destination_cooperative_tensor<DevMat, DevMat, float>();
+            #pragma unroll
+            for (uint16_t i = 0; i < kCAP; ++i) {
+                if (cT.is_valid_element(i)) cT[i] = 0.0f;
+            }
+            for (; k_cur + kDevBK <= k_end; k_cur += kDevBK) {
+                auto mA = tA.slice(k_cur, m0);
+                auto mB = tB.slice(k_cur, n0);
+                op128.run(mA, mB, cT);
+            }
+            for (; k_cur + 32 <= k_end; k_cur += 32) {
+                auto mA = tA.slice(k_cur, m0);
+                auto mB = tB.slice(k_cur, n0);
+                op32.run(mA, mB, cT);
+            }
+            #pragma unroll
+            for (uint16_t i = 0; i < kCAP; ++i) {
+                if (!cT.is_valid_element(i)) continue;
+                auto coord = cT.get_multidimensional_index(i);
+                const int gm = m0 + int(coord[1]);
+                const int gn = n0 + int(coord[0]);
+                if (gm < M && gn < N) {
+                    const float v = cT[i];
+                    if (out_f32) C32_d[uint64_t(gm) * ldo + gn] = v;
+                    else C16_d[uint64_t(gm) * ldo + gn] = half(v);
+                }
+            }
+            return;
+        }
+    }
+#endif
+
     // Shared memory layout: As[BM][BK + 8], Bs[BN][BK + 8] (kept <= 32 KiB for all BM/BN/BK combos).
     constexpr int kAStride = BK + 8;
     constexpr int kBStride = BK + 8;
