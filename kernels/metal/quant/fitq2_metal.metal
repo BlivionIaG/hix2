@@ -3651,16 +3651,24 @@ HIX2_FITQ2_METAL_DEF_NAX8_GSK(fq5, HIX2_FITQ_CODE_FQ5)
 HIX2_FITQ2_METAL_DEF_NAX8_GSK(fq4p5, HIX2_FITQ_CODE_FQ4P5)
 #endif
 
-// Zero-atomic 128-row/TG MoE w2 routed GEMV with fused orthonormal FWHT-128 unrotation.
-// Grid: (r_total / 128, pairs, 1), Threadgroup: (256, 1, 1) -> 8 waves x 1 tile/wave x 2 K-splits.
-// Eliminates standalone hix2_fitq2_unrot_out (-40 ops/-40 barriers, 1.673x vs t2_sk8+unrot on M5U).
+// High-occupancy 32-row/TG MoE w2 routed GEMV with fused KIR atomic FWHT-128 unrotation.
+// Grid: (r_total / 32, pairs, 1), Threadgroup: (128, 1, 1) -> 4 waves (sk=4) x 2 tiles/TG = 512 TGs (8 TGs/core on M5U).
+// Replaces t8_sk2_unrot128 (128 TGs, starved on cold DRAM) and eliminates hix2_fitq2_unrot_out (-40 ops/-40 barriers).
+// Measured 1.695x vs t2_sk8+unrot_out on 168 MB cold DRAM (15.94 -> 9.41 us/L, 445.9 GB/s).
+struct Hix2FitqGemvA8MoeUnrotArgs {
+    Hix2FitqGemvA8Args base;
+    uint64_t ctr_va;
+    uint64_t pad0;
+};
+
 template <uint32_t CodeId>
-static inline void fitq2_gemv_a8_t8_sk2_unrot128_impl(
-    constant Hix2FitqGemvA8Args& args,
-    uint32_t b128,
+static inline void fitq2_gemv_a8_cta_sk4_t2_unrot128_impl(
+    constant Hix2FitqGemvA8MoeUnrotArgs& full_args,
+    uint32_t rt,
     uint32_t pid,
     uint32_t tid,
-    threadgroup float* tg_u) {
+    threadgroup float* tg_red) {
+    constant Hix2FitqGemvA8Args& args = full_args.base;
     if (pid >= args.m_tokens) return;
     device const Hix2FitqDesc* desc = reinterpret_cast<device const Hix2FitqDesc*>(args.desc_va);
     uint32_t xrow = pid;
@@ -3674,20 +3682,19 @@ static inline void fitq2_gemv_a8_t8_sk2_unrot128_impl(
     }
     const uint32_t code = desc->code;
     if (!fitq2_matches_code<CodeId>(code)) return;
-    if (b128 >= (desc->r_total >> 7)) return;
+    if (rt >= (desc->r_total >> 5)) return;
     if constexpr (CodeId == kFitq2V4LoId) {
-        if (code == HIX2_FITQ_CODE_FQ3P5) { fitq2_gemv_a8_t8_sk2_unrot128_impl<HIX2_FITQ_CODE_FQ3P5>(args, b128, pid, tid, tg_u); return; }
-        if (code == HIX2_FITQ_CODE_FQ4)   { fitq2_gemv_a8_t8_sk2_unrot128_impl<HIX2_FITQ_CODE_FQ4>(args, b128, pid, tid, tg_u); return; }
-        if (code == HIX2_FITQ_CODE_FQ3)   { fitq2_gemv_a8_t8_sk2_unrot128_impl<HIX2_FITQ_CODE_FQ3>(args, b128, pid, tid, tg_u); return; }
+        if (code == HIX2_FITQ_CODE_FQ3P5) { fitq2_gemv_a8_cta_sk4_t2_unrot128_impl<HIX2_FITQ_CODE_FQ3P5>(full_args, rt, pid, tid, tg_red); return; }
+        if (code == HIX2_FITQ_CODE_FQ4)   { fitq2_gemv_a8_cta_sk4_t2_unrot128_impl<HIX2_FITQ_CODE_FQ4>(full_args, rt, pid, tid, tg_red); return; }
+        if (code == HIX2_FITQ_CODE_FQ3)   { fitq2_gemv_a8_cta_sk4_t2_unrot128_impl<HIX2_FITQ_CODE_FQ3>(full_args, rt, pid, tid, tg_red); return; }
     }
     const Fitq2V4Dyn dyn = fitq2_is_v4_template<CodeId>() ? fitq2_make_v4_dyn<CodeId>(code) : Fitq2V4Dyn{0u, 0.0f};
 
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const uint32_t r = lane & 15u;
-    const uint32_t ksplit = lane >> 4;
     const uint32_t half_base = lane & 16u;
-    const uint32_t tile_r = b128 * 8u + wave;
+    const uint32_t r = lane & 15u;
+    const uint32_t tile_r = rt * 2u + (lane >> 4);
     const uint32_t col = tile_r * 16u + r;
     const uint32_t n_rt_16 = desc->r_total >> 4;
     const uint32_t k_cols = desc->k_cols;
@@ -3703,7 +3710,7 @@ static inline void fitq2_gemv_a8_t8_sk2_unrot128_impl(
         : fitq2_make_lane_plan<CodeId>(r, half_base);
 
     float acc_f32 = 0.0f;
-    for (uint32_t kb = ksplit; kb < k_blk; kb += 2u) {
+    for (uint32_t kb = wave; kb < k_blk; kb += 4u) {
         const uint32_t kt_begin = kb * 8u;
         const uint32_t kt_end = ((kt_begin + 8u) < k_tiles) ? (kt_begin + 8u) : k_tiles;
         int32_t blk_i = 0;
@@ -3721,33 +3728,42 @@ static inline void fitq2_gemv_a8_t8_sk2_unrot128_impl(
         acc_f32 += fitq2_blk_contrib_i32<CodeId>(blk_i, unit, xsc_row[kb], xsum_row[kb], dyn.kShiftC);
     }
 
-    acc_f32 += simd_shuffle_xor(acc_f32, static_cast<ushort>(16u));
-    if (ksplit == 0u) {
-        tg_u[wave * 16u + r] = acc_f32 * reinterpret_cast<device const float*>(desc->eff_scale_va)[col];
-    }
+    if (wave > 0u) hix2_metal::kir_metal_fitq2_splitk_store_tg<4u, 1u>(tg_red, 0u, wave, 0u, lane, acc_f32);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (wave == 0u) {
-        const uint32_t c0 = lane * 4u;
-        const uint32_t gcol = b128 * 128u + c0;
-        float v[4] = { tg_u[c0 + 0u], tg_u[c0 + 1u], tg_u[c0 + 2u], tg_u[c0 + 3u] };
-        if (desc->rot_out == 128u) {
-            fitq2_fwht_block_simd_regs(v, lane, 128u);
-            if (desc->out_signs_va != 0ull) {
-                const uint32_t sw = reinterpret_cast<device const uint32_t*>(desc->out_signs_va)[gcol >> 5];
-                #pragma unroll
-                for (uint32_t i = 0u; i < 4u; ++i) v[i] = fitq2_apply_sign_word(v[i], sw, gcol + i);
-            }
+        const float tot = hix2_metal::kir_metal_fitq2_splitk_sum_tg<4u, 1u>(tg_red, 0u, 0u, lane, acc_f32);
+        const float s_row = (col < args.out_stride)
+            ? reinterpret_cast<device const float*>(desc->eff_scale_va)[col]
+            : 0.0f;
+        if (col < args.out_stride) {
+            fitq2_store_elem(args.out_va, uint64_t(pid) * args.out_stride + col, args.out_f32, tot * s_row);
         }
-        if (gcol + 3u < args.out_stride) {
-            fitq2_store_vec4(args.out_va, uint64_t(pid) * args.out_stride + gcol, args.out_f32, v);
+        if (desc->rot_out == 128u) {
+            const uint32_t n_b128 = desc->r_total >> 7;
+            const uint32_t b128 = rt >> 2;
+            const uint32_t col_u = b128 * 128u + lane * 4u;
+            const uint64_t off_u = uint64_t(pid) * args.out_stride + col_u;
+            hix2_metal::kir_metal_fitq2_atomic_unrot128_wave0(
+                reinterpret_cast<device atomic_uint*>(full_args.ctr_va),
+                pid * n_b128 + b128,
+                lane,
+                [&](thread float (&v)[4]) { fitq2_load_vec4(args.out_va, off_u, args.out_f32, v); },
+                [&](thread float (&v)[4]) {
+                    if (desc->out_signs_va != 0ull) {
+                        const uint32_t sw = reinterpret_cast<device const uint32_t*>(desc->out_signs_va)[col_u >> 5];
+                        #pragma unroll
+                        for (uint32_t i = 0u; i < 4u; ++i) v[i] = fitq2_apply_sign_word(v[i], sw, col_u + i);
+                    }
+                },
+                [&](thread const float (&v)[4]) { fitq2_store_vec4(args.out_va, off_u, args.out_f32, v); });
         }
     }
 }
 
-kernel void hix2_fitq2_v4_lo_gemv_a8_t8_sk2_unrot128(
-    constant Hix2FitqGemvA8Args& args [[buffer(0)]],
+kernel void hix2_fitq2_v4_lo_gemv_a8_cta_sk4_t2_unrot128(
+    constant Hix2FitqGemvA8MoeUnrotArgs& args [[buffer(0)]],
     uint3 tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float tg_u[128];
-    fitq2_gemv_a8_t8_sk2_unrot128_impl<kFitq2V4LoId>(args, tg_id.x, tg_id.y, tid, tg_u);
+    threadgroup float tg_red[3 * 32];
+    fitq2_gemv_a8_cta_sk4_t2_unrot128_impl<kFitq2V4LoId>(args, tg_id.x, tg_id.y, tid, tg_red);
 }
