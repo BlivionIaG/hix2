@@ -2066,6 +2066,22 @@ pub const RouterServer = struct {
                     };
                     return;
                 }
+                var prefill_stripped = StrippedBody{};
+                defer {
+                    if (prefill_stripped.owned) |s| self.allocator.free(s);
+                    if (prefill_stripped.reserved > 0) _ = self.inflight_body_bytes.fetchSub(prefill_stripped.reserved, .release);
+                }
+                const prefill_body = if (primary_meta.accept_prompt_cache_key)
+                    body
+                else if (!decode_meta.accept_prompt_cache_key)
+                    decode_body
+                else blk: {
+                    prefill_stripped = self.stripPromptCacheKeyBudgeted(body) catch {
+                        self.sendError(client, "503 Service Unavailable", "server_busy", "in-flight body memory budget exceeded");
+                        return;
+                    };
+                    break :blk prefill_stripped.owned orelse body;
+                };
                 // Share a single `DisconnectWatcher` across phase 1 and phase 2 (or
                 // fallback) so Windows never has to disable client receives between
                 // phases or stall for `client_read_timeout_ms`.
@@ -2094,7 +2110,7 @@ pub const RouterServer = struct {
                         parsed.path,
                         raw_req_headers,
                         hints,
-                        body,
+                        prefill_body,
                         &pd_watcher,
                     );
                 } catch |err| {
@@ -2559,6 +2575,7 @@ const MockWorker = struct {
     hit_pd_prefill: std.atomic.Value(u32) = .init(0),
     saw_pd_session: std.atomic.Value(bool) = .init(false),
     saw_target_decode_addr: std.atomic.Value(bool) = .init(false),
+    saw_prompt_cache_key_in_pd_body: std.atomic.Value(bool) = .init(false),
     sse_aborted_early: std.atomic.Value(bool) = .init(false),
     thr: ?std.Thread = null,
 
@@ -2650,6 +2667,9 @@ const MockWorker = struct {
             _ = self.hit_pd_prefill.fetchAdd(1, .monotonic);
             if (std.mem.indexOf(u8, req.body, "\"target_decode_addr\":\"127.0.0.1:") != null) {
                 self.saw_target_decode_addr.store(true, .release);
+            }
+            if (std.mem.indexOf(u8, req.body, "\"prompt_cache_key\":") != null) {
+                self.saw_prompt_cache_key_in_pd_body.store(true, .release);
             }
             if (self.prefill_hold.load(.acquire)) {
                 // Hold phase-1 open until the router cancels the socket or stop_flag fires.
@@ -2844,6 +2864,7 @@ test "RouterServer cold PD orchestration, warm follow-up pinning, and graceful l
     try std.testing.expect(std.mem.indexOf(u8, r1.body, "\"worker\":\"dec\"") != null);
     try std.testing.expectEqual(@as(u32, 1), pf.hit_pd_prefill.load(.monotonic));
     try std.testing.expect(pf.saw_target_decode_addr.load(.acquire));
+    try std.testing.expect(!pf.saw_prompt_cache_key_in_pd_body.load(.acquire));
     try std.testing.expect(dec.saw_pd_session.load(.acquire));
 
     // 2. Warm follow-up with same prompt_cache_key stays pinned locally on decode (no PD call!).
