@@ -1979,22 +1979,23 @@ pub const RouterServer = struct {
         if (!http_wire.isLoopbackHost(prefill_spec.host) and http_wire.hasCredentialHeader(raw_req_headers)) {
             return error.InsecureCredentialTransport;
         }
-        var aw = std.Io.Writer.Allocating.init(self.allocator);
-        defer aw.deinit();
-        const w = &aw.writer;
-        try w.print(
+        var prefix_aw = std.Io.Writer.Allocating.init(self.allocator);
+        defer prefix_aw.deinit();
+        const pw = &prefix_aw.writer;
+        try pw.print(
             "{{\"target_decode_addr\":\"{s}\",\"request_path\":\"{s}\",\"estimated_prompt_tokens\":{d},\"prompt_cache_key_hash\":",
             .{ target_decode_addr, request_path, hints.estimated_prompt_tokens },
         );
         if (hints.prompt_cache_key_hash) |kh| {
-            try w.print("{d}", .{kh});
+            try pw.print("{d}", .{kh});
         } else {
-            try w.writeAll("null");
+            try pw.writeAll("null");
         }
-        try w.writeAll(",\"request_body\":");
-        try w.writeAll(if (body.len > 0) body else "{}");
-        try w.writeAll("}");
-        const payload = aw.written();
+        try pw.writeAll(",\"request_body\":");
+        const prefix = prefix_aw.written();
+        const body_slice = if (body.len > 0) body else "{}";
+        const suffix = "}";
+        const content_len = prefix.len + body_slice.len + suffix.len;
 
         const upstream = try connectUpstreamTimeout(
             self.io,
@@ -2009,17 +2010,21 @@ pub const RouterServer = struct {
 
         const host_hdr = try http_wire.formatHostPortAlloc(self.allocator, prefill_spec.host, prefill_spec.port);
         defer self.allocator.free(host_hdr);
-        var req_aw = std.Io.Writer.Allocating.init(self.allocator);
-        defer req_aw.deinit();
-        const rw = &req_aw.writer;
+        var hdr_aw = std.Io.Writer.Allocating.init(self.allocator);
+        defer hdr_aw.deinit();
+        const rw = &hdr_aw.writer;
         try rw.print(
             "POST /v1/hix2/pd_prefill HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n",
-            .{ host_hdr, payload.len },
+            .{ host_hdr, content_len },
         );
         try http_wire.writeForwardedRequestHeaders(rw, raw_req_headers, true, true);
         try rw.writeAll("\r\n");
-        try rw.writeAll(payload);
-        try upstream.writeAll(self.io, req_aw.written());
+
+        // Stream headers + JSON envelope + body directly (zero full-body copy).
+        try upstream.writeAll(self.io, hdr_aw.written());
+        try upstream.writeAll(self.io, prefix);
+        try upstream.writeAll(self.io, body_slice);
+        try upstream.writeAll(self.io, suffix);
 
         const resp = try readFullHttpResponseFrom(self.allocator, upstream, self.io, 1024 * 1024);
         defer self.allocator.free(resp.body);
