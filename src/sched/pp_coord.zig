@@ -2506,7 +2506,7 @@ test "PpCoordinator batches multiple concurrent decode slots into one runBatchSt
             return .{};
         }
         fn modelInfo(_: *anyopaque) backend_mod.ModelInfo {
-            return .{ .max_seq_len = 128, .vocab_size = 256, .eos_token_id = 99 };
+            return .{ .max_seq_len = 128, .vocab_size = 256, .eos_token_ids = .{ 99, 0, 0, 0 }, .eos_token_count = 1 };
         }
         fn deinit(_: *anyopaque) void {}
         fn handle(self: *@This()) StageHandle {
