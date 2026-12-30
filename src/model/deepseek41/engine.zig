@@ -248,6 +248,30 @@ const HostPrefixSnapshot = struct {
         self.* = .{};
     }
 
+    fn estimateBytes(kv: *const ds41_runner.KvState, pos: usize, ngram_hist_len: usize) usize {
+        const n_owners = @min(kv.n_owners, 16);
+        const idx_sc_rb: usize = if (kv.is_metal) 2 else 4;
+        const kv_sc_rb: usize = @as(usize, kv.kv_stride_elems / 32) * 2;
+        var tot: usize = pos *| @sizeOf(u32);
+        tot +|= @min(pos, ngram_hist_len) *| @sizeOf(i32);
+        tot +|= WindowCheckpoint.estimateBytes(kv);
+        for (0..kv.n_ranks) |ri| {
+            const rkv = &kv.ranks[ri];
+            for (0..n_owners) |oi| {
+                const ratio: usize = @max(rkv.owner_ratios[oi], 1);
+                const n_rows: usize = pos / ratio;
+                if (n_rows == 0) continue;
+                if (rkv.main_kv_vas[oi] != 0) tot +|= n_rows *| @as(usize, rkv.main_kv_row_bytes);
+                if (rkv.main_kv_i8_vas[oi] != 0) tot +|= n_rows *| @as(usize, kv.kv_stride_elems);
+                if (rkv.main_kv_sc_vas[oi] != 0) tot +|= n_rows *| kv_sc_rb;
+                if (rkv.index_k_vas[oi] != 0) tot +|= n_rows *| @as(usize, kv.idx_stride_elems) *| 2;
+                if (rkv.index_k_i8_vas[oi] != 0) tot +|= n_rows *| @as(usize, kv.idx_stride_elems);
+                if (rkv.index_k_sc_vas[oi] != 0) tot +|= n_rows *| idx_sc_rb;
+            }
+        }
+        return tot;
+    }
+
     fn captureFromSlot(
         allocator: std.mem.Allocator,
         device: hal.DeviceHAL,
@@ -1289,6 +1313,20 @@ pub const DeepSeek41Engine = struct {
         }
         var moved_pending_bytes: usize = 0;
         for (sl.pending_ckpts.items) |*ck| moved_pending_bytes +|= ck.total_bytes;
+        // Preflight exact snapshot bytes and make room via LRU eviction BEFORE allocating
+        // or issuing any D2H KV copies so oversized snapshots never spike host memory.
+        const est_snap_bytes = HostPrefixSnapshot.estimateBytes(&sl.kv, pos, sl.ngram.history.items.len);
+        const need_total = est_snap_bytes +| moved_pending_bytes;
+        if (est_snap_bytes == 0 or need_total > self.host_prefix_cache.max_bytes) {
+            self.clearSlotPendingCkpts(sl);
+            return;
+        }
+        while (self.host_prefix_cache.used_bytes +| self.host_prefix_cache.pending_ckpt_bytes +| est_snap_bytes > self.host_prefix_cache.max_bytes) {
+            if (!self.host_prefix_cache.evictOneLru(self.allocator, pinned_idx)) {
+                self.clearSlotPendingCkpts(sl);
+                return;
+            }
+        }
         const snap = HostPrefixSnapshot.captureFromSlot(
             self.allocator,
             self.device,
@@ -3348,7 +3386,9 @@ test "deepseek41 HostPrefixCache supports exact reuse, divergent-suffix checkpoi
     var cache: HostPrefixCache = .{ .max_bytes = 64 * 1024, .min_tokens = 4, .ckpt_interval = 4 };
     defer cache.deinit(a);
 
+    const est_snap = HostPrefixSnapshot.estimateBytes(&src_kv.kv, p_full.len, ng_full.len);
     const snap = try HostPrefixSnapshot.captureFromSlot(a, dev, &src_kv.kv, &p_full, &ng_full, 0x1234, 0xABCD, 10, &pending);
+    try std.testing.expectEqual(est_snap, snap.total_bytes - snap.ckpts.items[0].total_bytes);
     try cache.insert(a, snap, null);
     try std.testing.expectEqual(@as(usize, 1), cache.entries.items.len);
 
