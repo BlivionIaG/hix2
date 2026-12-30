@@ -1948,7 +1948,7 @@ const MtpRankView = struct {
 
 // The packed 20-row draft path uses the MXFP companion's GEMV kernels.
 // Bundled FITQ2 drafts keep the upstream projection and scratch path.
-fn batchEligible(bundled_fitq2: bool, world: u32, block: u32, sharded: bool, stages: usize, top_k: u32, cap: usize) bool {
+pub fn batchEligible(bundled_fitq2: bool, world: u32, block: u32, sharded: bool, stages: usize, top_k: u32, cap: usize) bool {
     return !bundled_fitq2 and world == 4 and sharded and block == 5 and stages == 3 and top_k == 3 and cap >= 20;
 }
 
@@ -2165,7 +2165,8 @@ pub const MtpRuntime = struct {
         }
         const mk = try MtpKernels.load(allocator, io, device, dev_idx, hsaco_dir);
         const fitq2_k0: ?fitq.Fitq2Kernels = if (mw.is_fitq2) try fitq.Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) else null;
-        const batch_enabled = batchEligible(mw.is_fitq2, mw.ep_world, mw.block_size, head_sharded, mw.stages.len, mw.top_k, max_prefill_chunk);
+        // Defer 20-row scratch VRAM reservation until engine.zig wires draftBatch.
+        const batch_enabled = false;
         const b: usize = if (batch_enabled) 20 else mw.block_size;
         const max_m: usize = @max(@as(usize, max_prefill_chunk), b);
         const h: usize = mc.hidden_size;
