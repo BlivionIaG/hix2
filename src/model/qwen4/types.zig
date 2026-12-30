@@ -2750,6 +2750,7 @@ pub fn computeScratchSizesTpForPle(
         max_m * vdim * 2,
         max_m * vdim * 4, // gdn_y_raw
         64, // gdn_arrive_ctr
+        v5_splitk_slots * 4096, // fitq2_unrot_ctr
         max_m * h_q * 2 * D * 2,
         max_m * h_kv * D * 2,
         max_m * h_kv * D * 2,
@@ -2910,6 +2911,7 @@ pub const Qwen4Scratch = struct {
     gdn_out: arena_mod.VramSlice,
     gdn_y_raw: arena_mod.VramSlice,
     gdn_arrive_ctr: arena_mod.VramSlice,
+    fitq2_unrot_ctr: arena_mod.VramSlice,
 
     qsa_q_gate: arena_mod.VramSlice,
     qsa_k: arena_mod.VramSlice,
