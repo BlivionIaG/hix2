@@ -9549,22 +9549,11 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                     };
                     if constexpr (IS_FITQ2) {
 #if !defined(HIX2_QWEN4_SHARED_INCLUDE) || defined(HIX2_QWEN4_FITQ2_VERIFY)
-                        if constexpr (SplitSlice && SliceKind == kSliceGdn) {
-                            if (uniform_u32(s_loop.v6.site) == 0u || uniform_u32(s_loop.v6.site) == 2u) {
-                                qwen4_fitq2_gemm_sk_slice_dispatch<kBodyMaxM, true, true, 4u>(
-                                    smem.sk.v6_non_soa.tile_f32, tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
-                            } else {
-                                qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, true>(
-                                    tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
-                            }
-                        } else if constexpr (SplitSlice && SliceKind == kSliceQsa) {
-                            if (uniform_u32(s_loop.v6.site) == 1u || uniform_u32(s_loop.v6.site) == 2u) {
-                                qwen4_fitq2_gemm_sk_slice_dispatch<kBodyMaxM, true, true, 4u>(
-                                    smem.sk.v6_non_soa.tile_f32, tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
-                            } else {
-                                qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, true>(
-                                    tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
-                            }
+                        if constexpr (SplitSlice && (SliceKind == kSliceGdn || SliceKind == kSliceQsa)) {
+                            // Avoid StaticSplits=4u (tile_f32) on FITQ2 split verify slices:
+                            // intermittent token-0 / needle corruption on gfx1011/gfx1030 (PR #474).
+                            qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, true>(
+                                tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
                         } else if constexpr (SplitSlice) {
                             qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, true>(
                                 tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
