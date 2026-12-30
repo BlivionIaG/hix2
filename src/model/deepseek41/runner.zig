@@ -5119,10 +5119,14 @@ pub const Runner = struct {
         switch (lay.experts) {
             .fitq2 => |static_bank| {
                 var bank = overlap_bank orelse if (fitq2_staged) static_bank.staged() else static_bank;
-                if (overlap_bank == null and m_tokens <= 8) {
+                if (overlap_bank == null and m_tokens <= 16 and pairs <= fitq2_experts.DecodeStage.max_pairs) {
                     if (rk.fitq2_decode_stage) |stage| {
-                        if (rk.w.fitq2_pager.?.idlePrefillBank()) |loan| {
+                        const pager = rk.w.fitq2_pager.?;
+                        if (pager.idlePrefillBank()) |loan| {
                             bank = try stage.submit(self.device, rk.q, bank, loan, rids_va, pairs);
+                            if (stage.wouldClobberLoanCache(pairs, loan.slots, bank.loan_cache_layer)) {
+                                pager.invalidatePrefillBankLoanCache();
+                            }
                         }
                     }
                 }
@@ -8681,18 +8685,23 @@ pub const Runner = struct {
                     }
                     if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 6, &t_ph, use_gpu_ts, &ts_len);
 
-                    if (!fitq2_stage and parity_graph == null and m_tokens >= 2 and m_tokens <= 8 and
+                    if (!fitq2_stage and parity_graph == null and m_tokens >= 2 and m_tokens <= 16 and
                         pairs <= fitq2_experts.DecodeStage.max_pairs and lay.experts == .fitq2)
                     {
                         const bank = lay.experts.fitq2;
                         if (rk.fitq2_stage_overlap) |overlap| {
                             if (bank.cold_pages_va != 0) {
-                                if (rk.w.fitq2_pager.?.idlePrefillBank()) |loan| {
+                                const pager = rk.w.fitq2_pager.?;
+                                if (pager.idlePrefillBank()) |loan| {
                                     const routes_va = if (bank.ep_world > 1)
                                         try self.filterExpertParallelRoutes(rk, pairs, ne, bank.ep_rank, bank.ep_world)
                                     else
                                         rk.eids_va;
-                                    staged_banks[ri] = try overlap.begin(self.device, rk.q, li, rk.fitq2_decode_stage.?, bank, loan, routes_va, pairs);
+                                    const stage = rk.fitq2_decode_stage.?;
+                                    staged_banks[ri] = try overlap.begin(self.device, rk.q, li, stage, bank, loan, routes_va, pairs);
+                                    if (stage.wouldClobberLoanCache(pairs, loan.slots, bank.loan_cache_layer)) {
+                                        pager.invalidatePrefillBankLoanCache();
+                                    }
                                 }
                             }
                         }
