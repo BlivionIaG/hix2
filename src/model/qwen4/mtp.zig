@@ -3711,7 +3711,10 @@ pub const MtpRuntime = struct {
         for (0..w) |r| {
             if (target_s_vas[r] == self.ranks[r].target_s_gather.va) return false;
         }
-        const tail_sample_only = (adv_len > 1) and ((HC & 1) == 0);
+        // Fall back to the unfused advance+draft path when `adv_len > 1` and `HC` is odd
+        // (slot 6 copies `HC * 2` bytes via `batch_copy_u32`, so tail-row compaction needs even `HC`).
+        if (adv_len > 1 and (HC & 1) != 0) return false;
+        const tail_sample_only = (adv_len > 1);
 
         try self.drainAsyncPrefill(engine);
         engine.stopMegaWorker();
