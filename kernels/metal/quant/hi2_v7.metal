@@ -3853,21 +3853,8 @@ static inline void hix2_v7_moe_stage_a_64xBK(
     uint32_t k0,
     uint32_t tid,
     uint32_t x_i8_div = 1u) {
-    constexpr uint32_t U4_PER_ROW = BK / 16u;
-    constexpr uint32_t TOT_U4 = 64u * U4_PER_ROW;
-    for (uint32_t i = tid; i < TOT_U4; i += CTA_THREADS) {
-        const uint32_t ar = i / U4_PER_ROW;
-        const uint32_t ac16 = (i % U4_PER_ROW) << 4;
-        uint4 av = uint4(0u);
-        if (ar < count) {
-            const int32_t p = s_pid[ar];
-            if (p >= 0) {
-                const uint32_t x_row = (x_i8_div > 1u) ? (uint32_t(p) / x_i8_div) : uint32_t(p);
-                av = *reinterpret_cast<device const uint4*>(x_i8 + uint64_t(x_row) * x_stride + k0 + ac16);
-            }
-        }
-        *reinterpret_cast<threadgroup uint4*>(tg_a + ar * BK + ac16) = av;
-    }
+    hix2_metal::kir_metal_moe_stage_a_u4<64u, BK, CTA_THREADS>(
+        x_i8, tg_a, s_pid, count, x_stride, k0, tid, x_i8_div);
 }
 
 template <uint32_t BN, uint32_t BK, uint32_t NUM_WAVES = 4u, uint32_t CID = 0xFFu>
