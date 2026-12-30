@@ -3053,13 +3053,13 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             computeQwen4MoeOffloadBudget(&c.active_model_cfg, base_full_weights, base_off_weights, pct, min_pool)
         else
             null;
-        const effective_ram_budget_mb: usize = blk_rb: {
+        var effective_ram_budget_mb: usize = blk_rb: {
             if (c.ram_budget_mb == 0) break :blk_rb 0;
             const host_embed_mb: usize = @intCast((host_embed_total_bytes + 1024 * 1024 - 1) / (1024 * 1024));
             if (ecfg.host_embed) break :blk_rb @max(@as(usize, 1), c.ram_budget_mb -| host_embed_mb);
             break :blk_rb c.ram_budget_mb;
         };
-        const per_rank_ram_mb = perRankRamBudgetMb(effective_ram_budget_mb, c.tp_world);
+        var per_rank_ram_mb = perRankRamBudgetMb(effective_ram_budget_mb, c.tp_world);
 
         const ds41MemFloor = struct {
             fn calc(
@@ -3155,6 +3155,20 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             }
         }
 
+        // On offloaded DSv4.1, keeping embed.weight in pinned host RAM reclaims ~1.23 GiB/rank
+        // for permanent resident experts with negligible decode lookup cost (one 10 KiB row/step).
+        if (!offload_plan.can_fit and c.host_embed_opt == null and !ecfg.host_embed and fp.embed_bytes > 0 and host_embed_fits) {
+            ecfg.host_embed = true;
+            if (c.ram_budget_mb > 0) {
+                const host_embed_mb: usize = @intCast((host_embed_total_bytes + 1024 * 1024 - 1) / (1024 * 1024));
+                effective_ram_budget_mb = @max(@as(usize, 1), c.ram_budget_mb -| host_embed_mb);
+                per_rank_ram_mb = perRankRamBudgetMb(effective_ram_budget_mb, c.tp_world);
+            }
+            try out.print("[hix2-serve] deepseek41 auto-enabled --host-embed (saves {d} MiB/rank -> more resident experts)\n", .{
+                fp.embed_bytes / (1024 * 1024),
+            });
+        }
+
         const full_weights: u64 = if (ecfg.host_embed) base_full_weights -| fp.embed_bytes else base_full_weights;
         const off_weights: u64 = if (ecfg.host_embed) base_off_weights -| fp.embed_bytes else base_off_weights;
 
@@ -3190,9 +3204,9 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                     if (full_weights +| fixed_floor <= budget) {
                         break :blk_auto resolveAutoOffloadEx(budget, full_weights, off_weights, fixed_floor, per_rank_ram_mb, min_pool);
                     }
-                    const with_multi_kv = resolveAutoOffloadExWithPct(budget, full_weights, off_weights, desired_kv_floor, per_rank_ram_mb, min_pool, 92);
+                    const with_multi_kv = resolveAutoOffloadExWithPct(budget, full_weights, off_weights, desired_kv_floor, per_rank_ram_mb, min_pool, 95);
                     if (with_multi_kv.can_fit) break :blk_auto with_multi_kv;
-                    break :blk_auto resolveAutoOffloadExWithPct(budget, full_weights, off_weights, fixed_floor, per_rank_ram_mb, min_pool, 92);
+                    break :blk_auto resolveAutoOffloadExWithPct(budget, full_weights, off_weights, fixed_floor, per_rank_ram_mb, min_pool, 95);
                 };
                 if (offload_plan.can_fit and offload_plan.moe_offload_vram_mb > 0 and
                     ecfg.fitq2_stage_prefill and explicit_moe_mb == null and (c.tp_world == 2 or c.tp_world == 4))
