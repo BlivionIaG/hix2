@@ -457,6 +457,65 @@ const UpstreamConn = if (builtin.os.tag == .windows) struct {
     }
 };
 
+const MAX_CONCURRENT_DNS_LOOKUPS: usize = 64;
+
+const DnsLookupState = struct {
+    io: std.Io,
+    host_buf: [256]u8 = undefined,
+    host_len: usize = 0,
+    port: u16,
+    slot_idx: usize = 0,
+    addrs: [16]std.Io.net.IpAddress = undefined,
+    count: usize = 0,
+    err: ?anyerror = null,
+    done: std.atomic.Value(bool) = .init(false),
+    refs: std.atomic.Value(usize) = .init(2),
+
+    fn release(st: *@This()) void {
+        if (st.refs.fetchSub(1, .acq_rel) == 1) {
+            std.heap.page_allocator.destroy(st);
+        }
+    }
+
+    fn run(st: *@This()) void {
+        defer {
+            // Remove from table before dropping thread ref so no new waiter can
+            // acquire a pointer after refcount reaches zero.
+            dns_mu.lockUncancelable(st.io);
+            if (dns_slots[st.slot_idx] == st) {
+                dns_slots[st.slot_idx] = null;
+            }
+            dns_mu.unlock(st.io);
+            st.done.store(true, .release);
+            st.release();
+        }
+        const hn = std.Io.net.HostName.init(st.host_buf[0..st.host_len]) catch |e| {
+            st.err = e;
+            return;
+        };
+        var qbuf: [16]std.Io.net.HostName.LookupResult = undefined;
+        var q = std.Io.Queue(std.Io.net.HostName.LookupResult).init(&qbuf);
+        hn.lookup(st.io, &q, .{ .port = st.port }) catch |e| {
+            st.err = e;
+            return;
+        };
+        while (q.getOne(st.io)) |item| {
+            switch (item) {
+                .address => |cand| {
+                    if (st.count < st.addrs.len) {
+                        st.addrs[st.count] = cand;
+                        st.count += 1;
+                    }
+                },
+                .canonical_name => {},
+            }
+        } else |_| {}
+    }
+};
+
+var dns_mu: std.Io.Mutex = .init;
+var dns_slots: [MAX_CONCURRENT_DNS_LOOKUPS]?*DnsLookupState = @splat(null);
+
 fn lookupHostBounded(
     io: std.Io,
     host: []const u8,
@@ -487,63 +546,59 @@ fn lookupHostBounded(
     if (nowMonotonicMs() >= deadline_ms) return error.ConnectTimeout;
     if (host.len > 255) return error.NameTooLong;
 
-    const LookupState = struct {
-        io: std.Io,
-        host_buf: [256]u8 = undefined,
-        host_len: usize = 0,
-        port: u16,
-        addrs: [16]std.Io.net.IpAddress = undefined,
-        count: usize = 0,
-        err: ?anyerror = null,
-        done: std.atomic.Value(bool) = .init(false),
-        refs: std.atomic.Value(u8) = .init(2),
-
-        fn release(st: *@This()) void {
-            if (st.refs.fetchSub(1, .acq_rel) == 1) {
-                std.heap.page_allocator.destroy(st);
+    // Deduplicate in-flight lookups by (host, port) and cap total concurrent
+    // resolver threads so slow/hung DNS never spawns unbounded threads.
+    var st_ptr: ?*DnsLookupState = null;
+    var spawned_new = false;
+    dns_mu.lockUncancelable(io);
+    var free_idx: ?usize = null;
+    for (dns_slots, 0..) |slot_opt, idx| {
+        if (slot_opt) |existing| {
+            if (existing.port == port and
+                existing.host_len == host.len and
+                std.ascii.eqlIgnoreCase(existing.host_buf[0..existing.host_len], host))
+            {
+                _ = existing.refs.fetchAdd(1, .acq_rel);
+                st_ptr = existing;
+                break;
             }
+        } else if (free_idx == null) {
+            free_idx = idx;
         }
+    }
+    if (st_ptr == null) {
+        const sidx = free_idx orelse {
+            dns_mu.unlock(io);
+            return error.ConnectTimeout;
+        };
+        const created = std.heap.page_allocator.create(DnsLookupState) catch |err| {
+            dns_mu.unlock(io);
+            return err;
+        };
+        created.* = .{ .io = io, .port = port, .slot_idx = sidx };
+        @memcpy(created.host_buf[0..host.len], host);
+        created.host_len = host.len;
+        dns_slots[sidx] = created;
+        st_ptr = created;
+        spawned_new = true;
+    }
+    dns_mu.unlock(io);
 
-        fn run(st: *@This()) void {
-            defer {
-                st.done.store(true, .release);
-                st.release();
-            }
-            const hn = std.Io.net.HostName.init(st.host_buf[0..st.host_len]) catch |e| {
-                st.err = e;
-                return;
-            };
-            var qbuf: [16]std.Io.net.HostName.LookupResult = undefined;
-            var q = std.Io.Queue(std.Io.net.HostName.LookupResult).init(&qbuf);
-            hn.lookup(st.io, &q, .{ .port = st.port }) catch |e| {
-                st.err = e;
-                return;
-            };
-            while (q.getOne(st.io)) |item| {
-                switch (item) {
-                    .address => |cand| {
-                        if (st.count < st.addrs.len) {
-                            st.addrs[st.count] = cand;
-                            st.count += 1;
-                        }
-                    },
-                    .canonical_name => {},
-                }
-            } else |_| {}
-        }
-    };
-
-    const st = try std.heap.page_allocator.create(LookupState);
-    st.* = .{ .io = io, .port = port };
-    @memcpy(st.host_buf[0..host.len], host);
-    st.host_len = host.len;
+    const st = st_ptr.?;
     defer st.release();
 
-    const thr = std.Thread.spawn(.{}, LookupState.run, .{st}) catch |err| {
-        st.release();
-        return err;
-    };
-    thr.detach();
+    if (spawned_new) {
+        const thr = std.Thread.spawn(.{}, DnsLookupState.run, .{st}) catch |err| {
+            dns_mu.lockUncancelable(io);
+            if (dns_slots[st.slot_idx] == st) {
+                dns_slots[st.slot_idx] = null;
+            }
+            dns_mu.unlock(io);
+            st.release();
+            return err;
+        };
+        thr.detach();
+    }
 
     while (!st.done.load(.acquire)) {
         const now = nowMonotonicMs();
@@ -2894,4 +2949,32 @@ test "pollAllWorkersOnce resets pd_ingest_addr to worker host:port when omitted"
     const expected = try std.fmt.allocPrint(alloc, "127.0.0.1:{d}", .{w.port});
     defer alloc.free(expected);
     try std.testing.expectEqualStrings(expected, srv.metas.items[0].pd_ingest_addr);
+}
+
+test "lookupHostBounded deduplicates in-flight (host, port) lookups" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const fake = try std.heap.page_allocator.create(DnsLookupState);
+    fake.* = .{ .io = io, .port = 8080, .slot_idx = 0, .refs = .init(1) };
+    const host = "dedup.invalid";
+    @memcpy(fake.host_buf[0..host.len], host);
+    fake.host_len = host.len;
+
+    dns_mu.lockUncancelable(io);
+    dns_slots[0] = fake;
+    dns_mu.unlock(io);
+    defer {
+        dns_mu.lockUncancelable(io);
+        dns_slots[0] = null;
+        dns_mu.unlock(io);
+        fake.release();
+    }
+
+    var addrs: [16]std.Io.net.IpAddress = undefined;
+    try std.testing.expectError(
+        error.ConnectTimeout,
+        lookupHostBounded(io, host, 8080, nowMonotonicMs() + 15, &addrs),
+    );
+    // No duplicate slot was populated and the existing slot refcount returned to 1.
+    try std.testing.expectEqual(@as(usize, 1), fake.refs.load(.acquire));
+    for (dns_slots[1..]) |s| try std.testing.expect(s == null);
 }
