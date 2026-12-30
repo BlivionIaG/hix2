@@ -1973,6 +1973,29 @@ pub const DeepSeek41Engine = struct {
         return base_interval;
     }
 
+    pub fn effectiveCkptIntervalForMode(
+        orig_prompt_len: usize,
+        base_interval: usize,
+        max_chunk: u32,
+        has_cold_moe_sweep: bool,
+    ) usize {
+        if (base_interval == 0) return 0;
+        if (has_cold_moe_sweep) return @max(base_interval, @as(usize, max_chunk));
+        return effectiveCkptInterval(orig_prompt_len, base_interval);
+    }
+
+    pub fn alignChunkToCheckpointForMode(
+        start_pos: usize,
+        chunk: usize,
+        ckpt_interval: usize,
+        max_chunk: u32,
+        has_cold_moe_sweep: bool,
+    ) usize {
+        const aligned = alignChunkToCheckpoint(start_pos, chunk, ckpt_interval);
+        if (has_cold_moe_sweep and aligned < @min(chunk, @as(usize, max_chunk))) return chunk;
+        return aligned;
+    }
+
     pub fn hasColdMoeExperts(w: *const ds41_weights.DeepSeek41Weights) bool {
         if (w.has_offloaded_moe) return true;
         for (w.layers) |lay| {
@@ -2006,10 +2029,15 @@ pub const DeepSeek41Engine = struct {
                 self.prefill_ms_per_tok_ema,
                 MIXED_PREFILL_TARGET_MS,
             );
-            const eff_ckpt_interval = effectiveCkptInterval(sl.orig_prompt_len, self.host_prefix_cache.ckpt_interval);
+            const eff_ckpt_interval = effectiveCkptIntervalForMode(
+                sl.orig_prompt_len,
+                self.host_prefix_cache.ckpt_interval,
+                self.cfg.max_chunk,
+                has_cold_moe_sweep,
+            );
             const save_ckpts = (self.host_prefix_cache.max_bytes > 0 and !sl.kv.kv_ring_active and eff_ckpt_interval > 0);
             if (save_ckpts) {
-                chunk = alignChunkToCheckpoint(sl.processed_pos, chunk, eff_ckpt_interval);
+                chunk = alignChunkToCheckpointForMode(sl.processed_pos, chunk, eff_ckpt_interval, self.cfg.max_chunk, has_cold_moe_sweep);
             }
             const toks = sl.history.items[sl.processed_pos .. sl.processed_pos + chunk];
             const start_pos = sl.processed_pos;
@@ -2023,7 +2051,7 @@ pub const DeepSeek41Engine = struct {
                     MIXED_PREFILL_TARGET_MS,
                 );
                 const next_chunk = if (save_ckpts)
-                    alignChunkToCheckpoint(next_pos, raw_next, eff_ckpt_interval)
+                    alignChunkToCheckpointForMode(next_pos, raw_next, eff_ckpt_interval, self.cfg.max_chunk, has_cold_moe_sweep)
                 else
                     raw_next;
                 break :blk_nh .{
@@ -3406,6 +3434,13 @@ test "deepseek41 computeAdaptivePrefillChunk and alignChunkToCheckpoint prevent 
     try std.testing.expectEqual(@as(usize, 2048), DeepSeek41Engine.effectiveCkptInterval(131_072, 4096));
     try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.effectiveCkptInterval(200_000, 4096));
     try std.testing.expectEqual(@as(usize, 0), DeepSeek41Engine.effectiveCkptInterval(65_536, 0));
+    try std.testing.expectEqual(@as(usize, 2048), DeepSeek41Engine.effectiveCkptIntervalForMode(65_536, 4096, 4096, false));
+    try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.effectiveCkptIntervalForMode(65_536, 4096, 4096, true));
+    try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.effectiveCkptIntervalForMode(65_536, 2048, 4096, true));
+    try std.testing.expectEqual(@as(usize, 0), DeepSeek41Engine.effectiveCkptIntervalForMode(65_536, 0, 4096, true));
+    try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.alignChunkToCheckpointForMode(0, 4096, 4096, 4096, true));
+    try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.alignChunkToCheckpointForMode(512, 4096, 4096, 4096, true));
+    try std.testing.expectEqual(@as(usize, 3584), DeepSeek41Engine.alignChunkToCheckpointForMode(512, 4096, 4096, 4096, false));
 }
 
 test "deepseek41 HostPrefixCache supports exact reuse, divergent-suffix checkpoint reuse, salt isolation, key affinity, and LRU eviction" {
