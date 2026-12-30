@@ -6596,7 +6596,7 @@ fn submitHcDownPhase(
             if (!prequant_s_hat) {
                 try self.device.submitKernelEx(rk.q, rk.k.hc_quant_rows_i8_metal.?, .{ (m + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qra), null, q_pipe);
             }
-            try self.device.submitKernelEx(rk.q, rk.k.hc_down_nax_64x128_i8.?, .{ (m + 63) / 64, (R_loc + 127) / 128, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&nda), null, q_pipe);
+            try self.device.submitKernelEx(rk.q, rk.k.hc_down_nax_64x128_i8.?, .{ (m + 63) / 64, (R_loc + 127) / 128, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&nda), null, q_pipe);
             if (inj_va != 0 and !precomp_inj) {
                 try submitDenseExWithMode(self, rk, s_hat_va, inj_va, rk.scratch.hc_inj.va, m, HC, HCH, true, q_par);
             }
@@ -6948,7 +6948,7 @@ fn submitHcUpPhase(
                 .pad = 0,
             };
             try self.device.submitKernelEx(rk.q, rk.k.hc_quant_rows_i8_metal.?, .{ (m + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qra), null, q_pipe);
-            try self.device.submitKernelEx(rk.q, rk.k.hc_up_nax_64x128_i8.?, .{ (m + 63) / 64, (H + 127) / 128, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&nua), null, q_pipe);
+            try self.device.submitKernelEx(rk.q, rk.k.hc_up_nax_64x128_i8.?, .{ (m + 31) / 32, (H + 127) / 128, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&nua), null, q_pipe);
             return;
         }
         try submitDenseExWithMode(self, rk, rk.scratch.hc_u.va, up_va, rk.scratch.ple_key.va, m, HCH, R_hc, true, q_pipe);
