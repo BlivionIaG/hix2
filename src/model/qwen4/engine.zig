@@ -5149,6 +5149,59 @@ pub const Qwen4Engine = struct {
         return null;
     }
 
+    fn ppStageRunBatchStep(
+        ptr: *anyopaque,
+        items: []const pp_coord.BatchDecodeItem,
+        pp_seq: u32,
+        out_tokens: []u32,
+    ) anyerror!void {
+        const self: *Qwen4Engine = @ptrCast(@alignCast(ptr));
+        if (items.len == 0 or items.len > pp_coord.MAX_COORD_SEQS) return error.InvalidBatchSize;
+        const do_sample = (out_tokens.len == items.len);
+        var tok_bufs: [pp_coord.MAX_COORD_SEQS][1]u32 = undefined;
+        var batch_items: [pp_coord.MAX_COORD_SEQS]types.BatchSeqItem = undefined;
+        var dummy_out: [pp_coord.MAX_COORD_SEQS]u32 = @splat(0);
+        for (items, 0..) |it, bi| {
+            if (it.slot_idx >= self.slots.len) return error.InvalidSlot;
+            const sl = &self.slots[it.slot_idx];
+            tok_bufs[bi] = .{it.token};
+            if (self.w.num_ple_layers > 0) {
+                if (sl.history.items.len > it.pos_start) {
+                    sl.history.items.len = it.pos_start;
+                }
+                try sl.history.appendSlice(self.allocator, &tok_bufs[bi]);
+            }
+            sl.in_use = true;
+            sl.processed_pos = it.pos_start;
+            sl.sampling = it.sampling;
+            if (self.kv_pager != null) {
+                try self.ensureRangeAllRanks(it.slot_idx, it.pos_start, 1);
+            }
+            if (self.mtp) |*mt| {
+                const ms = &mt.slots[it.slot_idx];
+                if (ms.prefetched_draft_count > 0) {
+                    try mt.invalidatePrefetchedDraft(self, it.slot_idx);
+                }
+                ms.next_draft_valid = false;
+            }
+            batch_items[bi] = .{
+                .sl = sl,
+                .tokens = &tok_bufs[bi],
+                .pos_start = it.pos_start,
+                .do_sample = do_sample,
+                .sampling = it.sampling,
+            };
+        }
+        self.pp_seq = if (pp_seq == 0) 1 else pp_seq;
+        const out_slice: []u32 = if (do_sample) out_tokens[0..items.len] else dummy_out[0..items.len];
+        try forward.forwardBatch(self, batch_items[0..items.len], out_slice);
+        for (items) |it| {
+            const sl = &self.slots[it.slot_idx];
+            sl.processed_pos = it.pos_start + 1;
+            if (do_sample) sl.generated_count += 1;
+        }
+    }
+
     fn ppStageResetSlot(ptr: *anyopaque, slot_idx: usize) void {
         const self: *Qwen4Engine = @ptrCast(@alignCast(ptr));
         if (slot_idx >= self.slots.len) return;
@@ -5553,6 +5606,7 @@ pub const Qwen4Engine = struct {
 
     const pp_stage_vtable = pp_coord.StageHandle.VTable{
         .runStep = ppStageRunStep,
+        .runBatchStep = ppStageRunBatchStep,
         .resetSlot = ppStageResetSlot,
         .snapshotMetrics = ppStageSnapshotMetrics,
         .modelInfo = ppStageModelInfo,
