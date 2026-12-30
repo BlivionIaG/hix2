@@ -103,7 +103,9 @@ __device__ __forceinline__ uint32_t qdesc_rot_out(uint64_t desc_va) {
 
 template <bool IS_V6, bool IS_FITQ2 = false, bool IS_HI2V7 = kDefaultIsHi2V7>
 __device__ __forceinline__ uint32_t qdesc_col_off(uint64_t desc_va) {
-    if constexpr (IS_HI2V7 || IS_FITQ2) {
+    if constexpr (IS_HI2V7) {
+        return reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(desc_va)->_pad0 & 0xFFFFu;
+    } else if constexpr (IS_FITQ2) {
         (void)desc_va;
         return 0u;
     } else if constexpr (IS_V6) {
@@ -115,7 +117,9 @@ __device__ __forceinline__ uint32_t qdesc_col_off(uint64_t desc_va) {
 
 template <bool IS_V6, bool IS_FITQ2 = false, bool IS_HI2V7 = kDefaultIsHi2V7>
 __device__ __forceinline__ uint32_t qdesc_row_off(uint64_t desc_va) {
-    if constexpr (IS_HI2V7 || IS_FITQ2) {
+    if constexpr (IS_HI2V7) {
+        return reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(desc_va)->_pad0 >> 16;
+    } else if constexpr (IS_FITQ2) {
         (void)desc_va;
         return 0u;
     } else if constexpr (IS_V6) {

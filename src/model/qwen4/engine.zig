@@ -497,8 +497,12 @@ pub const Qwen4Engine = struct {
             std.log.warn("hi2v7 verify_mega skip {s}: rot_out=128 rows={d}", .{ label, m.rows });
             return false;
         }
-        if (m.col_off != 0 or m.row_off != 0) {
-            std.log.warn("hi2v7 verify_mega skip {s}: col_off={d} row_off={d}", .{ label, m.col_off, m.row_off });
+        if (m.rot_in > 1 and m.col_off > 0xFFFF) {
+            std.log.warn("hi2v7 verify_mega skip {s}: col_off={d} exceeds u16", .{ label, m.col_off });
+            return false;
+        }
+        if (m.rot_out == 128 and m.row_off > 0xFFFF) {
+            std.log.warn("hi2v7 verify_mega skip {s}: row_off={d} exceeds u16", .{ label, m.row_off });
             return false;
         }
         if (m.rot_out == 128 and (m.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0 and m.post_unrot_scale_va == 0) {
@@ -590,7 +594,7 @@ pub const Qwen4Engine = struct {
             .tile_order = abi.HIX2_HI2V7_TILE_ORDER_INPUT_MAJOR,
             .col_seed = m.col_seed,
             .row_seed = m.row_seed,
-            ._pad0 = 0,
+            ._pad0 = (if (m.rot_in > 1) m.col_off else 0) | ((if (m.rot_out == 128) m.row_off else 0) << 16),
         };
     }
 
@@ -7604,4 +7608,62 @@ test "classifyPpMtpPrefetch handles exact hit, prefix hit, shrink-to-1, and mism
     try std.testing.expectEqual(Qwen4Engine.PpPrefetchAction.invalidate_and_draft, Qwen4Engine.classifyPpMtpPrefetch(3, 10, 1, 10, 1, 4));
     try std.testing.expectEqual(Qwen4Engine.PpPrefetchAction.invalidate_and_draft, Qwen4Engine.classifyPpMtpPrefetch(4, 9, 1, 10, 1, 4));
     try std.testing.expectEqual(Qwen4Engine.PpPrefetchAction.invalidate_and_draft, Qwen4Engine.classifyPpMtpPrefetch(4, 10, 2, 10, 1, 4));
+}
+
+test "hi2v7 verify_mega packs col_off/row_off into _pad0 and enforces u16 bounds only when rotated" {
+    var m: hi2_v7_loader.Hi2V7Mat = .{
+        .codes_va = 0x1000,
+        .row_scale_va = 0x2000,
+        .qad_scale_mult_va = 0,
+        .post_unrot_scale_va = 0,
+        .exp_u4_va = 0,
+        .out_idx_va = 0,
+        .out_w_va = 0,
+        .out_scale_va = 0,
+        .draft_scale_va = 0,
+        .draft_zp_va = 0,
+        .inv_col_scale_va = 0,
+        .desc_va = 0x3000,
+        .rows = 2048,
+        .cols = 1024,
+        .n_words = 17,
+        .flags = 0,
+        .blk_k = 0,
+        .rot_in = 128,
+        .rot_out = 1,
+        .k_out = 0,
+        .uniform_cid = abi.HIX2_HI2V7_CID_PLAIN8,
+        .col_seed = 0x12345678,
+        .row_seed = 0x9E3779B9,
+        .col_off = 1024,
+        .row_off = 0,
+        .w4nl_lut_words = .{ 0, 0, 0, 0 },
+    };
+    try std.testing.expect(Qwen4Engine.hi2v7MatMegaEligible(m, false, false, "gdn.out"));
+    const d_gdn_out = Qwen4Engine.makeHi2V7MegaDesc(m, m.w4nl_lut_words);
+    try std.testing.expectEqual(@as(u32, 1024), d_gdn_out._pad0);
+
+    // Unrotated lm_head with row_off > u16 is allowed and does not overflow _pad0.
+    m.rot_in = 1;
+    m.rot_out = 1;
+    m.col_off = 0;
+    m.row_off = 186240;
+    try std.testing.expect(Qwen4Engine.hi2v7MatMegaEligible(m, false, false, "lm_head"));
+    const d_lm = Qwen4Engine.makeHi2V7MegaDesc(m, m.w4nl_lut_words);
+    try std.testing.expectEqual(@as(u32, 0), d_lm._pad0);
+
+    // Rotated output packs row_off in high 16 bits and rejects > u16.
+    m.rot_in = 128;
+    m.rot_out = 128;
+    m.col_off = 2048;
+    m.row_off = 4096;
+    try std.testing.expect(Qwen4Engine.hi2v7MatMegaEligible(m, false, false, "qsa.q"));
+    const d_q = Qwen4Engine.makeHi2V7MegaDesc(m, m.w4nl_lut_words);
+    try std.testing.expectEqual(@as(u32, 2048 | (4096 << 16)), d_q._pad0);
+
+    m.row_off = 70000;
+    try std.testing.expect(!Qwen4Engine.hi2v7MatMegaEligible(m, false, false, "qsa.q"));
+    m.row_off = 0;
+    m.col_off = 70000;
+    try std.testing.expect(!Qwen4Engine.hi2v7MatMegaEligible(m, false, false, "gdn.out"));
 }

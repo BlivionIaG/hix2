@@ -84,7 +84,7 @@ struct Hix2Hi2V7Desc {
     uint8_t  tile_order;        /* HIX2_HI2V7_TILE_ORDER_INPUT_MAJOR (0) */
     uint32_t col_seed;          /* SEED_COL (0x12345678) */
     uint32_t row_seed;          /* SEED_ROW_V6 (0x9E3779B9) */
-    uint32_t _pad0;
+    uint32_t _pad0;             /* mega-only: (col_off & 0xFFFF) | ((row_off & 0xFFFF) << 16); 0 elsewhere */
 };
 
 struct Hix2Hi2V7MatmulArgs {
