@@ -524,9 +524,14 @@ pub const Qwen4Engine = struct {
         return hi2v7MatMegaEligible(m7, false, false, label);
     }
 
-    fn hi2v7RankMegaEligible(rw: *const weights.Qwen4Weights, has_head: bool) bool {
+    fn stageLayerSlice(self: *const Qwen4Engine, layers: []const types.LayerWeights) []const types.LayerWeights {
+        if (self.pp_stage) |st| return layers[@intCast(st.layer_start)..@intCast(st.layer_end)];
+        return layers;
+    }
+
+    fn hi2v7RankMegaEligible(rw: *const weights.Qwen4Weights, layer_start: usize, layer_end: usize, has_head: bool) bool {
         if (has_head and !hi2v7HandleMegaEligible(&rw.lm_head, "lm_head")) return false;
-        for (rw.layers) |*lw| {
+        for (rw.layers[layer_start..layer_end]) |*lw| {
             switch (lw.attn) {
                 .gdn => |*gw| {
                     if (!hi2v7HandleMegaEligible(&gw.qkv, "gdn.qkv")) return false;
@@ -570,13 +575,15 @@ pub const Qwen4Engine = struct {
     fn supportsHi2V7Megakernel(self: *const Qwen4Engine) bool {
         if (!MEGA_SUPPORTS_HI2_V7 or !self.w.has_hi2v7) return true;
         const has_head = if (self.pp_stage) |st| st.has_head else true;
+        const layer_start: usize = if (self.pp_stage) |st| @intCast(st.layer_start) else 0;
+        const layer_end: usize = if (self.pp_stage) |st| @intCast(st.layer_end) else self.w.layers.len;
         const world: usize = @as(usize, @intCast(@max(@as(u32, 1), self.tp_world)));
         for (0..world) |r| {
             const rw = if (r == 0) &self.w else blk_pr: {
                 if (r - 1 >= self.peer_ranks.len) return false;
                 break :blk_pr &self.peer_ranks[r - 1].w;
             };
-            if (!hi2v7RankMegaEligible(rw, has_head)) return false;
+            if (!hi2v7RankMegaEligible(rw, layer_start, layer_end, has_head)) return false;
         }
         return true;
     }
@@ -675,7 +682,7 @@ pub const Qwen4Engine = struct {
         return true;
     }
 
-    fn fitq2RankMegaEligible(self: *const Qwen4Engine, rw: *const weights.Qwen4Weights, rs: *const types.Qwen4Scratch, max_k_blk: u64, h_blk: u64, top_k: u64, has_head: bool) bool {
+    fn fitq2RankMegaEligible(self: *const Qwen4Engine, rw: *const weights.Qwen4Weights, rs: *const types.Qwen4Scratch, max_k_blk: u64, h_blk: u64, top_k: u64, layer_start: usize, layer_end: usize, has_head: bool) bool {
         _ = self;
         if (has_head and !fitq2HandleMegaEligible(&rw.lm_head, "lm_head")) return false;
         if (rs.x_sc.size < top_k * 2 * max_k_blk * 4) {
@@ -694,7 +701,7 @@ pub const Qwen4Engine = struct {
             std.log.warn("fitq2 verify_mega skip: sh_x_sc={d} < {d}", .{ rs.sh_x_sc.size, 2 * max_k_blk * 4 });
             return false;
         }
-        for (rw.layers) |*lw| {
+        for (rw.layers[layer_start..layer_end]) |*lw| {
             switch (lw.attn) {
                 .gdn => |*gw| {
                     if (!fitq2HandleMegaEligible(&gw.qkv, "gdn.qkv")) return false;
@@ -720,17 +727,19 @@ pub const Qwen4Engine = struct {
     fn supportsFitq2Megakernel(self: *const Qwen4Engine) bool {
         if (!MEGA_SUPPORTS_FITQ2 or self.w.mc.quant_format != .fitq) return true;
         const has_head = if (self.pp_stage) |st| st.has_head else true;
+        const layer_start: usize = if (self.pp_stage) |st| @intCast(st.layer_start) else 0;
+        const layer_end: usize = if (self.pp_stage) |st| @intCast(st.layer_end) else self.w.layers.len;
         const max_k_blk: u64 = (@as(u64, @max(self.w.mc.hidden_size, @max(self.w.mc.intermediate_size, self.w.mc.shared_expert_intermediate_size))) + 127) / 128;
         const h_blk: u64 = (@as(u64, self.w.mc.hidden_size) + 127) / 128;
         const top_k: u64 = @max(@as(u64, 1), @as(u64, self.w.mc.activeMoeTopk()));
         const world: usize = @as(usize, @intCast(@max(@as(u32, 1), self.tp_world)));
         for (0..world) |r| {
             if (r == 0) {
-                if (!self.fitq2RankMegaEligible(&self.w, &self.scratch, max_k_blk, h_blk, top_k, has_head)) return false;
+                if (!self.fitq2RankMegaEligible(&self.w, &self.scratch, max_k_blk, h_blk, top_k, layer_start, layer_end, has_head)) return false;
             } else {
                 if (r - 1 >= self.peer_ranks.len) return false;
                 const pr = &self.peer_ranks[r - 1];
-                if (!self.fitq2RankMegaEligible(&pr.w, &pr.scratch, max_k_blk, h_blk, top_k, has_head)) return false;
+                if (!self.fitq2RankMegaEligible(&pr.w, &pr.scratch, max_k_blk, h_blk, top_k, layer_start, layer_end, has_head)) return false;
             }
         }
         return true;
@@ -1979,7 +1988,8 @@ pub const Qwen4Engine = struct {
     fn initMegaWorker(self: *Qwen4Engine, init_decode_mega: bool) !void {
         const mc = &self.w.mc;
         const w: usize = @intCast(self.tp_world);
-        const num_layers = self.w.layers.len;
+        const stage_layers_r0 = self.stageLayerSlice(self.w.layers);
+        const num_layers = stage_layers_r0.len;
         const max_s = self.slots.len;
         const has_embed = if (self.pp_stage) |st| st.has_embed else true;
         const has_head = if (self.pp_stage) |st| st.has_head else true;
@@ -2005,11 +2015,12 @@ pub const Qwen4Engine = struct {
 
         for (0..w) |r| {
             const rk = self.rankAt(r);
+            const stage_layers = self.stageLayerSlice(rk.w.layers);
             const sh = rk.w.sh;
             var v7_lm_desc_va: u64 = if (has_head) rk.w.lm_head.descs.va else 0;
             if (is_hi2v7) {
                 var n_descs: usize = if (has_head) 1 else 0; // lm_head
-                for (rk.w.layers) |*lw| {
+                for (stage_layers) |*lw| {
                     n_descs += switch (lw.attn) {
                         .gdn => 3,
                         .qsa => 4,
@@ -2024,7 +2035,7 @@ pub const Qwen4Engine = struct {
                     v7_lm_desc_va = try uploadHi2V7MegaDescSlice(self.device, &self.hi2v7_mega_desc_arenas[r].?, &rk.w.lm_head);
                 }
             }
-            for (rk.w.layers, 0..) |*lw, l| {
+            for (stage_layers, 0..) |*lw, l| {
                 const ple_in: ?megakernel.PleLayerInput = if (lw.ple) |*pw| .{
                     .ple_idx = @intCast(lw.ple_idx),
                     .key_proj_va = pw.key_proj.va,
@@ -2125,7 +2136,7 @@ pub const Qwen4Engine = struct {
             }
 
             for (rk.slots, 0..) |*sl, si| {
-                for (rk.w.layers, 0..) |*lw, l| {
+                for (stage_layers, 0..) |*lw, l| {
                     const is_qsa = (lw.attn == .qsa);
                     const bt_va: u64 = if (is_qsa) blk: {
                         if (rk.kv_pager.*) |*kp| {
@@ -2343,8 +2354,8 @@ pub const Qwen4Engine = struct {
                 rk.k.verify_moe_layer_hi2v7_tp
             else
                 rk.k.verify_moe_layer_hi2v7;
-            const specialized_layout_ok = rk.w.layers.len > 0 and rk.w.layers[0].attn == .gdn and blk_slo: {
-                for (rk.w.layers) |*lw| {
+            const specialized_layout_ok = stage_layers.len > 0 and stage_layers[0].attn == .gdn and blk_slo: {
+                for (stage_layers) |*lw| {
                     if (lw.attn == .qsa and lw.ple != null) break :blk_slo false;
                 }
                 break :blk_slo true;
@@ -2371,7 +2382,7 @@ pub const Qwen4Engine = struct {
                         fitq2_slices_ok,
                         hi2v7_slices_ok,
                         specialized_layout_ok,
-                        rk.w.layers.len > 0 and rk.w.layers[0].attn == .qsa,
+                        stage_layers.len > 0 and stage_layers[0].attn == .qsa,
                         has_verify_spec,
                         has_pp_banks,
                         self.cfg.max_chunk,
@@ -2393,11 +2404,11 @@ pub const Qwen4Engine = struct {
                         bank_sls[bi] = try self.allocator.alloc(megakernel.SlotLayerStateInput, max_s * num_layers);
                         bank_alloced += 1;
                         if (self.mtp) |*mt| {
-                            mt.ranks[r].populateVerifyBankLayerStates(rk.slots, rk.w.layers, @intCast(bi), rk.kv_pager, bank_sls[bi]);
+                            mt.ranks[r].populateVerifyBankLayerStates(rk.slots, stage_layers, @intCast(bi), rk.kv_pager, bank_sls[bi]);
                         } else if (self.dflash2) |*df| {
-                            df.ranks[r].populateVerifyBankLayerStates(rk.slots, rk.w.layers, @intCast(bi), rk.kv_pager, bank_sls[bi]);
+                            df.ranks[r].populateVerifyBankLayerStates(rk.slots, stage_layers, @intCast(bi), rk.kv_pager, bank_sls[bi]);
                         } else if (self.pp_verify_pools[r]) |*vp| {
-                            spec_common.populateVerifyBankLayerStates(&vp.pools, rk.slots, rk.w.layers, @intCast(bi), rk.kv_pager, bank_sls[bi]);
+                            spec_common.populateVerifyBankLayerStates(&vp.pools, rk.slots, stage_layers, @intCast(bi), rk.kv_pager, bank_sls[bi]);
                         }
                     } else {
                         bank_sls[bi] = sls_in;
@@ -2651,7 +2662,7 @@ pub const Qwen4Engine = struct {
                         split_moe_eligible,
                         has_embed,
                         has_head,
-                        rk.w.layers.len,
+                        stage_layers.len,
                         if (vmw.specialized) vmw.gdn_ctas else vmw.mega_ctas,
                         if (vmw.specialized) vmw.qsa_ctas else vmw.mega_ctas,
                         if (vmw.specialized) vmw.lm_ctas else vmw.mega_ctas,
@@ -5628,7 +5639,7 @@ pub const Qwen4Engine = struct {
                 } else {
                     const rid_stride: usize = @as(usize, mc.ngram_size) * @as(usize, mc.heads_per_ngram);
                     var n_disk: usize = 0;
-                    for (self.w.layers) |*lw| {
+                    for (self.stageLayerSlice(self.w.layers)) |*lw| {
                         const pw = if (lw.ple) |*p| p else continue;
                         const n_ng_heads: usize = pw.ngram_offsets.len;
                         const rids_slice = self.host_ngram_rids[lw.ple_idx * rid_stride ..][0 .. ver_n * n_ng_heads];
