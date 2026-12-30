@@ -1702,7 +1702,7 @@ pub const RouterServer = struct {
             return;
         };
         var headers_sent = false;
-        _ = self.relayRawResponse(client, upstream, false, &headers_sent, null) catch {
+        _ = self.relayRawResponse(client, upstream, false, null, &headers_sent, null) catch {
             if (!headers_sent) {
                 self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream models response failed");
             }
@@ -1728,6 +1728,7 @@ pub const RouterServer = struct {
             healthy_decode_count += 1;
             const meta = self.findMetaLocked(w.id) orelse continue;
             if (meta.model_id) |mid| {
+                if (healthy_decode_count == 0) return error.NoHealthyWorker;
                 if (pool_model_id) |pmid| {
                     if (!std.mem.eql(u8, pmid, mid)) return error.MixedModelPool;
                 } else {
@@ -1748,6 +1749,7 @@ pub const RouterServer = struct {
                 caps = w.capabilities;
             }
         }
+        if (healthy_decode_count == 0) return error.NoHealthyWorker;
         if (pool_model_id) |pmid| {
             // Ensure dedicated prefill workers in the same pool agree on model_id.
             for (self.registry.workers.items) |w| {
@@ -1902,6 +1904,7 @@ pub const RouterServer = struct {
         const route_build = self.buildRouteRequestLocked(hints, requested_model) catch |err| {
             self.mu.unlock(self.io);
             switch (err) {
+                error.NoHealthyWorker => self.sendError(client, "503 Service Unavailable", "service_unavailable", "no compatible healthy worker"),
                 error.ModelNotFound => self.sendError(client, "404 Not Found", "model_not_found", "requested model is not served by this pool"),
                 error.MixedModelPool => self.sendError(client, "503 Service Unavailable", "service_unavailable", "healthy workers advertise different model fingerprints"),
                 else => self.sendError(client, "503 Service Unavailable", "service_unavailable", "worker compatibility fields missing; cannot safely route across multiple workers"),
@@ -2012,6 +2015,7 @@ pub const RouterServer = struct {
                     null,
                     null,
                     .{ .hints = hints, .worker_id = loc.worker_id },
+                    null,
                     &headers_sent,
                 ) catch |err| {
                     if (!headers_sent) self.sendProxyError(client, err, "upstream request failed");
@@ -2054,6 +2058,7 @@ pub const RouterServer = struct {
                         null,
                         null,
                         .{ .hints = hints, .worker_id = dis.decode_worker_id },
+                        null,
                         &fb_headers_sent,
                     ) catch |err| {
                         if (!fb_headers_sent) self.sendProxyError(client, err, "fallback decode worker failed");
@@ -2061,13 +2066,28 @@ pub const RouterServer = struct {
                     };
                     return;
                 }
+                // Share a single `DisconnectWatcher` across phase 1 and phase 2 (or
+                // fallback) so Windows never has to disable client receives between
+                // phases or stall for `client_read_timeout_ms`.
+                var pd_watcher = DisconnectWatcher{ .io = self.io, .client = client };
+                setSocketReadTimeout(client, 0);
+                const pd_watcher_thr = std.Thread.spawn(.{}, DisconnectWatcher.run, .{&pd_watcher}) catch null;
+                defer {
+                    pd_watcher.done.store(true, .release);
+                    if (pd_watcher_thr) |wt| {
+                        client.shutdown(self.io, .recv) catch {};
+                        wt.join();
+                    }
+                    if (pd_watcher.aborted.load(.acquire)) {
+                        _ = self.stats.requests_aborted_disconnect.fetchAdd(1, .monotonic);
+                    }
+                }
                 // Phase 1 (control plane only): ask prefill worker to compute KV+state and
                 // push directly to `decode_meta.pd_ingest_addr` (never via router!).
                 const session_handle = blk: {
                     self.adjustInflight(dis.prefill_worker_id, 1);
                     defer self.adjustInflight(dis.prefill_worker_id, -1);
                     break :blk self.invokePdPrefillControl(
-                        client,
                         conn_ctx,
                         primary_meta.spec,
                         decode_ingest_owned.?,
@@ -2075,6 +2095,7 @@ pub const RouterServer = struct {
                         raw_req_headers,
                         hints,
                         body,
+                        &pd_watcher,
                     );
                 } catch |err| {
                     if (err == error.ClientDisconnected) {
@@ -2101,6 +2122,7 @@ pub const RouterServer = struct {
                         null,
                         null,
                         .{ .hints = hints, .worker_id = dis.decode_worker_id },
+                        &pd_watcher,
                         &fb_headers_sent,
                     ) catch |fb_err| {
                         if (!fb_headers_sent) self.sendProxyError(client, fb_err, "fallback decode worker failed");
@@ -2126,6 +2148,7 @@ pub const RouterServer = struct {
                     session_handle,
                     dis.prefill_worker_id,
                     .{ .hints = hints, .worker_id = dis.decode_worker_id },
+                    &pd_watcher,
                     &dec_headers_sent,
                 ) catch |err| {
                     if (!dec_headers_sent) self.sendProxyError(client, err, "decode worker request failed");
@@ -2137,7 +2160,6 @@ pub const RouterServer = struct {
 
     fn invokePdPrefillControl(
         self: *RouterServer,
-        client: std.Io.net.Stream,
         conn_ctx: ?*ConnThreadCtx,
         prefill_spec: http_wire.WorkerSpec,
         target_decode_addr: []const u8,
@@ -2145,6 +2167,7 @@ pub const RouterServer = struct {
         raw_req_headers: []const u8,
         hints: http_wire.PromptHints,
         body: []const u8,
+        watcher: *DisconnectWatcher,
     ) ![]u8 {
         if (!http_wire.isLoopbackHost(prefill_spec.host) and http_wire.hasCredentialHeader(raw_req_headers)) {
             return error.InsecureCredentialTransport;
@@ -2190,23 +2213,11 @@ pub const RouterServer = struct {
         try http_wire.writeForwardedRequestHeaders(rw, raw_req_headers, true, true);
         try rw.writeAll("\r\n");
 
-        // Watch client disconnect during phase 1 so abandoned prefill/KV-transfer
-        // work is cancelled promptly and never triggers phase-2 decode.
-        var watcher = DisconnectWatcher{ .io = self.io, .client = client, .upstream = upstream };
-        const watcher_thread = std.Thread.spawn(.{}, DisconnectWatcher.run, .{&watcher}) catch null;
-        defer {
-            watcher.done.store(true, .release);
-            if (watcher_thread) |wt| {
-                // On Windows, `DisconnectWatcher` blocks in `stream.read`; wake it
-                // via `shutdown(.recv)` before joining so phase 1 never stalls for
-                // `client_read_timeout_ms` before phase-2 decode starts.
-                // (Linux/POSIX already wake every 25ms via `poll`.)
-                if (comptime builtin.os.tag == .windows) {
-                    client.shutdown(self.io, .recv) catch {};
-                }
-                wt.join();
-            }
-        }
+        // Attach phase-1 upstream to the shared `DisconnectWatcher` so abandoned
+        // prefill/KV-transfer work cancels promptly without disabling client
+        // receives before phase-2 decode starts.
+        watcher.setUpstream(upstream);
+        defer watcher.clearUpstream();
 
         // Stream headers + JSON envelope + body directly (zero full-body copy).
         const send_ok = send_blk: {
@@ -2217,25 +2228,16 @@ pub const RouterServer = struct {
             break :send_blk true;
         };
         if (!send_ok) {
-            if (watcher.aborted.load(.acquire)) {
-                _ = self.stats.requests_aborted_disconnect.fetchAdd(1, .monotonic);
-                return error.ClientDisconnected;
-            }
+            if (watcher.aborted.load(.acquire)) return error.ClientDisconnected;
             return error.PdPrefillFailed;
         }
 
         const resp = readFullHttpResponseFrom(self.allocator, upstream, self.io, 1024 * 1024) catch |err| {
-            if (watcher.aborted.load(.acquire)) {
-                _ = self.stats.requests_aborted_disconnect.fetchAdd(1, .monotonic);
-                return error.ClientDisconnected;
-            }
+            if (watcher.aborted.load(.acquire)) return error.ClientDisconnected;
             return err;
         };
         defer self.allocator.free(resp.body);
-        if (watcher.aborted.load(.acquire)) {
-            _ = self.stats.requests_aborted_disconnect.fetchAdd(1, .monotonic);
-            return error.ClientDisconnected;
-        }
+        if (watcher.aborted.load(.acquire)) return error.ClientDisconnected;
         if (resp.status_code != 200) return error.PdPrefillFailed;
 
         var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{});
@@ -2267,6 +2269,7 @@ pub const RouterServer = struct {
         pd_session: ?[]const u8,
         pd_prefill_id: ?u32,
         affinity_on_200: ?AffinityOn200,
+        shared_watcher: ?*DisconnectWatcher,
         headers_sent: *bool,
     ) !u16 {
         if (!http_wire.isLoopbackHost(spec.host) and http_wire.hasCredentialHeader(raw_req_headers)) {
@@ -2307,15 +2310,38 @@ pub const RouterServer = struct {
         _ = stream_requested;
         // Watch client disconnect for both streaming and non-streaming inference
         // requests so abandoned upstream generation is cancelled promptly.
-        return try self.relayRawResponse(client, upstream, true, headers_sent, affinity_on_200);
+        return try self.relayRawResponse(client, upstream, true, shared_watcher, headers_sent, affinity_on_200);
     }
 
     const DisconnectWatcher = struct {
         io: std.Io,
         client: std.Io.net.Stream,
-        upstream: UpstreamConn,
+        upstream_mu: std.Io.Mutex = .init,
+        upstream: ?UpstreamConn = null,
         done: std.atomic.Value(bool) = .init(false),
         aborted: std.atomic.Value(bool) = .init(false),
+
+        fn setUpstream(ctx: *@This(), u: UpstreamConn) void {
+            ctx.upstream_mu.lockUncancelable(ctx.io);
+            defer ctx.upstream_mu.unlock(ctx.io);
+            ctx.upstream = u;
+            if (ctx.aborted.load(.acquire)) {
+                u.shutdownBoth(ctx.io);
+            }
+        }
+
+        fn clearUpstream(ctx: *@This()) void {
+            ctx.upstream_mu.lockUncancelable(ctx.io);
+            defer ctx.upstream_mu.unlock(ctx.io);
+            ctx.upstream = null;
+        }
+
+        fn abortActiveUpstream(ctx: *@This()) void {
+            ctx.aborted.store(true, .release);
+            ctx.upstream_mu.lockUncancelable(ctx.io);
+            defer ctx.upstream_mu.unlock(ctx.io);
+            if (ctx.upstream) |u| u.shutdownBoth(ctx.io);
+        }
 
         fn run(ctx: *@This()) void {
             if (comptime builtin.os.tag == .linux) {
@@ -2333,8 +2359,7 @@ pub const RouterServer = struct {
                     // resume) and on router shutdown.
                     if ((pfd[0].revents & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL)) != 0) {
                         if (!ctx.done.load(.acquire)) {
-                            ctx.aborted.store(true, .release);
-                            ctx.upstream.shutdownBoth(ctx.io);
+                            ctx.abortActiveUpstream();
                         }
                         return;
                     }
@@ -2360,8 +2385,7 @@ pub const RouterServer = struct {
                     }
                     if (hard_err or (hup and so_err != 0)) {
                         if (!ctx.done.load(.acquire)) {
-                            ctx.aborted.store(true, .release);
-                            ctx.upstream.shutdownBoth(ctx.io);
+                            ctx.abortActiveUpstream();
                         }
                         return;
                     }
@@ -2381,8 +2405,7 @@ pub const RouterServer = struct {
                         continue;
                     }
                     if (!ctx.done.load(.acquire)) {
-                        ctx.aborted.store(true, .release);
-                        ctx.upstream.shutdownBoth(ctx.io);
+                        ctx.abortActiveUpstream();
                     }
                     return;
                 };
@@ -2399,28 +2422,35 @@ pub const RouterServer = struct {
         client: std.Io.net.Stream,
         upstream: UpstreamConn,
         watch_disconnect: bool,
+        shared_watcher: ?*DisconnectWatcher,
         headers_sent: *bool,
         affinity_on_200: ?AffinityOn200,
     ) !u16 {
-        var watcher_ctx = DisconnectWatcher{
+        var local_watcher = DisconnectWatcher{
             .io = self.io,
             .client = client,
             .upstream = upstream,
         };
+        const watcher_ctx: *DisconnectWatcher = shared_watcher orelse &local_watcher;
+        if (shared_watcher) |sw| sw.setUpstream(upstream);
+        defer if (shared_watcher) |sw| sw.clearUpstream();
+
         var watcher_thr: ?std.Thread = null;
-        if (watch_disconnect) {
+        if (watch_disconnect and shared_watcher == null) {
             // Clear the request-read timeout while watching an idle live SSE client.
             setSocketReadTimeout(client, 0);
-            watcher_thr = std.Thread.spawn(.{}, DisconnectWatcher.run, .{&watcher_ctx}) catch null;
+            watcher_thr = std.Thread.spawn(.{}, DisconnectWatcher.run, .{&local_watcher}) catch null;
         }
         defer {
-            watcher_ctx.done.store(true, .release);
-            if (watcher_thr) |t| {
-                client.shutdown(self.io, .recv) catch {};
-                t.join();
-            }
-            if (watcher_ctx.aborted.load(.acquire)) {
-                _ = self.stats.requests_aborted_disconnect.fetchAdd(1, .monotonic);
+            if (shared_watcher == null) {
+                local_watcher.done.store(true, .release);
+                if (watcher_thr) |t| {
+                    client.shutdown(self.io, .recv) catch {};
+                    t.join();
+                }
+                if (local_watcher.aborted.load(.acquire)) {
+                    _ = self.stats.requests_aborted_disconnect.fetchAdd(1, .monotonic);
+                }
             }
         }
 
@@ -3131,7 +3161,7 @@ test "relayRawResponse injects CORS headers when upstream omits Access-Control-A
     defer up.close(io);
     try up.writeAll(io, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     var headers_sent = false;
-    const status = try srv.relayRawResponse(server_end, up, false, &headers_sent, null);
+    const status = try srv.relayRawResponse(server_end, up, false, null, &headers_sent, null);
     server_end.shutdown(io, .send) catch {};
     try std.testing.expectEqual(@as(u16, 200), status);
     try std.testing.expect(headers_sent);
@@ -3277,7 +3307,7 @@ test "relayRawResponse skips informational 100 Continue before CORS injection an
     defer up.close(io);
     try up.writeAll(io, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     var headers_sent = false;
-    const status = try srv.relayRawResponse(server_end, up, false, &headers_sent, null);
+    const status = try srv.relayRawResponse(server_end, up, false, null, &headers_sent, null);
     server_end.shutdown(io, .send) catch {};
     try std.testing.expectEqual(@as(u16, 200), status);
 
@@ -3446,9 +3476,33 @@ test "router rejects mismatched model name with 404 model_not_found" {
         try std.testing.expect(std.mem.indexOf(u8, resp.body, "model_not_found") != null);
         try std.testing.expectEqual(@as(u32, 1), w.hit_chat.load(.monotonic));
     }
+    // Empty/unhealthy decode pool + named model -> 503 (NOT 404).
+    {
+        w.healthy.store(false, .release);
+        srv.pollAllWorkersOnce();
+        const s = try connectTcpHostPort(io, "127.0.0.1", srv.bound_port);
+        defer s.close(io);
+        const body = "{\"model\":\"mock-qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        const req = try std.fmt.allocPrint(
+            alloc,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ body.len, body },
+        );
+        defer alloc.free(req);
+        try writeStreamAll(s, io, req);
+        const resp = try readFullHttpResponse(alloc, s, io, 1024 * 1024);
+        defer alloc.free(resp.body);
+        try std.testing.expectEqual(@as(u16, 503), resp.status_code);
+        try std.testing.expectEqual(@as(u32, 1), w.hit_chat.load(.monotonic));
+    }
 }
 
 test "PD phase-1 prefill cancels on client RST disconnect without starting decode" {
+    if (comptime builtin.os.tag == .windows) {
+        // On Windows, `std.Io.net.Stream` wraps an NT AFD handle where
+        // `close()` sends a graceful FIN rather than an abortive TCP RST.
+        return error.SkipZigTest;
+    }
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
 

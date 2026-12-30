@@ -93,6 +93,20 @@ pub fn findHeaderEnd(buf: []const u8) ?usize {
     return idx + 4;
 }
 
+fn hasRequestLineCtlOrSpace(s: []const u8) bool {
+    for (s) |b| {
+        if (b <= 0x20 or b == 0x7f) return true;
+    }
+    return false;
+}
+
+fn hasHeaderValueCtl(s: []const u8) bool {
+    for (s) |b| {
+        if ((b < 0x20 and b != '\t') or b == 0x7f) return true;
+    }
+    return false;
+}
+
 pub fn parseRequestHeaders(buf: []const u8) !?ParsedHttpRequest {
     const header_end = findHeaderEnd(buf) orelse return null;
     const head = buf[0 .. header_end - 4];
@@ -102,7 +116,11 @@ pub fn parseRequestHeaders(buf: []const u8) !?ParsedHttpRequest {
     const method = parts.next() orelse return error.InvalidHttpRequest;
     const target = parts.next() orelse return error.InvalidHttpRequest;
     const version = parts.next() orelse return error.InvalidHttpRequest;
+    if (parts.next() != null) return error.InvalidHttpRequest;
     if (method.len == 0 or target.len == 0 or !std.mem.startsWith(u8, version, "HTTP/1.")) {
+        return error.InvalidHttpRequest;
+    }
+    if (hasRequestLineCtlOrSpace(method) or hasRequestLineCtlOrSpace(target) or hasRequestLineCtlOrSpace(version)) {
         return error.InvalidHttpRequest;
     }
 
@@ -118,6 +136,9 @@ pub fn parseRequestHeaders(buf: []const u8) !?ParsedHttpRequest {
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         const name = std.mem.trim(u8, line[0..colon], " \t");
         const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (hasRequestLineCtlOrSpace(name) or hasHeaderValueCtl(val)) {
+            return error.InvalidHttpRequest;
+        }
         if (std.ascii.eqlIgnoreCase(name, "content-length")) {
             content_length = std.fmt.parseInt(usize, val, 10) catch return error.InvalidContentLength;
         } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
@@ -569,22 +590,18 @@ fn extractHintsStreamingFallback(allocator: std.mem.Allocator, body: []const u8,
     var max_tok_val: ?u64 = null;
     var max_cmp_val: ?u64 = null;
 
+    var key_buf: [256]u8 = undefined;
     while (true) {
-        const key_tok = scanner.nextAllocMax(ba, .alloc_if_needed, 256) catch |err| switch (err) {
-            error.ValueTooLong => {
-                // Skip oversized key (cannot match any short routing key) + its value.
+        const key: []const u8 = switch (readBoundedObjectKey(&scanner, ba, &key_buf)) {
+            .object_end => break,
+            .too_long => {
+                // Scanner is now positioned exactly at the oversized key's value.
                 scanner.skipValue() catch return;
                 continue;
             },
-            else => return,
+            .invalid => return,
+            .key => |k| k,
         };
-        const key: []const u8 = switch (key_tok) {
-            .object_end => break,
-            .string => |s| s,
-            .allocated_string => |s| s,
-            else => return,
-        };
-        defer if (key_tok == .allocated_string) ba.free(key_tok.allocated_string);
 
         if (std.mem.eql(u8, key, "stream")) {
             const v = scanner.next() catch return;
@@ -970,6 +987,77 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
     };
 }
 
+const BoundedKeyResult = union(enum) {
+    object_end,
+    key: []const u8,
+    too_long,
+    invalid,
+};
+
+/// Reads the next object key into `buf`, draining any partial chunks of an
+/// oversized (possibly escaped) key so the scanner is always left positioned
+/// exactly at the key's value boundary.
+fn readBoundedObjectKey(scanner: *std.json.Scanner, ba: std.mem.Allocator, buf: []u8) BoundedKeyResult {
+    var len: usize = 0;
+    var overflow = false;
+    while (true) {
+        const tok = scanner.next() catch return .invalid;
+        switch (tok) {
+            .object_end => return if (len == 0 and !overflow) .object_end else .invalid,
+            .partial_string => |s| {
+                if (len + s.len <= buf.len and !overflow) {
+                    @memcpy(buf[len .. len + s.len], s);
+                    len += s.len;
+                } else {
+                    overflow = true;
+                }
+            },
+            .partial_string_escaped_1 => |b| {
+                if (len + 1 <= buf.len and !overflow) {
+                    @memcpy(buf[len .. len + 1], &b);
+                    len += 1;
+                } else overflow = true;
+            },
+            .partial_string_escaped_2 => |b| {
+                if (len + 2 <= buf.len and !overflow) {
+                    @memcpy(buf[len .. len + 2], &b);
+                    len += 2;
+                } else overflow = true;
+            },
+            .partial_string_escaped_3 => |b| {
+                if (len + 3 <= buf.len and !overflow) {
+                    @memcpy(buf[len .. len + 3], &b);
+                    len += 3;
+                } else overflow = true;
+            },
+            .partial_string_escaped_4 => |b| {
+                if (len + 4 <= buf.len and !overflow) {
+                    @memcpy(buf[len .. len + 4], &b);
+                    len += 4;
+                } else overflow = true;
+            },
+            .string => |s| {
+                if (len + s.len <= buf.len and !overflow) {
+                    @memcpy(buf[len .. len + s.len], s);
+                    len += s.len;
+                    return .{ .key = buf[0..len] };
+                }
+                return .too_long;
+            },
+            .allocated_string => |s| {
+                defer ba.free(s);
+                if (len + s.len <= buf.len and !overflow) {
+                    @memcpy(buf[len .. len + s.len], s);
+                    len += s.len;
+                    return .{ .key = buf[0..len] };
+                }
+                return .too_long;
+            },
+            else => return .invalid,
+        }
+    }
+}
+
 /// Extracts the top-level `"model"` string from a JSON request body using a
 /// bounded streaming scanner (zero DOM build). Returns `null` when absent or
 /// non-string/empty; returns `error.ModelTooLong` if the `"model"` string
@@ -987,22 +1075,19 @@ pub fn extractRequestedModelAlloc(allocator: std.mem.Allocator, body: []const u8
 
     var found: ?[]u8 = null;
     errdefer if (found) |s| allocator.free(s);
+    var key_buf: [256]u8 = undefined;
 
     while (true) {
-        const key_tok = scanner.nextAllocMax(ba, .alloc_if_needed, 256) catch |err| switch (err) {
-            error.ValueTooLong => {
+        const key: []const u8 = switch (readBoundedObjectKey(&scanner, ba, &key_buf)) {
+            .object_end => break,
+            .too_long => {
+                // Scanner is now positioned exactly at the oversized key's value.
                 scanner.skipValue() catch return found;
                 continue;
             },
-            else => return found,
+            .invalid => return found,
+            .key => |k| k,
         };
-        const key: []const u8 = switch (key_tok) {
-            .object_end => break,
-            .string => |s| s,
-            .allocated_string => |s| s,
-            else => return found,
-        };
-        defer if (key_tok == .allocated_string) ba.free(key_tok.allocated_string);
 
         if (std.mem.eql(u8, key, "model")) {
             const v = scanner.nextAllocMax(ba, .alloc_if_needed, max_model_len) catch |err| switch (err) {
@@ -1623,6 +1708,20 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
     try std.testing.expect(many_dom.estimated_prompt_tokens >= 100 * ESTIMATED_TOKENS_PER_MESSAGE_FRAME);
     const many_raw = countMediaAndTextTokensRaw(many_aw.written());
     try std.testing.expectEqual(@as(u64, 100) * ESTIMATED_TOKENS_PER_MESSAGE_FRAME, many_raw.framing_tokens);
+
+    // Oversized escaped key (>256 bytes) must not desync `extractRequestedModelAlloc`.
+    var esc_aw = std.Io.Writer.Allocating.init(alloc);
+    defer esc_aw.deinit();
+    try esc_aw.writer.writeAll("{\"");
+    for (0..300) |_| try esc_aw.writer.writeAll("\\u0061");
+    try esc_aw.writer.writeAll("\":{\"nested\":1},\"model\":\"wrong-model\"}");
+    const esc_model = (try extractRequestedModelAlloc(alloc, esc_aw.written())).?;
+    defer alloc.free(esc_model);
+    try std.testing.expectEqualStrings("wrong-model", esc_model);
+
+    // Bare CR/LF control characters in request target or header values must be rejected.
+    try std.testing.expectError(error.InvalidHttpRequest, parseRequestHeaders("POST /v1/chat\nX-Injected:1 HTTP/1.1\r\nHost: x\r\n\r\n"));
+    try std.testing.expectError(error.InvalidHttpRequest, parseRequestHeaders("POST /v1/chat HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\rX-Bad: 1\r\n\r\n"));
 
     const ok_resp = try buildJsonOkResponse(alloc, "{\"status\":\"ok\"}");
     defer alloc.free(ok_resp);
