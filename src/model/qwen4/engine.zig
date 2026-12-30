@@ -5092,6 +5092,9 @@ pub const Qwen4Engine = struct {
         if (sync_mtp) {
             const mt = &(self.mtp.?);
             const ms = &mt.slots[slot_idx];
+            if (pos_start > 0 and ms.last_req_id == sl.req_id and ms.cooldown_pending > 0 and ms.synced_pos + ms.cooldown_pending == pos_start) {
+                _ = try mt.flushSlotCooldown(self, sl);
+            }
             if (pos_start > 0 and ms.last_req_id == sl.req_id and ms.synced_pos + 1 == pos_start) {
                 const w: usize = @intCast(self.tp_world);
                 const HCH: usize = @as(usize, self.w.mc.hc_count) * @as(usize, self.w.mc.hidden_size);
