@@ -962,7 +962,6 @@ pub const Ds41Kernels = struct {
     sparse_mla_mqa8_splitk_ring: ?hal.KernelDesc = null,
     sparse_mla_mqa8_splitk_i8_ring: ?hal.KernelDesc = null,
     sparse_mla_rkv_8b: ?hal.KernelDesc = null,
-    sparse_mla_rkv_8b_sdot4: ?hal.KernelDesc = null,
     sparse_mla_rkv_6b: ?hal.KernelDesc = null,
     sparse_mla_rkv_5b: ?hal.KernelDesc = null,
     sparse_mla_rkv_4b: ?hal.KernelDesc = null,
@@ -1254,7 +1253,6 @@ pub const Ds41Kernels = struct {
             try kernel_bundle.loadOptionalInto(&out, device, rkv_mod, .{
                 .kv_quant_rkv = "hix2_ds41_kv_quant_rkv",
                 .sparse_mla_rkv_8b = "hix2_ds41_sparse_mla_rkv_8b",
-                .sparse_mla_rkv_8b_sdot4 = "hix2_ds41_sparse_mla_rkv_8b_sdot4",
                 .sparse_mla_rkv_6b = "hix2_ds41_sparse_mla_rkv_6b",
                 .sparse_mla_rkv_5b = "hix2_ds41_sparse_mla_rkv_5b",
                 .sparse_mla_rkv_4b = "hix2_ds41_sparse_mla_rkv_4b",

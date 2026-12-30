@@ -727,12 +727,6 @@ void hix2_ds41_sparse_mla_rkv_8b(Hix2Ds41SparseMlaRkvArgs a) {
 }
 
 extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(256, 12)
-void hix2_ds41_sparse_mla_rkv_8b_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
-    if (!rkv_mla_valid_geom(a.head_dim, a.rope_dim, HIX2_KV_MODE_HI2_8B)) return;
-    rkv_sparse_mla_mqa8_impl<8u, true>(a);
-}
-
-extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(256, 12)
 void hix2_ds41_sparse_mla_rkv_6b(Hix2Ds41SparseMlaRkvArgs a) {
     if (!rkv_mla_valid_geom(a.head_dim, a.rope_dim, HIX2_KV_MODE_HI2_6B)) return;
     rkv_sparse_mla_mqa8_impl<6u, false>(a);
