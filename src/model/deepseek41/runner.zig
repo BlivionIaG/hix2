@@ -1931,18 +1931,49 @@ pub const Runner = struct {
     fn flushResidCapture(self: *Runner, io: std.Io, prompt_tokens: u32) !void {
         const rc = if (self.resid_capture) |*r| r else return;
         try self.device.copyD2H(rc.host_bytes, rc.dev_buf, 0);
-        const path = try std.fmt.allocPrint(self.allocator, "{s}/capture_{d:0>6}.f32", .{ rc.dir, rc.seq });
-        defer self.allocator.free(path);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = rc.host_bytes });
+        const saved_seq, const saved_path = try writeResidCaptureExclusive(self.allocator, io, rc.dir, &rc.seq, rc.host_bytes);
+        defer self.allocator.free(saved_path);
         std.debug.print("[hix2-capture] seq={d} prompt_tokens={d} layers={d} hc={d} hidden={d} file={s}\n", .{
-            rc.seq,
+            saved_seq,
             prompt_tokens,
             rc.num_layers,
             rc.hc_count,
             rc.hidden_size,
-            path,
+            saved_path,
         });
-        rc.seq += 1;
+    }
+
+    pub fn writeResidCaptureExclusive(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        dir: []const u8,
+        seq: *u64,
+        data: []const u8,
+    ) !struct { u64, []u8 } {
+        while (true) {
+            const path = try std.fmt.allocPrint(allocator, "{s}/capture_{d:0>6}.f32", .{ dir, seq.* });
+            const file = std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true }) catch |err| switch (err) {
+                error.PathAlreadyExists => {
+                    allocator.free(path);
+                    seq.* += 1;
+                    continue;
+                },
+                else => {
+                    allocator.free(path);
+                    return err;
+                },
+            };
+            errdefer {
+                file.close(io);
+                std.Io.Dir.cwd().deleteFile(io, path) catch {};
+                allocator.free(path);
+            }
+            try file.writeStreamingAll(io, data);
+            file.close(io);
+            const used_seq = seq.*;
+            seq.* += 1;
+            return .{ used_seq, path };
+        }
     }
 
     pub fn sharedInterDim(mc: *const model_config.ModelConfig) u32 {
@@ -12277,4 +12308,34 @@ test "deepseek41 GLP hook suppression, megakernel guard, and all 4 hook dispatch
     try std.testing.expect(!batch_zero.active);
     const batch_nz = try rn.prepareSteerSlices(&.{ 0.0, 1.0 });
     try std.testing.expect(batch_nz.active);
+}
+
+test "deepseek41 writeResidCaptureExclusive skips existing files without overwriting" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/caps", .{tmp.sub_path});
+    defer alloc.free(dir_path);
+    try std.Io.Dir.cwd().createDirPath(io, dir_path);
+
+    var seq0: u64 = 0;
+    const s0, const p0 = try Runner.writeResidCaptureExclusive(alloc, io, dir_path, &seq0, "first");
+    defer alloc.free(p0);
+    try std.testing.expectEqual(@as(u64, 0), s0);
+    try std.testing.expectEqual(@as(u64, 1), seq0);
+
+    // Simulate server restart resetting seq to 0 on the same directory.
+    var seq1: u64 = 0;
+    const s1, const p1 = try Runner.writeResidCaptureExclusive(alloc, io, dir_path, &seq1, "second");
+    defer alloc.free(p1);
+    try std.testing.expectEqual(@as(u64, 1), s1);
+    try std.testing.expectEqual(@as(u64, 2), seq1);
+
+    const got0 = try std.Io.Dir.cwd().readFileAlloc(io, p0, alloc, .limited(64));
+    defer alloc.free(got0);
+    const got1 = try std.Io.Dir.cwd().readFileAlloc(io, p1, alloc, .limited(64));
+    defer alloc.free(got1);
+    try std.testing.expectEqualStrings("first", got0);
+    try std.testing.expectEqualStrings("second", got1);
 }
