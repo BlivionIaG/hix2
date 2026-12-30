@@ -2312,7 +2312,9 @@ const LoadedFitq2HeatOrder = struct {
     }
 };
 
-fn parseFitq2ExpertGateUpKey(key: []const u8) ?struct { layer: usize, expert: usize } {
+const Fitq2ExpertKey = struct { layer: usize, expert: usize };
+
+fn parseFitq2ExpertGateUpKey(key: []const u8) ?Fitq2ExpertKey {
     const pfx = "layers.";
     const sfx = ".gate_up";
     if (!std.mem.startsWith(u8, key, pfx) or !std.mem.endsWith(u8, key, sfx)) return null;
@@ -2345,7 +2347,7 @@ fn parseFitq2StatsHeatOrder(
     var depth: usize = 0;
     var in_stats = false;
     var stats_depth: usize = 0;
-    var cur_entry: ?struct { layer: usize, expert: usize } = null;
+    var cur_entry: ?Fitq2ExpertKey = null;
     var cur_entry_depth: usize = 0;
     var want_n = false;
 
