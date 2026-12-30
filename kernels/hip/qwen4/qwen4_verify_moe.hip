@@ -649,7 +649,7 @@ __device__ __forceinline__ void moe_verify_hc_combine_norm(
 }
 
 template <uint32_t MaxM, bool IS_M2, bool IS_FITQ2 = false, bool IS_HI2V7 = false>
-__device__ __forceinline__ bool moe_run_gemv_phase() {
+__device__ __forceinline__ bool moe_run_gemv_phase(bool skip_v4_lo = false) {
     auto& s_meta = moe_meta_ref<MaxM>();
     #pragma nounroll
     for (;;) {
@@ -873,7 +873,9 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                                 G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(d_va);
                                 const uint32_t code = desc->code;
                                 col = blk * 64u + half * 32u + lane;
-                                if (code == HIX2_FITQ_CODE_V2_PLAIN8) {
+                                if (skip_v4_lo && hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) {
+                                    // Already computed by non-persistent 128t V4_LO kernel.
+                                } else if (code == HIX2_FITQ_CODE_V2_PLAIN8) {
                                     const uint32_t rp = sk_part;
                                     const uint32_t rs = s_splits;
                                     uint32_t rpack = rp | (rs << 4);
@@ -941,6 +943,7 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                             resolve_unit(gh >> 1, d_va, blk, m_act, xrp, orp);
                             G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(d_va);
                             const uint32_t code = desc->code;
+                            if (skip_v4_lo && hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) continue;
                             if (code == HIX2_FITQ_CODE_V2_PLAIN8) {
                                 qwen4_fitq2_plain8_gemm_wave_m<MaxM, false>(
                                     desc, blk, half, m_act, xrp, orp, s_meta.p_xi8_va, s_meta.p_xsc_va,
@@ -1135,8 +1138,8 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
     const uint32_t run_flags = hix2_uniform_u32<true>(s_meta.flags);
     const bool only_m34 = IS_FITQ2 && ((run_flags & 1u) != 0u);
     const bool only_m67 = IS_FITQ2 && ((run_flags & 2u) != 0u);
-    if (!only_m34 && !only_m67) {
-        if (!moe_run_gemv_phase<MaxM, true, IS_FITQ2, IS_HI2V7>()) return;
+    if (!only_m67) {
+        if (!moe_run_gemv_phase<MaxM, true, IS_FITQ2, IS_HI2V7>(only_m34)) return;
     }
 
     if (!only_m67) {
@@ -1376,9 +1379,7 @@ __device__ __forceinline__ void moe_verify_layer_body(Hix2Qwen4VerifyMoeLayerArg
     }
 
     if (only_m34) return;
-    if (!only_m67) {
-        if (!moe_run_gemv_phase<MaxM, false, IS_FITQ2, IS_HI2V7>()) return;
-    }
+    if (!moe_run_gemv_phase<MaxM, false, IS_FITQ2, IS_HI2V7>(only_m67)) return;
 
     {
             // Phase M6+M7 (unrot w2/sh_down + sh_gate + moe_comb + P2P AR + HC combine/norm)
@@ -1973,33 +1974,34 @@ __device__ __forceinline__ void moe_fitq2_gemm_128t_body(Hix2Qwen4VerifyMoeLayer
         const uint32_t tile_r = rt * 4u + half * 2u + (lane >> 4);
         const uint32_t col = rt * 64u + half * 32u + lane;
         const bool is_v4_lo = hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code);
+        if (!is_v4_lo) continue; // Rare V4_HI/FQ6/PLAIN8 experts handled by moe_layer_k(skip_v4_lo=true).
 
         const float* x_sc = reinterpret_cast<G_CPTR(float)>(xsc_va);
         const uint4* src_x4 = reinterpret_cast<G_CPTR(uint4)>(xi8_va);
         const float* eff_sc = reinterpret_cast<G_CPTR(float)>(d->eff_scale_va);
         uint16_t* out_p = reinterpret_cast<G_PTR(uint16_t)>(out_va);
+        const float unit_f = hix2_kir::fitq2_desc_unit<hix2_kir::kFitq2V4LoId>(d);
+        const hix2_kir::Fitq2V4Dyn dyn = hix2_kir::fitq2_make_v4_dyn<hix2_kir::kFitq2V4LoId>(code);
+        const hix2_kir::Fitq2LanePlan plan = hix2_kir::fitq2_make_lane_plan_v4(r, half_base, dyn);
+        G_CPTR(uint32_t) qdata_u32 = reinterpret_cast<G_CPTR(uint32_t)>(d->qdata_va);
+        const uint64_t w_stride = static_cast<uint64_t>(n_rt_16) * dyn.w();
 
         for (uint32_t m_off = 0u; m_off < m_act; m_off += kMChunk) {
             if (m_off > 0u) __syncthreads();
             const uint32_t c_cnt = ((m_act - m_off) < kMChunk) ? (m_act - m_off) : kMChunk;
-            if (is_v4_lo) {
-                const bool use_lds = (k_tiles > 0u) && (c_cnt * k_tiles <= kLdsCapU4);
-                if (use_lds) {
-                    const uint32_t tot_x4 = c_cnt * k_tiles;
-                    for (uint32_t i = tid; i < tot_x4; i += kSplits * 32u) {
-                        const uint32_t lm = i / k_tiles;
-                        const uint32_t kt = i - lm * k_tiles;
-                        lds_x[i] = src_x4[static_cast<uint64_t>(xr_arr[m_off + lm]) * k_tiles + kt];
-                    }
-                    __syncthreads();
+            const bool use_lds = (k_tiles > 0u) && (c_cnt * k_tiles <= kLdsCapU4);
+            if (use_lds) {
+                const uint32_t tot_x4 = c_cnt * k_tiles;
+                for (uint32_t i = tid; i < tot_x4; i += kSplits * 32u) {
+                    const uint32_t lm = i / k_tiles;
+                    const uint32_t kt = i - lm * k_tiles;
+                    lds_x[i] = src_x4[static_cast<uint64_t>(xr_arr[m_off + lm]) * k_tiles + kt];
                 }
-                float p_acc[kMChunk] = {};
-                if (tile_r < n_rt_16) {
-                    const float unit_f = hix2_kir::fitq2_desc_unit<hix2_kir::kFitq2V4LoId>(d);
-                    const hix2_kir::Fitq2V4Dyn dyn = hix2_kir::fitq2_make_v4_dyn<hix2_kir::kFitq2V4LoId>(code);
-                    const hix2_kir::Fitq2LanePlan plan = hix2_kir::fitq2_make_lane_plan_v4(r, half_base, dyn);
-                    G_CPTR(uint32_t) qdata_u32 = reinterpret_cast<G_CPTR(uint32_t)>(d->qdata_va);
-                    const uint64_t w_stride = static_cast<uint64_t>(n_rt_16) * dyn.w();
+                __syncthreads();
+            }
+            float p_acc[kMChunk] = {};
+            if (tile_r < n_rt_16) {
+                if (use_lds) {
                     for (uint32_t kb = wave; kb < nk; kb += kSplits) {
                         const uint32_t begin = kb * 8u;
                         const uint32_t end = (begin + 8u < k_tiles) ? (begin + 8u) : k_tiles;
@@ -2016,12 +2018,38 @@ __device__ __forceinline__ void moe_fitq2_gemm_128t_body(Hix2Qwen4VerifyMoeLayer
                                     qdata_u32, tile_r, n_rt_16, kt, r, half_base, plan, dyn, 0u, q, cur);
                                 #pragma unroll
                                 for (uint32_t m = 0u; m < kMChunk; ++m) {
-                                    if (m < c_cnt) {
-                                        const uint4 xv = use_lds
-                                            ? lds_x[m * k_tiles + kt]
-                                            : src_x4[static_cast<uint64_t>(xr_arr[m_off + m]) * k_tiles + kt];
-                                        sum[m] += hix2_kir::fitq_dot16_u4(q, xv);
-                                    }
+                                    if (m < c_cnt) sum[m] += hix2_kir::fitq_dot16_u4(q, lds_x[m * k_tiles + kt]);
+                                }
+                            }
+                        }
+                        #pragma unroll
+                        for (uint32_t m = 0u; m < kMChunk; ++m) {
+                            if (m < c_cnt) {
+                                const float* sc_row = x_sc + static_cast<uint64_t>(xr_arr[m_off + m]) * xsc_stride;
+                                p_acc[m] += hix2_kir::fitq2_blk_contrib<hix2_kir::kFitq2V4LoId>(
+                                    sum[m], unit_f, sc_row[kb],
+                                    reinterpret_cast<const int32_t*>(sc_row + nk)[kb], dyn.kShiftC);
+                            }
+                        }
+                    }
+                } else {
+                    for (uint32_t kb = wave; kb < nk; kb += kSplits) {
+                        const uint32_t begin = kb * 8u;
+                        const uint32_t end = (begin + 8u < k_tiles) ? (begin + 8u) : k_tiles;
+                        int32_t sum[kMChunk] = {};
+                        if (begin < end) {
+                            G_CPTR(uint32_t) ptr = qdata_u32 + static_cast<uint64_t>(begin) * w_stride + static_cast<uint64_t>(tile_r) * dyn.w();
+                            hix2_kir::Fitq2LoWords next = hix2_kir::fitq2_next_lo(ptr, r, dyn);
+                            #pragma unroll 1
+                            for (uint32_t kt = begin; kt < end; ++kt) {
+                                const hix2_kir::Fitq2LoWords cur = next;
+                                if (kt + 1u < end) { ptr += w_stride; next = hix2_kir::fitq2_next_lo(ptr, r, dyn); }
+                                uint32_t q[4];
+                                hix2_kir::fitq2_decode_tile_row_v4<hix2_kir::kFitq2V4LoId, false, false, true, true>(
+                                    qdata_u32, tile_r, n_rt_16, kt, r, half_base, plan, dyn, 0u, q, cur);
+                                #pragma unroll
+                                for (uint32_t m = 0u; m < kMChunk; ++m) {
+                                    if (m < c_cnt) sum[m] += hix2_kir::fitq_dot16_u4(q, src_x4[static_cast<uint64_t>(xr_arr[m_off + m]) * k_tiles + kt]);
                                 }
                             }
                         }
@@ -2036,58 +2064,20 @@ __device__ __forceinline__ void moe_fitq2_gemm_128t_body(Hix2Qwen4VerifyMoeLayer
                         }
                     }
                 }
-                __syncthreads();
-                #pragma unroll
-                for (uint32_t m = 0u; m < kMChunk; ++m) lds_f[(m * kSplits + wave) * 32u + lane] = p_acc[m];
-                __syncthreads();
-                if (wave == 0u && col < r_total) {
-                    const float s_row = eff_sc[col];
-                    #pragma unroll
-                    for (uint32_t m = 0u; m < kMChunk; ++m) {
-                        if (m < c_cnt) {
-                            float tot = 0.0f;
-                            #pragma unroll
-                            for (uint32_t p = 0u; p < kSplits; ++p) tot += lds_f[(m * kSplits + p) * 32u + lane];
-                            out_p[static_cast<uint64_t>(op_arr[m_off + m]) * out_stride + out_off + col] = hix2_f2h_bits(tot * s_row);
-                        }
-                    }
-                }
-            } else {
-                uint64_t xrp_c = 0ull, orp_c = 0ull;
+            }
+            __syncthreads();
+            #pragma unroll
+            for (uint32_t m = 0u; m < kMChunk; ++m) lds_f[(m * kSplits + wave) * 32u + lane] = p_acc[m];
+            __syncthreads();
+            if (wave == 0u && col < r_total) {
+                const float s_row = eff_sc[col];
                 #pragma unroll
                 for (uint32_t m = 0u; m < kMChunk; ++m) {
                     if (m < c_cnt) {
-                        xrp_c |= static_cast<uint64_t>(xr_arr[m_off + m]) << (m * 10u);
-                        orp_c |= static_cast<uint64_t>(op_arr[m_off + m]) << (m * 10u);
-                    }
-                }
-                if (code == HIX2_FITQ_CODE_V2_PLAIN8) {
-                    qwen4_fitq2_plain8_gemm_wave_m<kMChunk, false, false>(
-                        d, rt, half, c_cnt, xrp_c, orp_c, xi8_va, xsc_va, out_va, out_stride, out_off, false, lane,
-                        wave, kSplits, nullptr, 0u);
-                } else {
-                    float* my_acc = &lds_f[wave * 32u + lane];
-                    if (code == HIX2_FITQ_CODE_FQ6) {
-                        qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ6, kMChunk, false, 128u, false, false>(
-                            d, code, rt, half, c_cnt, xrp_c, orp_c, xi8_va, xsc_va, out_va, out_stride, out_off, false, lane,
-                            nullptr, 0u, wave, kSplits, my_acc, nullptr);
-                    } else if (hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4HiId>(code)) {
-                        qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4HiId, kMChunk, false, 128u, false, false>(
-                            d, code, rt, half, c_cnt, xrp_c, orp_c, xi8_va, xsc_va, out_va, out_stride, out_off, false, lane,
-                            nullptr, 0u, wave, kSplits, my_acc, nullptr);
-                    }
-                    __syncthreads();
-                    if (wave == 0u && col < r_total) {
-                        const float s_row = eff_sc[col];
+                        float tot = 0.0f;
                         #pragma unroll
-                        for (uint32_t m = 0u; m < kMChunk; ++m) {
-                            if (m < c_cnt) {
-                                float tot = 0.0f;
-                                #pragma unroll
-                                for (uint32_t p = 0u; p < kSplits; ++p) tot += lds_f[(m * kSplits + p) * 32u + lane];
-                                out_p[static_cast<uint64_t>(op_arr[m_off + m]) * out_stride + out_off + col] = hix2_f2h_bits(tot * s_row);
-                            }
-                        }
+                        for (uint32_t p = 0u; p < kSplits; ++p) tot += lds_f[(m * kSplits + p) * 32u + lane];
+                        out_p[static_cast<uint64_t>(op_arr[m_off + m]) * out_stride + out_off + col] = hix2_f2h_bits(tot * s_row);
                     }
                 }
             }
