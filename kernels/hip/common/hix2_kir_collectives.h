@@ -144,12 +144,11 @@ __device__ __forceinline__ void kir_twoshot_pipe_phase2_vec(
 
         out4[vi] = res;
         if constexpr (HostMb) {
-            // Single NUMA-local non-temporal host-mailbox write for reduced shard `rank`.
-            using v4u32_nt = uint32_t __attribute__((ext_vector_type(4)));
-            G_PTR(v4u32_nt) d4 = reinterpret_cast<G_PTR(v4u32_nt)>(
+            // Single NUMA-local host-mailbox write for reduced shard `rank`.
+            G_PTR(uint4) dst4 = reinterpret_cast<G_PTR(uint4)>(
                 reinterpret_cast<G_PTR(T)>(ps->peer_stage_va[rank]) + p2_base_off +
                 static_cast<uint64_t>(rank) * max_elems);
-            __builtin_nontemporal_store(v4u32_nt{res.x, res.y, res.z, res.w}, d4 + vi);
+            dst4[vi] = res;
         } else {
             for (uint32_t k = 1u; k < world; ++k) {
                 const uint32_t j = (rank + k < world) ? (rank + k) : (rank + k - world);
@@ -228,17 +227,8 @@ __device__ __forceinline__ void kir_p2p_twoshot_exact_body(const Hix2P2pAllReduc
             if (aligned_io && j_len >= kVec) {
                 const uint32_t j_vec = j_len / kVec;
                 G_CPTR(uint4) src4 = reinterpret_cast<G_CPTR(uint4)>(in_p + j_start);
-                if constexpr (HostMb) {
-                    using v4u32_nt = uint32_t __attribute__((ext_vector_type(4)));
-                    G_PTR(v4u32_nt) d4 = reinterpret_cast<G_PTR(v4u32_nt)>(dst);
-                    for (uint32_t vi = gid; vi < j_vec; vi += gstride) {
-                        const uint4 v = src4[vi];
-                        __builtin_nontemporal_store(v4u32_nt{v.x, v.y, v.z, v.w}, d4 + vi);
-                    }
-                } else {
-                    G_PTR(uint4) dst4 = reinterpret_cast<G_PTR(uint4)>(dst);
-                    for (uint32_t vi = gid; vi < j_vec; vi += gstride) dst4[vi] = src4[vi];
-                }
+                G_PTR(uint4) dst4 = reinterpret_cast<G_PTR(uint4)>(dst);
+                for (uint32_t vi = gid; vi < j_vec; vi += gstride) dst4[vi] = src4[vi];
                 done = j_vec * kVec;
             }
             for (uint32_t i = done + gid; i < j_len; i += gstride) dst[i] = in_p[j_start + i];
