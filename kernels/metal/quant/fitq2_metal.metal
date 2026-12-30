@@ -3443,8 +3443,7 @@ kernel void hix2_fitq2_##NAME##_gemv_a8_grouped_m4( \
     constant Hix2FitqGemvA8GroupedArgs& args [[buffer(0)]], \
     uint3 tg_id [[threadgroup_position_in_grid]], \
     uint tid [[thread_index_in_threadgroup]]) { \
-    threadgroup short4 tg_x[512u]; \
-    fitq2_gemv_a8_grouped_impl<CODE_ID, 1u, 4u>(args, tg_id.x, tg_id.y, tid, nullptr, tg_x); \
+    fitq2_gemv_a8_grouped_impl<CODE_ID, 1u, 4u>(args, tg_id.x, tg_id.y, tid, nullptr, nullptr); \
 } \
 kernel void hix2_fitq2_##NAME##_gemv_a8_cta_sk4_grouped_m4( \
     constant Hix2FitqGemvA8GroupedArgs& args [[buffer(0)]], \
@@ -4366,11 +4365,11 @@ static inline void fitq2_gemv_a8_noat128_grouped_m4_unrot128_impl(
             float v[4];
             #pragma unroll
             for (uint32_t j = 0u; j < 4u; ++j) v[j] = tg_h[tid * 4u + j];
+            if (desc->rot_out == 128u) fitq2_fwht_block_simd_regs(v, tid, 128u);
             if (desc->out_signs_va != 0ull) {
                 #pragma unroll
                 for (uint32_t j = 0u; j < 4u; ++j) v[j] = fitq2_apply_sign_word(v[j], sw, col_u + j);
             }
-            if (desc->rot_out == 128u) fitq2_fwht_block_simd_regs(v, tid, 128u);
             fitq2_store_vec4(args.out_va, uint64_t(op0) * args.out_stride + col_u, args.out_f32, v);
         }
         return;
@@ -4433,11 +4432,11 @@ static inline void fitq2_gemv_a8_noat128_grouped_m4_unrot128_impl(
                     float v[4];
                     #pragma unroll
                     for (uint32_t j = 0u; j < 4u; ++j) v[j] = tg_h[m * 128u + tid * 4u + j];
+                    if (desc->rot_out == 128u) fitq2_fwht_block_simd_regs(v, tid, 128u);
                     if (desc->out_signs_va != 0ull) {
                         #pragma unroll
                         for (uint32_t j = 0u; j < 4u; ++j) v[j] = fitq2_apply_sign_word(v[j], sw, col_u + j);
                     }
-                    if (desc->rot_out == 128u) fitq2_fwht_block_simd_regs(v, tid, 128u);
                     fitq2_store_vec4(args.out_va, uint64_t(op) * args.out_stride + col_u, args.out_f32, v);
                 }
             }

@@ -976,9 +976,9 @@ fn submitFitqMoeMatmul(
                         continue;
                     }
                 }
-                // On Metal FITQ 2.0, MChunk=4 (grouped_m4) halves register pressure & beats MMax=8 for M=5..8
-                // (M=5 w13: sk8t2_m4 77.4us vs sk4_m8 85.4us, 1.10x; M=6 eliminates cta_sk4_grouped fallback).
-                if (rk.k.is_metal and is_v2 and use_sk4 and m_tokens >= 5 and m_tokens <= 8 and fk.has_m4_m8) {
+                // On Metal FITQ 2.0, MChunk=4 (grouped_m4) halves register pressure & beats MMax=8 for M=4..8
+                // (M=5 w13: sk8t2_m4 77.4us vs sk4_m8 85.4us, 1.10x; M=4 c=4 skips sk4_grouped_m4 2.7ms cliff).
+                if (rk.k.is_metal and is_v2 and use_sk4 and m_tokens >= 4 and m_tokens <= 8 and fk.has_m4_m8) {
                     const use_sk8_t2_m4 = (fd0.r_total <= 1024 and (fd0.r_total & 31) == 0 and fk.gemv_a8_cta_sk8_t2_grouped_m4 != null);
                     const gk_m4 = if (use_sk8_t2_m4) fk.gemv_a8_cta_sk8_t2_grouped_m4.? else fk.gemv_a8_cta_sk4_grouped_m4;
                     try self.device.submitKernelEx(
