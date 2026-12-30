@@ -240,11 +240,8 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_accum_m(
                 hix2_kir::fitq2_decode_tile_row<CodeId, false, false>(
                     qdata_u32, tile_r, n_rt_16, kt_cur, k_cols, r, half_base, plan, q);
             }
-            constexpr bool kSpecLowVgpr =
-                (CodeId == HIX2_FITQ_CODE_FQ3P5) ||
-                (CodeId == HIX2_FITQ_CODE_FQ4);
             constexpr uint32_t kBatch = (MaxM <= 6u)
-                ? (kSpecLowVgpr ? MaxM : (IdentityRows ? 2u : 4u))
+                ? ((CodeId == HIX2_FITQ_CODE_FQ4) ? MaxM : (IdentityRows ? 2u : 4u))
                 : (IdentityRows ? 1u : 2u);
             #pragma unroll
             for (uint32_t m0 = 0u; m0 < MaxM; m0 += kBatch) {
