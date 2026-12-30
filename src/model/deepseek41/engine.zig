@@ -141,8 +141,12 @@ pub fn readEffectiveLinuxMemAvailableBytes() ?u64 {
     var cur_buf: [64]u8 = undefined;
     while (true) {
         const clean_rel = if (std.mem.eql(u8, cur_rel, "/")) "" else cur_rel;
-        const lim_path = std.fmt.bufPrintZ(&path_lim_buf, "{s}{s}{s}", .{ base_prefix, clean_rel, lim_name }) catch return null;
-        const cur_path = std.fmt.bufPrintZ(&path_cur_buf, "{s}{s}{s}", .{ base_prefix, clean_rel, cur_name }) catch return null;
+        const lim_s = std.fmt.bufPrint(path_lim_buf[0 .. path_lim_buf.len - 1], "{s}{s}{s}", .{ base_prefix, clean_rel, lim_name }) catch return null;
+        path_lim_buf[lim_s.len] = 0;
+        const lim_path: [*:0]const u8 = @ptrCast(path_lim_buf[0..lim_s.len :0].ptr);
+        const cur_s = std.fmt.bufPrint(path_cur_buf[0 .. path_cur_buf.len - 1], "{s}{s}{s}", .{ base_prefix, clean_rel, cur_name }) catch return null;
+        path_cur_buf[cur_s.len] = 0;
+        const cur_path: [*:0]const u8 = @ptrCast(path_cur_buf[0..cur_s.len :0].ptr);
         if (readLinuxCgroupFile(lim_path, &lim_buf)) |lim_txt| {
             const cur_txt = readLinuxCgroupFile(cur_path, &cur_buf) orelse return null;
             const cg_avail = parseCgroupAvailable(lim_txt, cur_txt) orelse return null;
