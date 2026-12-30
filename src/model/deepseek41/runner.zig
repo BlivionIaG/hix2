@@ -10916,7 +10916,14 @@ pub const Runner = struct {
             for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(0);
         }
 
+        const ktrace_span = self.prof_session != null;
+        var ktrace_layer_open = false;
+        errdefer if (ktrace_span and ktrace_layer_open) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
         for (0..layer_count) |li| {
+            if (ktrace_span) {
+                self.prof_session.?.beginKernelTraceStep();
+                ktrace_layer_open = true;
+            }
             if (fitq2_stage and li + 1 < layer_count) {
                 for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(li + 1);
             }
@@ -11036,6 +11043,15 @@ pub const Runner = struct {
             // Release layer `li`'s cold-expert bank ONCE after all sub-chunks finish MoE.
             if (fitq2_stage) {
                 for (self.ranks) |*rk| try rk.w.fitq2_pager.?.releasePrefillColdStage(li, rk.q);
+            }
+            if (ktrace_span) {
+                if (self.ranks.len == 1) {
+                    try self.syncRank(rk0);
+                } else {
+                    try self.syncAll();
+                }
+                self.prof_session.?.endKernelTraceStep(rk0.dev_idx, true);
+                ktrace_layer_open = false;
             }
         }
 
