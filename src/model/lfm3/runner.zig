@@ -1493,6 +1493,35 @@ pub const Runner = struct {
         gemm_bm64_bn128,
     };
 
+    pub fn chooseFitq2Bm16SplitK(
+        m_tokens: u32,
+        r_total: u32,
+        k_cols: u32,
+        cu_count: u32,
+        max_partial_elems: usize,
+    ) u32 {
+        const blk_k: u32 = abi.HIX2_FITQ_A8_BLOCK_SIZE;
+        const n_kb: u32 = k_cols / blk_k;
+        if (n_kb < 4 or k_cols < 512) return 1;
+        const gx: u32 = (m_tokens + 15) / 16;
+        const gy: u32 = (r_total + 127) / 128;
+        const ctas: u32 = gx * gy;
+        const eff_cu: u32 = if (cu_count > 0) cu_count else 72;
+        if (ctas == 0 or ctas >= eff_cu) return 1;
+        const target_ctas: u32 = eff_cu * 2;
+        var max_sk: u32 = 1;
+        while (max_sk * 2 <= 8 and ctas * max_sk * 2 <= target_ctas) {
+            max_sk *= 2;
+        }
+        var sk: u32 = max_sk;
+        while (sk > 1) : (sk /= 2) {
+            if (n_kb >= sk * 2 and @as(usize, sk) * @as(usize, m_tokens) * @as(usize, r_total) <= max_partial_elems) {
+                return sk;
+            }
+        }
+        return 1;
+    }
+
     pub fn selectFitq2DispatchRoute(fm: FitqMat, m_tokens: u32, cu_count: u32, has_m4_m8: bool, has_bm64_bn128: bool) Fitq2DispatchRoute {
         return selectFitq2DispatchRouteEx(fm, m_tokens, cu_count, has_m4_m8, false, has_bm64_bn128, false);
     }
@@ -1760,29 +1789,83 @@ pub const Runner = struct {
                     }
                 }
                 if (!did_twopass) {
-                fused_unrot = !skip_unrot and route == .gemm_bm64_bn128 and fd.rot_out == 128 and (fd.r_total & 127) == 0 and (out_stride & 3) == 0;
-                const mm = abi.Hix2FitqGemmA8Args{
-                    .x_i8_va = self.fitq2_x_i8,
-                    .x_sc_va = self.fitq2_x_sc,
-                    .x_sum_va = self.fitq2_x_sum,
-                    .sorted_ids_va = 0,
-                    .cta_info_va = 0,
-                    .num_ctas_va = 0,
-                    .descs_va = fm.desc_va,
-                    .out_va = out_va,
-                    .pairs = m_tokens,
-                    .x_src_div = 1,
-                    .out_stride = out_stride,
-                    .expert_mod = 1,
-                    .out_f32 = @intFromBool(out_f32),
-                    .split_k = if (fused_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
-                };
-                switch (route) {
-                    .gemm_bm16 => try self.submit(fk.gemm_a8_bm16, .{ 1, (fd.r_total + 127) / 128, 1 }, .{ 128, 1, 1 }, &mm),
-                    .gemm_bm64_bn128 => try self.submit(bn_fk.gemm_a8_bm64_bn128, .{ (m_tokens + 63) / 64, (fd.r_total + 127) / 128, 1 }, .{ 256, 1, 1 }, &mm),
-                    .gemm_bm64 => try self.submit(fk.gemm_a8_bm64, .{ (m_tokens + 63) / 64, g_r, 1 }, .{ 256, 1, 1 }, &mm),
-                    .gemm_bm32 => try self.submit(fk.gemm_a8, .{ (m_tokens + 31) / 32, g_r, 1 }, .{ 128, 1, 1 }, &mm),
-                    else => unreachable,
+                if (route == .gemm_bm16 and !is_metal) {
+                    const sk = chooseFitq2Bm16SplitK(m_tokens, fd.r_total, fd.k_cols, cu_count, gemm_partial_bytes / @sizeOf(f32));
+                    const can_fuse_unrot = !skip_unrot and fd.rot_out == 128 and (fd.r_total & 127) == 0 and (out_stride & 3) == 0;
+                    const mm = abi.Hix2FitqGemmA8Args{
+                        .x_i8_va = self.fitq2_x_i8,
+                        .x_sc_va = self.fitq2_x_sc,
+                        .x_sum_va = self.fitq2_x_sum,
+                        .sorted_ids_va = 0,
+                        .cta_info_va = 0,
+                        .num_ctas_va = 0,
+                        .descs_va = fm.desc_va,
+                        .out_va = if (sk > 1) self.gemm_partial else out_va,
+                        .pairs = m_tokens,
+                        .x_src_div = 1,
+                        .out_stride = if (sk > 1) fd.r_total else out_stride,
+                        .expert_mod = 1,
+                        .out_f32 = if (sk > 1) 1 else @intFromBool(out_f32),
+                        .split_k = if (sk > 1) sk else 0,
+                    };
+                    const kern = if (sk > 1) fk.gemm_a8_bm16_splitk else fk.gemm_a8_bm16;
+                    try self.submit(kern, .{ 1, (fd.r_total + 127) / 128, if (sk > 1) sk else 1 }, .{ 128, 1, 1 }, &mm);
+                    if (sk > 1) {
+                        if (can_fuse_unrot) {
+                            const ur_args = abi.Hix2FitqSplitKReduceUnrotArgs{
+                                .partial_va = self.gemm_partial,
+                                .eff_scale_va = fd.eff_scale_va,
+                                .out_signs_va = fd.out_signs_va,
+                                .out_va = out_va,
+                                .m_tokens = m_tokens,
+                                .r_total = fd.r_total,
+                                .out_stride = out_stride,
+                                .split_k = sk,
+                                .rot_out = fd.rot_out,
+                                .out_f32 = @intFromBool(out_f32),
+                            };
+                            try self.submit(self.k.fitq2.splitk_reduce_unrot, .{ (fd.r_total + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, &ur_args);
+                            fused_unrot = true;
+                        } else {
+                            const red_args = dense_gemm.makeV5SplitKReduceArgs(
+                                self.gemm_partial,
+                                fd.eff_scale_va,
+                                0,
+                                out_va,
+                                m_tokens,
+                                fd.r_total,
+                                out_stride,
+                                sk,
+                                out_f32,
+                            );
+                            try self.submit(self.k.fitq2.splitk_reduce, .{ (fd.r_total + 255) / 256, m_tokens, 1 }, .{ 256, 1, 1 }, &red_args);
+                        }
+                    }
+                } else {
+                    fused_unrot = !skip_unrot and route == .gemm_bm64_bn128 and fd.rot_out == 128 and (fd.r_total & 127) == 0 and (out_stride & 3) == 0;
+                    const mm = abi.Hix2FitqGemmA8Args{
+                        .x_i8_va = self.fitq2_x_i8,
+                        .x_sc_va = self.fitq2_x_sc,
+                        .x_sum_va = self.fitq2_x_sum,
+                        .sorted_ids_va = 0,
+                        .cta_info_va = 0,
+                        .num_ctas_va = 0,
+                        .descs_va = fm.desc_va,
+                        .out_va = out_va,
+                        .pairs = m_tokens,
+                        .x_src_div = 1,
+                        .out_stride = out_stride,
+                        .expert_mod = 1,
+                        .out_f32 = @intFromBool(out_f32),
+                        .split_k = if (fused_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
+                    };
+                    switch (route) {
+                        .gemm_bm16 => try self.submit(fk.gemm_a8_bm16, .{ 1, (fd.r_total + 127) / 128, 1 }, .{ 128, 1, 1 }, &mm),
+                        .gemm_bm64_bn128 => try self.submit(bn_fk.gemm_a8_bm64_bn128, .{ (m_tokens + 63) / 64, (fd.r_total + 127) / 128, 1 }, .{ 256, 1, 1 }, &mm),
+                        .gemm_bm64 => try self.submit(fk.gemm_a8_bm64, .{ (m_tokens + 63) / 64, g_r, 1 }, .{ 256, 1, 1 }, &mm),
+                        .gemm_bm32 => try self.submit(fk.gemm_a8, .{ (m_tokens + 31) / 32, g_r, 1 }, .{ 128, 1, 1 }, &mm),
+                        else => unreachable,
+                    }
                 }
                 }
             },
@@ -3416,6 +3499,9 @@ test "Lfm3 FITQ 2.0 dispatch routing, sharing, dual-SwiGLU eligibility, and scra
     const big_q = mkFitq2(4096, 2048, abi.HIX2_FITQ_CODE_FQ4, 128, 128, 0x100, 9);
     try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemv_m4_sk4, Runner.selectFitq2DispatchRouteEx(big_q, 4, 36, true, true, true, false));
     try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemm_bm16, Runner.selectFitq2DispatchRouteEx(q_proj, 4, 36, true, true, true, false));
+    try std.testing.expectEqual(@as(u32, 4), Runner.chooseFitq2Bm16SplitK(4, 2048, 2048, 36, gemm_partial_bytes / @sizeOf(f32)));
+    try std.testing.expectEqual(@as(u32, 8), Runner.chooseFitq2Bm16SplitK(4, 2048, 2048, 72, gemm_partial_bytes / @sizeOf(f32)));
+    try std.testing.expectEqual(@as(u32, 1), Runner.chooseFitq2Bm16SplitK(4, 2048, 2048, 72, 4 * 2048));
     try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemm_bm16, Runner.selectFitq2DispatchRouteEx(big_q, 5, 36, true, true, true, false));
     try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemv_sk4, Runner.selectFitq2DispatchRouteEx(big_q, 4, 36, true, true, true, true));
 
