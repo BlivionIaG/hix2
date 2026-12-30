@@ -3343,28 +3343,26 @@ pub fn loadFromPathEx(
         var sh_w13_descs_va: u64 = 0;
         var shared_w13_has_cb3 = false;
         if (plan.shared_active) {
-            sh_w1 = try loadDs41Mat(
-                allocator,
-                device,
-                &l_arena,
-                src,
-                &mc,
-                qmode,
-                is_metal,
-                try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w1", .{l}),
-                .{ .row_start = plan.shared_inter_start, .row_count = plan.shared_inter_local },
-            );
-            sh_w3 = try loadDs41Mat(
-                allocator,
-                device,
-                &l_arena,
-                src,
-                &mc,
-                qmode,
-                is_metal,
-                try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w3", .{l}),
-                .{ .row_start = plan.shared_inter_start, .row_count = plan.shared_inter_local },
-            );
+            const w1_spec_sh = MatrixSliceSpec{ .row_start = plan.shared_inter_start, .row_count = plan.shared_inter_local };
+            const w1_name = try std.fmt.bufPrint(&nb, "layers.{d}.ffn.shared_experts.w1", .{l});
+            var nb3: [192]u8 = undefined;
+            const w3_name = try std.fmt.bufPrint(&nb3, "layers.{d}.ffn.shared_experts.w3", .{l});
+            if (qmode == .fitq2) {
+                const fsrc = fitq2_load_src orelse return error.MissingFitq2Source;
+                var sh_signs = fitq_loader_common.SignCache.init(allocator);
+                defer sh_signs.deinit();
+                sh_w1 = if (try fitq2_dense.isExactMatrix(fsrc, w1_name))
+                    try loadMxfpMatFromSource(allocator, device, &l_arena, src, &mc, w1_name, w1_spec_sh, false, false)
+                else
+                    .{ .fitq2 = try fitq2_dense.loadMatCached(allocator, device, &l_arena, fsrc, w1_name, fitq2SliceOf(w1_spec_sh), &sh_signs) };
+                sh_w3 = if (try fitq2_dense.isExactMatrix(fsrc, w3_name))
+                    try loadMxfpMatFromSource(allocator, device, &l_arena, src, &mc, w3_name, w1_spec_sh, false, false)
+                else
+                    .{ .fitq2 = try fitq2_dense.loadMatCached(allocator, device, &l_arena, fsrc, w3_name, fitq2SliceOf(w1_spec_sh), &sh_signs) };
+            } else {
+                sh_w1 = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, is_metal, w1_name, w1_spec_sh);
+                sh_w3 = try loadDs41Mat(allocator, device, &l_arena, src, &mc, qmode, is_metal, w3_name, w1_spec_sh);
+            }
             sh_w2 = try loadDs41MatEx(
                 allocator,
                 device,
