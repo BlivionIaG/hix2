@@ -779,12 +779,20 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                     const uint32_t n_rt = (hix2_uniform_u32<false>(desc0->r_total) + 63u) >> 6;
                     const uint32_t tot_tasks = n_u * n_rt;
                     const uint32_t ep_cnt_u = hix2_uniform_u32<false>(s_meta.ep_cnt);
-                    // Reserve last 1024B of s_moe.gemv.x_u32 for Split-K reduction when needed.
+                    // Reserve at least 1024B of s_moe.gemv.x_u32 for Split-K reduction when needed.
+                    // When extra tail bytes remain free, batch up to MaxM planes to cut 2*MaxM barriers -> 2.
                     constexpr uint32_t kMaxLdsU4 = (sizeof(s_moe.gemv.x_u32) - 1024u) / 16u;
                     const bool stage_ep = is_grouped && (!is_m2_f || pair_q_f) &&
                         (ep_cnt_u > 0u) && (ep_cnt_u <= 32u) && (ep_cnt_u * n_kt <= kMaxLdsU4);
                     const bool stage_tok = (!is_grouped || (is_m2_f && !pair_q_f)) && (m_tokens * n_kt <= kMaxLdsU4);
                     const bool use_lds_x = (n_kt > 0u) && (stage_ep || stage_tok);
+                    const uint32_t used_x_bytes = use_lds_x
+                        ? ((stage_tok ? m_tokens : ep_cnt_u) * n_kt * 16u)
+                        : 0u;
+                    const uint32_t free_sk_bytes = static_cast<uint32_t>(sizeof(s_moe.gemv.x_u32)) - used_x_bytes;
+                    uint32_t sk_slots = free_sk_bytes / 1024u;
+                    if (sk_slots > MaxM) sk_slots = MaxM;
+                    if (sk_slots == 0u) sk_slots = 1u;
                     const uint4* lds_xi = nullptr;
                     if (use_lds_x) {
                         uint4* dst_x4 = reinterpret_cast<uint4*>(&s_moe.gemv.x_u32[0][0]);
@@ -811,7 +819,7 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                         : ((tot_halves <= sub_n_ctas * 4u) ? 1u : 0u);
                     const uint32_t s_splits = 1u << s_shift;
                     float* smem_sk = reinterpret_cast<float*>(
-                        reinterpret_cast<uint8_t*>(&s_moe.gemv.x_u32[0][0]) + sizeof(s_moe.gemv.x_u32) - 1024u);
+                        reinterpret_cast<uint8_t*>(&s_moe.gemv.x_u32[0][0]) + sizeof(s_moe.gemv.x_u32) - static_cast<size_t>(sk_slots) * 1024u);
                     const uint32_t tasks_per_cta = static_cast<uint32_t>(kQwen4MegaWaves) >> s_shift;
                     const uint32_t sk_part = wave & (s_splits - 1u);
                     const uint32_t wave_grp = wave >> s_shift;
@@ -901,18 +909,26 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                                     }
                                 }
                             }
-                            #pragma unroll
-                            for (uint32_t m = 0u; m < MaxM; ++m) {
-                                smem_sk[my_sk_off] = part_acc[m];
+                            #pragma unroll 1
+                            for (uint32_t m0 = 0u; m0 < MaxM; m0 += sk_slots) {
+                                const uint32_t lim = ((m0 + sk_slots) < MaxM) ? (m0 + sk_slots) : MaxM;
+                                for (uint32_t m = m0; m < lim; ++m) {
+                                    smem_sk[(m - m0) * 256u + my_sk_off] = part_acc[m];
+                                }
                                 __syncthreads();
-                                if (do_red && m < m_act) {
-                                    float sum = 0.0f;
-                                    for (uint32_t p = 0u; p < s_splits; ++p) {
-                                        sum += smem_sk[grp_base + p * 32u + lane];
+                                if (do_red) {
+                                    for (uint32_t m = m0; m < lim; ++m) {
+                                        if (m < m_act) {
+                                            float sum = 0.0f;
+                                            const float* plane = smem_sk + (m - m0) * 256u + grp_base;
+                                            for (uint32_t p = 0u; p < s_splits; ++p) {
+                                                sum += plane[p * 32u + lane];
+                                            }
+                                            const uint32_t orow = static_cast<uint32_t>((orp >> (m * kPackBits)) & kPackMask);
+                                            const uint64_t dst_i = static_cast<uint64_t>(orow) * s_meta.p_ostride + s_meta.p_ooff + col;
+                                            reinterpret_cast<G_PTR(uint16_t)>(s_meta.p_out_va)[dst_i] = hix2_f2h_bits(sum * s_row);
+                                        }
                                     }
-                                    const uint32_t orow = static_cast<uint32_t>((orp >> (m * kPackBits)) & kPackMask);
-                                    const uint64_t dst_i = static_cast<uint64_t>(orow) * s_meta.p_ostride + s_meta.p_ooff + col;
-                                    reinterpret_cast<G_PTR(uint16_t)>(s_meta.p_out_va)[dst_i] = hix2_f2h_bits(sum * s_row);
                                 }
                                 __syncthreads();
                             }
