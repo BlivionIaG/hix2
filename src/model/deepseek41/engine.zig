@@ -91,6 +91,71 @@ pub fn autoHostPrefixCacheBudgetBytes(mem_avail: ?u64) usize {
     return std.math.cast(usize, capped) orelse std.math.cast(usize, DEFAULT_HOST_PREFIX_CACHE_CAP_BYTES) orelse 0;
 }
 
+pub fn parseCgroupAvailable(limit_raw: []const u8, current_raw: []const u8) ?u64 {
+    const lim_s = std.mem.trim(u8, limit_raw, " \t\r\n");
+    if (std.mem.eql(u8, lim_s, "max")) return std.math.maxInt(u64);
+    const lim = std.fmt.parseInt(u64, lim_s, 10) catch return null;
+    if (lim >= (@as(u64, 1) << 60)) return std.math.maxInt(u64);
+    const cur_s = std.mem.trim(u8, current_raw, " \t\r\n");
+    const cur = std.fmt.parseInt(u64, cur_s, 10) catch return null;
+    return lim -| cur;
+}
+
+pub fn readLinuxCgroupFile(path_z: [*:0]const u8, out: []u8) ?[]const u8 {
+    if (comptime @import("builtin").os.tag != .linux) return null;
+    const rc = std.os.linux.open(path_z, .{ .ACCMODE = .RDONLY }, 0);
+    const s_rc: isize = @bitCast(rc);
+    if (s_rc < 0) return null;
+    const fd: std.os.linux.fd_t = @intCast(s_rc);
+    defer _ = std.os.linux.close(fd);
+    const r_rc = std.os.linux.read(fd, out.ptr, out.len);
+    const r_s: isize = @bitCast(r_rc);
+    if (r_s <= 0) return null;
+    return out[0..@intCast(r_s)];
+}
+
+pub fn readEffectiveLinuxMemAvailableBytes() ?u64 {
+    const host_avail = qsa_kvstream.readLinuxMemAvailableBytes() orelse return null;
+    if (comptime @import("builtin").os.tag != .linux) return host_avail;
+    var cg_buf: [1024]u8 = undefined;
+    const cg_txt = readLinuxCgroupFile("/proc/self/cgroup", &cg_buf) orelse return host_avail;
+    var v2_rel: ?[]const u8 = null;
+    var v1_rel: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, cg_txt, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "0::")) {
+            v2_rel = std.mem.trim(u8, line["0::".len..], " \t\r");
+        } else if (std.mem.indexOf(u8, line, ":memory:")) |idx| {
+            v1_rel = std.mem.trim(u8, line[idx + ":memory:".len ..], " \t\r");
+        }
+    }
+    const base_prefix: []const u8 = if (v2_rel != null) "/sys/fs/cgroup" else if (v1_rel != null) "/sys/fs/cgroup/memory" else return host_avail;
+    const rel_raw: []const u8 = v2_rel orelse v1_rel.?;
+    const lim_name: []const u8 = if (v2_rel != null) "/memory.max" else "/memory.limit_in_bytes";
+    const cur_name: []const u8 = if (v2_rel != null) "/memory.current" else "/memory.usage_in_bytes";
+    var cur_rel: []const u8 = rel_raw;
+    var eff: u64 = host_avail;
+    var path_lim_buf: [512]u8 = undefined;
+    var path_cur_buf: [512]u8 = undefined;
+    var lim_buf: [64]u8 = undefined;
+    var cur_buf: [64]u8 = undefined;
+    while (true) {
+        const clean_rel = if (std.mem.eql(u8, cur_rel, "/")) "" else cur_rel;
+        const lim_path = std.fmt.bufPrintZ(&path_lim_buf, "{s}{s}{s}", .{ base_prefix, clean_rel, lim_name }) catch return null;
+        const cur_path = std.fmt.bufPrintZ(&path_cur_buf, "{s}{s}{s}", .{ base_prefix, clean_rel, cur_name }) catch return null;
+        if (readLinuxCgroupFile(lim_path, &lim_buf)) |lim_txt| {
+            const cur_txt = readLinuxCgroupFile(cur_path, &cur_buf) orelse return null;
+            const cg_avail = parseCgroupAvailable(lim_txt, cur_txt) orelse return null;
+            eff = @min(eff, cg_avail);
+        }
+        if (clean_rel.len == 0) break;
+        if (std.mem.lastIndexOfScalar(u8, cur_rel, '/')) |slash| {
+            cur_rel = if (slash == 0) "/" else cur_rel[0..slash];
+        } else break;
+    }
+    return eff;
+}
+
 const WindowCheckpoint = struct {
     pos: usize = 0,
     n_ranks: usize = 0,
@@ -1116,7 +1181,7 @@ pub const DeepSeek41Engine = struct {
             .disk_paths = disk_paths,
             .slots = slots,
             .host_prefix_cache = .{
-                .max_bytes = if (eff_kv_ring > 0) 0 else if (cfg.host_prefix_cache_max_bytes > 0) cfg.host_prefix_cache_max_bytes else autoHostPrefixCacheBudgetBytes(qsa_kvstream.readLinuxMemAvailableBytes()),
+                .max_bytes = if (eff_kv_ring > 0) 0 else if (cfg.host_prefix_cache_max_bytes > 0) cfg.host_prefix_cache_max_bytes else autoHostPrefixCacheBudgetBytes(readEffectiveLinuxMemAvailableBytes()),
             },
         };
         if (backend_kind != .metal and backend_kind != .cpu) {
@@ -1894,6 +1959,17 @@ pub const DeepSeek41Engine = struct {
         return base_interval;
     }
 
+    pub fn hasColdMoeExperts(w: *const ds41_weights.DeepSeek41Weights) bool {
+        if (w.has_offloaded_moe) return true;
+        for (w.layers) |lay| {
+            switch (lay.experts) {
+                .fitq2 => |b| if (b.cold_pages_va != 0) return true,
+                else => {},
+            }
+        }
+        return false;
+    }
+
     fn stepPrefillTurn(self: *DeepSeek41Engine) !bool {
         const n = self.slots.len;
         for (0..n) |off| {
@@ -1902,12 +1978,12 @@ pub const DeepSeek41Engine = struct {
             if (!sl.in_use or sl.processed_pos >= sl.orig_prompt_len) continue;
             const rem = sl.orig_prompt_len - sl.processed_pos;
             const has_dec = self.hasReadyDecode();
-            // On RAM-offloaded MoE (FITQ2/HI2/TrellisMX), every prefill chunk pays a fixed
-            // multi-second PCIe cold-expert sweep (~4.2s measured on FITQ2 TP=4 35GiB RAM pool).
-            // Shrinking mixed chunks below max_chunk multiplies PCIe sweeps and stalls total wall
-            // time by 4.3x (1221s vs ~285s on mixed_64k, 124s vs ~58s on c4_shared_64k).
-            // Only shrink mixed chunks when weights are resident (zero PCIe sweep per chunk).
-            const has_cold_moe_sweep = (self.rn.ranks[0].w.fitq2_pager != null) or self.w.has_offloaded_moe;
+            // On RAM-offloaded MoE (FITQ2/HI2/TrellisMX) with actual cold experts in RAM, every
+            // prefill chunk pays a fixed multi-second PCIe cold-expert sweep (~4.2s measured on
+            // FITQ2 TP=4 35GiB RAM pool). Shrinking mixed chunks below max_chunk multiplies PCIe
+            // sweeps and stalls total wall time by 4.3x (1221s vs ~285s on mixed_64k, 124s vs ~58s
+            // on c4_shared_64k). Only shrink mixed chunks when all experts are resident in VRAM.
+            const has_cold_moe_sweep = hasColdMoeExperts(self.rn.ranks[0].w) or hasColdMoeExperts(self.w);
             const eff_has_dec = has_dec and !has_cold_moe_sweep;
             var chunk = computeAdaptivePrefillChunk(
                 rem,
@@ -3450,6 +3526,33 @@ test "deepseek41 autoHostPrefixCacheBudgetBytes reserves safety headroom and cap
     try std.testing.expectEqual(@as(usize, 8 * 1024 * 1024 * 1024), autoHostPrefixCacheBudgetBytes(64 * 1024 * 1024 * 1024));
     // 400 GiB avail -> capped at 16 GiB
     try std.testing.expectEqual(@as(usize, 16 * 1024 * 1024 * 1024), autoHostPrefixCacheBudgetBytes(400 * 1024 * 1024 * 1024));
+    // cgroup v2 / v1 limit parsing clamps auto cache budget cleanly.
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), parseCgroupAvailable("max\n", "123\n"));
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), parseCgroupAvailable("9223372036854771712\n", "123\n"));
+    try std.testing.expectEqual(@as(?u64, 40 * 1024 * 1024 * 1024), parseCgroupAvailable("48318382080\n", "5368709120\n"));
+    try std.testing.expectEqual(@as(?u64, 0), parseCgroupAvailable("100\n", "250\n"));
+    try std.testing.expectEqual(@as(?u64, null), parseCgroupAvailable("bad\n", "0\n"));
+    try std.testing.expectEqual(@as(?u64, null), parseCgroupAvailable("1024\n", "bad\n"));
+}
+
+test "deepseek41 hasColdMoeExperts distinguishes resident vs cold FITQ2 banks" {
+    var layer_res: ds41_weights.LayerWeights = undefined;
+    var bank_res: @FieldType(ds41_weights.Ds41ExpertBank, "fitq2") = undefined;
+    bank_res.cold_pages_va = 0;
+    layer_res.experts = .{ .fitq2 = bank_res };
+    var w_res: ds41_weights.DeepSeek41Weights = undefined;
+    w_res.has_offloaded_moe = false;
+    w_res.layers = @constCast(&[_]ds41_weights.LayerWeights{layer_res});
+    try std.testing.expect(!DeepSeek41Engine.hasColdMoeExperts(&w_res));
+
+    var layer_cold = layer_res;
+    var bank_cold = bank_res;
+    bank_cold.cold_pages_va = 0x1000;
+    layer_cold.experts = .{ .fitq2 = bank_cold };
+    var w_cold: ds41_weights.DeepSeek41Weights = undefined;
+    w_cold.has_offloaded_moe = false;
+    w_cold.layers = @constCast(&[_]ds41_weights.LayerWeights{layer_cold});
+    try std.testing.expect(DeepSeek41Engine.hasColdMoeExperts(&w_cold));
 }
 
 test "deepseek41 HostPrefixCache bounds pending checkpoint bytes across concurrent slots" {
