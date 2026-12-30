@@ -2422,7 +2422,8 @@ void hix2_mistral5_wide_write_steered_f16(Hix2Mistral5WideWriteGlpArgs args) {
     const float alpha_t = (args.tok_alphas_va != 0ull)
         ? reinterpret_cast<G_CPTR(float)>(args.tok_alphas_va)[t]
         : args.alpha_default;
-    if (alpha_t == 0.0f) steered = false;
+    const bool allow_zero_alpha = (args.flags & HIX2_M5_WIDE_WRITE_GLP_ALLOW_ZERO_ALPHA) != 0u;
+    if (!allow_zero_alpha && alpha_t == 0.0f) steered = false;
 
     const uint32_t H = args.hidden_size;
     const uint32_t S = args.num_streams;
