@@ -513,8 +513,14 @@ pub const Qwen4Engine = struct {
     }
 
     fn hi2v7HandleMegaEligible(vh: *const types.V5WeightHandle, label: []const u8) bool {
-        if (!vh.isV7()) return false;
-        const m7 = vh.v7_mat0 orelse return false;
+        if (!vh.isV7()) {
+            std.log.warn("hi2v7 verify_mega skip {s}: !isV7 (ver={s})", .{ label, @tagName(vh.version) });
+            return false;
+        }
+        const m7 = vh.v7_mat0 orelse {
+            std.log.warn("hi2v7 verify_mega skip {s}: v7_mat0==null", .{label});
+            return false;
+        };
         return hi2v7MatMegaEligible(m7, false, false, label);
     }
 
@@ -534,9 +540,18 @@ pub const Qwen4Engine = struct {
                     if (!hi2v7HandleMegaEligible(&qw.o, "qsa.o")) return false;
                 },
             }
-            const e13 = lw.moe.v7_w13 orelse return false;
-            const e2 = lw.moe.v7_w2 orelse return false;
-            if (e13.len == 0 or e13.len != e2.len) return false;
+            const e13 = lw.moe.v7_w13 orelse {
+                std.log.warn("hi2v7 verify_mega skip moe.w13: null", .{});
+                return false;
+            };
+            const e2 = lw.moe.v7_w2 orelse {
+                std.log.warn("hi2v7 verify_mega skip moe.w2: null", .{});
+                return false;
+            };
+            if (e13.len == 0 or e13.len != e2.len) {
+                std.log.warn("hi2v7 verify_mega skip moe: e13={d} e2={d}", .{ e13.len, e2.len });
+                return false;
+            }
             for (e13) |m13| {
                 if (m13.desc_va == 0) continue;
                 if (!hi2v7MatMegaEligible(m13, true, true, "moe.w13")) return false;
@@ -625,46 +640,79 @@ pub const Qwen4Engine = struct {
         return (try arena.allocUpload(device, std.mem.sliceAsBytes(descs), 256)).va;
     }
 
-    fn fitq2HandleMegaEligible(vh: *const types.V5WeightHandle) bool {
-        if (!vh.isFitq2()) return false;
+    fn fitq2HandleMegaEligible(vh: *const types.V5WeightHandle, label: []const u8) bool {
+        if (!vh.isFitq2()) {
+            std.log.warn("fitq2 verify_mega skip {s}: !isFitq2 (ver={s} flags={x})", .{ label, @tagName(vh.version), vh.fitq_desc0.flags });
+            return false;
+        }
         const d = vh.fitq_desc0;
         const max_rot_in = @max(d.rot_in, vh.fitq_max_rot_in);
-        if (max_rot_in > 128 or d.rot_out > 128) return false;
-        if (!vh.fitq_uniform_rot_out) return false;
-        if ((d.k_cols & 127) != 0 or (d.r_total & 15) != 0) return false;
-        if (d.k_cols == 0 or d.r_total == 0) return false;
-        if ((d.rot_out > 1 or vh.fitq_has_out_rot) and (d.r_total & 127) != 0) return false;
+        if (max_rot_in > 128 or d.rot_out > 128) {
+            std.log.warn("fitq2 verify_mega skip {s}: rot_in={d}/{d} rot_out={d}", .{ label, d.rot_in, vh.fitq_max_rot_in, d.rot_out });
+            return false;
+        }
+        if (!vh.fitq_uniform_rot_out) {
+            std.log.warn("fitq2 verify_mega skip {s}: !uniform_rot_out", .{label});
+            return false;
+        }
+        if ((d.k_cols & 127) != 0 or (d.r_total & 15) != 0) {
+            std.log.warn("fitq2 verify_mega skip {s}: align r={d} k={d}", .{ label, d.r_total, d.k_cols });
+            return false;
+        }
+        if (d.k_cols == 0 or d.r_total == 0) {
+            std.log.warn("fitq2 verify_mega skip {s}: zero r={d} k={d}", .{ label, d.r_total, d.k_cols });
+            return false;
+        }
+        if ((d.rot_out > 1 or vh.fitq_has_out_rot) and (d.r_total & 127) != 0) {
+            std.log.warn("fitq2 verify_mega skip {s}: rot_out align r={d}", .{ label, d.r_total });
+            return false;
+        }
         const mask: u32 = if (vh.fitq_code_mask != 0) vh.fitq_code_mask else (@as(u32, 1) << @intCast(d.code));
-        if ((mask & ~FITQ2_MEGA_V4_MASK) != 0) return false;
+        if ((mask & ~FITQ2_MEGA_V4_MASK) != 0) {
+            std.log.warn("fitq2 verify_mega skip {s}: code_mask={x} unsupported={x}", .{ label, mask, mask & ~FITQ2_MEGA_V4_MASK });
+            return false;
+        }
         return true;
     }
 
     fn fitq2RankMegaEligible(self: *const Qwen4Engine, rw: *const weights.Qwen4Weights, rs: *const types.Qwen4Scratch, max_k_blk: u64, h_blk: u64, top_k: u64, has_head: bool) bool {
         _ = self;
-        if (has_head and !fitq2HandleMegaEligible(&rw.lm_head)) return false;
-        if (rs.x_sc.size < top_k * 2 * max_k_blk * 4) return false;
-        if (rs.aux_x_sc_0.size < 2 * h_blk * 4) return false;
-        if (rs.aux_x_sc_1.size < 2 * h_blk * 4) return false;
-        if (rs.sh_x_sc.size < 2 * max_k_blk * 4) return false;
+        if (has_head and !fitq2HandleMegaEligible(&rw.lm_head, "lm_head")) return false;
+        if (rs.x_sc.size < top_k * 2 * max_k_blk * 4) {
+            std.log.warn("fitq2 verify_mega skip: x_sc={d} < {d}", .{ rs.x_sc.size, top_k * 2 * max_k_blk * 4 });
+            return false;
+        }
+        if (rs.aux_x_sc_0.size < 2 * h_blk * 4) {
+            std.log.warn("fitq2 verify_mega skip: aux_x_sc_0={d} < {d}", .{ rs.aux_x_sc_0.size, 2 * h_blk * 4 });
+            return false;
+        }
+        if (rs.aux_x_sc_1.size < 2 * h_blk * 4) {
+            std.log.warn("fitq2 verify_mega skip: aux_x_sc_1={d} < {d}", .{ rs.aux_x_sc_1.size, 2 * h_blk * 4 });
+            return false;
+        }
+        if (rs.sh_x_sc.size < 2 * max_k_blk * 4) {
+            std.log.warn("fitq2 verify_mega skip: sh_x_sc={d} < {d}", .{ rs.sh_x_sc.size, 2 * max_k_blk * 4 });
+            return false;
+        }
         for (rw.layers) |*lw| {
             switch (lw.attn) {
                 .gdn => |*gw| {
-                    if (!fitq2HandleMegaEligible(&gw.qkv)) return false;
-                    if (!fitq2HandleMegaEligible(&gw.z)) return false;
-                    if (!fitq2HandleMegaEligible(&gw.out)) return false;
+                    if (!fitq2HandleMegaEligible(&gw.qkv, "gdn.qkv")) return false;
+                    if (!fitq2HandleMegaEligible(&gw.z, "gdn.z")) return false;
+                    if (!fitq2HandleMegaEligible(&gw.out, "gdn.out")) return false;
                 },
                 .qsa => |*qw| {
-                    if (!fitq2HandleMegaEligible(&qw.q)) return false;
-                    if (!fitq2HandleMegaEligible(&qw.k)) return false;
-                    if (!fitq2HandleMegaEligible(&qw.v)) return false;
-                    if (!fitq2HandleMegaEligible(&qw.o)) return false;
+                    if (!fitq2HandleMegaEligible(&qw.q, "qsa.q")) return false;
+                    if (!fitq2HandleMegaEligible(&qw.k, "qsa.k")) return false;
+                    if (!fitq2HandleMegaEligible(&qw.v, "qsa.v")) return false;
+                    if (!fitq2HandleMegaEligible(&qw.o, "qsa.o")) return false;
                 },
             }
-            if (!fitq2HandleMegaEligible(&lw.moe.w13)) return false;
-            if (!fitq2HandleMegaEligible(&lw.moe.w2)) return false;
-            if (!fitq2HandleMegaEligible(&lw.moe.sh_gate)) return false;
-            if (!fitq2HandleMegaEligible(&lw.moe.sh_up)) return false;
-            if (!fitq2HandleMegaEligible(&lw.moe.sh_down)) return false;
+            if (!fitq2HandleMegaEligible(&lw.moe.w13, "moe.w13")) return false;
+            if (!fitq2HandleMegaEligible(&lw.moe.w2, "moe.w2")) return false;
+            if (!fitq2HandleMegaEligible(&lw.moe.sh_gate, "moe.sh_gate")) return false;
+            if (!fitq2HandleMegaEligible(&lw.moe.sh_up, "moe.sh_up")) return false;
+            if (!fitq2HandleMegaEligible(&lw.moe.sh_down, "moe.sh_down")) return false;
         }
         return true;
     }
