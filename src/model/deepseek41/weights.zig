@@ -5128,6 +5128,35 @@ test "deepseek41 ModelFootprint.fitq2StageBytes accounts for compact residency p
     try t.expectEqual(@as(u32, 3), compact_p.vram_slots);
     try t.expectEqual(@as(usize, 2 * mib), compact_p.ram_bytes);
     const compact_stage = try compact_fp.fitq2StageBytes(4);
-    try t.expect(compact_stage < uncompacted_stage);
-    try t.expectEqual(uncompacted_stage - 2 * mib, compact_stage);
+    if (uncompacted_p.vram_slots == 2 and compact_p.vram_slots == 3 and
+        fitq2_experts.prefillBankSlots(2, geoms.len) == fitq2_experts.prefillBankSlots(1, geoms.len))
+    {
+        // With wide hot loan auto-enabled, both cold=2 and cold=1 share the loan floor.
+        try t.expectEqual(uncompacted_stage, compact_stage);
+    } else {
+        try t.expect(compact_stage < uncompacted_stage);
+        try t.expectEqual(uncompacted_stage - 2 * mib, compact_stage);
+    }
+
+    // Above the wide-loan floor (2 layers -> 16 slots/bank), compact residency shrinks stage bytes.
+    var large_geoms = [_]expert_pager.Ds41LayerGeom{
+        .{ .slot_stride_bytes = mib, .total_expert_bytes = 20 * mib },
+        .{ .slot_stride_bytes = mib, .total_expert_bytes = 20 * mib },
+    };
+    var large_fp = base_fp;
+    large_fp.tp_plan.n_experts_local = 20;
+    large_fp.layer_geoms = &large_geoms;
+    large_fp.experts_resident_bytes = 40 * mib;
+    const large_u_p = try large_fp.fitq2Placement(4);
+    try t.expectEqual(@as(u32, 2), large_u_p.vram_slots);
+    const large_u_stage = try large_fp.fitq2StageBytes(4);
+    var large_totals: [20]usize = @splat(2 * mib);
+    large_totals[0] = mib;
+    large_totals[1] = mib;
+    large_fp.fitq2_compact_expert_bytes = &large_totals;
+    const large_c_p = try large_fp.fitq2Placement(4);
+    try t.expectEqual(@as(u32, 3), large_c_p.vram_slots);
+    const large_c_stage = try large_fp.fitq2StageBytes(4);
+    try t.expect(large_c_stage < large_u_stage);
+    try t.expectEqual(large_u_stage - 2 * mib, large_c_stage);
 }
