@@ -497,8 +497,8 @@ pub const Qwen4Engine = struct {
             std.log.warn("hi2v7 verify_mega skip {s}: rot_out=128 rows={d}", .{ label, m.rows });
             return false;
         }
-        if (m.col_off != 0 or m.row_off != 0) {
-            std.log.warn("hi2v7 verify_mega skip {s}: col_off={d} row_off={d}", .{ label, m.col_off, m.row_off });
+        if ((m.rot_in > 1 and m.col_off != 0) or (m.rot_out > 1 and m.row_off != 0)) {
+            std.log.warn("hi2v7 verify_mega skip {s}: col_off={d} row_off={d} rot_in={d} rot_out={d}", .{ label, m.col_off, m.row_off, m.rot_in, m.rot_out });
             return false;
         }
         if (m.rot_out == 128 and (m.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0 and m.post_unrot_scale_va == 0) {
