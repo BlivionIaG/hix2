@@ -250,5 +250,4 @@ pub const Projection = struct {
         };
         try device.submitKernelEx(q, kernels.unrot_out, .{ (n + 511) / 512, tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&unrot), null, opts);
     }
-    }
 };
