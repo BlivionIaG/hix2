@@ -275,4 +275,48 @@ __device__ __forceinline__ void copy_fitq2_loan(const Hix2Ds41Fitq2DecodeLoanArg
     }
 }
 
+// Keep the router's original pair index so resident and cold passes write
+// disjoint rows of one buffer while preserving the final top-k reduction order.
+__device__ __forceinline__ void partition_fitq2_routes(const Hix2Ds41Fitq2PartitionArgs& args) {
+    const uint32_t pair = threadIdx.x;
+    if (pair >= args.pairs) return;
+    const uint32_t id = reinterpret_cast<G_CPTR(uint32_t)>(args.routes_va)[pair];
+    const bool local = id < args.experts;
+    const bool cold = local && reinterpret_cast<G_CPTR(Hix2Ds41Fitq2DecodePage)>(args.pages_va)[id].va != 0;
+    reinterpret_cast<G_PTR(uint32_t)>(args.resident_va)[pair] = local && !cold ? id : HIX2_MOE_SKIP_EID;
+    reinterpret_cast<G_PTR(uint32_t)>(args.cold_va)[pair] = cold ? id : HIX2_MOE_SKIP_EID;
+}
+
+// Four sequences, each with an anchor and up to five drafts. Each sixth
+// occurrence starts a group and one lane writes all members in pair order.
+template <uint32_t Threads = 160>
+__device__ __forceinline__ void group24_fitq2_routes(const Hix2Qwen4MoeGroupSmallMArgs& args) {
+    __shared__ uint32_t ids[Threads];
+    __shared__ uint32_t count;
+    const uint32_t p = threadIdx.x;
+    G_CPTR(uint32_t) routes = reinterpret_cast<G_CPTR(uint32_t)>(args.router_ids_va);
+    const uint32_t id = p < args.pairs ? routes[p] : HIX2_MOE_SKIP_EID;
+    ids[p] = id;
+    if (p == 0) count = 0;
+    __syncthreads();
+    if (id < args.expert_mod) {
+        uint32_t before = 0;
+        for (uint32_t i = 0; i < p; ++i) before += ids[i] == id;
+        if (before % 6u == 0u) {
+            G_PTR(Hix2MoeUniqueGroup) out =
+                reinterpret_cast<G_PTR(Hix2MoeUniqueGroup)>(args.groups_va) + atomicAdd(&count, 1u);
+            out->eid = id;
+            uint32_t n = 0;
+            for (uint32_t i = p; i < args.pairs && n < 6; ++i) {
+                if (ids[i] != id) continue;
+                out->xrow[n] = i / 6u;
+                out->out_pid[n++] = i;
+            }
+            out->count = n;
+        }
+    }
+    __syncthreads();
+    if (p == 0) *reinterpret_cast<G_PTR(uint32_t)>(args.num_uniq_va) = count;
+}
+
 } // namespace hix2_kir
