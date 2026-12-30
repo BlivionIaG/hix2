@@ -2112,6 +2112,7 @@ pub const Runner = struct {
     is_metal: bool,
     rcfg: RunnerConfig,
     fitq2_prefill: fitq2_projection.Prefill = .base,
+    fitq2_prefill_tile: fitq2_projection.PrefillTile = .base,
     prof_phases: bool = false,
     prof_prefill: bool = false,
     prof_sys_freq: u64 = 100_000_000,
@@ -3177,6 +3178,7 @@ pub const Runner = struct {
             .is_metal = is_metal,
             .rcfg = rcfg,
             .fitq2_prefill = fitq2_projection.Prefill.select(util.env.getSlice(util.env.Names.ds41_fitq2_prefill_tile) orelse "", ranks.len, all_gfx1030),
+            .fitq2_prefill_tile = fitq2_projection.PrefillTile.select(util.env.getSlice(util.env.Names.ds41_fitq2_prefill_tile) orelse "", ranks.len, all_gfx1030),
             .prof_phases = prof_phases,
             .prof_prefill = prof_prefill,
             .prof_sys_freq = prof_sys_freq,
@@ -4420,6 +4422,7 @@ pub const Runner = struct {
     fn configureFitq2Proj(self: *const Runner, rk: *const RankState, fm: fitq2_projection.Projection) fitq2_projection.Projection {
         var proj = fm;
         proj.prefill = self.fitq2_prefill;
+        proj.prefill_tile = self.fitq2_prefill_tile;
         const is_tp4_rdna2 = (self.ranks.len == 4 and rk.w.quant_mode == .fitq2 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"));
         proj.multi_row_gemv = is_tp4_rdna2;
         if (is_tp4_rdna2) proj.row_select_world = 4;
