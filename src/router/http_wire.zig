@@ -280,8 +280,50 @@ pub const PromptHints = struct {
 /// Conservative token budgets added per image/video/audio item when estimating
 /// prompt size for `max_seq_len` compatibility and PD threshold decisions.
 pub const ESTIMATED_TOKENS_PER_IMAGE: u64 = 1_024;
+pub const ESTIMATED_TOKENS_PER_HIGH_RES_IMAGE: u64 = 4_096;
 pub const ESTIMATED_TOKENS_PER_VIDEO: u64 = 4_096;
 pub const ESTIMATED_TOKENS_PER_AUDIO: u64 = 512;
+
+fn jsonPosU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .integer => |i| if (i > 0) @intCast(i) else null,
+        .number_string => |s| blk: {
+            const p = std.fmt.parseInt(u64, s, 10) catch break :blk null;
+            break :blk if (p > 0) p else null;
+        },
+        else => null,
+    };
+}
+
+/// Estimates vision token cost for an image item using explicit `max_pixels`,
+/// `width`x`height` (approx. 1024 px/token), or `detail` (`"high"` vs `"low"`),
+/// falling back to `ESTIMATED_TOKENS_PER_IMAGE`.
+fn estimateImageTokens(obj: std.json.ObjectMap) u64 {
+    const nested: ?std.json.ObjectMap = if (obj.get("image_url")) |iu|
+        (if (iu == .object) iu.object else null)
+    else
+        null;
+
+    if (jsonPosU64(obj, "max_pixels") orelse (if (nested) |no| jsonPosU64(no, "max_pixels") else null)) |mp| {
+        return @max(ESTIMATED_TOKENS_PER_IMAGE, mp / 1024);
+    }
+    const w_opt = jsonPosU64(obj, "width") orelse (if (nested) |no| jsonPosU64(no, "width") else null);
+    const h_opt = jsonPosU64(obj, "height") orelse (if (nested) |no| jsonPosU64(no, "height") else null);
+    if (w_opt) |w| {
+        if (h_opt) |h| {
+            return @max(ESTIMATED_TOKENS_PER_IMAGE, (w *| h) / 1024);
+        }
+    }
+    const detail_val = obj.get("detail") orelse (if (nested) |no| no.get("detail") else null);
+    if (detail_val) |dv| {
+        if (dv == .string) {
+            if (std.ascii.eqlIgnoreCase(dv.string, "high")) return ESTIMATED_TOKENS_PER_HIGH_RES_IMAGE;
+            if (std.ascii.eqlIgnoreCase(dv.string, "low")) return ESTIMATED_TOKENS_PER_IMAGE;
+        }
+    }
+    return ESTIMATED_TOKENS_PER_IMAGE;
+}
 
 fn videoFrameCount(obj: std.json.ObjectMap) u64 {
     if (obj.get("frames")) |fv| {
@@ -361,7 +403,7 @@ fn updatePrefixHashAndBytes(val: std.json.Value, hasher: *std.hash.Wyhash, text_
                 }
             } else if (is_image) {
                 requires_vision.* = true;
-                media_tokens.* +|= ESTIMATED_TOKENS_PER_IMAGE;
+                media_tokens.* +|= estimateImageTokens(obj);
             } else if (is_audio) {
                 media_tokens.* +|= ESTIMATED_TOKENS_PER_AUDIO;
             }
@@ -1308,6 +1350,31 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
     );
     try std.testing.expect(two_img.requires_vision);
     try std.testing.expect(two_img.estimated_prompt_tokens >= 2 * ESTIMATED_TOKENS_PER_IMAGE);
+
+    const hi_mp = extractPromptHints(
+        alloc,
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://a.example/big.png\",\"max_pixels\":16777216}}]}]}",
+    );
+    try std.testing.expect(hi_mp.requires_vision);
+    try std.testing.expectEqual(@as(u64, 16_384), hi_mp.estimated_prompt_tokens);
+
+    const hi_dim = extractPromptHints(
+        alloc,
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://a.example/big.png\",\"width\":4096,\"height\":4096}}]}]}",
+    );
+    try std.testing.expectEqual(@as(u64, 16_384), hi_dim.estimated_prompt_tokens);
+
+    const hi_detail = extractPromptHints(
+        alloc,
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://a.example/big.png\",\"detail\":\"high\"}}]}]}",
+    );
+    try std.testing.expectEqual(ESTIMATED_TOKENS_PER_HIGH_RES_IMAGE, hi_detail.estimated_prompt_tokens);
+
+    const lo_detail = extractPromptHints(
+        alloc,
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://a.example/sm.png\",\"detail\":\"low\"}}]}]}",
+    );
+    try std.testing.expectEqual(ESTIMATED_TOKENS_PER_IMAGE, lo_detail.estimated_prompt_tokens);
 
     const video_req = extractPromptHints(
         alloc,
