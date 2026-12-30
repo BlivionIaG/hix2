@@ -3104,7 +3104,8 @@ test "deepseek41 computeAdaptivePrefillChunk and alignChunkToCheckpoint prevent 
     try std.testing.expectEqual(@as(usize, 2048), DeepSeek41Engine.alignChunkToCheckpoint(0, 2048, 4096));
     try std.testing.expectEqual(@as(usize, 2048), DeepSeek41Engine.alignChunkToCheckpoint(2048, 2048, 4096));
     try std.testing.expectEqual(@as(usize, 196), DeepSeek41Engine.alignChunkToCheckpoint(3900, 512, 4096));
-    try std.testing.expectEqual(@as(usize, 128), DeepSeek41Engine.alignChunkToCheckpoint(4090, 128, 4096));
+    try std.testing.expectEqual(@as(usize, 6), DeepSeek41Engine.alignChunkToCheckpoint(4090, 128, 4096));
+    try std.testing.expectEqual(@as(usize, 128), DeepSeek41Engine.alignChunkToCheckpoint(4100, 128, 4096));
 }
 
 test "deepseek41 HostPrefixCache supports exact reuse, divergent-suffix checkpoint reuse, salt isolation, key affinity, and LRU eviction" {
@@ -3246,7 +3247,7 @@ test "deepseek41 HostPrefixCache supports exact reuse, divergent-suffix checkpoi
     // LRU eviction respects pinned_idx even when pinned entry is older and vi < pinned_idx.
     const p_other = [_]u32{ 20, 21, 22, 23, 24, 25, 26, 27 };
     const snap2 = try HostPrefixSnapshot.captureFromSlot(a, dev, &src_kv.kv, &p_other, &ng_full, 0x1234, null, 20, &pending);
-    const two_fit = snap2.total_bytes * 2;
+    const two_fit = cache.entries.items[0].total_bytes + snap2.total_bytes;
     cache.max_bytes = two_fit;
     try cache.insert(a, snap2, 0);
     try std.testing.expectEqual(@as(usize, 2), cache.entries.items.len);
