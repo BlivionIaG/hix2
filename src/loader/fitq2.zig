@@ -1341,7 +1341,54 @@ pub const Options = struct {
     every: bool = false,
     check_config: bool = true,
     verify_payload: bool = true,
+    reuse_verified: bool = false,
 };
+
+const VerifiedContainer = struct {
+    weights_sha256: [32]u8 = @splat(0),
+    total_shard_bytes: u64 = 0,
+    shard_count: usize = 0,
+    valid: bool = false,
+};
+var verified_containers_mu: common.FutexMutex = .{};
+var verified_containers: [16]VerifiedContainer = @splat(.{});
+var verified_containers_next: usize = 0;
+
+fn isContainerVerified(weights_sha256: [32]u8, total_shard_bytes: u64, shard_count: usize) bool {
+    verified_containers_mu.lock();
+    defer verified_containers_mu.unlock();
+    for (verified_containers) |entry| {
+        if (entry.valid and
+            entry.total_shard_bytes == total_shard_bytes and
+            entry.shard_count == shard_count and
+            std.mem.eql(u8, &entry.weights_sha256, &weights_sha256))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn markContainerVerified(weights_sha256: [32]u8, total_shard_bytes: u64, shard_count: usize) void {
+    verified_containers_mu.lock();
+    defer verified_containers_mu.unlock();
+    for (verified_containers) |entry| {
+        if (entry.valid and
+            entry.total_shard_bytes == total_shard_bytes and
+            entry.shard_count == shard_count and
+            std.mem.eql(u8, &entry.weights_sha256, &weights_sha256))
+        {
+            return;
+        }
+    }
+    verified_containers[verified_containers_next] = .{
+        .weights_sha256 = weights_sha256,
+        .total_shard_bytes = total_shard_bytes,
+        .shard_count = shard_count,
+        .valid = true,
+    };
+    verified_containers_next = (verified_containers_next + 1) % verified_containers.len;
+}
 
 pub const Head = struct {
     text: []const u8,
@@ -2397,7 +2444,12 @@ pub fn open(gpa: Allocator, io: Io, dir: []const u8, options: Options) !Containe
     }
 
     if (options.verify_payload) {
-        try verifyShardsAndEntries(gpa, shards, pm.head.shards, pm.entries, options.threads orelse defaultVerifyThreads(), why);
+        const already_verified = options.reuse_verified and
+            isContainerVerified(pm.head.weights_sha256, pm.head.total_shard_bytes, shards.len);
+        if (!already_verified) {
+            try verifyShardsAndEntries(gpa, shards, pm.head.shards, pm.entries, options.threads orelse defaultVerifyThreads(), why);
+            markContainerVerified(pm.head.weights_sha256, pm.head.total_shard_bytes, shards.len);
+        }
     }
     return .{
         .gpa = gpa,

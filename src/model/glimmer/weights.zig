@@ -1361,7 +1361,7 @@ fn loadFromFitq2(
     stage_opt: ?pp_plan.StageSlice,
 ) !Weights {
     const is_first_pp_stage = if (stage_opt) |ps| ps.stage_idx == 0 else true;
-    const opened = try fitq_loader_common.openFitq2ContainerAndConfig(allocator, io, fitq2_path, .muse_glimmer, is_first_pp_stage and !fitq_loader_common.skipVerifySha256Env());
+    const opened = try fitq_loader_common.openFitq2ContainerAndConfigEx(allocator, io, fitq2_path, .muse_glimmer, !fitq_loader_common.skipVerifySha256Env(), !is_first_pp_stage);
     var c = opened.c;
     const mc = opened.mc;
     const stage = stage_opt orelse pp_plan.StageSlice.fullModel(mc.num_hidden_layers);
