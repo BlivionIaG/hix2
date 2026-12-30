@@ -283,6 +283,9 @@ pub const ESTIMATED_TOKENS_PER_IMAGE: u64 = 1_024;
 pub const ESTIMATED_TOKENS_PER_HIGH_RES_IMAGE: u64 = 4_096;
 pub const ESTIMATED_TOKENS_PER_VIDEO: u64 = 4_096;
 pub const ESTIMATED_TOKENS_PER_AUDIO: u64 = 512;
+/// Conservative per-message role/template framing allowance added for each
+/// item in `messages` / `input` arrays (matches `appendChatTurnWithTools`).
+pub const ESTIMATED_TOKENS_PER_MESSAGE_FRAME: u64 = 8;
 
 fn jsonPosU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
     const v = obj.get(key) orelse return null;
@@ -671,13 +674,13 @@ fn extractHintsStreamingFallback(allocator: std.mem.Allocator, body: []const u8,
 ///   pass (no O(n^2) rescanning on nested arrays), and
 /// - tracks byte lengths of base64/data-URI payloads (`"data": "..."` and
 ///   `"data:..."`) so they are excluded from the non-media text estimate.
-fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, media_tokens: u64, non_media_bytes: usize } {
+fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, media_tokens: u64, framing_tokens: u64, non_media_bytes: usize } {
     const FrameScope = struct {
         kind: enum { obj, arr },
         /// For `obj`: expecting key next; `expect_val` after `:`.
         expect_key: bool = true,
         expect_val: bool = false,
-        pending_key: enum { none, type_key, data_key, frames_key, video_key, max_pixels_key, width_key, height_key, detail_key } = .none,
+        pending_key: enum { none, type_key, data_key, frames_key, video_key, max_pixels_key, width_key, height_key, detail_key, messages_key } = .none,
         /// True when the pending key is a media container/URL field.
         pending_is_media: bool = false,
         /// True when inside a media container/URL object or array.
@@ -690,8 +693,9 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
         img_w: ?u64 = null,
         img_h: ?u64 = null,
         detail: enum { none, low, high, other } = .none,
-        /// For `arr`: frame-counting state.
+        /// For `arr`: frame-counting and message-framing state.
         is_frames_arr: bool = false,
+        is_messages_arr: bool = false,
         elem_count: u64 = 0,
         saw_elem: bool = false,
     };
@@ -704,6 +708,7 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
     var img_tokens_accum: u64 = 0;
     var vid_count: u64 = 0;
     var frame_count: u64 = 0;
+    var msg_count: u64 = 0;
     var aud_count: u64 = 0;
     var media_data_bytes: usize = 0;
 
@@ -765,6 +770,7 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
             },
             '[' => {
                 var is_frames = false;
+                var is_msgs = false;
                 var child_in_media = false;
                 if (depth > 0 and depth <= max_depth) {
                     const top = &stack[depth - 1];
@@ -773,6 +779,7 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
                         child_in_media = top.in_media_scope;
                     } else {
                         is_frames = (top.pending_key == .frames_key or top.pending_key == .video_key);
+                        is_msgs = (depth == 1 and top.pending_key == .messages_key);
                         child_in_media = top.pending_is_media or top.in_media_scope;
                         top.expect_val = false;
                         top.pending_key = .none;
@@ -780,16 +787,17 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
                     }
                 }
                 if (depth < max_depth) {
-                    stack[depth] = .{ .kind = .arr, .is_frames_arr = is_frames, .in_media_scope = child_in_media };
+                    stack[depth] = .{ .kind = .arr, .is_frames_arr = is_frames, .is_messages_arr = is_msgs, .in_media_scope = child_in_media };
                 }
                 depth +|= 1;
             },
             ']' => {
                 if (depth > 0) {
                     depth -= 1;
-                    if (depth < max_depth and stack[depth].kind == .arr and stack[depth].is_frames_arr) {
-                        const fc = if (stack[depth].saw_elem) stack[depth].elem_count +| 1 else 0;
-                        frame_count +|= fc;
+                    if (depth < max_depth and stack[depth].kind == .arr) {
+                        const cnt = if (stack[depth].saw_elem) stack[depth].elem_count +| 1 else 0;
+                        if (stack[depth].is_frames_arr) frame_count +|= cnt;
+                        if (stack[depth].is_messages_arr) msg_count +|= cnt;
                     }
                 }
             },
@@ -842,6 +850,8 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
                                 top.pending_key = .data_key;
                             } else if (std.mem.eql(u8, str_val, "frames")) {
                                 top.pending_key = .frames_key;
+                            } else if (depth == 1 and (std.mem.eql(u8, str_val, "messages") or std.mem.eql(u8, str_val, "input"))) {
+                                top.pending_key = .messages_key;
                             } else if (std.mem.eql(u8, str_val, "max_pixels")) {
                                 top.pending_key = .max_pixels_key;
                             } else if (std.mem.eql(u8, str_val, "width")) {
@@ -955,6 +965,7 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
     return .{
         .requires_vision = (img_count > 0 or vid_count > 0 or frame_count > 0),
         .media_tokens = media_tokens,
+        .framing_tokens = msg_count *| ESTIMATED_TOKENS_PER_MESSAGE_FRAME,
         .non_media_bytes = body.len -| media_data_bytes,
     };
 }
@@ -1039,9 +1050,9 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
         else
             0;
         hints.estimated_prompt_tokens = if (media.media_tokens > 0)
-            text_est +| media.media_tokens
+            text_est +| media.framing_tokens +| media.media_tokens
         else
-            @max(@as(u64, 1), text_est);
+            @max(@as(u64, 1), text_est) +| media.framing_tokens;
         return hints;
     }
     var budget = BudgetAllocator{ .child = allocator, .limit = parse_limit };
@@ -1056,9 +1067,9 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
         else
             0;
         hints.estimated_prompt_tokens = if (media.media_tokens > 0)
-            text_est +| media.media_tokens
+            text_est +| media.framing_tokens +| media.media_tokens
         else
-            @max(@as(u64, 1), text_est);
+            @max(@as(u64, 1), text_est) +| media.framing_tokens;
         return hints;
     };
     defer parsed.deinit();
@@ -1110,6 +1121,7 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
 
     var text_bytes: u64 = 0;
     var media_tokens: u64 = 0;
+    var framing_tokens: u64 = 0;
     var hasher = std.hash.Wyhash.init(0);
     var saw_prefix_content = false;
 
@@ -1142,6 +1154,7 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
     if (root.get("messages")) |msgs| {
         if (msgs == .array and msgs.array.items.len > 0) {
             saw_prefix_content = true;
+            framing_tokens +|= @as(u64, msgs.array.items.len) *| ESTIMATED_TOKENS_PER_MESSAGE_FRAME;
             // Hash first message for stable multi-turn prefix affinity while
             // estimating tokens across all messages.
             hasher.update("msg0:");
@@ -1159,6 +1172,9 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
     }
     if (root.get("input")) |inp| {
         saw_prefix_content = true;
+        if (inp == .array) {
+            framing_tokens +|= @as(u64, inp.array.items.len) *| ESTIMATED_TOKENS_PER_MESSAGE_FRAME;
+        }
         hasher.update("inp:");
         updatePrefixHashAndBytes(inp, &hasher, &text_bytes, &hints.requires_vision, &media_tokens);
     }
@@ -1180,7 +1196,7 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
         0
     else
         @max(@as(u64, 1), (body.len + 3) / 4);
-    hints.estimated_prompt_tokens = base_tokens +| media_tokens;
+    hints.estimated_prompt_tokens = base_tokens +| framing_tokens +| media_tokens;
     return hints;
 }
 
@@ -1538,25 +1554,25 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
         "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://a.example/big.png\",\"max_pixels\":16777216}}]}]}",
     );
     try std.testing.expect(hi_mp.requires_vision);
-    try std.testing.expectEqual(@as(u64, 16_384), hi_mp.estimated_prompt_tokens);
+    try std.testing.expectEqual(@as(u64, 16_384) + ESTIMATED_TOKENS_PER_MESSAGE_FRAME, hi_mp.estimated_prompt_tokens);
 
     const hi_dim = extractPromptHints(
         alloc,
         "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://a.example/big.png\",\"width\":4096,\"height\":4096}}]}]}",
     );
-    try std.testing.expectEqual(@as(u64, 16_384), hi_dim.estimated_prompt_tokens);
+    try std.testing.expectEqual(@as(u64, 16_384) + ESTIMATED_TOKENS_PER_MESSAGE_FRAME, hi_dim.estimated_prompt_tokens);
 
     const hi_detail = extractPromptHints(
         alloc,
         "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://a.example/big.png\",\"detail\":\"high\"}}]}]}",
     );
-    try std.testing.expectEqual(ESTIMATED_TOKENS_PER_HIGH_RES_IMAGE, hi_detail.estimated_prompt_tokens);
+    try std.testing.expectEqual(ESTIMATED_TOKENS_PER_HIGH_RES_IMAGE + ESTIMATED_TOKENS_PER_MESSAGE_FRAME, hi_detail.estimated_prompt_tokens);
 
     const lo_detail = extractPromptHints(
         alloc,
         "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://a.example/sm.png\",\"detail\":\"low\"}}]}]}",
     );
-    try std.testing.expectEqual(ESTIMATED_TOKENS_PER_IMAGE, lo_detail.estimated_prompt_tokens);
+    try std.testing.expectEqual(ESTIMATED_TOKENS_PER_IMAGE + ESTIMATED_TOKENS_PER_MESSAGE_FRAME, lo_detail.estimated_prompt_tokens);
 
     const video_req = extractPromptHints(
         alloc,
@@ -1592,7 +1608,21 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
     defer alloc.free(audio_json);
     const audio_only = extractPromptHints(alloc, audio_json);
     try std.testing.expect(!audio_only.requires_vision);
-    try std.testing.expectEqual(ESTIMATED_TOKENS_PER_AUDIO, audio_only.estimated_prompt_tokens);
+    try std.testing.expectEqual(ESTIMATED_TOKENS_PER_AUDIO + ESTIMATED_TOKENS_PER_MESSAGE_FRAME, audio_only.estimated_prompt_tokens);
+
+    // Many short messages include per-message framing allowance in both DOM and raw fallback.
+    var many_aw = std.Io.Writer.Allocating.init(alloc);
+    defer many_aw.deinit();
+    try many_aw.writer.writeAll("{\"messages\":[");
+    for (0..100) |mi| {
+        if (mi > 0) try many_aw.writer.writeByte(',');
+        try many_aw.writer.writeAll("{\"role\":\"user\",\"content\":\"a\"}");
+    }
+    try many_aw.writer.writeAll("]}");
+    const many_dom = extractPromptHints(alloc, many_aw.written());
+    try std.testing.expect(many_dom.estimated_prompt_tokens >= 100 * ESTIMATED_TOKENS_PER_MESSAGE_FRAME);
+    const many_raw = countMediaAndTextTokensRaw(many_aw.written());
+    try std.testing.expectEqual(@as(u64, 100) * ESTIMATED_TOKENS_PER_MESSAGE_FRAME, many_raw.framing_tokens);
 
     const ok_resp = try buildJsonOkResponse(alloc, "{\"status\":\"ok\"}");
     defer alloc.free(ok_resp);
@@ -1636,11 +1666,12 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
         "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"search\",\"description\":\"Search documents across the corpus\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}}}}}],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"out\",\"schema\":{\"type\":\"object\"}}}}",
     );
     try std.testing.expect(with_tools.estimated_prompt_tokens > no_tools.estimated_prompt_tokens + 40);
+    const no_text_fmt = extractPromptHints(alloc, "{\"input\":\"hi\"}");
     const with_text_fmt = extractPromptHints(
         alloc,
         "{\"input\":\"hi\",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"out\",\"schema\":{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"}}}}}}",
     );
-    try std.testing.expect(with_text_fmt.estimated_prompt_tokens > no_tools.estimated_prompt_tokens + 20);
+    try std.testing.expect(with_text_fmt.estimated_prompt_tokens > no_text_fmt.estimated_prompt_tokens + 20);
 
     const with_tool_history = extractPromptHints(
         alloc,
