@@ -617,12 +617,39 @@ pub inline fn kvDsaLayerBytesPerToken(mode: KvCacheMode, head_dim: u64, idx_dim:
     };
 }
 
+pub inline fn kvPoolBlockBytesK(mode: KvCacheMode, dim: u64) u64 {
+    return switch (mode) {
+        .fp16 => @as(u64, KV_BLOCK_SIZE) * dim * 2,
+        .int8_per32 => @as(u64, KV_BLOCK_SIZE) * (dim + (dim / 32) * 2),
+        else => @as(u64, KV_BLOCK_SIZE) * kv_pager.headRecordBytesK(mode, @intCast(dim)),
+    };
+}
+
+pub inline fn kvPoolBlockBytesV(mode: KvCacheMode, dim: u64) u64 {
+    return switch (mode) {
+        .fp16 => @as(u64, KV_BLOCK_SIZE) * dim * 2,
+        .int8_per32 => @as(u64, KV_BLOCK_SIZE) * (dim + (dim / 32) * 2),
+        else => @as(u64, KV_BLOCK_SIZE) * kv_pager.headRecordBytesV(mode, @intCast(dim)),
+    };
+}
+
 pub inline fn kvPoolBlockBytes(mode: KvCacheMode, dim: u64) u64 {
     return switch (mode) {
         .fp16 => @as(u64, KV_BLOCK_SIZE) * dim * 2,
         .int8_per32 => @as(u64, KV_BLOCK_SIZE) * (dim + (dim / 32) * 2),
         else => @as(u64, KV_BLOCK_SIZE) * kv_pager.mlaLatentRecordBytes(mode, @intCast(dim)),
     };
+}
+
+test "mistral5 kvPoolBlockBytesK/V matches asymmetric hi2-5b kvDsaLayerBytesPerToken" {
+    const t = std.testing;
+    const kb = kvPoolBlockBytesK(.hi2_5b, 128);
+    const vb = kvPoolBlockBytesV(.hi2_5b, 128);
+    const ikb = kvPoolBlockBytes(.hi2_5b, 128);
+    try t.expectEqual(@as(u64, KV_BLOCK_SIZE) * 104, kb);
+    try t.expectEqual(@as(u64, KV_BLOCK_SIZE) * 72, vb);
+    try t.expectEqual(@as(u64, KV_BLOCK_SIZE) * 88, ikb);
+    try t.expectEqual(@as(u64, KV_BLOCK_SIZE) * kvDsaLayerBytesPerToken(.hi2_5b, 128, 128), kb + vb + ikb);
 }
 
 pub inline fn isKvO1Tier0Active(kv_o1: ?kv_o1_mod.KvO1EngineOptions) bool {

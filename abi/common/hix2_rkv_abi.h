@@ -26,7 +26,7 @@ struct Hix2RkvRoundtripArgs {
     uint64_t packed_va;  /* uint8_t[n_heads * record_bytes] */
     uint64_t out_va;     /* float[n_heads * head_dim] */
     uint32_t n_heads;
-    uint32_t head_dim;   /* positive multiple of 32 */
+    uint32_t head_dim;   /* positive multiple of 64 (even g32 count; 4B-aligned [hi2]/[hi1]) */
     uint32_t kv_mode;    /* HIX2_KV_MODE_HI2_* / HI4_KV */
     uint32_t pad0;
 };

@@ -149,6 +149,7 @@ static inline uint16_t rkv_choose_midrise_scale_f16(
     return best_h;
 }
 
+// Requires `head_dim` to be a positive multiple of 64 (even g32 count) so [hi2]/[hi1] are 4B-aligned.
 static inline void rkv_encode_group32(
     float y, uint32_t lane, uint32_t group_idx, uint32_t head_dim,
     uint32_t kv_mode, device uint8_t* row_ptr) {
@@ -211,6 +212,7 @@ static inline void rkv_encode_group32(
     }
 }
 
+// Requires `head_dim` to be a positive multiple of 64 (even g32 count) so [hi2]/[hi1] are 4B-aligned.
 static inline float rkv_decode_group32(
     uint32_t lane, uint32_t group_idx, uint32_t head_dim,
     uint32_t kv_mode, device const uint8_t* row_ptr) {

@@ -167,7 +167,7 @@ pub fn kvPoolBlockBytesTotal(
     kv_mode: types.KvCacheMode,
 ) u64 {
     const n_dsa_all: u64 = n_dsa + @as(u64, if (has_mtp) 1 else 0);
-    return n_dsa_all * (types.kvPoolBlockBytes(kv_mode, mc.head_dim) * 2 + types.kvPoolBlockBytes(kv_mode, mc.dsa_head_dim));
+    return n_dsa_all * (types.kvPoolBlockBytesK(kv_mode, mc.head_dim) + types.kvPoolBlockBytesV(kv_mode, mc.head_dim) + types.kvPoolBlockBytes(kv_mode, mc.dsa_head_dim));
 }
 
 pub fn kvIdxPoolBlockBytesTotal(

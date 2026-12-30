@@ -162,6 +162,7 @@ __device__ __forceinline__ uint32_t rkv_record_bytes(uint32_t kv_mode, uint32_t 
 }
 
 // Encode one 32-channel rotated group in a Wave32 (1 channel/lane) into `row_ptr`.
+// Requires `head_dim` to be a positive multiple of 64 (even group count) so [hi2]/[hi1] are 4B-aligned.
 __device__ __forceinline__ void rkv_encode_group32(
     float y, uint32_t lane, uint32_t group_idx, uint32_t head_dim,
     uint32_t kv_mode, G_PTR(uint8_t) row_ptr) {
@@ -228,6 +229,7 @@ __device__ __forceinline__ void rkv_encode_group32(
 }
 
 // Decode one 32-channel rotated group in a Wave32 (1 channel/lane) from `row_ptr`.
+// Requires `head_dim` to be a positive multiple of 64 (even group count) so [hi2]/[hi1] are 4B-aligned.
 __device__ __forceinline__ float rkv_decode_group32(
     uint32_t lane, uint32_t group_idx, uint32_t head_dim,
     uint32_t kv_mode, G_CPTR(uint8_t) row_ptr) {
@@ -265,12 +267,12 @@ __device__ __forceinline__ float rkv_decode_group32(
 // Canonical HI4 midrise bias helper for online Q8 x K4 (`sdot4`) dot product over one 32-ch group:
 //   dot = s_q * s_k * sum(q_i * k_i) + (0.5 * s_q * sum(q_i)) * s_k
 __device__ __forceinline__ float rkv_hi4_q8_dot_group32(
-    const int32_t (&q_i8x4)[8], float s_q, float bias_q,
-    const int32_t (&k_i8x4)[8], float s_k) {
+    const uint32_t (&q_i8x4)[8], float s_q, float bias_q,
+    const uint32_t (&k_i8x4)[8], float s_k) {
     int32_t acc = 0;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        acc = kir_dot4_i8(q_i8x4[i], k_i8x4[i], acc);
+        acc = kir_dot4_i8(static_cast<int32_t>(q_i8x4[i]), static_cast<int32_t>(k_i8x4[i]), acc);
     }
     return fmaf(static_cast<float>(acc) * s_q + bias_q, s_k, 0.0f);
 }
@@ -279,6 +281,7 @@ __device__ __forceinline__ float rkv_hi4_q8_dot_group32(
 __device__ __forceinline__ void rkv_encode_roundtrip_body(const Hix2RkvRoundtripArgs& a) {
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (a.head_dim == 0u || (a.head_dim & 63u) != 0u) return;
     const uint32_t groups_per_head = a.head_dim >> 5;
     const uint32_t total_groups = a.n_heads * groups_per_head;
     if (wave >= total_groups) return;
