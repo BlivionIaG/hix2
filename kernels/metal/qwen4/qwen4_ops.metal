@@ -4952,37 +4952,91 @@ kernel void hix2_qwen4_router_logits_nax_sk32_f32(
 #endif
 
 // Fused SK=32 partial-sum reduction + top-k router select (pairs with router_logits_nax_sk32_f32).
-// Grid: (ceil(M/4), 1, 1), Threadgroup: (128, 1, 1). Deterministic FP32 sum, zero atomics.
+// Grid: (M, 1, 1), Threadgroup: (256, 1, 1). All 256 threads reduce [32, M, E] in parallel,
+// then 1 TG barrier + wave 0 zero-barrier softmax/top-k (7.4x faster than 1-TG 128t on M5U).
 kernel void hix2_qwen4_router_select_batch_sk32_f32(
     constant Hix2Qwen4RouterSelectArgs& args [[buffer(0)]],
     uint3 bg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-    const uint wave = tid >> 5;
-    const uint lane = tid & 31u;
-    const uint t = bg.x * 4u + wave;
+    threadgroup float s_v[512];
+    const uint t = bg.x;
     if (t >= args.m_tokens || args.num_experts == 0u || args.num_experts > 512u ||
         args.top_k == 0u || args.top_k > args.num_experts) return;
     const uint ne = args.num_experts;
     const uint M = args.m_tokens;
-    const device float* partials = reinterpret_cast<const device float*>(args.logits_va);
+    const uint64_t stride_sk = uint64_t(M) * ne;
+    const device float* partials = reinterpret_cast<const device float*>(args.logits_va) + uint64_t(t) * ne;
+    for (uint e = tid; e < ne; e += 256u) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint sk = 0u; sk < 32u; ++sk) {
+            acc += partials[uint64_t(sk) * stride_sk + e];
+        }
+        s_v[e] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid >= 32u) return;
+    const uint lane = tid;
     device uint32_t* oids = reinterpret_cast<device uint32_t*>(args.out_ids_va) + uint64_t(t) * args.top_k;
     device float* owts = reinterpret_cast<device float*>(args.out_weights_va) + uint64_t(t) * args.top_k;
-    const uint64_t stride_sk = uint64_t(M) * ne;
+    if (ne == 256u) {
+        float vals[8];
+        float mx = -1.0e30f;
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            const float v = s_v[j * 32u + lane];
+            vals[j] = v;
+            mx = max(mx, v);
+        }
+        mx = simd_max(mx);
+        float sum_e = 0.0f;
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            const float p = exp(vals[j] - mx);
+            vals[j] = p;
+            sum_e += p;
+        }
+        const float inv_s = 1.0f / max(simd_sum(sum_e), 1.0e-30f);
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) vals[j] *= inv_s;
+
+        float sel_sum = 0.0f;
+        for (uint k = 0u; k < args.top_k; ++k) {
+            float best_v = -1.0f;
+            uint best_i = 0xFFFFFFFFu;
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                const uint e = j * 32u + lane;
+                if (vals[j] > best_v || (vals[j] == best_v && e < best_i)) {
+                    best_v = vals[j];
+                    best_i = e;
+                }
+            }
+            const float g_max = simd_max(best_v);
+            const uint win_i = simd_min((best_v == g_max) ? best_i : 0xFFFFFFFFu);
+            if (lane == 0u) {
+                oids[k] = win_i;
+                owts[k] = g_max;
+            }
+            sel_sum += g_max;
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) {
+                if (j * 32u + lane == win_i) vals[j] = -2.0f;
+            }
+        }
+        if ((args.norm_topk_prob & HIX2_QWEN4_ROUTER_NORM_BIT) != 0u && sel_sum > 0.0f && lane == 0u) {
+            const float inv_sel = 1.0f / sel_sum;
+            for (uint k = 0u; k < args.top_k; ++k) owts[k] *= inv_sel;
+        }
+        return;
+    }
 
     float vals[16];
     float mx = -1.0e30f;
     #pragma unroll
     for (uint j = 0u; j < 16u; ++j) {
         const uint e = j * 32u + lane;
-        float v = -1.0e30f;
-        if (e < ne) {
-            v = 0.0f;
-            const uint64_t base_e = uint64_t(t) * ne + e;
-            #pragma unroll
-            for (uint sk = 0u; sk < 32u; ++sk) {
-                v += partials[uint64_t(sk) * stride_sk + base_e];
-            }
-        }
+        const float v = (e < ne) ? s_v[e] : -1.0e30f;
         vals[j] = v;
         mx = max(mx, v);
     }

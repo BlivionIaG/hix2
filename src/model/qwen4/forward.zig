@@ -10066,7 +10066,7 @@ fn submitLayerMoePreRouter(
                         .pad2 = 0,
                     };
                     if (use_rtr_sk32) {
-                        try self.device.submitKernelEx(rk.q, rk.k.router_select_batch_sk32.?, .{ (m_tot + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
+                        try self.device.submitKernelEx(rk.q, rk.k.router_select_batch_sk32.?, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
                     } else if (m_tot > 4) {
                         try self.device.submitKernelEx(rk.q, rk.k.router_select_batch, .{ (m_tot + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
                     } else {
@@ -10219,7 +10219,7 @@ fn submitLayerMoePreRouter(
                 };
                 try self.device.submitKernelEx(rk.q, rk.k.solospec.router_shared_topk, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sr), null, q_pipe);
             } else if (use_rtr_sk32) {
-                try self.device.submitKernelEx(rk.q, rk.k.router_select_batch_sk32.?, .{ (m_tot + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
+                try self.device.submitKernelEx(rk.q, rk.k.router_select_batch_sk32.?, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
             } else if (m_tot > 4) {
                 try self.device.submitKernelEx(rk.q, rk.k.router_select_batch, .{ (m_tot + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rs), null, q_pipe);
             } else {
