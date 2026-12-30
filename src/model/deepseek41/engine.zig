@@ -1250,11 +1250,22 @@ pub const DeepSeek41Engine = struct {
         ms_per_tok_ema: f64,
         target_ms: f64,
     ) usize {
+        return computeAdaptivePrefillChunkEx(rem, max_chunk, has_ready_decode, ms_per_tok_ema, target_ms, MIXED_PREFILL_MIN_CHUNK);
+    }
+
+    pub fn computeAdaptivePrefillChunkEx(
+        rem: usize,
+        max_chunk: u32,
+        has_ready_decode: bool,
+        ms_per_tok_ema: f64,
+        target_ms: f64,
+        min_chunk: u32,
+    ) usize {
         if (rem == 0) return 0;
         const max_c: usize = @max(@as(usize, 1), max_chunk);
         if (!has_ready_decode) return @min(rem, max_c);
         const ceil_c: usize = @min(max_c, @as(usize, MIXED_PREFILL_MAX_CHUNK));
-        const floor_c: usize = @min(ceil_c, @as(usize, MIXED_PREFILL_MIN_CHUNK));
+        const floor_c: usize = @min(ceil_c, @as(usize, min_chunk));
         if (ms_per_tok_ema <= 0.0) return @min(rem, @min(ceil_c, @as(usize, 256)));
         const raw_f = target_ms / ms_per_tok_ema;
         if (raw_f <= @as(f64, @floatFromInt(floor_c))) return @min(rem, floor_c);
@@ -1774,12 +1785,17 @@ pub const DeepSeek41Engine = struct {
             if (!sl.in_use or sl.processed_pos >= sl.orig_prompt_len) continue;
             const rem = sl.orig_prompt_len - sl.processed_pos;
             const has_dec = self.hasReadyDecode();
-            var chunk = computeAdaptivePrefillChunk(
+            // Keep dual-stage FITQ2 prefill engaged (>= 256 tokens in runner.zig) during mixed mode
+            // so slow non-staged chunks (128 tok @ 89 tok/s) never take longer than staged 256 tok @ 247 tok/s.
+            const fitq2_dual_stage = if (self.rn.ranks[0].w.fitq2_pager) |pager| pager.canUsePrefillDualStage() else false;
+            const min_mixed_chunk: u32 = if (fitq2_dual_stage) 256 else MIXED_PREFILL_MIN_CHUNK;
+            var chunk = computeAdaptivePrefillChunkEx(
                 rem,
                 self.cfg.max_chunk,
                 has_dec,
                 self.prefill_ms_per_tok_ema,
                 MIXED_PREFILL_TARGET_MS,
+                min_mixed_chunk,
             );
             const save_ckpts = (self.host_prefix_cache.max_bytes > 0 and !sl.kv.kv_ring_active and self.host_prefix_cache.ckpt_interval > 0);
             if (save_ckpts) {
@@ -1789,12 +1805,13 @@ pub const DeepSeek41Engine = struct {
             const start_pos = sl.processed_pos;
             const next_pos = sl.processed_pos + chunk;
             const next_hint: ?ds41_runner.EngramPrefetchHint = if (rem > chunk) blk_nh: {
-                const raw_next = computeAdaptivePrefillChunk(
+                const raw_next = computeAdaptivePrefillChunkEx(
                     rem - chunk,
                     self.cfg.max_chunk,
                     has_dec,
                     self.prefill_ms_per_tok_ema,
                     MIXED_PREFILL_TARGET_MS,
+                    min_mixed_chunk,
                 );
                 const next_chunk = if (save_ckpts)
                     alignChunkToCheckpoint(next_pos, raw_next, self.host_prefix_cache.ckpt_interval)
@@ -3084,8 +3101,9 @@ test "deepseek41 computeAdaptivePrefillChunk and alignChunkToCheckpoint prevent 
 
     // Ready decode with uninitialized EMA: conservative 256-token start.
     try std.testing.expectEqual(@as(usize, 256), DeepSeek41Engine.computeAdaptivePrefillChunk(8192, 2048, true, 0.0, 150.0));
-    // Slow prefill (2.0 ms/tok -> 75 tok target): floor at 128 tokens.
+    // Slow prefill (2.0 ms/tok -> 75 tok target): floor at 128 tokens (or 256 when FITQ2 dual-stage requires >= 256).
     try std.testing.expectEqual(@as(usize, 128), DeepSeek41Engine.computeAdaptivePrefillChunk(8192, 2048, true, 2.0, 150.0));
+    try std.testing.expectEqual(@as(usize, 256), DeepSeek41Engine.computeAdaptivePrefillChunkEx(8192, 2048, true, 4.0, 150.0, 256));
     // Medium prefill (0.45 ms/tok -> 333 -> 64-aligned 320).
     try std.testing.expectEqual(@as(usize, 320), DeepSeek41Engine.computeAdaptivePrefillChunk(8192, 2048, true, 0.45, 150.0));
     // Fast prefill (0.1 ms/tok -> 1500): capped at MIXED_PREFILL_MAX_CHUNK (512).
