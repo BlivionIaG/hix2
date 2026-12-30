@@ -2030,7 +2030,10 @@ pub const Qwen4Engine = struct {
                 .{ 0, 0 };
             const p2p_va: u64 = if (self.tp_group) |*tg| tg.state_vas[r] else 0;
 
-            const mega_k = if (is_hi2v7)
+            const tgt0 = self.device.gfxTarget(@intCast(rk.dev_idx));
+            const is_rdna1_fitq2_tp = is_fitq2 and is_tp and (tgt0 >= 100100 and tgt0 < 100200);
+            const skip_decode_mega = is_hi2v7 or is_rdna1_fitq2_tp;
+            const mega_k = if (skip_decode_mega)
                 std.mem.zeroes(hal.KernelDesc)
             else if (is_fitq2) blk_f2: {
                 const k = if (is_tp) rk.k.decode_megakernel_fitq2_tp else rk.k.decode_megakernel_fitq2;
@@ -2104,7 +2107,7 @@ pub const Qwen4Engine = struct {
                 .logits_va = rk.scratch.logits.va,
             };
 
-            if (!is_hi2v7) {
+            if (!skip_decode_mega) {
                 const mw = try megakernel.Qwen4MegaWorker.init(
                 self.allocator,
                 self.device,
