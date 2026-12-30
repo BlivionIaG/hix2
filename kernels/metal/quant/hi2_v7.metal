@@ -1837,13 +1837,6 @@ static inline float hix2_v7_gemv_dot_aos_fast_impl(
     const uint32_t sh1_9 = 31u - sb0_9;
     const uint32_t sh0_9_64 = 40u - sb0_9;
 
-    // ksc7 (CID=18)
-    int s7 = static_cast<int>(2u * lane + 1u) * 7 - 24;
-    if (s7 < 0) s7 += 448;
-    const uint32_t wi0_7 = static_cast<uint32_t>(s7 >> 5);
-    const uint32_t sb0_7 = static_cast<uint32_t>(s7 & 31);
-    const uint32_t wi1_7 = (wi0_7 + 1u < 14u) ? (wi0_7 + 1u) : 0u;
-
     // ksc10 (CID=38)
     int s10 = static_cast<int>(2u * lane + 1u) * 10 - 24;
     if (s10 < 0) s10 += 640;
@@ -1855,40 +1848,28 @@ static inline float hix2_v7_gemv_dot_aos_fast_impl(
 
     auto decode_w = [&](device const uint32_t* wptr, thread uint32_t& q03, thread uint32_t& q47) {
         if (CID == 6u) {
-            const uint32_t cur = wptr[r8];
-            const uint32_t prev = wptr[prev8];
-            const uint64_t pair64 = (uint64_t(prev) << 32) | cur;
-            const uint32_t x0 = h ? (cur >> 8) : static_cast<uint32_t>(pair64 >> 24);
-            const uint32_t x1 = h ? cur : static_cast<uint32_t>(pair64 >> 16);
+            uint32_t x0 = 0u, x1 = 0u;
+            hix2_metal::kir_metal_hi2_extract_l1_cid9_pair(wptr, r8, prev8, h, x0, x1);
             const uint32_t f_sh = wptr[f_src_t6] >> f_sh_t6;
             q03 = hix2_v6_decode_tri_f1_k(x0, f_sh & 0x01010101u, k0, 3u);
             q47 = hix2_v6_decode_tri_f1_k(x1, (f_sh >> 1) & 0x01010101u, k1, 3u);
         } else if (CID == 9u) {
-            const uint32_t cur = wptr[r8];
-            const uint32_t prev = wptr[prev8];
-            const uint64_t pair64 = (uint64_t(prev) << 32) | cur;
-            const uint32_t x0 = h ? (cur >> 8) : static_cast<uint32_t>(pair64 >> 24);
-            const uint32_t x1 = h ? cur : static_cast<uint32_t>(pair64 >> 16);
+            uint32_t x0 = 0u, x1 = 0u;
+            hix2_metal::kir_metal_hi2_extract_l1_cid9_pair(wptr, r8, prev8, h, x0, x1);
             const uint32_t fw = wptr[f_src_t9];
             const uint32_t f0 = (h ? (fw >> 2) : (fw << 2)) & 0x0C0C0C0Cu;
             const uint32_t f1 = (h ? (fw >> 4) : fw) & 0x0C0C0C0Cu;
             q03 = hix2_v6_decode_cid9_k(x0, f0, k0);
             q47 = hix2_v6_decode_cid9_k(x1, f1, k1);
         } else if (CID == 10u) {
-            const uint32_t wa = wptr[wi0_9];
-            const uint32_t wb = wptr[wi1_9];
-            const uint64_t pair64 = uint64_t(wb) | (uint64_t(wa) << 32);
-            const uint32_t x1 = static_cast<uint32_t>(pair64 >> sh1_9) & 0xFFFFFFu;
-            const uint32_t x0 = static_cast<uint32_t>(pair64 >> sh0_9_64) & 0xFFFFFFu;
+            uint32_t x0 = 0u, x1 = 0u;
+            hix2_metal::kir_metal_hi2_extract_l1_dual(wptr, wi0_9, wi1_9, sh0_9_64, sh1_9, 0xFFFFFFu, x0, x1);
             const uint32_t f_sh = wptr[f_src_10] >> (h * 4u);
             q03 = hix2_v6_decode_cid9_k(x0, (f_sh << 2) & 0x0C0C0C0Cu, k0);
             q47 = hix2_v6_decode_cid9_k(x1, f_sh & 0x0C0C0C0Cu, k1);
         } else if (CID == 17u) {
-            const uint32_t wa = wptr[wi0_9];
-            const uint32_t wb = wptr[wi1_9];
-            const uint64_t pair64 = uint64_t(wb) | (uint64_t(wa) << 32);
-            const uint32_t x1 = static_cast<uint32_t>(pair64 >> sh1_9) & 0xFFFFFFu;
-            const uint32_t x0 = static_cast<uint32_t>(pair64 >> sh0_9_64) & 0xFFFFFFu;
+            uint32_t x0 = 0u, x1 = 0u;
+            hix2_metal::kir_metal_hi2_extract_l1_dual(wptr, wi0_9, wi1_9, sh0_9_64, sh1_9, 0xFFFFFFu, x0, x1);
             const uint32_t f_sh = wptr[f_src_17] >> f_sh_t6;
             const uint32_t a0 = hix2_v6_umul24(x0, k0);
             const uint32_t a1 = hix2_v6_umul24(x1, k1);
@@ -1897,12 +1878,8 @@ static inline float hix2_v7_gemv_dot_aos_fast_impl(
             q03 = ((vs0 + (f_sh & 0x01010101u) * 32u) - 0x10101010u) ^ 0x80808080u;
             q47 = ((vs1 + ((f_sh >> 1) & 0x01010101u) * 32u) - 0x10101010u) ^ 0x80808080u;
         } else if (CID == 18u) {
-            const uint32_t wa = wptr[wi0_7];
-            const uint32_t wb = wptr[wi1_7];
-            const uint64_t pair64 = uint64_t(wb) | (uint64_t(wa) << 32);
-            const uint32_t w31 = static_cast<uint32_t>(pair64 >> (33u - sb0_7));
-            const uint32_t x0 = (w31 >> 7) & 0xFFFFFFu;
-            const uint32_t x1 = w31 & 0xFFFFFFu;
+            uint32_t x0 = 0u, x1 = 0u;
+            hix2_metal::kir_metal_hi2_extract_l1_ksc7_pair(wptr, lane, x0, x1);
             const uint32_t f_sh = wptr[f_src_18] >> (h * 4u);
             const uint32_t a0 = hix2_v6_umul24(x0, k0);
             const uint32_t a1 = hix2_v6_umul24(x1, k1);
@@ -1913,11 +1890,8 @@ static inline float hix2_v7_gemv_dot_aos_fast_impl(
             q03 = (((fw0 << 2) + fw0) + vs0) ^ 0x80808080u;
             q47 = (((fw1 << 2) + fw1) + vs1) ^ 0x80808080u;
         } else {
-            const uint32_t wa = wptr[wi0_10];
-            const uint32_t wb = wptr[wi1_10];
-            const uint64_t pair64 = uint64_t(wb) | (uint64_t(wa) << 32);
-            const uint32_t x0 = static_cast<uint32_t>(pair64 >> sh0_10) & 0xFFFFFFu;
-            const uint32_t x1 = static_cast<uint32_t>(pair64 >> sh1_10) & 0xFFFFFFu;
+            uint32_t x0 = 0u, x1 = 0u;
+            hix2_metal::kir_metal_hi2_extract_l1_ksc10_pair(wptr, wi0_10, wi1_10, sh0_10, sh1_10, x0, x1);
             const uint32_t f_raw = wptr[f_src_38];
             const uint32_t a0 = hix2_v6_umul24(x0, k0);
             const uint32_t a1 = hix2_v6_umul24(x1, k1);
@@ -1930,11 +1904,8 @@ static inline float hix2_v7_gemv_dot_aos_fast_impl(
 
     auto dec_dot_f32 = [&](device const uint32_t* wptr, uint2 xv, float4 acc) -> float4 {
         if (CID == 9u) {
-            const uint32_t cur = wptr[r8];
-            const uint32_t prev = wptr[prev8];
-            const uint64_t pair64 = (uint64_t(prev) << 32) | cur;
-            const uint32_t x0 = h ? (cur >> 8) : static_cast<uint32_t>(pair64 >> 24);
-            const uint32_t x1 = h ? cur : static_cast<uint32_t>(pair64 >> 16);
+            uint32_t x0 = 0u, x1 = 0u;
+            hix2_metal::kir_metal_hi2_extract_l1_cid9_pair(wptr, r8, prev8, h, x0, x1);
             const uint32_t fw = wptr[f_src_t9];
             const uint32_t f0 = (h ? (fw >> 2) : (fw << 2)) & 0x0C0C0C0Cu;
             const uint32_t f1 = (h ? (fw >> 4) : fw) & 0x0C0C0C0Cu;
@@ -1943,22 +1914,16 @@ static inline float hix2_v7_gemv_dot_aos_fast_impl(
             acc = fma(float4(as_type<char4>(q0)), float4(as_type<char4>(xv.x)), acc);
             return fma(float4(as_type<char4>(q1)), float4(as_type<char4>(xv.y)), acc);
         } else if (CID == 10u) {
-            const uint32_t wa = wptr[wi0_9];
-            const uint32_t wb = wptr[wi1_9];
-            const uint64_t pair64 = uint64_t(wb) | (uint64_t(wa) << 32);
-            const uint32_t x1 = static_cast<uint32_t>(pair64 >> sh1_9) & 0xFFFFFFu;
-            const uint32_t x0 = static_cast<uint32_t>(pair64 >> sh0_9_64) & 0xFFFFFFu;
+            uint32_t x0 = 0u, x1 = 0u;
+            hix2_metal::kir_metal_hi2_extract_l1_dual(wptr, wi0_9, wi1_9, sh0_9_64, sh1_9, 0xFFFFFFu, x0, x1);
             const uint32_t f_sh = wptr[f_src_10] >> (h * 4u);
             const uint32_t q0 = hix2_v6_decode_cid9_k(x0, (f_sh << 2) & 0x0C0C0C0Cu, k0);
             const uint32_t q1 = hix2_v6_decode_cid9_k(x1, f_sh & 0x0C0C0C0Cu, k1);
             acc = fma(float4(as_type<char4>(q0)), float4(as_type<char4>(xv.x)), acc);
             return fma(float4(as_type<char4>(q1)), float4(as_type<char4>(xv.y)), acc);
         } else if (CID == 17u) {
-            const uint32_t wa = wptr[wi0_9];
-            const uint32_t wb = wptr[wi1_9];
-            const uint64_t pair64 = uint64_t(wb) | (uint64_t(wa) << 32);
-            const uint32_t x1 = static_cast<uint32_t>(pair64 >> sh1_9) & 0xFFFFFFu;
-            const uint32_t x0 = static_cast<uint32_t>(pair64 >> sh0_9_64) & 0xFFFFFFu;
+            uint32_t x0 = 0u, x1 = 0u;
+            hix2_metal::kir_metal_hi2_extract_l1_dual(wptr, wi0_9, wi1_9, sh0_9_64, sh1_9, 0xFFFFFFu, x0, x1);
             const uint32_t f_sh = wptr[f_src_17] >> f_sh_t6;
             const uint32_t f0 = f_sh & 0x01010101u;
             const uint32_t f1 = (f_sh >> 1) & 0x01010101u;
@@ -1968,12 +1933,8 @@ static inline float hix2_v7_gemv_dot_aos_fast_impl(
             const uint32_t j1 = ((a1 >> 1) & 0x77777777u) | (f1 << 7);
             return hix2_v7_fma_f32_lut256(tg_lut, j0, j1, xv, acc);
         } else if (CID == 18u) {
-            const uint32_t wa = wptr[wi0_7];
-            const uint32_t wb = wptr[wi1_7];
-            const uint64_t pair64 = uint64_t(wb) | (uint64_t(wa) << 32);
-            const uint32_t w31 = static_cast<uint32_t>(pair64 >> (33u - sb0_7));
-            const uint32_t x0 = (w31 >> 7) & 0xFFFFFFu;
-            const uint32_t x1 = w31 & 0xFFFFFFu;
+            uint32_t x0 = 0u, x1 = 0u;
+            hix2_metal::kir_metal_hi2_extract_l1_ksc7_pair(wptr, lane, x0, x1);
             const uint32_t f_sh = wptr[f_src_18] >> (h * 4u);
             const uint32_t f0 = (f_sh << 2) & 0x0C0C0C0Cu;
             const uint32_t f1 = f_sh & 0x0C0C0C0Cu;
@@ -1983,11 +1944,8 @@ static inline float hix2_v7_gemv_dot_aos_fast_impl(
             const uint32_t i1 = (a1 >> 1) & 0x77777777u;
             return hix2_v7_fma_f32_c18(tg_lut, i0, i1, f0, f1, xv, acc);
         } else {
-            const uint32_t wa = wptr[wi0_10];
-            const uint32_t wb = wptr[wi1_10];
-            const uint64_t pair64 = uint64_t(wb) | (uint64_t(wa) << 32);
-            const uint32_t x0 = static_cast<uint32_t>(pair64 >> sh0_10) & 0xFFFFFFu;
-            const uint32_t x1 = static_cast<uint32_t>(pair64 >> sh1_10) & 0xFFFFFFu;
+            uint32_t x0 = 0u, x1 = 0u;
+            hix2_metal::kir_metal_hi2_extract_l1_ksc10_pair(wptr, wi0_10, wi1_10, sh0_10, sh1_10, x0, x1);
             const uint32_t f_raw = wptr[f_src_38];
             const uint32_t f0 = (f_raw >> f_sh_t6) & 0x01010101u;
             const uint32_t f1 = (f_raw >> (f_sh_t6 + 1u)) & 0x01010101u;
