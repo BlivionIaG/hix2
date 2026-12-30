@@ -1531,7 +1531,10 @@ kernel void hix2_v7_gemm_plain8_nax_32x64(
 }
 
 // Grid: (ceil(r_total/64), ceil(m_tokens/64), 1), Threadgroup: (128, 1, 1)
-// Uses direct device tensor tA + 8 KiB tg_b at BK=128 (0 tg_a, 0 tg_c, 1.37x vs 32x64 on M5U).
+// Uses direct device tensor tA + 8 KiB tg_b ONLY at BK=128 (4 TGs/core, 132-145 TOPS on M5U).
+// Do NOT declare fallback threadgroup arrays in this kernel: Metal allocates all TG memory
+// unconditionally even after an early return, which previously blew TG from 8 KiB -> 24 KiB (75 TOPS).
+// Callers must guard (k_cols & 127) == 0 && (x_stride & 15) == 0 (else dispatch 32x64).
 kernel void hix2_v7_gemm_plain8_nax_64x64(
     constant Hix2Hi2V7MatmulArgs& args [[buffer(0)]],
     uint3 tg_id [[threadgroup_position_in_grid]],
@@ -1541,80 +1544,79 @@ kernel void hix2_v7_gemm_plain8_nax_64x64(
     const uint32_t r_total = desc->r_total;
     const uint32_t k_cols = desc->k_cols;
     const uint32_t x_stride = (args.x_stride != 0u) ? args.x_stride : k_cols;
-    if ((k_cols & 127u) == 0u && (x_stride & 15u) == 0u) {
-        const uint32_t n_rt = r_total >> 4;
-        const uint32_t m0 = tg_id.y * 64u;
-        const uint32_t r0 = tg_id.x * 64u;
-        if (m0 >= args.m_tokens || r0 >= r_total) return;
+    if ((k_cols & 127u) != 0u || (x_stride & 15u) != 0u) return;
 
-        const uint32_t x_raw_stride = (args.x_raw_stride != 0u) ? args.x_raw_stride : k_cols;
-        const uint32_t out_stride = (args.out_stride != 0u) ? args.out_stride : r_total;
-        const bool out_f32 = ((args.flags & HIX2_HI2V7_OUT_F32_BIT) != 0u);
-        const bool x_raw_f32 = ((args.flags & HIX2_HI2V7_X_RAW_F32_BIT) != 0u);
-        device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
-        device int8_t* x_i8 = reinterpret_cast<device int8_t*>(args.x_i8_va);
+    const uint32_t n_rt = r_total >> 4;
+    const uint32_t m0 = tg_id.y * 64u;
+    const uint32_t r0 = tg_id.x * 64u;
+    if (m0 >= args.m_tokens || r0 >= r_total) return;
 
-        threadgroup int8_t tg_b[64 * 128]; // 8 KiB only (4 TGs/core!)
-        using dev_i8_t = metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>;
-        using tg_i8_t = metal::tensor<threadgroup int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>;
-        dev_i8_t tA(x_i8, metal::dextents<int32_t, 2>(int(k_cols), int(args.m_tokens)), metal::array<int32_t, 2>{1, int(x_stride)});
-        tg_i8_t tB(tg_b, metal::dextents<int32_t, 2>(128, 64), metal::array<int32_t, 2>{1, 128});
-        constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
-            64, 64, 128, false, true, false,
-            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-        mpp::tensor_ops::matmul2d<mm_desc, metal::execution_simdgroups<4>> op;
-        auto cT = op.template get_destination_cooperative_tensor<decltype(tA.slice(0, 0)), tg_i8_t, int32_t>();
-        constexpr uint32_t CAP = (64u * 64u) / 128u;
-        #pragma unroll
-        for (uint16_t i = 0u; i < CAP; ++i) cT[i] = 0;
+    const uint32_t x_raw_stride = (args.x_raw_stride != 0u) ? args.x_raw_stride : k_cols;
+    const uint32_t out_stride = (args.out_stride != 0u) ? args.out_stride : r_total;
+    const bool out_f32 = ((args.flags & HIX2_HI2V7_OUT_F32_BIT) != 0u);
+    const bool x_raw_f32 = ((args.flags & HIX2_HI2V7_X_RAW_F32_BIT) != 0u);
+    const bool has_qad = (desc->qad_scale_mult_va != 0ull);
+    const bool has_out = (desc->k_out != 0u && desc->out_idx_va != 0ull && desc->out_w_va != 0ull && desc->out_scale_va != 0ull && args.x_raw_va != 0ull);
+    device const uint32_t* codes = reinterpret_cast<device const uint32_t*>(desc->codes_va);
+    device int8_t* x_i8 = reinterpret_cast<device int8_t*>(args.x_i8_va);
 
-        const uint64_t kt_stride_words = uint64_t(n_rt) * 64u;
-        const uint32_t n_chunks = k_cols >> 7;
-        for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
-            const uint32_t kt0 = ch << 3;
-            for (uint32_t i = tid; i < 512u; i += 128u) {
-                const uint32_t tile_idx = i >> 4;
-                const uint32_t row_in = i & 15u;
-                const uint32_t kt_l = tile_idx & 7u;
-                const uint32_t rt_l = tile_idx >> 3;
-                const uint32_t rt = (r0 >> 4) + rt_l;
-                uint4 v = uint4(0u);
-                if (rt < n_rt) {
-                    v = *reinterpret_cast<device const uint4*>(
-                        codes + uint64_t(kt0 + kt_l) * kt_stride_words + uint64_t(rt) * 64u + uint64_t(row_in) * 4u);
-                }
-                *reinterpret_cast<threadgroup uint4*>(tg_b + ((rt_l << 4) + row_in) * 128u + (kt_l << 4)) = v;
+    threadgroup int8_t tg_b[64 * 128]; // 8 KiB ONLY (4 TGs/core!)
+    using dev_i8_t = metal::tensor<device int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    using tg_i8_t = metal::tensor<threadgroup int8_t, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    dev_i8_t tA(x_i8, metal::dextents<int32_t, 2>(int(k_cols), int(args.m_tokens)), metal::array<int32_t, 2>{1, int(x_stride)});
+    tg_i8_t tB(tg_b, metal::dextents<int32_t, 2>(128, 64), metal::array<int32_t, 2>{1, 128});
+    constexpr auto mm_desc = mpp::tensor_ops::matmul2d_descriptor(
+        64, 64, 128, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<mm_desc, metal::execution_simdgroups<4>> op;
+    auto cT = op.template get_destination_cooperative_tensor<decltype(tA.slice(0, 0)), tg_i8_t, int32_t>();
+    constexpr uint32_t CAP = (64u * 64u) / 128u;
+    #pragma unroll
+    for (uint16_t i = 0u; i < CAP; ++i) cT[i] = 0;
+
+    const uint64_t kt_stride_words = uint64_t(n_rt) * 64u;
+    const uint32_t n_chunks = k_cols >> 7;
+    for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+        const uint32_t kt0 = ch << 3;
+        for (uint32_t i = tid; i < 512u; i += 128u) {
+            const uint32_t tile_idx = i >> 4;
+            const uint32_t row_in = i & 15u;
+            const uint32_t kt_l = tile_idx & 7u;
+            const uint32_t rt_l = tile_idx >> 3;
+            const uint32_t rt = (r0 >> 4) + rt_l;
+            uint4 v = uint4(0u);
+            if (rt < n_rt) {
+                v = *reinterpret_cast<device const uint4*>(
+                    codes + uint64_t(kt0 + kt_l) * kt_stride_words + uint64_t(rt) * 64u + uint64_t(row_in) * 4u);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            auto mA = tA.slice(int32_t(ch << 7), int32_t(m0));
-            op.run(mA, tB, cT);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            *reinterpret_cast<threadgroup uint4*>(tg_b + ((rt_l << 4) + row_in) * 128u + (kt_l << 4)) = v;
         }
-
-        device const float* row_sc = reinterpret_cast<device const float*>(desc->row_scale_va);
-        device const float* x_sc = reinterpret_cast<device const float*>(args.x_sc_va);
-        #pragma unroll
-        for (uint16_t i = 0u; i < CAP; ++i) {
-            auto coord = cT.get_multidimensional_index(i);
-            const uint32_t gm = m0 + uint32_t(coord[1]);
-            const uint32_t gr = r0 + uint32_t(coord[0]);
-            if (gm < args.m_tokens && gr < r_total) {
-                const float rscale = ((row_sc != nullptr) ? row_sc[gr] : 1.0f) * hix2_v7_qad_scale_mult(desc, gr);
-                float val = float(cT[i]) * x_sc[gm] * rscale;
-                val += hix2_v7_outlier_dot_f32(desc, args.x_raw_va, gm, gr, x_raw_stride, x_raw_f32);
-                hix2_v7_store_out_elem(args.out_va, uint64_t(gm) * out_stride + gr, val, out_f32);
-            }
-        }
-        return;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto mA = tA.slice(int32_t(ch << 7), int32_t(m0));
+        op.run(mA, tB, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup union {
-        struct {
-            int8_t A[64 * 64];
-            int8_t B[64 * 64];
-        } ab;
-        int32_t C[64 * 64];
-    } s_mem;
-    hix2_v7_gemm_plain8_nax_impl<64, 64, 64, 4>(args, tg_id.x, tg_id.y, tid, s_mem.ab.A, s_mem.ab.B, s_mem.C);
+
+    device const float* row_sc = reinterpret_cast<device const float*>(desc->row_scale_va);
+    device const float* x_sc = reinterpret_cast<device const float*>(args.x_sc_va);
+    device half* out_h = reinterpret_cast<device half*>(args.out_va);
+    #pragma unroll
+    for (uint16_t i = 0u; i < CAP; ++i) {
+        auto coord = cT.get_multidimensional_index(i);
+        const uint32_t gm = m0 + uint32_t(coord[1]);
+        const uint32_t gr = r0 + uint32_t(coord[0]);
+        if (gm < args.m_tokens && gr < r_total) {
+            float rscale = (row_sc != nullptr) ? row_sc[gr] : 1.0f;
+            if (has_qad) rscale *= hix2_v7_qad_scale_mult(desc, gr);
+            float val = float(cT[i]) * x_sc[gm] * rscale;
+            if (has_out) val += hix2_v7_outlier_dot_f32(desc, args.x_raw_va, gm, gr, x_raw_stride, x_raw_f32);
+            if (!out_f32) {
+                out_h[uint64_t(gm) * out_stride + gr] = half(val);
+            } else {
+                reinterpret_cast<device float*>(args.out_va)[uint64_t(gm) * out_stride + gr] = val;
+            }
+        }
+    }
 #else
     threadgroup int8_t tg_a[16 * 32];
     threadgroup int8_t tg_b[32 * 32];
