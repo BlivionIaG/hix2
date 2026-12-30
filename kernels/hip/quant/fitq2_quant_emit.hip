@@ -318,6 +318,16 @@ void hix2_fitq2_i8_gemm_a8_bm64_bn128_splitk(Hix2Fitq2I8GemmA8Args args) {
     hix2_kir::fitq2_i8_gemm_a8_bm64_bn128_impl<true>(args);
 }
 
+extern "C" __global__ __launch_bounds__(256)
+void hix2_fitq2_i8_gemm_a8_bm32_bn128(Hix2Fitq2I8GemmA8Args args) {
+    hix2_kir::fitq2_i8_gemm_a8_bm32_bn128_impl<false>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_fitq2_i8_gemm_a8_bm32_bn128_splitk(Hix2Fitq2I8GemmA8Args args) {
+    hix2_kir::fitq2_i8_gemm_a8_bm32_bn128_impl<true>(args);
+}
+
 HIX2_FITQ2_DEFINE_CODE_KERNELS(v4_lo, hix2_kir::kFitq2V4LoId)
 HIX2_FITQ2_DEFINE_GROUPED_M4_KERNELS(v4_lo, hix2_kir::kFitq2V4LoId)
 HIX2_FITQ2_DEFINE_BM64_BN128_KERNELS(v4_lo, hix2_kir::kFitq2V4LoId)
