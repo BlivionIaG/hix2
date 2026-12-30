@@ -101,6 +101,40 @@ pub fn compactResidencyEnabled() bool {
 
 pub const legacy_wide_loan_hot_experts: u32 = 8;
 
+pub const COPYLESS_RESIDENTS_MIN_AVAIL_BYTES: u64 = 256 * 1024 * 1024 * 1024;
+pub const COPYLESS_RESIDENTS_RESERVE_BYTES: u64 = 96 * 1024 * 1024 * 1024;
+
+/// Strictly gate pinned host shadows of resident experts (`copyless-residents`)
+/// on effective Linux `MemAvailable` + cgroup headroom. Auto-OFF on `<= 256 GiB`
+/// or RAM-constrained hosts so OS + NVMe Engram page cache keep ample reserve.
+pub fn canAutoEnableCopylessResidents(
+    mem_avail_bytes: ?u64,
+    resident_bytes_all_ranks: u64,
+    cold_bytes_all_ranks: u64,
+    reserve_bytes: u64,
+) bool {
+    const avail = mem_avail_bytes orelse return false;
+    if (avail <= COPYLESS_RESIDENTS_MIN_AVAIL_BYTES) return false;
+    const eff_reserve = @max(reserve_bytes, COPYLESS_RESIDENTS_RESERVE_BYTES);
+    const needed = resident_bytes_all_ranks +| cold_bytes_all_ranks +| eff_reserve;
+    return avail >= needed;
+}
+
+test "canAutoEnableCopylessResidents stays off on <=256 GiB or tight RAM hosts" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    // Unknown availability -> off
+    try std.testing.expect(!canAutoEnableCopylessResidents(null, 80 * gib, 80 * gib, 64 * gib));
+    // 256 GiB host (or below) -> always off even if model is small
+    try std.testing.expect(!canAutoEnableCopylessResidents(256 * gib, 60 * gib, 40 * gib, 64 * gib));
+    try std.testing.expect(!canAutoEnableCopylessResidents(128 * gib, 20 * gib, 20 * gib, 32 * gib));
+    // 441 GiB available (par1-cs25) with ~105 GiB resident + ~85 GiB cold + 96 GiB reserve = 286 GiB -> ok
+    try std.testing.expect(canAutoEnableCopylessResidents(441 * gib, 105 * gib, 85 * gib, 64 * gib));
+    // 320 GiB available with 140 GiB resident + 110 GiB cold + 96 GiB reserve = 346 GiB -> off
+    try std.testing.expect(!canAutoEnableCopylessResidents(320 * gib, 140 * gib, 110 * gib, 64 * gib));
+    // Saturation safety on huge inputs
+    try std.testing.expect(!canAutoEnableCopylessResidents(441 * gib, std.math.maxInt(u64), 1, 0));
+}
+
 pub fn hotLoanSlots() u32 {
     const env = util.env;
     return if (env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_wide_loan) orelse "1")) legacy_wide_loan_hot_experts else 2;

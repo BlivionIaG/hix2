@@ -1,0 +1,627 @@
+//! Persistent MoE expert-activation profile (`hix2-expert-profile/1`).
+//!
+//! Concrete checkpoint-scoped profile format validated for DeepSeek-V4.1 first.
+//! Stores canonical checkpoint expert IDs (independent of `tp_world` / LPT
+//! permutation) alongside strict checkpoint identity metadata so a wrong or
+//! stale profile is rejected cleanly rather than misapplied.
+//!
+//! Loader accepts both:
+//!   - `hix2-expert-profile/1` JSON (identity + counts + tokens + derived order)
+//!   - legacy `[[u32, ...], ...]` per-layer heat-order JSON
+
+const std = @import("std");
+
+pub const FORMAT_TAG = "hix2-expert-profile/1";
+pub const MAX_PROFILE_BYTES: usize = 64 * 1024 * 1024;
+
+pub const Phase = enum {
+    prefill,
+    decode,
+    mixed,
+    draft,
+};
+
+pub const TokenStats = struct {
+    prefill: u64 = 0,
+    decode: u64 = 0,
+    mixed: u64 = 0,
+    draft: u64 = 0,
+
+    pub fn add(self: *TokenStats, other: TokenStats) void {
+        self.prefill +|= other.prefill;
+        self.decode +|= other.decode;
+        self.mixed +|= other.mixed;
+        self.draft +|= other.draft;
+    }
+};
+
+pub const CheckpointIdentity = struct {
+    model_id: []const u8,
+    checkpoint_fingerprint: []const u8,
+    arch: []const u8,
+    quant_format: []const u8,
+    num_layers: usize,
+    n_routed_experts: usize,
+};
+
+/// Computes a deterministic checkpoint fingerprint from `fitq_manifest.json.sha256`
+/// (preferred for FITQ2 checkpoints), falling back to SHA-256 of `config.json`.
+pub fn computeCheckpointFingerprint(allocator: std.mem.Allocator, io: std.Io, model_path: []const u8) ![]u8 {
+    const cwd = std.Io.Dir.cwd();
+    const sha_path = try std.fmt.allocPrint(allocator, "{s}/fitq_manifest.json.sha256", .{model_path});
+    defer allocator.free(sha_path);
+    if (cwd.readFileAlloc(io, sha_path, allocator, .limited(4096))) |raw| {
+        defer allocator.free(raw);
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0) {
+            const tok_end = std.mem.indexOfAny(u8, trimmed, " \t") orelse trimmed.len;
+            return allocator.dupe(u8, trimmed[0..tok_end]);
+        }
+    } else |_| {}
+
+    const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{model_path});
+    defer allocator.free(cfg_path);
+    const cfg_raw = try cwd.readFileAlloc(io, cfg_path, allocator, .limited(2 * 1024 * 1024));
+    defer allocator.free(cfg_raw);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(cfg_raw, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return allocator.dupe(u8, &hex);
+}
+
+pub const ExpertProfile = struct {
+    allocator: std.mem.Allocator,
+    model_id: []u8,
+    checkpoint_fingerprint: []u8,
+    arch: []u8,
+    quant_format: []u8,
+    num_layers: usize,
+    n_routed_experts: usize,
+    tp_world: u32,
+    updated_unix: i64 = 0,
+    tokens: TokenStats = .{},
+    prefill_counts: []u64,
+    decode_counts: []u64,
+    draft_counts: []u64,
+    order_flat: []u32,
+    order_rows: [][]u32,
+    has_counts: bool = false,
+    is_legacy: bool = false,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        arch: []const u8,
+        num_layers: usize,
+        n_routed_experts: usize,
+        tp_world: u32,
+    ) !ExpertProfile {
+        return initForCheckpoint(allocator, .{
+            .model_id = arch,
+            .checkpoint_fingerprint = "",
+            .arch = arch,
+            .quant_format = "",
+            .num_layers = num_layers,
+            .n_routed_experts = n_routed_experts,
+        }, tp_world);
+    }
+
+    pub fn initForCheckpoint(
+        allocator: std.mem.Allocator,
+        id: CheckpointIdentity,
+        tp_world: u32,
+    ) !ExpertProfile {
+        if (id.num_layers == 0 or id.n_routed_experts == 0) return error.InvalidExpertProfile;
+        const total = try std.math.mul(usize, id.num_layers, id.n_routed_experts);
+        const model_id_dup = try allocator.dupe(u8, id.model_id);
+        errdefer allocator.free(model_id_dup);
+        const fp_dup = try allocator.dupe(u8, id.checkpoint_fingerprint);
+        errdefer allocator.free(fp_dup);
+        const arch_dup = try allocator.dupe(u8, id.arch);
+        errdefer allocator.free(arch_dup);
+        const quant_dup = try allocator.dupe(u8, id.quant_format);
+        errdefer allocator.free(quant_dup);
+        const prefill_counts = try allocator.alloc(u64, total);
+        errdefer allocator.free(prefill_counts);
+        const decode_counts = try allocator.alloc(u64, total);
+        errdefer allocator.free(decode_counts);
+        const draft_counts = try allocator.alloc(u64, total);
+        errdefer allocator.free(draft_counts);
+        const order_flat = try allocator.alloc(u32, total);
+        errdefer allocator.free(order_flat);
+        const order_rows = try allocator.alloc([]u32, id.num_layers);
+        errdefer allocator.free(order_rows);
+
+        @memset(prefill_counts, 0);
+        @memset(decode_counts, 0);
+        @memset(draft_counts, 0);
+        for (0..id.num_layers) |li| {
+            const row = order_flat[li * id.n_routed_experts ..][0..id.n_routed_experts];
+            for (row, 0..) |*slot, ei| slot.* = @intCast(ei);
+            order_rows[li] = row;
+        }
+        return .{
+            .allocator = allocator,
+            .model_id = model_id_dup,
+            .checkpoint_fingerprint = fp_dup,
+            .arch = arch_dup,
+            .quant_format = quant_dup,
+            .num_layers = id.num_layers,
+            .n_routed_experts = id.n_routed_experts,
+            .tp_world = tp_world,
+            .prefill_counts = prefill_counts,
+            .decode_counts = decode_counts,
+            .draft_counts = draft_counts,
+            .order_flat = order_flat,
+            .order_rows = order_rows,
+        };
+    }
+
+    pub fn deinit(self: *ExpertProfile) void {
+        self.allocator.free(self.model_id);
+        self.allocator.free(self.checkpoint_fingerprint);
+        self.allocator.free(self.arch);
+        self.allocator.free(self.quant_format);
+        self.allocator.free(self.prefill_counts);
+        self.allocator.free(self.decode_counts);
+        self.allocator.free(self.draft_counts);
+        self.allocator.free(self.order_flat);
+        self.allocator.free(self.order_rows);
+        self.* = undefined;
+    }
+
+    /// Strict checkpoint identity validation: never apply a mismatched profile.
+    /// Global `[L][E]` canonical counts remain `tp_world`-independent so 2D LPT
+    /// can re-deal cleanly across `TP=2/4/8`.
+    pub fn validateIdentity(self: *const ExpertProfile, expected: CheckpointIdentity) !void {
+        if (self.num_layers != expected.num_layers or self.n_routed_experts != expected.n_routed_experts) {
+            return error.ExpertProfileIdentityMismatch;
+        }
+        if (self.is_legacy) return;
+        if (!std.mem.eql(u8, self.arch, expected.arch)) return error.ExpertProfileIdentityMismatch;
+        if (expected.quant_format.len > 0 and self.quant_format.len > 0 and
+            !std.mem.eql(u8, self.quant_format, expected.quant_format))
+        {
+            return error.ExpertProfileIdentityMismatch;
+        }
+        if (expected.checkpoint_fingerprint.len > 0 and
+            !std.mem.eql(u8, self.checkpoint_fingerprint, expected.checkpoint_fingerprint))
+        {
+            return error.ExpertProfileIdentityMismatch;
+        }
+    }
+
+    pub fn order(self: *const ExpertProfile) []const []const u32 {
+        return self.order_rows;
+    }
+
+    pub fn layerCountsSlice(self: *ExpertProfile, phase: Phase, layer: usize) []u64 {
+        const base = layer * self.n_routed_experts;
+        return switch (phase) {
+            .prefill, .mixed => self.prefill_counts[base..][0..self.n_routed_experts],
+            .decode => self.decode_counts[base..][0..self.n_routed_experts],
+            .draft => self.draft_counts[base..][0..self.n_routed_experts],
+        };
+    }
+
+    pub fn recordPhaseTokens(self: *ExpertProfile, phase: Phase, n_tokens: u64) void {
+        switch (phase) {
+            .prefill => self.tokens.prefill +|= n_tokens,
+            .decode => self.tokens.decode +|= n_tokens,
+            .mixed => self.tokens.mixed +|= n_tokens,
+            .draft => self.tokens.draft +|= n_tokens,
+        }
+    }
+
+    /// Record routed expert IDs for one layer, mapping through `perm` (`new_gid -> orig_gid`)
+    /// so persisted profiles always live in canonical checkpoint expert-ID space.
+    pub fn recordSliceMapped(
+        self: *ExpertProfile,
+        phase: Phase,
+        layer: usize,
+        expert_ids: []const u32,
+        perm: ?[]const u32,
+        weight: u64,
+    ) void {
+        if (layer >= self.num_layers or weight == 0) return;
+        const dst = self.layerCountsSlice(phase, layer);
+        for (expert_ids) |raw_id| {
+            if (raw_id >= self.n_routed_experts) continue;
+            const canon_id: usize = if (perm) |p|
+                (if (raw_id < p.len and p[raw_id] < self.n_routed_experts) p[raw_id] else continue)
+            else
+                raw_id;
+            dst[canon_id] +|= weight;
+            self.has_counts = true;
+        }
+    }
+
+    /// Combined canonical activation counts for one layer (prefill + decode + draft).
+    pub fn combinedLayerCounts(self: *const ExpertProfile, layer: usize, out: []u64) void {
+        const base = layer * self.n_routed_experts;
+        for (0..self.n_routed_experts) |ei| {
+            out[ei] = self.prefill_counts[base + ei] +|
+                self.decode_counts[base + ei] +|
+                self.draft_counts[base + ei];
+        }
+    }
+
+    /// Combined counts across all layers (`[num_layers * n_routed_experts]u64`).
+    pub fn combinedCountsAlloc(self: *const ExpertProfile, allocator: std.mem.Allocator) ![]u64 {
+        const total = self.num_layers * self.n_routed_experts;
+        const out = try allocator.alloc(u64, total);
+        for (0..self.num_layers) |li| {
+            self.combinedLayerCounts(li, out[li * self.n_routed_experts ..][0..self.n_routed_experts]);
+        }
+        return out;
+    }
+
+    /// Recomputes `order_rows[l]` descending by combined count (ties by expert ID ascending).
+    pub fn recomputeOrder(self: *ExpertProfile) !void {
+        if (!self.has_counts) return;
+        const tmp = try self.allocator.alloc(u64, self.n_routed_experts);
+        defer self.allocator.free(tmp);
+        for (0..self.num_layers) |li| {
+            self.combinedLayerCounts(li, tmp);
+            const row = self.order_rows[li];
+            for (row, 0..) |*slot, ei| slot.* = @intCast(ei);
+            std.mem.sort(u32, row, tmp, struct {
+                fn gt(ctx: []const u64, a: u32, b: u32) bool {
+                    if (ctx[a] != ctx[b]) return ctx[a] > ctx[b];
+                    return a < b;
+                }
+            }.gt);
+        }
+    }
+
+    /// Merges counts and token totals from `other` (same shape).
+    pub fn mergeFrom(self: *ExpertProfile, other: *const ExpertProfile) !void {
+        if (self.num_layers != other.num_layers or self.n_routed_experts != other.n_routed_experts) {
+            return error.ExpertProfileShapeMismatch;
+        }
+        self.tokens.add(other.tokens);
+        for (self.prefill_counts, other.prefill_counts) |*d, s| d.* +|= s;
+        for (self.decode_counts, other.decode_counts) |*d, s| d.* +|= s;
+        for (self.draft_counts, other.draft_counts) |*d, s| d.* +|= s;
+        if (other.has_counts) self.has_counts = true;
+        try self.recomputeOrder();
+    }
+
+    pub fn parseJson(
+        allocator: std.mem.Allocator,
+        json_bytes: []const u8,
+        expected_layers: usize,
+        expected_experts: usize,
+    ) !ExpertProfile {
+        const trimmed = std.mem.trim(u8, json_bytes, " \t\r\n");
+        if (trimmed.len == 0) return error.InvalidExpertProfile;
+        if (trimmed[0] == '[') {
+            return parseLegacyOrder(allocator, trimmed, expected_layers, expected_experts);
+        }
+        return parseV1(allocator, trimmed, expected_layers, expected_experts);
+    }
+
+    fn parseLegacyOrder(
+        allocator: std.mem.Allocator,
+        json_bytes: []const u8,
+        expected_layers: usize,
+        expected_experts: usize,
+    ) !ExpertProfile {
+        const parsed = try std.json.parseFromSlice([]const []const u32, allocator, json_bytes, .{});
+        defer parsed.deinit();
+        if (parsed.value.len != expected_layers) return error.InvalidExpertProfile;
+        var prof = try ExpertProfile.init(allocator, "legacy", expected_layers, expected_experts, 0);
+        errdefer prof.deinit();
+        prof.is_legacy = true;
+        for (parsed.value, 0..) |row, li| {
+            if (row.len != expected_experts) return error.InvalidExpertProfile;
+            for (row, 0..) |id, ei| {
+                if (id >= expected_experts) return error.InvalidExpertProfile;
+                prof.order_rows[li][ei] = id;
+            }
+        }
+        return prof;
+    }
+
+    fn parseV1(
+        allocator: std.mem.Allocator,
+        json_bytes: []const u8,
+        expected_layers: usize,
+        expected_experts: usize,
+    ) !ExpertProfile {
+        const JsonTokens = struct {
+            prefill: u64 = 0,
+            decode: u64 = 0,
+            mixed: u64 = 0,
+            draft: u64 = 0,
+        };
+        const JsonCounts = struct {
+            prefill: ?[]const []const u64 = null,
+            decode: ?[]const []const u64 = null,
+            draft: ?[]const []const u64 = null,
+        };
+        const JsonV1 = struct {
+            format: []const u8,
+            model_id: []const u8 = "",
+            checkpoint_fingerprint: []const u8 = "",
+            arch: []const u8 = "unknown",
+            quant_format: []const u8 = "",
+            num_layers: usize,
+            n_routed_experts: usize,
+            tp_world: u32 = 0,
+            updated_unix: i64 = 0,
+            tokens: JsonTokens = .{},
+            counts: JsonCounts = .{},
+            order: ?[]const []const u32 = null,
+        };
+        const parsed = try std.json.parseFromSlice(JsonV1, allocator, json_bytes, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const v = parsed.value;
+        if (!std.mem.eql(u8, v.format, FORMAT_TAG)) return error.InvalidExpertProfile;
+        if (v.num_layers != expected_layers or v.n_routed_experts != expected_experts) {
+            return error.ExpertProfileShapeMismatch;
+        }
+        var prof = try ExpertProfile.initForCheckpoint(allocator, .{
+            .model_id = if (v.model_id.len > 0) v.model_id else v.arch,
+            .checkpoint_fingerprint = v.checkpoint_fingerprint,
+            .arch = v.arch,
+            .quant_format = v.quant_format,
+            .num_layers = v.num_layers,
+            .n_routed_experts = v.n_routed_experts,
+        }, v.tp_world);
+        errdefer prof.deinit();
+        prof.updated_unix = v.updated_unix;
+        prof.tokens = .{
+            .prefill = v.tokens.prefill,
+            .decode = v.tokens.decode,
+            .mixed = v.tokens.mixed,
+            .draft = v.tokens.draft,
+        };
+        if (v.counts.prefill) |rows| {
+            try copyMatrixU64(rows, prof.prefill_counts, expected_layers, expected_experts);
+            prof.has_counts = true;
+        }
+        if (v.counts.decode) |rows| {
+            try copyMatrixU64(rows, prof.decode_counts, expected_layers, expected_experts);
+            prof.has_counts = true;
+        }
+        if (v.counts.draft) |rows| {
+            try copyMatrixU64(rows, prof.draft_counts, expected_layers, expected_experts);
+            prof.has_counts = true;
+        }
+        if (v.order) |rows| {
+            if (rows.len != expected_layers) return error.InvalidExpertProfile;
+            for (rows, 0..) |row, li| {
+                if (row.len != expected_experts) return error.InvalidExpertProfile;
+                for (row, 0..) |id, ei| {
+                    if (id >= expected_experts) return error.InvalidExpertProfile;
+                    prof.order_rows[li][ei] = id;
+                }
+            }
+        } else if (prof.has_counts) {
+            try prof.recomputeOrder();
+        }
+        return prof;
+    }
+
+    fn copyMatrixU64(rows: []const []const u64, dst: []u64, expected_layers: usize, expected_experts: usize) !void {
+        if (rows.len != expected_layers) return error.InvalidExpertProfile;
+        for (rows, 0..) |row, li| {
+            if (row.len != expected_experts) return error.InvalidExpertProfile;
+            @memcpy(dst[li * expected_experts ..][0..expected_experts], row);
+        }
+    }
+
+    pub fn load(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        expected_layers: usize,
+        expected_experts: usize,
+    ) !ExpertProfile {
+        const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(MAX_PROFILE_BYTES));
+        defer allocator.free(raw);
+        return parseJson(allocator, raw, expected_layers, expected_experts);
+    }
+
+    /// Loads `load_path`, returning `null` cleanly if missing and `save_path` points to the same file.
+    pub fn loadWithBootstrap(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        load_path: []const u8,
+        save_path: ?[]const u8,
+        expected_layers: usize,
+        expected_experts: usize,
+    ) !?ExpertProfile {
+        const prof = load(allocator, io, load_path, expected_layers, expected_experts) catch |err| {
+            if (err == error.FileNotFound) {
+                if (save_path) |sp| {
+                    if (std.mem.eql(u8, load_path, sp)) return null;
+                }
+            }
+            return err;
+        };
+        return prof;
+    }
+
+    /// Loads `load_path`, validating strict checkpoint identity when non-legacy.
+    /// Returns `null` cleanly if missing and `save_path` points to the same file.
+    pub fn loadWithBootstrapForCheckpoint(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        load_path: []const u8,
+        save_path: ?[]const u8,
+        expected: CheckpointIdentity,
+    ) !?ExpertProfile {
+        var prof = loadWithBootstrap(allocator, io, load_path, save_path, expected.num_layers, expected.n_routed_experts) catch |err| return err;
+        if (prof) |*p| {
+            p.validateIdentity(expected) catch |err| {
+                p.deinit();
+                return err;
+            };
+        }
+        return prof;
+    }
+
+    pub fn writeJson(self: *const ExpertProfile, out: anytype) !void {
+        try out.print(
+            "{{\n  \"format\": \"{s}\",\n  \"model_id\": \"{s}\",\n  \"checkpoint_fingerprint\": \"{s}\",\n  \"arch\": \"{s}\",\n  \"quant_format\": \"{s}\",\n  \"num_layers\": {d},\n  \"n_routed_experts\": {d},\n  \"tp_world\": {d},\n  \"updated_unix\": {d},\n  \"tokens\": {{\"prefill\": {d}, \"decode\": {d}, \"mixed\": {d}, \"draft\": {d}}},\n  \"counts\": {{\n",
+            .{
+                FORMAT_TAG,
+                self.model_id,
+                self.checkpoint_fingerprint,
+                self.arch,
+                self.quant_format,
+                self.num_layers,
+                self.n_routed_experts,
+                self.tp_world,
+                self.updated_unix,
+                self.tokens.prefill,
+                self.tokens.decode,
+                self.tokens.mixed,
+                self.tokens.draft,
+            },
+        );
+        try writeMatrixU64(out, "prefill", self.prefill_counts, self.num_layers, self.n_routed_experts, true);
+        try writeMatrixU64(out, "decode", self.decode_counts, self.num_layers, self.n_routed_experts, true);
+        try writeMatrixU64(out, "draft", self.draft_counts, self.num_layers, self.n_routed_experts, false);
+        try out.writeAll("  },\n  \"order\": [\n");
+        for (self.order_rows, 0..) |row, li| {
+            try out.writeAll("    [");
+            for (row, 0..) |v, ei| {
+                if (ei > 0) try out.writeByte(',');
+                try out.print("{d}", .{v});
+            }
+            try out.writeAll(if (li + 1 < self.order_rows.len) "],\n" else "]\n");
+        }
+        try out.writeAll("  ]\n}\n");
+    }
+
+    fn writeMatrixU64(out: anytype, key: []const u8, data: []const u64, layers: usize, experts: usize, comma: bool) !void {
+        try out.print("    \"{s}\": [\n", .{key});
+        for (0..layers) |li| {
+            try out.writeAll("      [");
+            const row = data[li * experts ..][0..experts];
+            for (row, 0..) |v, ei| {
+                if (ei > 0) try out.writeByte(',');
+                try out.print("{d}", .{v});
+            }
+            try out.writeAll(if (li + 1 < layers) "],\n" else "]\n");
+        }
+        try out.writeAll(if (comma) "    ],\n" else "    ]\n");
+    }
+
+    /// Crash-safe atomic save: merges `self` into any existing matching `hix2-expert-profile/1`
+    /// file at `path` (strictly matching checkpoint identity), writes to `<path>.tmp`, and atomically renames onto `path`.
+    pub fn saveAtomicMerge(self: *const ExpertProfile, io: std.Io, path: []const u8) !void {
+        const self_id: CheckpointIdentity = .{
+            .model_id = self.model_id,
+            .checkpoint_fingerprint = self.checkpoint_fingerprint,
+            .arch = self.arch,
+            .quant_format = self.quant_format,
+            .num_layers = self.num_layers,
+            .n_routed_experts = self.n_routed_experts,
+        };
+        var merged = try ExpertProfile.initForCheckpoint(self.allocator, self_id, self.tp_world);
+        defer merged.deinit();
+        if (load(self.allocator, io, path, self.num_layers, self.n_routed_experts)) |existing_val| {
+            var existing = existing_val;
+            defer existing.deinit();
+            if (existing.has_counts) {
+                if (existing.validateIdentity(self_id)) |_| {
+                    try merged.mergeFrom(&existing);
+                } else |_| {}
+            }
+        } else |_| {}
+        try merged.mergeFrom(self);
+        merged.updated_unix = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
+
+        var aw: std.Io.Writer.Allocating = .init(self.allocator);
+        defer aw.deinit();
+        try merged.writeJson(&aw.writer);
+
+        const tmp_path = try std.fmt.allocPrint(self.allocator, "{s}.tmp", .{path});
+        defer self.allocator.free(tmp_path);
+        const cwd = std.Io.Dir.cwd();
+        var file = try cwd.createFile(io, tmp_path, .{ .truncate = true });
+        errdefer file.close(io);
+        try file.writeStreamingAll(io, aw.written());
+        file.sync(io) catch {};
+        file.close(io);
+        try cwd.rename(tmp_path, cwd, path, io);
+    }
+};
+
+test "ExpertProfile round-trip save, reload, merge, legacy order, and missing-file bootstrap" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base_dir = try tmp.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(base_dir);
+    const prof_path = try std.fmt.allocPrint(t.allocator, "{s}/profile.json", .{base_dir});
+    defer t.allocator.free(prof_path);
+    const legacy_path = try std.fmt.allocPrint(t.allocator, "{s}/legacy.json", .{base_dir});
+    defer t.allocator.free(legacy_path);
+
+    // 1. Missing-file bootstrap succeeds only when load_path == save_path.
+    try t.expect((try ExpertProfile.loadWithBootstrap(t.allocator, io, prof_path, prof_path, 2, 4)) == null);
+    try t.expectError(error.FileNotFound, ExpertProfile.loadWithBootstrap(t.allocator, io, prof_path, null, 2, 4));
+
+    // 2. Record mapped through an LPT permutation (new_gid -> orig_gid) and save atomically.
+    const id_a: CheckpointIdentity = .{
+        .model_id = "DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw",
+        .checkpoint_fingerprint = "deadbeef01234567",
+        .arch = "deepseek41",
+        .quant_format = "fitq2",
+        .num_layers = 2,
+        .n_routed_experts = 4,
+    };
+    const perm0 = [_]u32{ 3, 1, 2, 0 };
+    var p1 = try ExpertProfile.initForCheckpoint(t.allocator, id_a, 4);
+    defer p1.deinit();
+    p1.recordPhaseTokens(.decode, 10);
+    p1.recordSliceMapped(.decode, 0, &.{ 0, 0, 3 }, &perm0, 1); // orig: 3x2, 0x1
+    p1.recordSliceMapped(.prefill, 1, &.{ 2, 2, 2 }, null, 1);
+    try p1.recomputeOrder();
+    try p1.saveAtomicMerge(io, prof_path);
+
+    // 3. Second run merges into existing file atomically (same checkpoint, different TP=8 allowed).
+    var p2 = try ExpertProfile.initForCheckpoint(t.allocator, id_a, 8);
+    defer p2.deinit();
+    p2.recordPhaseTokens(.prefill, 5);
+    p2.recordSliceMapped(.decode, 0, &.{ 1, 1, 1, 1 }, null, 1); // orig: 1x4
+    try p2.saveAtomicMerge(io, prof_path);
+
+    var reloaded = (try ExpertProfile.loadWithBootstrapForCheckpoint(t.allocator, io, prof_path, null, id_a)).?;
+    defer reloaded.deinit();
+    try t.expectEqual(@as(u64, 10), reloaded.tokens.decode);
+    try t.expectEqual(@as(u64, 5), reloaded.tokens.prefill);
+    try t.expectEqual(@as(u64, 4), reloaded.decode_counts[1]);
+    try t.expectEqual(@as(u64, 2), reloaded.decode_counts[3]);
+    try t.expectEqual(@as(u64, 1), reloaded.decode_counts[0]);
+    try t.expectEqualSlices(u32, &.{ 1, 3, 0, 2 }, reloaded.order()[0]);
+    try t.expectEqualSlices(u32, &.{ 2, 0, 1, 3 }, reloaded.order()[1]);
+
+    // Strict checkpoint identity rejects mismatched fingerprint, arch, or quant format.
+    var bad_fp = id_a;
+    bad_fp.checkpoint_fingerprint = "cafebabe99999999";
+    try t.expectError(error.ExpertProfileIdentityMismatch, ExpertProfile.loadWithBootstrapForCheckpoint(t.allocator, io, prof_path, null, bad_fp));
+    var bad_quant = id_a;
+    bad_quant.quant_format = "hi2_v6";
+    try t.expectError(error.ExpertProfileIdentityMismatch, ExpertProfile.loadWithBootstrapForCheckpoint(t.allocator, io, prof_path, null, bad_quant));
+    var bad_arch = id_a;
+    bad_arch.arch = "qwen4";
+    try t.expectError(error.ExpertProfileIdentityMismatch, ExpertProfile.loadWithBootstrapForCheckpoint(t.allocator, io, prof_path, null, bad_arch));
+
+    // 4. Legacy [[u32, ...], ...] JSON order loads cleanly.
+    const legacy_raw = "[[3,2,1,0],[1,0,3,2]]";
+    var lf = try std.Io.Dir.cwd().createFile(io, legacy_path, .{ .truncate = true });
+    try lf.writeStreamingAll(io, legacy_raw);
+    lf.close(io);
+    var leg = try ExpertProfile.load(t.allocator, io, legacy_path, 2, 4);
+    defer leg.deinit();
+    try t.expect(!leg.has_counts);
+    try t.expectEqualSlices(u32, &.{ 3, 2, 1, 0 }, leg.order()[0]);
+    try t.expectEqualSlices(u32, &.{ 1, 0, 3, 2 }, leg.order()[1]);
+}

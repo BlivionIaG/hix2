@@ -775,6 +775,7 @@ pub const CommonServeOpts = struct {
     kv_resident_tokens: u32 = 0,
     kv_host_tokens: usize = 0,
     host_embed_opt: ?bool = null,
+    host_vision_opt: ?bool = null,
     wmma_mode: util_mod.common.WmmaMode = .auto,
     spill_dir: ?[]const u8 = null,
     moe_ssd_cache: ?[]const u8 = null,
@@ -804,6 +805,8 @@ pub const CommonServeOpts = struct {
     steer_layers: ?[]const u8 = null,
     steer_allow_hook_mismatch: bool = false,
     capture_resid_dir: ?[]const u8 = null,
+    expert_profile: ?[]const u8 = null,
+    expert_profile_save: ?[]const u8 = null,
     moe_topk: ?u32 = null,
     moe_token_alpha: model_config.MoeTokenAlphaMode = .auto,
     moe_token_alpha_explicit: bool = false,
@@ -2868,6 +2871,13 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
     }
 }
 
+/// Auto-select vision encoder placement: GPU VRAM when the model fits 100% resident,
+/// host RAM (streamed on demand for image requests) when MoE is offloaded and host RAM fits.
+pub fn resolveHostVisionPlacement(opt: ?bool, moe_offloaded: bool, host_ram_ok: bool) bool {
+    if (opt) |explicit| return explicit;
+    return moe_offloaded and host_ram_ok;
+}
+
 pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const c = opts.common;
     try rejectQwen4OnlyServeOpts(null, c.moe_topk, c.moe_token_alpha_explicit, out);
@@ -3003,6 +3013,8 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .steer_allow_hook_mismatch = c.steer_allow_hook_mismatch,
         .steer_vram_bytes = @intCast(ds41_steer_vram),
         .capture_resid_dir = c.capture_resid_dir,
+        .expert_profile = c.expert_profile,
+        .expert_profile_save = c.expert_profile_save,
     };
 
     const stage_prefill_raw = util_mod.env.getSlice(util_mod.env.Names.ds41_fitq2_stage_prefill);
@@ -3011,7 +3023,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     defer spill.deinit();
 
     if (c.topo.backend != .metal) {
-        var fp = try ds41_weights.measureModelFootprintIo(c.allocator, c.io, pfp, c.active_model_cfg, @intCast(c.tp_world), 0, ecfg.allow_no_engram);
+        var fp = try ds41_weights.measureModelFootprintIoEx(c.allocator, c.io, pfp, c.active_model_cfg, @intCast(c.tp_world), 0, ecfg.allow_no_engram, ecfg.expert_profile, ecfg.expert_profile_save);
         defer fp.deinit(c.allocator);
 
         const qmode_hint = try ds41_weights.QuantMode.fromModelConfig(&c.active_model_cfg);
@@ -3171,6 +3183,10 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
 
         const full_weights: u64 = if (ecfg.host_embed) base_full_weights -| fp.embed_bytes else base_full_weights;
         const off_weights: u64 = if (ecfg.host_embed) base_off_weights -| fp.embed_bytes else base_off_weights;
+        if (c.host_vision_opt) |hv| {
+            const resolved_hv = resolveHostVisionPlacement(hv, !offload_plan.can_fit, host_embed_fits);
+            try out.print("[hix2-serve] deepseek41 vision tower not loaded in this backend (0 B VRAM/RAM); requested host_vision={} (resolved={})\n", .{ hv, resolved_hv });
+        }
 
         if (!offload_plan.can_fit) {
             ecfg.max_chunk = dsv41_chunk;
@@ -8483,4 +8499,14 @@ test "isAceMusicModelDir and buildAceMusicServerConfig wire ServerConfig.ace_mus
     // Non-ACE config.json returns false.
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"llama\"}" });
     try std.testing.expect(!isAceMusicModelDir(allocator, io, dir_path));
+}
+
+test "resolveHostVisionPlacement prefers VRAM when resident and RAM when offloaded" {
+    try std.testing.expect(!resolveHostVisionPlacement(null, false, true));
+    try std.testing.expect(!resolveHostVisionPlacement(null, false, false));
+    try std.testing.expect(resolveHostVisionPlacement(null, true, true));
+    try std.testing.expect(!resolveHostVisionPlacement(null, true, false));
+    // Explicit flags always win
+    try std.testing.expect(resolveHostVisionPlacement(true, false, false));
+    try std.testing.expect(!resolveHostVisionPlacement(false, true, true));
 }
