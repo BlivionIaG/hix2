@@ -5230,12 +5230,14 @@ kernel void hix2_qwen4_qsa_attn_2tok_f16(
             : uint4(0u);
     }
 
-    using QkSpec = hix2_metal::KirMetalNaxTileSpec<16, 32, 256, 8, half, half, float, false, true, true, 1, 0>;
     using PvSpec = hix2_metal::KirMetalNaxTileSpec<16, 128, 32, 8, half, half, float, false, false, true, 1, 0>;
     using TgMat = metal::tensor<threadgroup half, metal::dextents<int32_t, 2>, metal::tensor_inline>;
-    QkSpec::op_type qk_op;
+    // BK=256 matches full head_dim=256 in one QK matmul2d (KirMetalNaxTileSpec caps BK at 128).
+    constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 256, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroups<8>> qk_op;
     PvSpec::op_type pv_op;
-    auto qk_cT = qk_op.get_destination_cooperative_tensor<QkSpec::tg_tensor_a, QkSpec::tg_tensor_b, float>();
+    auto qk_cT = qk_op.get_destination_cooperative_tensor<TgMat, TgMat, float>();
     auto pv_cT0 = pv_op.get_destination_cooperative_tensor<PvSpec::tg_tensor_a, PvSpec::tg_tensor_b, float>();
     auto pv_cT1 = pv_op.get_destination_cooperative_tensor<PvSpec::tg_tensor_a, PvSpec::tg_tensor_b, float>();
     constexpr int PV_CAP = (16 * 128) / 256;
@@ -5311,9 +5313,18 @@ kernel void hix2_qwen4_qsa_attn_2tok_f16(
         const bool is_tail_l = (m2_l & 0x80u) != 0u;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        QkSpec::zero_coop_tensor(qk_cT);
+        #pragma unroll
+        for (uint16_t i = 0u; i < qk_cT.get_capacity(); ++i) {
+            if (qk_cT.is_valid_element(i)) qk_cT[i] = 0.0f;
+        }
         qk_op.run(tQ, tK, qk_cT);
-        QkSpec::store_tg(qk_cT, tg_s);
+        #pragma unroll
+        for (uint16_t i = 0u; i < qk_cT.get_capacity(); ++i) {
+            if (qk_cT.is_valid_element(i)) {
+                auto cd = qk_cT.get_multidimensional_index(i);
+                tg_s[uint32_t(cd[1]) * 32u + uint32_t(cd[0])] = qk_cT[i];
+            }
+        }
 
         // Prefetch V[32,256] into registers right while QK store finishes (overlaps DRAM latency).
         uint4 vreg[4];
