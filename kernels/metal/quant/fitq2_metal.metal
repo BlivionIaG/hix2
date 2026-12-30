@@ -470,22 +470,21 @@ static inline void fitq2_decode_tile_row(
             raw_arr[1] = hix2_metal::kir_metal_fitq2_extract_pair64(wc_prev, wc0, 16u);
             raw_arr[2] = hix2_metal::kir_metal_fitq2_extract_pair64(wc_prev, wc0, 8u);
             raw_arr[3] = wc0;
-        } else if constexpr (CodeId == HIX2_FITQ_CODE_FQ3P5) {
-            const uint32_t w0 = tile_ptr[plan.j_idx[0]];
-            const uint32_t w1 = tile_ptr[plan.j_idx[1]];
-            const uint32_t w2 = tile_ptr[plan.j_idx[2]];
-            const uint32_t e3 = (4u * r + 4u) * 6u;
-            const uint32_t w3 = (e3 - 1u) >> 5;
-            const uint32_t d3 = (w3 + 12u - uint32_t(plan.j_idx[0])) % 12u;
-            const uint32_t base_sh = (2u - d3) * 32u + (32u * (w3 + 1u) - e3);
-            const uint64_t hi = (uint64_t(w0) << 32) | uint64_t(w1);
-            const uint64_t win = (base_sh < 32u)
-                ? ((uint64_t(w2) >> base_sh) | (hi << (32u - base_sh)))
-                : (hi >> (base_sh - 32u));
-            raw_arr[0] = static_cast<uint32_t>(win >> 18);
-            raw_arr[1] = static_cast<uint32_t>(win >> 12);
-            raw_arr[2] = static_cast<uint32_t>(win >> 6);
-            raw_arr[3] = static_cast<uint32_t>(win);
+        } else if constexpr (M::Wc == 12u && M::kS == 6u && M::L == 24u) {
+            const uint32_t rm4 = r & 3u;
+            const uint32_t j0 = plan.j_idx[0], j1 = plan.j_idx[1], j2 = plan.j_idx[2];
+            const bool ge32 = (rm4 == 0u || rm4 == 3u);
+            const uint32_t sh = (rm4 == 0u) ? 8u : ((rm4 == 1u) ? 16u : ((rm4 == 2u) ? 24u : 0u));
+            const uint32_t inv_sh = (32u - sh) & 31u;
+            const uint32_t a = tile_ptr[ge32 ? j0 : j1];
+            const uint32_t b = tile_ptr[ge32 ? j1 : j2];
+            const uint32_t c = tile_ptr[j0];
+            const uint32_t lo = (sh == 0u) ? b : ((a << inv_sh) | (b >> sh));
+            const uint32_t hi = (sh == 0u) ? a : ((c << inv_sh) | (a >> sh));
+            raw_arr[0] = (lo >> 18) | (hi << 14);
+            raw_arr[1] = (lo >> 12) | (hi << 20);
+            raw_arr[2] = (lo >> 6)  | (hi << 26);
+            raw_arr[3] = lo;
         } else {
             const uint32_t w0 = tile_ptr[plan.j_idx[0]];
             const uint32_t w1 = tile_ptr[plan.j_idx[1]];
