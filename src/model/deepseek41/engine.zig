@@ -114,6 +114,22 @@ const WindowCheckpoint = struct {
         self.* = .{};
     }
 
+    fn estimateBytes(kv: *const ds41_runner.KvState) usize {
+        const win_bytes: usize = @as(usize, kv.n_layers) * @as(usize, kv.window_cap) * @as(usize, kv.kv_stride_elems) * 2;
+        const part_bytes: usize = @as(usize, 2) * @as(usize, kv.kv_stride_elems) * 2;
+        const n_owners = @min(kv.n_owners, 16);
+        var per_rank: usize = win_bytes;
+        if (kv.n_ranks > 0) {
+            const rkv0 = &kv.ranks[0];
+            for (0..n_owners) |oi| {
+                if (rkv0.owner_ratios[oi] > 1 and rkv0.partial_kv_vas[oi] != 0 and rkv0.partial_gate_vas[oi] != 0) {
+                    per_rank +|= part_bytes *| 2;
+                }
+            }
+        }
+        return per_rank *| kv.n_ranks;
+    }
+
     fn capture(
         allocator: std.mem.Allocator,
         device: hal.DeviceHAL,
@@ -426,6 +442,7 @@ const HostPrefixMatch = struct {
 const HostPrefixCache = struct {
     entries: std.ArrayList(HostPrefixSnapshot) = .empty,
     used_bytes: usize = 0,
+    pending_ckpt_bytes: usize = 0,
     max_bytes: usize = 0,
     min_tokens: usize = DEFAULT_PREFIX_SNAPSHOT_MIN_TOKENS,
     ckpt_interval: usize = DEFAULT_PREFIX_CHECKPOINT_INTERVAL,
@@ -496,6 +513,48 @@ const HostPrefixCache = struct {
         return best;
     }
 
+    fn evictOneLru(self: *HostPrefixCache, allocator: std.mem.Allocator, pinned_idx: ?*usize) bool {
+        var victim: ?usize = null;
+        var best_lru: u64 = std.math.maxInt(u64);
+        for (self.entries.items, 0..) |*e, ei| {
+            if (pinned_idx) |pi| {
+                if (ei == pi.*) continue;
+            }
+            if (e.last_used < best_lru) {
+                best_lru = e.last_used;
+                victim = ei;
+            }
+        }
+        const vi = victim orelse return false;
+        self.used_bytes -= self.entries.items[vi].total_bytes;
+        self.entries.items[vi].deinit(allocator);
+        _ = self.entries.orderedRemove(vi);
+        if (pinned_idx) |pi| {
+            if (vi < pi.*) pi.* -= 1;
+        }
+        return true;
+    }
+
+    fn reservePendingCheckpointBytes(
+        self: *HostPrefixCache,
+        allocator: std.mem.Allocator,
+        est_bytes: usize,
+        slot_pending: *std.ArrayList(WindowCheckpoint),
+    ) bool {
+        if (self.max_bytes == 0 or est_bytes == 0 or est_bytes > self.max_bytes) return false;
+        while (self.used_bytes +| self.pending_ckpt_bytes +| est_bytes > self.max_bytes) {
+            if (self.evictOneLru(allocator, null)) continue;
+            if (slot_pending.items.len > 0) {
+                var old = slot_pending.orderedRemove(0);
+                self.pending_ckpt_bytes -|= old.total_bytes;
+                old.deinit(allocator);
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
     fn insert(
         self: *HostPrefixCache,
         allocator: std.mem.Allocator,
@@ -519,8 +578,18 @@ const HostPrefixCache = struct {
                     }
                     e.ckpts.clearRetainingCapacity();
                     for (snap.ckpts.items) |ck| {
+                        if (self.used_bytes - old_used +| self.pending_ckpt_bytes +| e.total_bytes +| ck.total_bytes > self.max_bytes) {
+                            var tmp = ck;
+                            tmp.deinit(allocator);
+                            continue;
+                        }
                         e.total_bytes += ck.total_bytes;
-                        e.ckpts.append(allocator, ck) catch break;
+                        e.ckpts.append(allocator, ck) catch {
+                            e.total_bytes -= ck.total_bytes;
+                            var tmp = ck;
+                            tmp.deinit(allocator);
+                            break;
+                        };
                     }
                     snap.ckpts.clearRetainingCapacity();
                     self.used_bytes = self.used_bytes - old_used + e.total_bytes;
@@ -529,27 +598,10 @@ const HostPrefixCache = struct {
                 return;
             }
         }
-        while (self.used_bytes + snap.total_bytes > self.max_bytes and self.entries.items.len > 0) {
-            var victim: ?usize = null;
-            var best_lru: u64 = std.math.maxInt(u64);
-            for (self.entries.items, 0..) |*e, ei| {
-                if (pinned_idx) |pi| {
-                    if (ei == pi.*) continue;
-                }
-                if (e.last_used < best_lru) {
-                    best_lru = e.last_used;
-                    victim = ei;
-                }
-            }
-            const vi = victim orelse break;
-            self.used_bytes -= self.entries.items[vi].total_bytes;
-            self.entries.items[vi].deinit(allocator);
-            _ = self.entries.orderedRemove(vi);
-            if (pinned_idx) |pi| {
-                if (vi < pi.*) pi.* -= 1;
-            }
+        while (self.used_bytes +| self.pending_ckpt_bytes +| snap.total_bytes > self.max_bytes and self.entries.items.len > 0) {
+            if (!self.evictOneLru(allocator, pinned_idx)) break;
         }
-        if (self.used_bytes + snap.total_bytes > self.max_bytes) {
+        if (self.used_bytes +| self.pending_ckpt_bytes +| snap.total_bytes > self.max_bytes) {
             snap.deinit(allocator);
             return;
         }
@@ -1212,7 +1264,10 @@ pub const DeepSeek41Engine = struct {
     }
 
     fn clearSlotPendingCkpts(self: *DeepSeek41Engine, sl: *Slot) void {
-        for (sl.pending_ckpts.items) |*ck| ck.deinit(self.allocator);
+        for (sl.pending_ckpts.items) |*ck| {
+            self.host_prefix_cache.pending_ckpt_bytes -|= ck.total_bytes;
+            ck.deinit(self.allocator);
+        }
         sl.pending_ckpts.clearRetainingCapacity();
     }
 
@@ -1232,6 +1287,8 @@ pub const DeepSeek41Engine = struct {
             self.clearSlotPendingCkpts(sl);
             return;
         }
+        var moved_pending_bytes: usize = 0;
+        for (sl.pending_ckpts.items) |*ck| moved_pending_bytes +|= ck.total_bytes;
         const snap = HostPrefixSnapshot.captureFromSlot(
             self.allocator,
             self.device,
@@ -1243,6 +1300,8 @@ pub const DeepSeek41Engine = struct {
             sl.last_used,
             &sl.pending_ckpts,
         ) catch return;
+        // Ownership of `sl.pending_ckpts` transferred into `snap`; debit pending before `insert()` charges `used_bytes`.
+        self.host_prefix_cache.pending_ckpt_bytes -|= moved_pending_bytes;
         self.host_prefix_cache.insert(self.allocator, snap, pinned_idx) catch {};
     }
 
@@ -1873,12 +1932,18 @@ pub const DeepSeek41Engine = struct {
                 (sl.processed_pos % eff_ckpt_interval) == 0 and
                 sl.pending_ckpts.items.len < MAX_PENDING_PREFIX_CHECKPOINTS)
             {
-                if (WindowCheckpoint.capture(self.allocator, self.device, &sl.kv, sl.processed_pos)) |ck| {
-                    sl.pending_ckpts.append(self.allocator, ck) catch {
-                        var tmp = ck;
-                        tmp.deinit(self.allocator);
-                    };
-                } else |_| {}
+                const est_ck_bytes = WindowCheckpoint.estimateBytes(&sl.kv);
+                if (self.host_prefix_cache.reservePendingCheckpointBytes(self.allocator, est_ck_bytes, &sl.pending_ckpts)) {
+                    if (WindowCheckpoint.capture(self.allocator, self.device, &sl.kv, sl.processed_pos)) |ck| {
+                        const ck_bytes = ck.total_bytes;
+                        if (sl.pending_ckpts.append(self.allocator, ck)) {
+                            self.host_prefix_cache.pending_ckpt_bytes +|= ck_bytes;
+                        } else |_| {
+                            var tmp = ck;
+                            tmp.deinit(self.allocator);
+                        }
+                    } else |_| {}
+                }
             }
 
             if (sl.processed_pos == sl.orig_prompt_len) {
@@ -2142,6 +2207,22 @@ pub const DeepSeek41Engine = struct {
                 if (self.partial_bufs[ri]) |b| device.freeMem(b);
             }
             self.* = .{};
+        }
+
+        fn estimateBytes(kv: *const ds41_runner.KvState) usize {
+            const win_bytes: usize = @as(usize, kv.n_layers) * @as(usize, kv.window_cap) * @as(usize, kv.kv_stride_elems) * 2;
+            const part_bytes: usize = @as(usize, 2) * @as(usize, kv.kv_stride_elems) * 2;
+            const n_owners = @min(kv.n_owners, 16);
+            var per_rank: usize = win_bytes;
+            if (kv.n_ranks > 0) {
+                const rkv0 = &kv.ranks[0];
+                for (0..n_owners) |oi| {
+                    if (rkv0.owner_ratios[oi] > 1 and rkv0.partial_kv_vas[oi] != 0 and rkv0.partial_gate_vas[oi] != 0) {
+                        per_rank +|= part_bytes *| 2;
+                    }
+                }
+            }
+            return per_rank *| kv.n_ranks;
         }
 
         fn capture(
@@ -3329,4 +3410,46 @@ test "deepseek41 autoHostPrefixCacheBudgetBytes reserves safety headroom and cap
     try std.testing.expectEqual(@as(usize, 8 * 1024 * 1024 * 1024), autoHostPrefixCacheBudgetBytes(64 * 1024 * 1024 * 1024));
     // 400 GiB avail -> capped at 16 GiB
     try std.testing.expectEqual(@as(usize, 16 * 1024 * 1024 * 1024), autoHostPrefixCacheBudgetBytes(400 * 1024 * 1024 * 1024));
+}
+
+test "deepseek41 HostPrefixCache bounds pending checkpoint bytes across concurrent slots" {
+    const a = std.testing.allocator;
+    var cache: HostPrefixCache = .{ .max_bytes = 250 };
+    defer cache.deinit(a);
+
+    var slot_a: std.ArrayList(WindowCheckpoint) = .empty;
+    defer {
+        for (slot_a.items) |*ck| ck.deinit(a);
+        slot_a.deinit(a);
+    }
+    var slot_b: std.ArrayList(WindowCheckpoint) = .empty;
+    defer {
+        for (slot_b.items) |*ck| ck.deinit(a);
+        slot_b.deinit(a);
+    }
+
+    // Slot A reserves two 100-byte pending checkpoints (200 / 250 B used).
+    try std.testing.expect(cache.reservePendingCheckpointBytes(a, 100, &slot_a));
+    try slot_a.append(a, .{ .pos = 2048, .total_bytes = 100 });
+    cache.pending_ckpt_bytes += 100;
+
+    try std.testing.expect(cache.reservePendingCheckpointBytes(a, 100, &slot_a));
+    try slot_a.append(a, .{ .pos = 4096, .total_bytes = 100 });
+    cache.pending_ckpt_bytes += 100;
+    try std.testing.expectEqual(@as(usize, 200), cache.pending_ckpt_bytes);
+
+    // Slot A requesting a 3rd 100-byte checkpoint drops its oldest (pos=2048) to stay <= 250 B.
+    try std.testing.expect(cache.reservePendingCheckpointBytes(a, 100, &slot_a));
+    try std.testing.expectEqual(@as(usize, 1), slot_a.items.len);
+    try std.testing.expectEqual(@as(usize, 4096), slot_a.items[0].pos);
+    try std.testing.expectEqual(@as(usize, 100), cache.pending_ckpt_bytes);
+    try slot_a.append(a, .{ .pos = 6144, .total_bytes = 100 });
+    cache.pending_ckpt_bytes += 100;
+
+    // Slot B (empty pending list) cannot exceed max_bytes while slot A holds 200 B.
+    try std.testing.expect(!cache.reservePendingCheckpointBytes(a, 100, &slot_b));
+    try std.testing.expectEqual(@as(usize, 200), cache.pending_ckpt_bytes);
+
+    // Single request larger than max_bytes is rejected immediately.
+    try std.testing.expect(!cache.reservePendingCheckpointBytes(a, 300, &slot_b));
 }
