@@ -2326,7 +2326,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_packed_body(
 template <uint32_t CodeId, uint32_t MMax, uint32_t CtaSk = 1u>
 __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_impl(const Hix2FitqGemvA8Args& args) {
     static_assert(MMax == 4u || MMax == 8u, "fitq2_gemv_a8_multi_dense_impl requires MMax in {4, 8}");
-    static_assert(CtaSk == 1u || CtaSk == 4u, "fitq2_gemv_a8_multi_dense_impl requires CtaSk in {1, 4}");
+    static_assert(CtaSk == 1u || (CtaSk == 4u && MMax == 4u), "fitq2_gemv_a8_multi_dense_impl supports CtaSk=1 or (CtaSk=4, MMax=4)");
     if (args.router_ids_va != 0ull) return;
     const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
     const uint32_t m_base = static_cast<uint32_t>(blockIdx.y) * MMax;
