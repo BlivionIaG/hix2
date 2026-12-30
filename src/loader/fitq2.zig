@@ -1503,7 +1503,20 @@ pub const ShardFile = struct {
         defer file.close(io);
         const fst = try file.stat(io);
         if (fst.size < 8) return error.BadShards;
-        const identity: ShardFileIdentity = if (builtin.os.tag != .windows) blk: {
+        const identity: ShardFileIdentity = if (is_linux) blk: {
+            var stx: linux.Statx = undefined;
+            const want: linux.STATX = .{ .INO = true, .SIZE = true, .MTIME = true, .CTIME = true };
+            if (linux.errno(linux.statx(file.handle, "", linux.AT.EMPTY_PATH, want, &stx)) != .SUCCESS) break :blk .{};
+            if (!stx.mask.INO or !stx.mask.SIZE or !stx.mask.MTIME or !stx.mask.CTIME) break :blk .{};
+            break :blk .{
+                .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor,
+                .ino = stx.ino,
+                .size = stx.size,
+                .mtime_ns = @as(i128, stx.mtime.sec) * std.time.ns_per_s + stx.mtime.nsec,
+                .ctime_ns = @as(i128, stx.ctime.sec) * std.time.ns_per_s + stx.ctime.nsec,
+                .valid = true,
+            };
+        } else if (builtin.os.tag != .windows) blk: {
             var info: std.c.Stat = undefined;
             if (std.c.fstat(file.handle, &info) != 0) break :blk .{};
             const dev_bits: u64 = switch (@typeInfo(@TypeOf(info.dev)).int.signedness) {
