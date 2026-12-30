@@ -4256,7 +4256,7 @@ __device__ __forceinline__ void fitq2_i8_gemm_a8_bm32_bn128_impl(const Hix2Fitq2
         }
         smem.pipe.s_a.store_row_u4(load_r, kk_base, xv);
 
-        #pragma unroll
+        #pragma unroll 1
         for (uint32_t pass = 0u; pass < 4u; ++pass) {
             const uint32_t r_loc = pass * 32u + load_r;
             const uint32_t r_w = rt * 128u + r_loc;
