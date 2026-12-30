@@ -2167,6 +2167,38 @@ pub const RouterServer = struct {
         aborted: std.atomic.Value(bool) = .init(false),
 
         fn run(ctx: *@This()) void {
+            if (comptime builtin.os.tag == .linux) {
+                const linux = std.os.linux;
+                while (!ctx.done.load(.acquire)) {
+                    var pfd = [_]linux.pollfd{.{ .fd = ctx.client.socket.handle, .events = 0, .revents = 0 }};
+                    const rc = linux.poll(&pfd, 1, 25);
+                    if (linux.errno(rc) != .SUCCESS or rc <= 0) continue;
+                    // Only treat socket error / hangup / invalid fd as a disconnect;
+                    // a clean write-half EOF (shutdown(SHUT_WR)) still awaits the response.
+                    if ((pfd[0].revents & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL)) != 0) {
+                        if (!ctx.done.load(.acquire)) {
+                            ctx.aborted.store(true, .release);
+                            ctx.upstream.shutdownBoth(ctx.io);
+                        }
+                        return;
+                    }
+                }
+                return;
+            } else if (comptime builtin.os.tag != .windows) {
+                while (!ctx.done.load(.acquire)) {
+                    var pfd = [_]std.c.pollfd{.{ .fd = ctx.client.socket.handle, .events = 0, .revents = 0 }};
+                    const rc = std.c.poll(&pfd, 1, 25);
+                    if (rc <= 0) continue;
+                    if ((pfd[0].revents & (std.c.POLL.ERR | std.c.POLL.HUP | std.c.POLL.NVAL)) != 0) {
+                        if (!ctx.done.load(.acquire)) {
+                            ctx.aborted.store(true, .release);
+                            ctx.upstream.shutdownBoth(ctx.io);
+                        }
+                        return;
+                    }
+                }
+                return;
+            }
             var b: [1]u8 = undefined;
             while (!ctx.done.load(.acquire)) {
                 const n = readStreamSome(ctx.client, ctx.io, &b) catch |err| {
@@ -2183,10 +2215,7 @@ pub const RouterServer = struct {
                     return;
                 };
                 if (n == 0) {
-                    if (!ctx.done.load(.acquire)) {
-                        ctx.aborted.store(true, .release);
-                        ctx.upstream.shutdownBoth(ctx.io);
-                    }
+                    // Write-half close (shutdown(SHUT_WR)) is not a full disconnect.
                     return;
                 }
             }
@@ -3059,4 +3088,52 @@ test "relayRawResponse skips informational 100 Continue before CORS injection an
     try std.testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n"));
     try std.testing.expect(std.mem.indexOf(u8, got, "Access-Control-Allow-Origin: *\r\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, got, "\r\n\r\n{}"));
+}
+
+test "proxyPost completes response when client half-closes via shutdown(.send)" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const w = try MockWorker.init(alloc, io, .both, "half-close");
+    defer w.stopAndDeinit();
+    try w.start();
+
+    const url = try std.fmt.allocPrint(alloc, "both=http://127.0.0.1:{d}", .{w.port});
+    defer alloc.free(url);
+    const specs = [_]http_wire.WorkerSpec{try http_wire.parseWorkerSpec(url)};
+
+    var srv = try RouterServer.init(alloc, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .workers = &specs,
+        .health_poll_interval_ms = 0,
+    });
+    defer srv.deinit();
+    srv.pollAllWorkersOnce();
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    const srv_thr = try std.Thread.spawn(.{}, RouterServer.run, .{ &srv, &stop_flag });
+    defer {
+        srv.wakeStop(&stop_flag);
+        srv_thr.join();
+    }
+
+    const s = try connectTcpHostPort(io, "127.0.0.1", srv.bound_port);
+    defer s.close(io);
+    const body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    const req = try std.fmt.allocPrint(
+        alloc,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ body.len, body },
+    );
+    defer alloc.free(req);
+    try writeStreamAll(s, io, req);
+    // Half-close write side while still waiting to read the full response.
+    s.shutdown(io, .send) catch {};
+
+    const resp = try readFullHttpResponse(alloc, s, io, 1024 * 1024);
+    defer alloc.free(resp.body);
+    try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"worker\":\"half-close\"") != null);
+    try std.testing.expectEqual(@as(u64, 0), srv.stats.requests_aborted_disconnect.load(.monotonic));
 }
