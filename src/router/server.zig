@@ -1962,10 +1962,14 @@ pub const RouterServer = struct {
                     };
                     break :blk stripped.owned orelse body;
                 } else body;
-                // Skip PD control round-trip when the prefill worker has not advertised
-                // PD support, either worker omits required compatibility fields, or the
-                // request body carries a compressed Content-Encoding (never embed raw
-                // compressed bytes in the JSON control envelope).
+                // Wave PD1 delivers the control-plane router only: active PD handoff
+                // requires external workers that advertise `pd_prefill` + `pd_ingest_addr`
+                // on `/health` and implement `POST /v1/hix2/pd_prefill` (native `hix2 serve`
+                // worker-side PD support lands in Wave PD2, PR #555). Skip the PD control
+                // round-trip when the prefill worker has not advertised PD support, either
+                // worker omits required compatibility fields, or the request body carries a
+                // compressed Content-Encoding (never embed raw compressed bytes in the JSON
+                // control envelope).
                 if (!primary_meta.pd_capable or !primary_meta.compat_known or !decode_meta.compat_known or http_wire.hasNonIdentityContentEncoding(raw_req_headers)) {
                     _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
                     _ = self.stats.requests_local.fetchAdd(1, .monotonic);

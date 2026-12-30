@@ -678,6 +678,10 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
         expect_key: bool = true,
         expect_val: bool = false,
         pending_key: enum { none, type_key, data_key, frames_key, video_key, max_pixels_key, width_key, height_key, detail_key } = .none,
+        /// True when the pending key is a media container/URL field.
+        pending_is_media: bool = false,
+        /// True when inside a media container/URL object or array.
+        in_media_scope: bool = false,
         /// Per-object media flags so `{"type":"image_url","image_url":{...}}` counts once.
         has_image: bool = false,
         has_video: bool = false,
@@ -710,16 +714,21 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
         switch (c) {
             ' ', '\t', '\r', '\n' => continue,
             '{' => {
+                var child_in_media = false;
                 if (depth > 0 and depth <= max_depth) {
                     const top = &stack[depth - 1];
-                    if (top.kind == .arr and !top.saw_elem) top.saw_elem = true;
-                    if (top.kind == .obj) {
+                    if (top.kind == .arr) {
+                        if (!top.saw_elem) top.saw_elem = true;
+                        child_in_media = top.in_media_scope;
+                    } else {
+                        child_in_media = top.pending_is_media or top.in_media_scope;
                         top.expect_val = false;
                         top.pending_key = .none;
+                        top.pending_is_media = false;
                     }
                 }
                 if (depth < max_depth) {
-                    stack[depth] = .{ .kind = .obj, .expect_key = true };
+                    stack[depth] = .{ .kind = .obj, .expect_key = true, .in_media_scope = child_in_media };
                 }
                 depth +|= 1;
             },
@@ -757,17 +766,22 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
             },
             '[' => {
                 var is_frames = false;
+                var child_in_media = false;
                 if (depth > 0 and depth <= max_depth) {
                     const top = &stack[depth - 1];
-                    if (top.kind == .arr and !top.saw_elem) top.saw_elem = true;
-                    if (top.kind == .obj) {
+                    if (top.kind == .arr) {
+                        if (!top.saw_elem) top.saw_elem = true;
+                        child_in_media = top.in_media_scope;
+                    } else {
                         is_frames = (top.pending_key == .frames_key or top.pending_key == .video_key);
+                        child_in_media = top.pending_is_media or top.in_media_scope;
                         top.expect_val = false;
                         top.pending_key = .none;
+                        top.pending_is_media = false;
                     }
                 }
                 if (depth < max_depth) {
-                    stack[depth] = .{ .kind = .arr, .is_frames_arr = is_frames };
+                    stack[depth] = .{ .kind = .arr, .is_frames_arr = is_frames, .in_media_scope = child_in_media };
                 }
                 depth +|= 1;
             },
@@ -793,6 +807,7 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
                         top.expect_key = true;
                         top.expect_val = false;
                         top.pending_key = .none;
+                        top.pending_is_media = false;
                     } else {
                         if (top.saw_elem) {
                             top.elem_count +|= 1;
@@ -815,14 +830,12 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
                 }
                 const str_val = if (start + 1 <= i and i <= body.len) body[start + 1 .. i] else "";
                 const is_data_uri = std.mem.startsWith(u8, str_val, "data:");
-                if (is_data_uri) {
-                    media_data_bytes +|= (i -| start);
-                }
 
                 if (depth > 0 and depth <= max_depth) {
                     const top = &stack[depth - 1];
                     if (top.kind == .obj and top.expect_key) {
                         top.pending_key = .none;
+                        top.pending_is_media = false;
                         if (!has_escape) {
                             if (std.mem.eql(u8, str_val, "type")) {
                                 top.pending_key = .type_key;
@@ -840,19 +853,30 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
                                 top.pending_key = .detail_key;
                             } else if (std.mem.eql(u8, str_val, "image_url") or std.mem.eql(u8, str_val, "image")) {
                                 top.has_image = true;
+                                top.pending_is_media = true;
+                            } else if (std.mem.eql(u8, str_val, "input_image")) {
+                                top.pending_is_media = true;
                             } else if (std.mem.eql(u8, str_val, "video_url")) {
                                 top.has_video = true;
+                                top.pending_is_media = true;
+                            } else if (std.mem.eql(u8, str_val, "input_video")) {
+                                top.pending_is_media = true;
                             } else if (std.mem.eql(u8, str_val, "video")) {
                                 top.has_video = true;
                                 top.pending_key = .video_key;
+                                top.pending_is_media = true;
                             } else if (std.mem.eql(u8, str_val, "input_audio") or
                                 std.mem.eql(u8, str_val, "audio_url") or
                                 std.mem.eql(u8, str_val, "audio"))
                             {
                                 top.has_audio = true;
+                                top.pending_is_media = true;
                             }
                         }
                     } else if (top.kind == .obj and top.expect_val) {
+                        if (is_data_uri and (top.pending_is_media or top.in_media_scope or top.has_image or top.has_video or top.has_audio)) {
+                            media_data_bytes +|= (i -| start);
+                        }
                         if (top.pending_key == .type_key and !has_escape) {
                             if (std.mem.eql(u8, str_val, "image_url") or
                                 std.mem.eql(u8, str_val, "input_image") or
@@ -881,7 +905,11 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
                         }
                         top.expect_val = false;
                         top.pending_key = .none;
+                        top.pending_is_media = false;
                     } else if (top.kind == .arr) {
+                        if (is_data_uri and top.in_media_scope) {
+                            media_data_bytes +|= (i -| start);
+                        }
                         top.saw_elem = true;
                     }
                 }
@@ -910,6 +938,7 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
                         }
                         top.expect_val = false;
                         top.pending_key = .none;
+                        top.pending_is_media = false;
                     }
                 }
             },
@@ -1716,6 +1745,29 @@ test "extractHintsStreamingFallback preserves stream, max_tokens, and vision hin
         "{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://a.example/x.png\",\"detail\":\"high\"}}",
     );
     try std.testing.expectEqual(ESTIMATED_TOKENS_PER_HIGH_RES_IMAGE, raw_hi_det.media_tokens);
+
+    // Plain-text `data:` URIs must stay in `non_media_bytes`, while media `data:` URIs are excluded.
+    const payload = try alloc.alloc(u8, 256);
+    defer alloc.free(payload);
+    @memset(payload, 'A');
+    const plain_data_body = try std.fmt.allocPrint(alloc, "{{\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"data:text/plain;base64,{s}\"}}]}}]}}", .{payload});
+    defer alloc.free(plain_data_body);
+    const plain_data_res = countMediaAndTextTokensRaw(plain_data_body);
+    try std.testing.expect(!plain_data_res.requires_vision);
+    try std.testing.expectEqual(plain_data_body.len, plain_data_res.non_media_bytes);
+
+    const media_data_body = try std.fmt.allocPrint(alloc, "{{\"messages\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:image/png;base64,{s}\"}}}}]}}]}}", .{payload});
+    defer alloc.free(media_data_body);
+    const media_data_res = countMediaAndTextTokensRaw(media_data_body);
+    try std.testing.expect(media_data_res.requires_vision);
+    try std.testing.expect(media_data_res.non_media_bytes + 256 <= media_data_body.len);
+
+    // Direct string media key value (`input_image` / `image_url`) still excludes `data:` URI.
+    const direct_media_body = try std.fmt.allocPrint(alloc, "{{\"content\":[{{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,{s}\"}}]}}", .{payload});
+    defer alloc.free(direct_media_body);
+    const direct_media_res = countMediaAndTextTokensRaw(direct_media_body);
+    try std.testing.expect(direct_media_res.requires_vision);
+    try std.testing.expect(direct_media_res.non_media_bytes + 256 <= direct_media_body.len);
     try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "api-key") != null);
     try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "x-auth-token") != null);
     try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "x-access-token") != null);
