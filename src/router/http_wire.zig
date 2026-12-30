@@ -594,158 +594,210 @@ fn extractHintsStreamingFallback(allocator: std.mem.Allocator, body: []const u8,
         hints.max_output_tokens_explicit = true;
     }
 
-    // Conservatively detect vision/video payloads without DOM allocation.
-    if (std.mem.indexOf(u8, body, "\"image_url\"") != null or
-        std.mem.indexOf(u8, body, "\"input_image\"") != null or
-        std.mem.indexOf(u8, body, "\"image\"") != null or
-        std.mem.indexOf(u8, body, "\"video_url\"") != null or
-        std.mem.indexOf(u8, body, "\"input_video\"") != null or
-        std.mem.indexOf(u8, body, "\"video\"") != null)
-    {
-        hints.requires_vision = true;
-    }
+    const media = countMediaAndTextTokensRaw(body);
+    if (media.requires_vision) hints.requires_vision = true;
 }
 
-fn countJsonArrayItemsRaw(body: []const u8, open_bracket_idx: usize) u64 {
-    if (open_bracket_idx >= body.len or body[open_bracket_idx] != '[') return 0;
-    var i = open_bracket_idx + 1;
-    var depth: usize = 1;
-    var count: u64 = 0;
-    var saw_value = false;
-    var in_str = false;
-    while (i < body.len) : (i += 1) {
-        const c = body[i];
-        if (in_str) {
-            if (c == '\\' and i + 1 < body.len) {
-                i += 1;
-            } else if (c == '"') {
-                in_str = false;
-            }
-            continue;
-        }
-        switch (c) {
-            '"' => {
-                in_str = true;
-                if (depth == 1) saw_value = true;
-            },
-            '{', '[' => {
-                if (depth == 1) saw_value = true;
-                depth += 1;
-            },
-            '}' => {
-                if (depth > 1) depth -= 1;
-            },
-            ']' => {
-                if (depth == 1) {
-                    return if (saw_value) count +| 1 else 0;
-                }
-                depth -= 1;
-            },
-            ',' => {
-                if (depth == 1 and saw_value) {
-                    count +|= 1;
-                    saw_value = false;
-                }
-            },
-            ' ', '\t', '\r', '\n' => {},
-            else => {
-                if (depth == 1) saw_value = true;
-            },
-        }
-    }
-    return if (saw_value) count +| 1 else count;
-}
-
-fn findColonValueStart(body: []const u8, after_key: usize) ?usize {
-    var j = after_key;
-    while (j < body.len and (body[j] == ' ' or body[j] == '\t' or body[j] == '\r' or body[j] == '\n')) : (j += 1) {}
-    if (j >= body.len or body[j] != ':') return null;
-    j += 1;
-    while (j < body.len and (body[j] == ' ' or body[j] == '\t' or body[j] == '\r' or body[j] == '\n')) : (j += 1) {}
-    if (j >= body.len) return null;
-    return j;
-}
-
+/// Single-pass, O(N), zero-allocation JSON structural scanner that:
+/// - recognises media only in object-key position (`"image":`, `"video_url":`,
+///   etc.) or as a `"type"` field value (never matching plain prompt text like
+///   `"content":"image"`),
+/// - counts elements of `"frames": [...]` and `"video": [...]` arrays in one
+///   pass (no O(n^2) rescanning on nested arrays), and
+/// - tracks byte lengths of base64/data-URI payloads (`"data": "..."` and
+///   `"data:..."`) so they are excluded from the non-media text estimate.
 fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, media_tokens: u64, non_media_bytes: usize } {
+    const FrameScope = struct {
+        kind: enum { obj, arr },
+        /// For `obj`: expecting key next; `expect_val` after `:`.
+        expect_key: bool = true,
+        expect_val: bool = false,
+        pending_key: enum { none, type_key, data_key, frames_key, video_key } = .none,
+        /// Per-object media flags so `{"type":"image_url","image_url":{...}}` counts once.
+        has_image: bool = false,
+        has_video: bool = false,
+        has_audio: bool = false,
+        /// For `arr`: frame-counting state.
+        is_frames_arr: bool = false,
+        elem_count: u64 = 0,
+        saw_elem: bool = false,
+    };
+
+    const max_depth: usize = 128;
+    var stack: [max_depth]FrameScope = undefined;
+    var depth: usize = 0;
+
     var img_count: u64 = 0;
     var vid_count: u64 = 0;
     var frame_count: u64 = 0;
     var aud_count: u64 = 0;
     var media_data_bytes: usize = 0;
+
     var i: usize = 0;
     while (i < body.len) : (i += 1) {
-        if (body[i] != '"') continue;
-        const rest = body[i..];
-        if (std.mem.startsWith(u8, rest, "\"data:")) {
-            const start = i;
-            i += 1;
-            while (i < body.len) : (i += 1) {
-                if (body[i] == '\\' and i + 1 < body.len) {
-                    i += 1;
-                } else if (body[i] == '"') {
-                    break;
+        const c = body[i];
+        switch (c) {
+            ' ', '\t', '\r', '\n' => continue,
+            '{' => {
+                if (depth > 0) {
+                    const top = &stack[depth - 1];
+                    if (top.kind == .arr and !top.saw_elem) top.saw_elem = true;
+                    if (top.kind == .obj) {
+                        top.expect_val = false;
+                        top.pending_key = .none;
+                    }
                 }
-            }
-            media_data_bytes +|= (i -| start);
-            continue;
-        }
-        if (std.mem.startsWith(u8, rest, "\"data\"")) {
-            if (findColonValueStart(body, i + 6)) |vs| {
-                if (body[vs] == '"') {
-                    var j = vs + 1;
-                    while (j < body.len) : (j += 1) {
-                        if (body[j] == '\\' and j + 1 < body.len) {
-                            j += 1;
-                        } else if (body[j] == '"') {
-                            break;
+                if (depth < max_depth) {
+                    stack[depth] = .{ .kind = .obj, .expect_key = true };
+                }
+                depth += 1;
+            },
+            '}' => {
+                if (depth > 0) {
+                    depth -= 1;
+                    if (depth < max_depth and stack[depth].kind == .obj) {
+                        const closed = stack[depth];
+                        if (closed.has_video) {
+                            vid_count +|= 1;
+                        } else if (closed.has_image) {
+                            img_count +|= 1;
+                        } else if (closed.has_audio) {
+                            aud_count +|= 1;
                         }
                     }
-                    media_data_bytes +|= (j -| vs);
-                    i = j;
-                    continue;
                 }
-            }
-        }
-        if (std.mem.startsWith(u8, rest, "\"frames\"")) {
-            if (findColonValueStart(body, i + 8)) |vs| {
-                if (body[vs] == '[') {
-                    frame_count +|= countJsonArrayItemsRaw(body, vs);
-                    i += 7;
-                    continue;
+            },
+            '[' => {
+                var is_frames = false;
+                if (depth > 0) {
+                    const top = &stack[depth - 1];
+                    if (top.kind == .arr and !top.saw_elem) top.saw_elem = true;
+                    if (top.kind == .obj) {
+                        is_frames = (top.pending_key == .frames_key or top.pending_key == .video_key);
+                        top.expect_val = false;
+                        top.pending_key = .none;
+                    }
                 }
-            }
-        }
-        if (std.mem.startsWith(u8, rest, "\"image_url\"") or
-            std.mem.startsWith(u8, rest, "\"input_image\""))
-        {
-            img_count +|= 1;
-            i += 10;
-        } else if (std.mem.startsWith(u8, rest, "\"video_url\"") or
-            std.mem.startsWith(u8, rest, "\"input_video\""))
-        {
-            vid_count +|= 1;
-            i += 10;
-        } else if (std.mem.startsWith(u8, rest, "\"input_audio\"") or
-            std.mem.startsWith(u8, rest, "\"audio_url\""))
-        {
-            aud_count +|= 1;
-            i += 10;
-        } else if (std.mem.startsWith(u8, rest, "\"image\"")) {
-            img_count +|= 1;
-            i += 6;
-        } else if (std.mem.startsWith(u8, rest, "\"video\"")) {
-            if (findColonValueStart(body, i + 7)) |vs| {
-                if (body[vs] == '[') {
-                    frame_count +|= countJsonArrayItemsRaw(body, vs);
+                if (depth < max_depth) {
+                    stack[depth] = .{ .kind = .arr, .is_frames_arr = is_frames };
                 }
-            }
-            vid_count +|= 1;
-            i += 6;
-        } else if (std.mem.startsWith(u8, rest, "\"audio\"")) {
-            aud_count +|= 1;
-            i += 6;
+                depth += 1;
+            },
+            ']' => {
+                if (depth > 0) {
+                    depth -= 1;
+                    if (depth < max_depth and stack[depth].kind == .arr and stack[depth].is_frames_arr) {
+                        const fc = if (stack[depth].saw_elem) stack[depth].elem_count +| 1 else 0;
+                        frame_count +|= fc;
+                    }
+                }
+            },
+            ':' => {
+                if (depth > 0 and depth <= max_depth and stack[depth - 1].kind == .obj) {
+                    stack[depth - 1].expect_val = true;
+                    stack[depth - 1].expect_key = false;
+                }
+            },
+            ',' => {
+                if (depth > 0 and depth <= max_depth) {
+                    const top = &stack[depth - 1];
+                    if (top.kind == .obj) {
+                        top.expect_key = true;
+                        top.expect_val = false;
+                        top.pending_key = .none;
+                    } else {
+                        if (top.saw_elem) {
+                            top.elem_count +|= 1;
+                            top.saw_elem = false;
+                        }
+                    }
+                }
+            },
+            '"' => {
+                const start = i;
+                i += 1;
+                var has_escape = false;
+                while (i < body.len) : (i += 1) {
+                    if (body[i] == '\\' and i + 1 < body.len) {
+                        has_escape = true;
+                        i += 1;
+                    } else if (body[i] == '"') {
+                        break;
+                    }
+                }
+                const str_val = if (start + 1 <= i and i <= body.len) body[start + 1 .. i] else "";
+                const is_data_uri = std.mem.startsWith(u8, str_val, "data:");
+                if (is_data_uri) {
+                    media_data_bytes +|= (i -| start);
+                }
+
+                if (depth > 0 and depth <= max_depth) {
+                    const top = &stack[depth - 1];
+                    if (top.kind == .obj and top.expect_key) {
+                        top.pending_key = .none;
+                        if (!has_escape) {
+                            if (std.mem.eql(u8, str_val, "type")) {
+                                top.pending_key = .type_key;
+                            } else if (std.mem.eql(u8, str_val, "data")) {
+                                top.pending_key = .data_key;
+                            } else if (std.mem.eql(u8, str_val, "frames")) {
+                                top.pending_key = .frames_key;
+                            } else if (std.mem.eql(u8, str_val, "image_url") or std.mem.eql(u8, str_val, "image")) {
+                                top.has_image = true;
+                            } else if (std.mem.eql(u8, str_val, "video_url")) {
+                                top.has_video = true;
+                            } else if (std.mem.eql(u8, str_val, "video")) {
+                                top.has_video = true;
+                                top.pending_key = .video_key;
+                            } else if (std.mem.eql(u8, str_val, "input_audio") or
+                                std.mem.eql(u8, str_val, "audio_url") or
+                                std.mem.eql(u8, str_val, "audio"))
+                            {
+                                top.has_audio = true;
+                            }
+                        }
+                    } else if (top.kind == .obj and top.expect_val) {
+                        if (top.pending_key == .type_key and !has_escape) {
+                            if (std.mem.eql(u8, str_val, "image_url") or
+                                std.mem.eql(u8, str_val, "input_image") or
+                                std.mem.eql(u8, str_val, "image"))
+                            {
+                                top.has_image = true;
+                            } else if (std.mem.eql(u8, str_val, "video_url") or
+                                std.mem.eql(u8, str_val, "input_video") or
+                                std.mem.eql(u8, str_val, "video"))
+                            {
+                                top.has_video = true;
+                            } else if (std.mem.eql(u8, str_val, "input_audio") or
+                                std.mem.eql(u8, str_val, "audio_url") or
+                                std.mem.eql(u8, str_val, "audio"))
+                            {
+                                top.has_audio = true;
+                            }
+                        } else if (top.pending_key == .data_key and !is_data_uri) {
+                            media_data_bytes +|= (i -| start);
+                        }
+                        top.expect_val = false;
+                        top.pending_key = .none;
+                    } else if (top.kind == .arr) {
+                        top.saw_elem = true;
+                    }
+                }
+            },
+            else => {
+                if (depth > 0 and depth <= max_depth) {
+                    const top = &stack[depth - 1];
+                    if (top.kind == .arr) {
+                        top.saw_elem = true;
+                    } else if (top.kind == .obj and top.expect_val) {
+                        top.expect_val = false;
+                        top.pending_key = .none;
+                    }
+                }
+            },
         }
     }
+
     const vid_tokens = if (frame_count > 0)
         @max(vid_count *| ESTIMATED_TOKENS_PER_VIDEO, frame_count *| ESTIMATED_TOKENS_PER_IMAGE)
     else
@@ -1472,6 +1524,14 @@ test "extractHintsStreamingFallback preserves stream, max_tokens, and vision hin
     );
     try std.testing.expect(raw_vframes.requires_vision);
     try std.testing.expect(raw_vframes.media_tokens >= 6 * ESTIMATED_TOKENS_PER_IMAGE);
+
+    // Plain text containing literal "image" or "video" must NOT trigger requires_vision.
+    const plain_word = countMediaAndTextTokensRaw("{\"messages\":[{\"role\":\"user\",\"content\":\"image\"}]}");
+    try std.testing.expect(!plain_word.requires_vision);
+    try std.testing.expectEqual(@as(u64, 0), plain_word.media_tokens);
+    var fb_plain = PromptHints{};
+    extractHintsStreamingFallback(alloc, "{\"messages\":[{\"role\":\"user\",\"content\":\"video\"}]}", &fb_plain);
+    try std.testing.expect(!fb_plain.requires_vision);
     try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "api-key") != null);
     try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "x-auth-token") != null);
     try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "x-access-token") != null);

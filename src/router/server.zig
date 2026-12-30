@@ -2236,7 +2236,22 @@ pub const RouterServer = struct {
             if (n == 0) break;
             if (parsed_opt == null) {
                 try head_buf.appendSlice(self.allocator, tmp[0..n]);
-                if (try http_wire.parseResponseHeaders(head_buf.items)) |pr| {
+                // Forward any informational 1xx responses (other than 101 Switching
+                // Protocols) verbatim before handling CORS, affinity, and final status.
+                while (try http_wire.parseResponseHeaders(head_buf.items)) |pr| {
+                    if (pr.status_code >= 100 and pr.status_code < 200 and pr.status_code != 101) {
+                        writeStreamAll(client, self.io, head_buf.items[0..pr.header_end]) catch {
+                            watcher_ctx.aborted.store(true, .release);
+                            upstream.shutdownBoth(self.io);
+                            return pr.status_code;
+                        };
+                        const rem_len = head_buf.items.len - pr.header_end;
+                        if (rem_len > 0) {
+                            std.mem.copyForwards(u8, head_buf.items[0..rem_len], head_buf.items[pr.header_end..]);
+                        }
+                        head_buf.items.len = rem_len;
+                        continue;
+                    }
                     parsed_opt = pr;
                     if (pr.status_code == 200) {
                         if (affinity_on_200) |aff| {
@@ -2266,7 +2281,9 @@ pub const RouterServer = struct {
                         return pr.status_code;
                     }
                     head_buf.clearAndFree(self.allocator);
-                } else if (head_buf.items.len > http_wire.MAX_HEADER_BYTES) {
+                    break;
+                }
+                if (parsed_opt == null and head_buf.items.len > http_wire.MAX_HEADER_BYTES) {
                     return error.HeadersTooLarge;
                 }
             } else {
@@ -2980,4 +2997,66 @@ test "lookupHostBounded deduplicates in-flight (host, port) lookups" {
     // No duplicate slot was populated and the existing slot refcount returned to 1.
     try std.testing.expectEqual(@as(usize, 1), fake.refs.load(.acquire));
     for (dns_slots[1..]) |s| try std.testing.expect(s == null);
+}
+
+test "relayRawResponse skips informational 100 Continue before CORS injection and 200 status" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const spec = [_]http_wire.WorkerSpec{try http_wire.parseWorkerSpec("both=http://127.0.0.1:1")};
+    var srv = try RouterServer.init(alloc, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .workers = &spec,
+        .health_poll_interval_ms = 0,
+    });
+    defer srv.deinit();
+
+    const raw_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var raw_srv = try raw_addr.listen(io, .{ .reuse_address = true });
+    defer raw_srv.deinit(io);
+    const raw_port = raw_srv.socket.address.getPort();
+    const raw_thr = try std.Thread.spawn(.{}, struct {
+        fn run(l: *std.Io.net.Server, thread_io: std.Io) void {
+            const c = l.accept(thread_io) catch return;
+            defer c.close(thread_io);
+            var buf: [512]u8 = undefined;
+            _ = readStreamSome(c, thread_io, &buf) catch {};
+            writeStreamAll(
+                c,
+                thread_io,
+                "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            ) catch {};
+        }
+    }.run, .{ &raw_srv, io });
+    defer raw_thr.join();
+
+    const cap_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var cap_srv = try cap_addr.listen(io, .{ .reuse_address = true });
+    defer cap_srv.deinit(io);
+    const cap_port = cap_srv.socket.address.getPort();
+    const client_end = try connectTcpHostPort(io, "127.0.0.1", cap_port);
+    defer client_end.close(io);
+    const server_end = try cap_srv.accept(io);
+    defer server_end.close(io);
+
+    const up = try connectUpstreamTimeout(io, "127.0.0.1", raw_port, 2_000, 2_000);
+    defer up.close(io);
+    try up.writeAll(io, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    var headers_sent = false;
+    const status = try srv.relayRawResponse(server_end, up, false, &headers_sent, null);
+    server_end.shutdown(io, .send) catch {};
+    try std.testing.expectEqual(@as(u16, 200), status);
+
+    var rbuf: [2048]u8 = undefined;
+    var rlen: usize = 0;
+    while (rlen < rbuf.len) {
+        const n = try readStreamSome(client_end, io, rbuf[rlen..]);
+        if (n == 0) break;
+        rlen += n;
+    }
+    const got = rbuf[0..rlen];
+    try std.testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, got, "Access-Control-Allow-Origin: *\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, got, "\r\n\r\n{}"));
 }
