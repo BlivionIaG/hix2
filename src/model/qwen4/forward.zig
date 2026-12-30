@@ -5454,6 +5454,9 @@ fn submitMoeCombineHcCnDownSiluInj(
     norm_w_va: u64,
     down_w_va: u64,
     inj_w_va: u64,
+    fitq2_w2_descs_va: u64,
+    router_ids_va: u64,
+    expert_mod: u32,
 ) !void {
     const mc = &rk.w.mc;
     const HC: u32 = mc.hc_count;
@@ -5483,6 +5486,10 @@ fn submitMoeCombineHcCnDownSiluInj(
         eps: f32,
         pad0: u32,
         pad1: u32,
+        fitq2_w2_descs_va: u64,
+        router_ids_va: u64,
+        expert_mod: u32,
+        pad2: u32,
     };
     const args = Args{
         .s_io_va = rk.scratch.s.va,
@@ -5508,6 +5515,10 @@ fn submitMoeCombineHcCnDownSiluInj(
         .eps = mc.rms_norm_eps,
         .pad0 = 0,
         .pad1 = 0,
+        .fitq2_w2_descs_va = fitq2_w2_descs_va,
+        .router_ids_va = router_ids_va,
+        .expert_mod = expert_mod,
+        .pad2 = 0,
     };
     const n_inj_tgs: u32 = if (inj_w_va != 0) HC else 0;
     try self.device.submitKernelEx(rk.q, rk.k.moe_combine_hc_cn_down_fused.?, .{ R + n_inj_tgs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
@@ -10104,7 +10115,20 @@ fn finishLayerMoePostRouter(
             for (0..w) |r| {
                 const rk = self.rankAt(r);
                 const lw = &rk.w.layers[l];
-                const defer_w2_unrot = canDeferW2Unrot(w, false, rk, lw, H, top_k) or canUseFitqUnrotReduce(rk, lw, m_tot, H);
+                const fuse_fitq_ur_in_mc_hc = (w == 1) and
+                    !((steer_ctx.active and self.steer.?.plan.hook_point == .ffn_out_pre_residual and self.steer.?.ranks[0].isLayerActive(@intCast(l)))) and
+                    (!next_has_ple and next_attn_norm_va != 0) and
+                    (l + 1 < rk.w.layers.len) and
+                    !rk.w.sh.moe_ep and
+                    lw.moe.w2.isFitq2() and
+                    lw.moe.w2.fitq_has_out_rot and
+                    (lw.moe.w2.fitq_desc0.rot_out == 128) and
+                    lw.moe.w2.fitq_out_signs_resident and
+                    (rk.k.moe_combine_hc_cn_down_fused != null) and
+                    (top_k > 0 and top_k <= 16) and
+                    canUseMetalHcCnDownFused(rk, w, m_tot, rk.w.layers[l + 1].attn_hc.down.va, rk.w.layers[l + 1].attn_hc.inj.va) and
+                    (((rk.scratch.blk_in.va | rk.scratch.r_out.va | rk.scratch.sh_out.va | lw.moe.sh_gate_w.va) & 15) == 0);
+                const defer_w2_unrot = canDeferW2Unrot(w, false, rk, lw, H, top_k) or canUseFitqUnrotReduce(rk, lw, m_tot, H) or fuse_fitq_ur_in_mc_hc;
                 try submitRoutedMoe(self, rk, lw, rk.scratch.blk_in.va, rk.scratch.rids.va, rk.scratch.r_out.va, m_tot, pairs, &state.sh_states[r], state.early_fwht_w13[r], defer_w2_unrot);
             }
         },
@@ -10167,6 +10191,11 @@ fn finishLayerMoePostRouter(
                 canUseMetalHcCnDownFused(rk, w, m_tot, next_hc.down.va, next_hc.inj.va) and
                 (((rk.scratch.blk_in.va | routed_va | rk.scratch.sh_out.va | lw.moe.sh_gate_w.va) & 15) == 0);
             if (can_fuse_mc_hc) {
+                const fuse_fitq_ur_in_mc_hc = (paged_res == .all_resident) and
+                    lw.moe.w2.isFitq2() and
+                    lw.moe.w2.fitq_has_out_rot and
+                    (lw.moe.w2.fitq_desc0.rot_out == 128) and
+                    lw.moe.w2.fitq_out_signs_resident;
                 try submitMoeCombineHcCnDownSiluInj(
                     self,
                     rk,
@@ -10179,6 +10208,9 @@ fn finishLayerMoePostRouter(
                     next_attn_norm_va,
                     next_hc.down.va,
                     next_hc.inj.va,
+                    if (fuse_fitq_ur_in_mc_hc) lw.moe.w2.descs.va else 0,
+                    if (fuse_fitq_ur_in_mc_hc) rk.scratch.rids.va else 0,
+                    if (fuse_fitq_ur_in_mc_hc) fitqPackedExpertMod(rk, n_exp) else 0,
                 );
                 try markRank0Phase(self, .moe, emit_phase, graph0);
                 return .{ .s_hat = true, .s_hat_i8 = false, .inj = false, .s_hat_skip_f16 = false, .down_done = true };

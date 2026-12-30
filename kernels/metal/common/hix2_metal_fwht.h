@@ -115,6 +115,52 @@ static inline void kir_metal_fwht128_norm_lanes_first_reg(
     x3 = (t1 - t3) * inv_sqrt128;
 }
 
+/// Orthonormal in-register 128-point FWHT across 16 consecutive lanes (8 elements/lane).
+/// Zero threadgroup memory and zero barriers; lanes 0..15 and 16..31 transform independently.
+template <ushort Mask>
+static inline void kir_metal_fwht_bfly8_step(
+    uint32_t lane,
+    thread float (&x)[8]) {
+    const bool hi = (lane & uint32_t(Mask)) != 0u;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float p = kir_metal_shfl_xor_f32<Mask>(x[i]);
+        x[i] = hi ? (p - x[i]) : (x[i] + p);
+    }
+}
+
+static inline void kir_metal_fwht128_norm_16t_reg(
+    uint32_t lane,
+    thread float (&x)[8]) {
+    #pragma unroll
+    for (int i = 0; i < 8; i += 2) {
+        const float a = x[i], b = x[i + 1];
+        x[i] = a + b;
+        x[i + 1] = a - b;
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; i += 4) {
+        const float a0 = x[i + 0], a1 = x[i + 1], b0 = x[i + 2], b1 = x[i + 3];
+        x[i + 0] = a0 + b0;
+        x[i + 1] = a1 + b1;
+        x[i + 2] = a0 - b0;
+        x[i + 3] = a1 - b1;
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float a = x[i], b = x[i + 4];
+        x[i] = a + b;
+        x[i + 4] = a - b;
+    }
+    kir_metal_fwht_bfly8_step<1u>(lane, x);
+    kir_metal_fwht_bfly8_step<2u>(lane, x);
+    kir_metal_fwht_bfly8_step<4u>(lane, x);
+    kir_metal_fwht_bfly8_step<8u>(lane, x);
+    const float inv_sqrt128 = 1.0f / metal::sqrt(128.0f);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) x[i] *= inv_sqrt128;
+}
+
 /// Variable-width orthonormal in-register FWHT across SIMD32 for rot_b in {1,2,4,8,16,32,64,128}.
 static inline void kir_metal_fwht_block_simd_regs(
     thread float (&a)[4],
