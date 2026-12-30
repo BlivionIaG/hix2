@@ -12,7 +12,7 @@
 //
 // Supported geometry: head_dim == 128, d_rel == 16, num_heads == num_kv_heads * 3 (GQA=3 across TP=1/2/4).
 // All 5 HI2-KV tiers:
-//   hi2-8b: K=144 B, V=144 B (pair = 288 B, -43.8% vs fp16)
+//   hi2-8b: K=136 B, V=136 B (pair = 272 B, -46.9% vs fp16, -5.6% vs int8_per32)
 //   hi2-6b: K=104 B, V=104 B (pair = 208 B, -59.4% vs fp16)
 //   hi2-5b: K=104 B, V= 72 B (pair = 176 B, -65.6% vs fp16, asymmetric K6/V4)
 //   hi2-4b: K= 72 B, V= 72 B (pair = 144 B, -71.9% vs fp16)
@@ -262,9 +262,9 @@ __device__ __forceinline__ void ink_rkv_rel_attn_core(
     uint32_t split_idx, uint32_t max_splits, uint32_t num_splits_tot,
     float qk_clip, float rel_clip, float log_alpha, float log_n_floor) {
     constexpr uint32_t kKBytes =
-        (KBits == 8u) ? 144u : (KBits == 6u) ? 104u : 72u;
+        (KBits == 8u) ? 136u : (KBits == 6u) ? 104u : 72u;
     constexpr uint32_t kVBytes =
-        (VBits == 8u) ? 144u : (VBits == 6u) ? 104u : 72u;
+        (VBits == 8u) ? 136u : (VBits == 6u) ? 104u : 72u;
     constexpr uint32_t kPairBytes = kKBytes + kVBytes;
     constexpr uint32_t kKStride = (kKBytes + 15u) & ~15u;
     constexpr uint32_t kVStride = (kVBytes + 15u) & ~15u;
