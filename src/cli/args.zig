@@ -1585,7 +1585,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --mtp-model <dir|file>            Override/companion MTP weights (safetensors file or dir)
             \\  --dflash2-model <dir|file>        Companion DFlash2 draft model (safetensors file or dir)
             \\  --host-embed / --no-host-embed    Keep embeddings in host RAM vs VRAM (auto: VRAM if resident, RAM if offloaded on DeepSeek-V4.1)
-            \\  --host-vision / --no-host-vision  Keep vision encoder in host RAM vs VRAM (auto: VRAM if resident, RAM if offloaded)
+            \\  --host-vision / --no-host-vision  Log resolved vision placement policy (DeepSeek-V4.1 only; vision loader wiring pending)
             \\  --solospec-adapter <dir>          NVIDIA SoloSpec LoRA adapter bundle dir (NVlabs/SoloSpec)
             \\  --solospec-lossy-topk <u32>       Cap active MoE experts during SoloSpec Pass 1 draft (0 = full top_k; Pass 2 always exact)
             \\  --solospec-litetree <auto|on|off> Enable LiteTree head re-scoring & tree verification (default: auto)

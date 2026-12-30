@@ -2478,15 +2478,36 @@ fn buildPermsFromOrder(
     tp_world: u32,
     source_tag: []const u8,
 ) !Fitq2LptPerms {
+    if (order.len != num_layers) return error.InvalidFitq2ExpertOrder;
     const counts = try allocator.alloc(u64, num_layers * n_routed_experts);
     defer allocator.free(counts);
+    const seen = try allocator.alloc(bool, n_routed_experts);
+    defer allocator.free(seen);
     for (0..num_layers) |li| {
+        if (order[li].len != n_routed_experts) return error.InvalidFitq2ExpertOrder;
+        @memset(seen, false);
         const dst = counts[li * n_routed_experts ..][0..n_routed_experts];
         for (order[li], 0..) |eid, rank_pos| {
+            if (eid >= n_routed_experts or seen[eid]) return error.InvalidFitq2ExpertOrder;
+            seen[eid] = true;
             dst[eid] = n_routed_experts - rank_pos;
         }
     }
     return buildPermsFromCounts(allocator, counts, num_layers, n_routed_experts, tp_world, source_tag);
+}
+
+test "buildPermsFromOrder rejects duplicate, out-of-range, and short order rows" {
+    const t = std.testing;
+    const dup_rows = [_][]const u32{&.{ 0, 1, 1, 3 }};
+    try t.expectError(error.InvalidFitq2ExpertOrder, buildPermsFromOrder(t.allocator, &dup_rows, 1, 4, 2, "dup"));
+    const oob_rows = [_][]const u32{&.{ 0, 1, 2, 4 }};
+    try t.expectError(error.InvalidFitq2ExpertOrder, buildPermsFromOrder(t.allocator, &oob_rows, 1, 4, 2, "oob"));
+    const short_rows = [_][]const u32{&.{ 0, 1, 2 }};
+    try t.expectError(error.InvalidFitq2ExpertOrder, buildPermsFromOrder(t.allocator, &short_rows, 1, 4, 2, "short"));
+    const valid_rows = [_][]const u32{&.{ 3, 1, 2, 0 }};
+    const perms = try buildPermsFromOrder(t.allocator, &valid_rows, 1, 4, 2, "ok");
+    defer perms.deinit();
+    try t.expectEqual(@as(usize, 4), perms.perms[0].len);
 }
 
 pub fn checkpointIdentity(

@@ -1306,8 +1306,8 @@ pub const DeepSeek41Engine = struct {
         self.allocator.free(self.logits_host);
         if (self.mtp_rt) |*mr| mr.deinit();
         self.rn.flushExpertProfile();
-        if (self.expert_profile_rec) |*ep| ep.deinit();
         self.rn.deinit();
+        if (self.expert_profile_rec) |*ep| ep.deinit();
         for (self.w_ranks) |*wr| wr.deinit();
         self.allocator.free(self.w_ranks);
         for (self.disk_paths) |dp| if (dp) |p| self.allocator.free(p);

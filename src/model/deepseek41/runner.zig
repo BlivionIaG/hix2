@@ -7373,7 +7373,7 @@ pub const Runner = struct {
         var engram_wkv_prelaunched_li: ?usize = null;
         const layer_count = mc.num_hidden_layers;
         var ep_sample_toks: u32 = 0;
-        if (parity_graph == null) {
+        if (parity_graph == null and span_mode == .full) {
             if (self.expert_profile_sampler) |*ep| {
                 if (ep.shouldSample(m_tokens, batch_slots_opt != null, save_verify_comp)) |phase| {
                     ep_sample_toks = @min(m_tokens, ExpertProfileSampler.max_sample_tokens);
@@ -11202,6 +11202,16 @@ pub const Runner = struct {
         if (fitq2_stage) {
             for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(0);
         }
+        var ep_span_sample_toks: u32 = 0;
+        if (self.expert_profile_sampler) |*ep| {
+            const sub0_len: u32 = @intCast(@min(tokens.len, sub_max));
+            if (ep.shouldSample(sub0_len, false, false)) |phase| {
+                ep_span_sample_toks = @min(sub0_len, ExpertProfileSampler.max_sample_tokens);
+                ep.pending_valid = true;
+                ep.pending_phase = phase;
+                ep.pending_tok_sample = ep_span_sample_toks;
+            }
+        }
 
         const ktrace_span = self.prof_session != null;
         var ktrace_layer_open = false;
@@ -11293,6 +11303,14 @@ pub const Runner = struct {
                     false,
                     is_final_sub,
                 );
+                if (si == 0 and ep_span_sample_toks > 0) {
+                    if (self.expert_profile_sampler) |*ep| {
+                        const rk0_ep = &self.ranks[0];
+                        const n_bytes: usize = @as(usize, ep_span_sample_toks) * @as(usize, ep.top_k) * @sizeOf(u32);
+                        const dst_va = ep.dev_buf.va + @as(u64, li) * ep.layer_stride_elems * @sizeOf(u32);
+                        try self.device.submitCopyAsync(rk0_ep.q, dst_va, rk0_ep.eids_va, n_bytes, null);
+                    }
+                }
             }
             try spanMark(self, do_span_prof, 2, &span_ts_len);
 
@@ -11328,6 +11346,7 @@ pub const Runner = struct {
         if (fitq2_stage) {
             for (self.ranks) |*rk| try rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q);
         }
+        self.harvestExpertProfile();
 
         var next_tok: u32 = 0;
         try rk0.scratch_arena.copyOut(self.device, std.mem.asBytes(&next_tok), .{
