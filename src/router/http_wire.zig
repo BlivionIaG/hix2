@@ -528,7 +528,23 @@ const BudgetAllocator = struct {
     }
 };
 
-pub const MAX_HINT_PARSE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_HINT_PARSE_BYTES: usize = 2 * 1024 * 1024;
+/// Aggregate concurrent DOM-parse memory ceiling across all router handlers.
+pub const MAX_GLOBAL_HINT_DOM_BYTES: u64 = 64 * 1024 * 1024;
+var global_hint_dom_bytes: std.atomic.Value(u64) = .init(0);
+
+fn reserveGlobalDomBudget(amount: usize) bool {
+    const req: u64 = @intCast(amount);
+    var cur = global_hint_dom_bytes.load(.acquire);
+    while (true) {
+        if (cur > MAX_GLOBAL_HINT_DOM_BYTES or req > MAX_GLOBAL_HINT_DOM_BYTES - cur) return false;
+        if (global_hint_dom_bytes.cmpxchgWeak(cur, cur + req, .acq_rel, .acquire)) |actual| {
+            cur = actual;
+        } else {
+            return true;
+        }
+    }
+}
 
 /// Streaming, low-allocation fallback extractor used when DOM parsing hits
 /// `BudgetAllocator`'s cap. Preserves top-level `stream`, `prompt_cache_key`,
@@ -543,6 +559,7 @@ fn extractHintsStreamingFallback(allocator: std.mem.Allocator, body: []const u8,
     const first = scanner.next() catch return;
     if (first != .object_begin) return;
 
+    var saw_max_out_key = false;
     var has_max_out = false;
     var has_max_tok = false;
     var max_out_val: ?u64 = null;
@@ -598,6 +615,8 @@ fn extractHintsStreamingFallback(allocator: std.mem.Allocator, body: []const u8,
             std.mem.eql(u8, key, "max_tokens") or
             std.mem.eql(u8, key, "max_completion_tokens"))
         {
+            const is_max_out = std.mem.eql(u8, key, "max_output_tokens");
+            if (is_max_out) saw_max_out_key = true;
             const v = scanner.next() catch return;
             const parsed_num: ?u64 = switch (v) {
                 .number => |s| std.fmt.parseInt(u64, s, 10) catch null,
@@ -609,7 +628,7 @@ fn extractHintsStreamingFallback(allocator: std.mem.Allocator, body: []const u8,
             };
             if (parsed_num) |num| {
                 if (num > 0) {
-                    if (std.mem.eql(u8, key, "max_output_tokens")) {
+                    if (is_max_out) {
                         has_max_out = true;
                         max_out_val = num;
                     } else if (std.mem.eql(u8, key, "max_tokens")) {
@@ -625,9 +644,13 @@ fn extractHintsStreamingFallback(allocator: std.mem.Allocator, body: []const u8,
         }
     }
 
-    if (has_max_out) {
-        hints.max_output_tokens = max_out_val.?;
-        hints.max_output_tokens_explicit = true;
+    // Match `openai_anthropic.zig`: if `max_output_tokens` is present (even null),
+    // do not fall through to legacy `max_tokens` / `max_completion_tokens`.
+    if (saw_max_out_key) {
+        if (has_max_out) {
+            hints.max_output_tokens = max_out_val.?;
+            hints.max_output_tokens_explicit = true;
+        }
     } else if (has_max_tok) {
         hints.max_output_tokens = max_tok_val.?;
         hints.max_output_tokens_explicit = true;
@@ -654,11 +677,16 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
         /// For `obj`: expecting key next; `expect_val` after `:`.
         expect_key: bool = true,
         expect_val: bool = false,
-        pending_key: enum { none, type_key, data_key, frames_key, video_key } = .none,
+        pending_key: enum { none, type_key, data_key, frames_key, video_key, max_pixels_key, width_key, height_key, detail_key } = .none,
         /// Per-object media flags so `{"type":"image_url","image_url":{...}}` counts once.
         has_image: bool = false,
         has_video: bool = false,
         has_audio: bool = false,
+        max_pixels: ?u64 = null,
+        img_w: ?u64 = null,
+        img_h: ?u64 = null,
+        detail_high: bool = false,
+        detail_low: bool = false,
         /// For `arr`: frame-counting state.
         is_frames_arr: bool = false,
         elem_count: u64 = 0,
@@ -670,6 +698,7 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
     var depth: usize = 0;
 
     var img_count: u64 = 0;
+    var img_tokens_accum: u64 = 0;
     var vid_count: u64 = 0;
     var frame_count: u64 = 0;
     var aud_count: u64 = 0;
@@ -703,8 +732,25 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
                             vid_count +|= 1;
                         } else if (closed.has_image) {
                             img_count +|= 1;
+                            const est: u64 = if (closed.max_pixels) |mp|
+                                @max(ESTIMATED_TOKENS_PER_IMAGE, mp / 1024)
+                            else if (closed.img_w != null and closed.img_h != null)
+                                @max(ESTIMATED_TOKENS_PER_IMAGE, (closed.img_w.? *| closed.img_h.?) / 1024)
+                            else if (closed.detail_high)
+                                ESTIMATED_TOKENS_PER_HIGH_RES_IMAGE
+                            else
+                                ESTIMATED_TOKENS_PER_IMAGE;
+                            img_tokens_accum +|= est;
                         } else if (closed.has_audio) {
                             aud_count +|= 1;
+                        } else if (depth > 0 and stack[depth - 1].kind == .obj) {
+                            // Propagate nested `image_url: { max_pixels, width, height, detail }` hints.
+                            const parent = &stack[depth - 1];
+                            if (parent.max_pixels == null) parent.max_pixels = closed.max_pixels;
+                            if (parent.img_w == null) parent.img_w = closed.img_w;
+                            if (parent.img_h == null) parent.img_h = closed.img_h;
+                            if (closed.detail_high) parent.detail_high = true;
+                            if (closed.detail_low) parent.detail_low = true;
                         }
                     }
                 }
@@ -784,6 +830,14 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
                                 top.pending_key = .data_key;
                             } else if (std.mem.eql(u8, str_val, "frames")) {
                                 top.pending_key = .frames_key;
+                            } else if (std.mem.eql(u8, str_val, "max_pixels")) {
+                                top.pending_key = .max_pixels_key;
+                            } else if (std.mem.eql(u8, str_val, "width")) {
+                                top.pending_key = .width_key;
+                            } else if (std.mem.eql(u8, str_val, "height")) {
+                                top.pending_key = .height_key;
+                            } else if (std.mem.eql(u8, str_val, "detail")) {
+                                top.pending_key = .detail_key;
                             } else if (std.mem.eql(u8, str_val, "image_url") or std.mem.eql(u8, str_val, "image")) {
                                 top.has_image = true;
                             } else if (std.mem.eql(u8, str_val, "video_url")) {
@@ -816,6 +870,12 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
                             {
                                 top.has_audio = true;
                             }
+                        } else if (top.pending_key == .detail_key and !has_escape) {
+                            if (std.ascii.eqlIgnoreCase(str_val, "high")) {
+                                top.detail_high = true;
+                            } else if (std.ascii.eqlIgnoreCase(str_val, "low")) {
+                                top.detail_low = true;
+                            }
                         } else if (top.pending_key == .data_key and !is_data_uri) {
                             media_data_bytes +|= (i -| start);
                         }
@@ -832,6 +892,22 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
                     if (top.kind == .arr) {
                         top.saw_elem = true;
                     } else if (top.kind == .obj and top.expect_val) {
+                        if (c >= '0' and c <= '9' and
+                            (top.pending_key == .max_pixels_key or top.pending_key == .width_key or top.pending_key == .height_key))
+                        {
+                            const nstart = i;
+                            while (i + 1 < body.len and body[i + 1] >= '0' and body[i + 1] <= '9') : (i += 1) {}
+                            if (std.fmt.parseInt(u64, body[nstart .. i + 1], 10)) |num| {
+                                if (num > 0) {
+                                    switch (top.pending_key) {
+                                        .max_pixels_key => top.max_pixels = num,
+                                        .width_key => top.img_w = num,
+                                        .height_key => top.img_h = num,
+                                        else => {},
+                                    }
+                                }
+                            } else |_| {}
+                        }
                         top.expect_val = false;
                         top.pending_key = .none;
                     }
@@ -844,7 +920,7 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
         @max(vid_count *| ESTIMATED_TOKENS_PER_VIDEO, frame_count *| ESTIMATED_TOKENS_PER_IMAGE)
     else
         vid_count *| ESTIMATED_TOKENS_PER_VIDEO;
-    const media_tokens = img_count *| ESTIMATED_TOKENS_PER_IMAGE +|
+    const media_tokens = img_tokens_accum +|
         vid_tokens +|
         aud_count *| ESTIMATED_TOKENS_PER_AUDIO;
     return .{
@@ -861,6 +937,24 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
     if (body.len == 0) return hints;
 
     const parse_limit: usize = @min(@max(std.math.mul(usize, body.len, 4) catch MAX_HINT_PARSE_BYTES, 256 * 1024), MAX_HINT_PARSE_BYTES);
+    const got_global = reserveGlobalDomBudget(parse_limit);
+    defer if (got_global) {
+        _ = global_hint_dom_bytes.fetchSub(@intCast(parse_limit), .release);
+    };
+    if (!got_global) {
+        extractHintsStreamingFallback(allocator, body, &hints);
+        const media = countMediaAndTextTokensRaw(body);
+        if (media.requires_vision) hints.requires_vision = true;
+        const text_est: u64 = if (media.non_media_bytes > 0)
+            @max(@as(u64, 1), media.non_media_bytes / 4)
+        else
+            0;
+        hints.estimated_prompt_tokens = if (media.media_tokens > 0)
+            text_est +| media.media_tokens
+        else
+            @max(@as(u64, 1), text_est);
+        return hints;
+    }
     var budget = BudgetAllocator{ .child = allocator, .limit = parse_limit };
     var parsed = std.json.parseFromSlice(std.json.Value, budget.allocator(), body, .{}) catch {
         extractHintsStreamingFallback(allocator, body, &hints);
@@ -892,12 +986,11 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
         }
     }
 
-    // Match `openai_anthropic.zig` precedence and null-skipping:
-    // `max_output_tokens` > `max_tokens` > `max_completion_tokens`.
-    const max_tok_val: ?std.json.Value = blk: {
-        if (root.get("max_output_tokens")) |mt0| {
-            if (mt0 != .null) break :blk mt0;
-        }
+    // Match `openai_anthropic.zig`: if `max_output_tokens` is present (even null),
+    // do not fall through to legacy `max_tokens` / `max_completion_tokens`.
+    const max_tok_val: ?std.json.Value = if (root.get("max_output_tokens")) |mt0|
+        (if (mt0 != .null) mt0 else null)
+    else blk: {
         if (root.get("max_tokens")) |mt1| {
             if (mt1 != .null) break :blk mt1;
         }
@@ -1439,6 +1532,11 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
     try std.testing.expect(!h_zero.max_output_tokens_explicit);
     const h_neg = extractPromptHints(alloc, "{\"max_completion_tokens\":-5}");
     try std.testing.expect(!h_neg.max_output_tokens_explicit);
+    const h_out_null = extractPromptHints(alloc, "{\"max_output_tokens\":null,\"max_tokens\":64}");
+    try std.testing.expect(!h_out_null.max_output_tokens_explicit);
+    var fb_out_null = PromptHints{};
+    extractHintsStreamingFallback(alloc, "{\"max_output_tokens\":null,\"max_tokens\":64}", &fb_out_null);
+    try std.testing.expect(!fb_out_null.max_output_tokens_explicit);
     try std.testing.expect(hasNonIdentityContentEncoding("POST /v1/chat/completions HTTP/1.1\r\nContent-Encoding: gzip\r\n\r\n"));
     try std.testing.expect(!hasNonIdentityContentEncoding("POST /v1/chat/completions HTTP/1.1\r\nContent-Encoding: identity\r\n\r\n"));
     try std.testing.expect(!hasNonIdentityContentEncoding("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n"));
@@ -1607,6 +1705,17 @@ test "extractHintsStreamingFallback preserves stream, max_tokens, and vision hin
     try deep_aw.writer.writeAll("[]");
     for (0..200) |_| try deep_aw.writer.writeByte('}');
     _ = countMediaAndTextTokensRaw(deep_aw.written());
+
+    // Raw fallback preserves image-size hints (max_pixels and detail).
+    const raw_hi_mp = countMediaAndTextTokensRaw(
+        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AA==\",\"max_pixels\":16777216}}",
+    );
+    try std.testing.expect(raw_hi_mp.requires_vision);
+    try std.testing.expectEqual(@as(u64, 16_384), raw_hi_mp.media_tokens);
+    const raw_hi_det = countMediaAndTextTokensRaw(
+        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://a.example/x.png\",\"detail\":\"high\"}}",
+    );
+    try std.testing.expectEqual(ESTIMATED_TOKENS_PER_HIGH_RES_IMAGE, raw_hi_det.media_tokens);
     try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "api-key") != null);
     try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "x-auth-token") != null);
     try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "x-access-token") != null);
