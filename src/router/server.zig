@@ -1803,6 +1803,29 @@ pub const RouterServer = struct {
         }
     }
 
+    const StrippedBody = struct {
+        owned: ?[]u8 = null,
+        reserved: usize = 0,
+    };
+
+    fn stripPromptCacheKeyBudgeted(self: *RouterServer, body: []const u8) !StrippedBody {
+        if (body.len == 0) return .{};
+        if (!reserveInflightBudget(&self.inflight_body_bytes, self.cfg.max_inflight_body_bytes, body.len)) {
+            return error.InflightBodyBudgetExceeded;
+        }
+        var reserved: usize = body.len;
+        errdefer _ = self.inflight_body_bytes.fetchSub(reserved, .release);
+        const stripped = (http_wire.stripPromptCacheKeyAlloc(self.allocator, body) catch null) orelse {
+            _ = self.inflight_body_bytes.fetchSub(reserved, .release);
+            return .{};
+        };
+        if (reserved > stripped.len) {
+            _ = self.inflight_body_bytes.fetchSub(reserved - stripped.len, .release);
+            reserved = stripped.len;
+        }
+        return .{ .owned = stripped, .reserved = reserved };
+    }
+
     fn handleInference(self: *RouterServer, client: std.Io.net.Stream, conn_ctx: ?*ConnThreadCtx, parsed: http_wire.ParsedHttpRequest, raw_req_headers: []const u8, body: []const u8) void {
         _ = self.stats.requests_total.fetchAdd(1, .monotonic);
         const hints = http_wire.extractPromptHints(self.allocator, body);
@@ -1895,11 +1918,17 @@ pub const RouterServer = struct {
                 } else if (loc.reason == .no_healthy_prefill_worker or loc.reason == .prefill_overloaded) {
                     _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
                 }
-                var stripped_owned: ?[]u8 = null;
-                defer if (stripped_owned) |s| self.allocator.free(s);
+                var stripped = StrippedBody{};
+                defer {
+                    if (stripped.owned) |s| self.allocator.free(s);
+                    if (stripped.reserved > 0) _ = self.inflight_body_bytes.fetchSub(stripped.reserved, .release);
+                }
                 const forward_body = if (!primary_meta.accept_prompt_cache_key) blk: {
-                    stripped_owned = http_wire.stripPromptCacheKeyAlloc(self.allocator, body) catch null;
-                    break :blk stripped_owned orelse body;
+                    stripped = self.stripPromptCacheKeyBudgeted(body) catch {
+                        self.sendError(client, "503 Service Unavailable", "server_busy", "in-flight body memory budget exceeded");
+                        return;
+                    };
+                    break :blk stripped.owned orelse body;
                 } else body;
                 var headers_sent = false;
                 _ = self.proxyPost(
@@ -1921,11 +1950,17 @@ pub const RouterServer = struct {
                 };
             },
             .disaggregated => |dis| {
-                var stripped_owned: ?[]u8 = null;
-                defer if (stripped_owned) |s| self.allocator.free(s);
+                var stripped = StrippedBody{};
+                defer {
+                    if (stripped.owned) |s| self.allocator.free(s);
+                    if (stripped.reserved > 0) _ = self.inflight_body_bytes.fetchSub(stripped.reserved, .release);
+                }
                 const decode_body = if (!decode_meta.accept_prompt_cache_key) blk: {
-                    stripped_owned = http_wire.stripPromptCacheKeyAlloc(self.allocator, body) catch null;
-                    break :blk stripped_owned orelse body;
+                    stripped = self.stripPromptCacheKeyBudgeted(body) catch {
+                        self.sendError(client, "503 Service Unavailable", "server_busy", "in-flight body memory budget exceeded");
+                        return;
+                    };
+                    break :blk stripped.owned orelse body;
                 } else body;
                 // Skip PD control round-trip when the prefill worker has not advertised
                 // PD support, either worker omits required compatibility fields, or the

@@ -289,57 +289,11 @@ fn serveHttpLoop(
     try srv.run(&stop_flag);
 }
 
-fn hashFileIdentity(io: std.Io, hasher: *std.crypto.hash.Blake3, path: []const u8) bool {
-    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
-    defer file.close(io);
-    const st = file.stat(io) catch return false;
-    if (st.kind != .file) return false;
-    hasher.update(std.mem.asBytes(&st.size));
-    var hdr: [64 * 1024]u8 = undefined;
-    var rbuf: [4096]u8 = undefined;
-    var fr = file.reader(io, &rbuf);
-    const n = fr.interface.readSliceShort(&hdr) catch return false;
-    hasher.update(hdr[0..n]);
-    return true;
-}
-
 fn buildPdHealthCaps(c: anytype, quant_format: ?model_config.QuantFormat, kv_dtype_opt: ?u16) @import("../server/openai_anthropic.zig").PdHealthCapabilities {
     const T = switch (@typeInfo(@TypeOf(c))) {
         .pointer => |p| p.child,
         else => @TypeOf(c),
     };
-    // Only emit a `model_fingerprint` when backed by real checkpoint identity
-    // (file size + header bytes or directory manifest files); otherwise leave
-    // null so distinct checkpoints sharing a served name can never collide.
-    var fp_opt: ?[16]u8 = null;
-    if (comptime @hasField(T, "pack_file_path") and @hasField(T, "io")) {
-        if (c.pack_file_path) |pfp| {
-            var fp_hasher = std.crypto.hash.Blake3.init(.{});
-            fp_hasher.update(c.served_model_name);
-            fp_hasher.update("\x00");
-            fp_hasher.update(@tagName(c.active_model_cfg.arch));
-            fp_hasher.update("\x00");
-            if (quant_format) |qf| {
-                fp_hasher.update(@tagName(qf));
-            }
-            var got_identity = hashFileIdentity(c.io, &fp_hasher, pfp);
-            if (!got_identity) {
-                var path_buf: [1024]u8 = undefined;
-                if (std.fmt.bufPrint(&path_buf, "{s}/config.json", .{pfp})) |cfg_path| {
-                    got_identity = hashFileIdentity(c.io, &fp_hasher, cfg_path);
-                } else |_| {}
-                if (std.fmt.bufPrint(&path_buf, "{s}/model.safetensors.index.json", .{pfp})) |idx_path| {
-                    if (hashFileIdentity(c.io, &fp_hasher, idx_path)) got_identity = true;
-                } else |_| {}
-            }
-            if (got_identity) {
-                var fp_out: [16]u8 = undefined;
-                fp_hasher.final(&fp_out);
-                fp_opt = fp_out;
-            }
-        }
-    }
-
     var steer_salt: [16]u8 = @splat(0);
     if (comptime @hasField(T, "steer_file")) {
         if (c.steer_file) |sf| {
@@ -364,8 +318,11 @@ fn buildPdHealthCaps(c: anytype, quant_format: ?model_config.QuantFormat, kv_dty
         @as(usize, @intCast(c.tp_world))
     else
         1;
+    // Leave `model_fingerprint` null until a full-content checkpoint digest is
+    // available (never emit a partial-header hash that can collide across
+    // same-layout checkpoints with different weights).
     return .{
-        .model_fingerprint = fp_opt,
+        .model_fingerprint = null,
         .quant_kind = if (quant_format) |qf| @backingInt(qf) else null,
         .kv_dtype = kv_dtype_opt,
         .tp_size = @intCast(@min(@max(@as(usize, 1), tp_raw), std.math.maxInt(u16))),

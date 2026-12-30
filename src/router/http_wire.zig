@@ -639,7 +639,7 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
         switch (c) {
             ' ', '\t', '\r', '\n' => continue,
             '{' => {
-                if (depth > 0) {
+                if (depth > 0 and depth <= max_depth) {
                     const top = &stack[depth - 1];
                     if (top.kind == .arr and !top.saw_elem) top.saw_elem = true;
                     if (top.kind == .obj) {
@@ -650,7 +650,7 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
                 if (depth < max_depth) {
                     stack[depth] = .{ .kind = .obj, .expect_key = true };
                 }
-                depth += 1;
+                depth +|= 1;
             },
             '}' => {
                 if (depth > 0) {
@@ -669,7 +669,7 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
             },
             '[' => {
                 var is_frames = false;
-                if (depth > 0) {
+                if (depth > 0 and depth <= max_depth) {
                     const top = &stack[depth - 1];
                     if (top.kind == .arr and !top.saw_elem) top.saw_elem = true;
                     if (top.kind == .obj) {
@@ -681,7 +681,7 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
                 if (depth < max_depth) {
                     stack[depth] = .{ .kind = .arr, .is_frames_arr = is_frames };
                 }
-                depth += 1;
+                depth +|= 1;
             },
             ']' => {
                 if (depth > 0) {
@@ -1532,6 +1532,14 @@ test "extractHintsStreamingFallback preserves stream, max_tokens, and vision hin
     var fb_plain = PromptHints{};
     extractHintsStreamingFallback(alloc, "{\"messages\":[{\"role\":\"user\",\"content\":\"video\"}]}", &fb_plain);
     try std.testing.expect(!fb_plain.requires_vision);
+
+    // Deep nesting beyond stack capacity (128) must never panic.
+    var deep_aw = std.Io.Writer.Allocating.init(alloc);
+    defer deep_aw.deinit();
+    for (0..200) |_| try deep_aw.writer.writeAll("{\"a\":");
+    try deep_aw.writer.writeAll("[]");
+    for (0..200) |_| try deep_aw.writer.writeByte('}');
+    _ = countMediaAndTextTokensRaw(deep_aw.written());
     try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "api-key") != null);
     try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "x-auth-token") != null);
     try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "x-access-token") != null);
