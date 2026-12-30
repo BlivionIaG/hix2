@@ -2805,7 +2805,7 @@ pub fn computeScratchSizesTpForPle(
         if (is_ggml or is_fitq2) max_m * h_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, // aux_x_sum_0
         if (is_ggml or is_fitq2) max_m * h_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, // aux_x_sum_1
         if (is_ggml or is_fitq2) max_m * sh_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, // sh_x_sum
-        v5_splitk_slots * 4096, // fitq2_unrot_ctr
+        v5_splitk_slots * 4096 + 4096, // fitq2_unrot_ctr
     };
 }
 
