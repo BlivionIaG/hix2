@@ -1702,6 +1702,7 @@ test {
     _ = @import("spec/rollback_core.zig");
     _ = @import("spec/depth_controller.zig");
     _ = @import("spec/mtp_core.zig");
+    _ = @import("spec/dflash2_core.zig");
     _ = @import("spec/patch_table.zig");
     _ = @import("spec/driver.zig");
     _ = @import("spec/dspine.zig");
