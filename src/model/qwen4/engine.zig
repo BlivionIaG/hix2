@@ -518,8 +518,8 @@ pub const Qwen4Engine = struct {
         return hi2v7MatMegaEligible(m7, false, false, label);
     }
 
-    fn hi2v7RankMegaEligible(rw: *const weights.Qwen4Weights) bool {
-        if (!hi2v7HandleMegaEligible(&rw.lm_head, "lm_head")) return false;
+    fn hi2v7RankMegaEligible(rw: *const weights.Qwen4Weights, has_head: bool) bool {
+        if (has_head and !hi2v7HandleMegaEligible(&rw.lm_head, "lm_head")) return false;
         for (rw.layers) |*lw| {
             switch (lw.attn) {
                 .gdn => |*gw| {
@@ -554,13 +554,14 @@ pub const Qwen4Engine = struct {
 
     fn supportsHi2V7Megakernel(self: *const Qwen4Engine) bool {
         if (!MEGA_SUPPORTS_HI2_V7 or !self.w.has_hi2v7) return true;
+        const has_head = if (self.pp_stage) |st| st.has_head else true;
         const world: usize = @as(usize, @intCast(@max(@as(u32, 1), self.tp_world)));
         for (0..world) |r| {
             const rw = if (r == 0) &self.w else blk_pr: {
                 if (r - 1 >= self.peer_ranks.len) return false;
                 break :blk_pr &self.peer_ranks[r - 1].w;
             };
-            if (!hi2v7RankMegaEligible(rw)) return false;
+            if (!hi2v7RankMegaEligible(rw, has_head)) return false;
         }
         return true;
     }
@@ -638,9 +639,9 @@ pub const Qwen4Engine = struct {
         return true;
     }
 
-    fn fitq2RankMegaEligible(self: *const Qwen4Engine, rw: *const weights.Qwen4Weights, rs: *const types.Qwen4Scratch, max_k_blk: u64, h_blk: u64, top_k: u64) bool {
+    fn fitq2RankMegaEligible(self: *const Qwen4Engine, rw: *const weights.Qwen4Weights, rs: *const types.Qwen4Scratch, max_k_blk: u64, h_blk: u64, top_k: u64, has_head: bool) bool {
         _ = self;
-        if (!fitq2HandleMegaEligible(&rw.lm_head)) return false;
+        if (has_head and !fitq2HandleMegaEligible(&rw.lm_head)) return false;
         if (rs.x_sc.size < top_k * 2 * max_k_blk * 4) return false;
         if (rs.aux_x_sc_0.size < 2 * h_blk * 4) return false;
         if (rs.aux_x_sc_1.size < 2 * h_blk * 4) return false;
@@ -670,17 +671,18 @@ pub const Qwen4Engine = struct {
 
     fn supportsFitq2Megakernel(self: *const Qwen4Engine) bool {
         if (!MEGA_SUPPORTS_FITQ2 or self.w.mc.quant_format != .fitq) return true;
+        const has_head = if (self.pp_stage) |st| st.has_head else true;
         const max_k_blk: u64 = (@as(u64, @max(self.w.mc.hidden_size, @max(self.w.mc.intermediate_size, self.w.mc.shared_expert_intermediate_size))) + 127) / 128;
         const h_blk: u64 = (@as(u64, self.w.mc.hidden_size) + 127) / 128;
         const top_k: u64 = @max(@as(u64, 1), @as(u64, self.w.mc.activeMoeTopk()));
         const world: usize = @as(usize, @intCast(@max(@as(u32, 1), self.tp_world)));
         for (0..world) |r| {
             if (r == 0) {
-                if (!self.fitq2RankMegaEligible(&self.w, &self.scratch, max_k_blk, h_blk, top_k)) return false;
+                if (!self.fitq2RankMegaEligible(&self.w, &self.scratch, max_k_blk, h_blk, top_k, has_head)) return false;
             } else {
                 if (r - 1 >= self.peer_ranks.len) return false;
                 const pr = &self.peer_ranks[r - 1];
-                if (!self.fitq2RankMegaEligible(&pr.w, &pr.scratch, max_k_blk, h_blk, top_k)) return false;
+                if (!self.fitq2RankMegaEligible(&pr.w, &pr.scratch, max_k_blk, h_blk, top_k, has_head)) return false;
             }
         }
         return true;
@@ -730,6 +732,69 @@ pub const Qwen4Engine = struct {
 
     pub fn supportsDecodeMegakernel(self: *const Qwen4Engine) bool {
         return self.mega_worker != null and self.supportsMegakernelModel();
+    }
+
+    pub fn supportsPpVerifyMegakernelModel(self: *const Qwen4Engine) bool {
+        const st = self.pp_stage orelse return false;
+        if (st.isFullModel(@intCast(self.w.layers.len))) return false;
+        if (!self.cfg.enable_megakernel) return false;
+        if (std.c.getenv("HIX2_QWEN4_VERIFY_NO_SPLIT_MOE") != null or
+            std.c.getenv("HIX2_QWEN4_NO_GRAPHS") != null) return false;
+        const is_fitq2_cfg = (self.w.mc.quant_format == .fitq and self.w.mc.quant_version == 2);
+        if (!is_fitq2_cfg and !self.w.has_hi2v7) return false;
+        const has_banks = (self.mtp != null) or (self.pp_verify_pools[0] != null);
+        if (!has_banks) return false;
+        const lm_head_mega_ok = if (st.has_head)
+            (!self.w.useVocabHead(&self.k) and (self.w.vocab_lm_head == null or self.w.vocab_lm_head.?.has_dense_fallback))
+        else
+            true;
+        const top_k_cap: u32 = if (MEGA_SUPPORTS_HI2_V6) 16 else 8;
+        return (!self.w.has_hi2v7 or (MEGA_SUPPORTS_HI2_V7 and self.supportsHi2V7Megakernel())) and
+            lm_head_mega_ok and
+            supportsQuantForMegakernel(&self.w.mc) and
+            self.supportsFitq2Megakernel() and
+            self.w.mc.activeMoeTopk() <= top_k_cap and
+            self.w.expert_pager == null and
+            self.qsa_ws == null and
+            self.steer == null and
+            self.cfg.moe_adaptive_skip == .off and
+            self.cfg.qsa_ws_indexer_budget_override == 0;
+    }
+
+    pub fn supportsPpVerifyMegakernelForCall(self: *const Qwen4Engine, sl: *const types.Qwen4SeqSlot, m_tokens: usize) bool {
+        const st = self.pp_stage orelse return false;
+        if (st.isFullModel(@intCast(self.w.layers.len))) return false;
+        if (m_tokens == 0 or self.cfg.max_chunk < m_tokens) return false;
+        const w0 = &(self.verify_mega_worker orelse return false);
+        if (w0.split_graph == null) return false;
+        const n_peers: usize = @as(usize, @intCast(@max(@as(u32, 1), self.tp_world))) - 1;
+        for (0..n_peers) |pi| {
+            const wp = &(self.peer_verify_mega_workers[pi] orelse return false);
+            if (wp.split_graph == null) return false;
+        }
+        if (m_tokens > 6) {
+            if (m_tokens > abi.HIX2_QWEN4_VERIFY_MAX_M) return false;
+            if (!w0.supportsVerifyM8()) return false;
+            for (0..n_peers) |pi| {
+                const wp = &(self.peer_verify_mega_workers[pi] orelse return false);
+                if (!wp.supportsVerifyM8()) return false;
+            }
+        }
+        const world: usize = @as(usize, @intCast(@max(@as(u32, 1), self.tp_world)));
+        if (!st.has_embed) {
+            for (0..world) |r| {
+                const ch = self.pp_in[r] orelse return false;
+                if (!ch.peer_mapped) return false;
+            }
+        }
+        if (!st.has_head) {
+            for (0..world) |r| {
+                const ch = self.pp_out[r] orelse return false;
+                if (!ch.peer_mapped) return false;
+            }
+        }
+        return (@as(usize, self.w.mc.activeMoeTopk()) * m_tokens <= abi.HIX2_QWEN4_VERIFY_MAX_UNIQ_EXPERTS) and
+            slotVerifyMegaEligible(sl, self.w.mc.indexer_compress_ratio);
     }
 
     pub fn resolveMixedPrefillBudget(
@@ -1800,9 +1865,11 @@ pub const Qwen4Engine = struct {
             ct.deinit(eng.device);
             eng.cpu_tail = null;
         };
-        if (eng.supportsMegakernelModel()) {
+        const init_decode_mega = eng.supportsMegakernelModel();
+        const init_verify_mega = init_decode_mega or eng.supportsPpVerifyMegakernelModel();
+        if (init_verify_mega) {
             errdefer eng.deinitMegaWorkers(true);
-            try eng.initMegaWorker();
+            try eng.initMegaWorker(init_decode_mega);
         }
         const prof_mode = prof_mod.parseProfModeEnv();
         if (prof_mode != .off) {
@@ -1835,11 +1902,14 @@ pub const Qwen4Engine = struct {
         return eng;
     }
 
-    fn initMegaWorker(self: *Qwen4Engine) !void {
+    fn initMegaWorker(self: *Qwen4Engine, init_decode_mega: bool) !void {
         const mc = &self.w.mc;
         const w: usize = @intCast(self.tp_world);
         const num_layers = self.w.layers.len;
         const max_s = self.slots.len;
+        const has_embed = if (self.pp_stage) |st| st.has_embed else true;
+        const has_head = if (self.pp_stage) |st| st.has_head else true;
+        const is_pp_partial = (!has_embed or !has_head);
 
         const layers_in = try self.allocator.alloc(megakernel.LayerBuildInput, num_layers);
         defer self.allocator.free(layers_in);
@@ -1853,7 +1923,7 @@ pub const Qwen4Engine = struct {
             std.mem.eql(u8, std.mem.sliceTo(raw, 0), "1")
         else
             false;
-        const is_fitq2 = self.w.lm_head.isFitq2();
+        const is_fitq2 = if (has_head) self.w.lm_head.isFitq2() else (mc.quant_format == .fitq and mc.quant_version == 2);
         const is_hi2v7 = (!is_fitq2) and self.w.has_hi2v7;
         const is_v6 = (!is_fitq2) and (!is_hi2v7) and mc.quant_format.isHi2V6();
         const is_tp = (self.tp_world > 1);
@@ -1862,9 +1932,9 @@ pub const Qwen4Engine = struct {
         for (0..w) |r| {
             const rk = self.rankAt(r);
             const sh = rk.w.sh;
-            var v7_lm_desc_va: u64 = rk.w.lm_head.descs.va;
+            var v7_lm_desc_va: u64 = if (has_head) rk.w.lm_head.descs.va else 0;
             if (is_hi2v7) {
-                var n_descs: usize = 1; // lm_head
+                var n_descs: usize = if (has_head) 1 else 0; // lm_head
                 for (rk.w.layers) |*lw| {
                     n_descs += switch (lw.attn) {
                         .gdn => 3,
@@ -1876,7 +1946,9 @@ pub const Qwen4Engine = struct {
                 const desc_align: usize = 256;
                 const arena_bytes: usize = n_descs * std.mem.alignForward(usize, @sizeOf(abi.Hix2Hi2V7Desc), desc_align) + 4096;
                 self.hi2v7_mega_desc_arenas[r] = try arena_mod.VramArena.init(self.device, rk.dev_idx, arena_bytes, self.weightsMemKind());
-                v7_lm_desc_va = try uploadHi2V7MegaDescSlice(self.device, &self.hi2v7_mega_desc_arenas[r].?, &rk.w.lm_head);
+                if (has_head) {
+                    v7_lm_desc_va = try uploadHi2V7MegaDescSlice(self.device, &self.hi2v7_mega_desc_arenas[r].?, &rk.w.lm_head);
+                }
             }
             for (rk.w.layers, 0..) |*lw, l| {
                 const ple_in: ?megakernel.PleLayerInput = if (lw.ple) |*pw| .{
@@ -2085,7 +2157,7 @@ pub const Qwen4Engine = struct {
                 .logits_va = rk.scratch.logits.va,
             };
 
-            if (!is_hi2v7) {
+            if (init_decode_mega and !is_hi2v7) {
                 const mw = try megakernel.Qwen4MegaWorker.init(
                 self.allocator,
                 self.device,
@@ -2213,19 +2285,23 @@ pub const Qwen4Engine = struct {
                 hi2v7_qsa_k.symbol_ptr != 0 and
                 hi2v7_lm_k.symbol_ptr != 0 and
                 hi2v7_moe_k.symbol_ptr != 0;
-            if ((has_verify_spec or fitq2_slices_ok) and self.cfg.max_chunk >= req_verify_m and (!primary_m8 or is_v6 or is_fitq2 or is_hi2v7) and (!is_fitq2 or fitq2_slices_ok) and (!is_hi2v7 or hi2v7_slices_ok)) {
+            const has_pp_banks = (self.pp_verify_pools[r] != null);
+            const pp_slices_ready = (!is_pp_partial) or (if (is_fitq2) fitq2_slices_ok else if (is_hi2v7) hi2v7_slices_ok else false);
+            if ((has_verify_spec or has_pp_banks or fitq2_slices_ok) and pp_slices_ready and self.cfg.max_chunk >= req_verify_m and (!primary_m8 or is_v6 or is_fitq2 or is_hi2v7) and (!is_fitq2 or fitq2_slices_ok) and (!is_hi2v7 or hi2v7_slices_ok)) {
                 var bank_sls: [abi.HIX2_QWEN4_VERIFY_BANKS][]megakernel.SlotLayerStateInput = undefined;
                 bank_sls[0] = sls_in;
                 var bank_alloced: usize = 1;
                 defer for (1..bank_alloced) |bi| self.allocator.free(bank_sls[bi]);
                 for (1..abi.HIX2_QWEN4_VERIFY_BANKS) |bi| {
-                    if (has_verify_spec) {
+                    if (has_verify_spec or has_pp_banks) {
                         bank_sls[bi] = try self.allocator.alloc(megakernel.SlotLayerStateInput, max_s * num_layers);
                         bank_alloced += 1;
                         if (self.mtp) |*mt| {
                             mt.ranks[r].populateVerifyBankLayerStates(rk.slots, rk.w.layers, @intCast(bi), rk.kv_pager, bank_sls[bi]);
                         } else if (self.dflash2) |*df| {
                             df.ranks[r].populateVerifyBankLayerStates(rk.slots, rk.w.layers, @intCast(bi), rk.kv_pager, bank_sls[bi]);
+                        } else if (self.pp_verify_pools[r]) |*vp| {
+                            spec_common.populateVerifyBankLayerStates(&vp.pools, rk.slots, rk.w.layers, @intCast(bi), rk.kv_pager, bank_sls[bi]);
                         }
                     } else {
                         bank_sls[bi] = sls_in;
@@ -2403,12 +2479,12 @@ pub const Qwen4Engine = struct {
                         .use_async_ple = self.ple_worker.use_async,
                         .ple_stage_buf_vas = ple_stage_vas_r,
                         .ple_ready_sig_vas = ple_sig_vas,
-                        .embed_row_i8_va = rk.w.embed_row_i8.va,
-                        .embed_row_scale_va = rk.w.embed_row_scale.va,
-                        .final_hc_norm_va = rk.w.final_hc_norm.va,
-                        .final_hc_down_va = rk.w.final_hc_down.va,
-                        .final_hc_up_va = rk.w.final_hc_up.va,
-                        .lm_head_descs_va = if (is_hi2v7) v7_lm_desc_va else rk.w.lm_head.descs.va,
+                        .embed_row_i8_va = if (has_embed) rk.w.embed_row_i8.va else 0,
+                        .embed_row_scale_va = if (has_embed) rk.w.embed_row_scale.va else 0,
+                        .final_hc_norm_va = if (has_head) rk.w.final_hc_norm.va else 0,
+                        .final_hc_down_va = if (has_head) rk.w.final_hc_down.va else 0,
+                        .final_hc_up_va = if (has_head) rk.w.final_hc_up.va else 0,
+                        .lm_head_descs_va = if (is_hi2v7) v7_lm_desc_va else if (has_head) rk.w.lm_head.descs.va else 0,
                         .layers = layers_in,
                         .bank_slot_layer_states = bank_sls,
                         .scratch = scratch_in,
@@ -2465,16 +2541,20 @@ pub const Qwen4Engine = struct {
                         .moe_layer_prof_m8_k = if (dual_m8) moe_layer_prof_m8_k else zero_k,
                         .split_moe_eligible = split_moe_eligible,
                         .primary_m8 = primary_m8,
+                        .has_embed = has_embed,
+                        .has_head = has_head,
                     },
                 );
                 if (r == 0) self.verify_mega_worker = vmw else self.peer_verify_mega_workers[r - 1] = vmw;
                 if (r == 0) {
-                    std.log.info("qwen4 verify_mega: m8={} dual_m8={} split_verify={} specialized={} eligible={} layers={d} gdn_ctas={d} qsa_ctas={d} lm_ctas={d} moe_ctas={d} m8_qsa_ctas={d}", .{
+                    std.log.info("qwen4 verify_mega: m8={} dual_m8={} split_verify={} specialized={} eligible={} has_embed={} has_head={} layers={d} gdn_ctas={d} qsa_ctas={d} lm_ctas={d} moe_ctas={d} m8_qsa_ctas={d}", .{
                         primary_m8,
                         dual_m8,
                         vmw.split_graph != null,
                         vmw.specialized,
                         split_moe_eligible,
+                        has_embed,
+                        has_head,
                         rk.w.layers.len,
                         if (vmw.specialized) vmw.gdn_ctas else vmw.mega_ctas,
                         if (vmw.specialized) vmw.qsa_ctas else vmw.mega_ctas,
@@ -5415,6 +5495,122 @@ pub const Qwen4Engine = struct {
             .do_sample = false,
             .sampling = sl.sampling,
         }};
+        if (self.supportsPpVerifyMegakernelForCall(sl, tokens.len)) {
+            const st = self.pp_stage.?;
+            const mc = &self.w.mc;
+            const prof_pp = (self.mtp != null) and (std.c.getenv("HIX2_MTP_PROF") != null);
+            const tv0 = if (prof_pp) util.nowNs() else 0;
+            for (0..w) |r| {
+                const rk = self.rankAt(r);
+                if (rk.kv_pager.*) |*kp| {
+                    try kp.syncTablesToDevice(self.device, rk.state_arena);
+                }
+            }
+            const ver_n = tokens.len;
+            const ng_eos: u32 = mc.eos_token_id orelse mc.eosTokenSlice()[0];
+            const ple_dim: usize = mc.ple_embed_dim;
+            const ple_e_stride: usize = types.pleEStrideBytes(ver_n, ple_dim);
+            var ple_buf_idx: u32 = 0;
+            var ple_async_active = false;
+            defer if (ple_async_active) {
+                self.ple_worker.waitDone() catch {};
+            };
+            if (self.w.num_ple_layers > 0) {
+                if (self.ple_worker.use_async) {
+                    const buf_idx = self.ple_buf_idx;
+                    self.ple_buf_idx ^= 1;
+                    ple_buf_idx = buf_idx;
+                    self.batch_ple_slices[0] = .{
+                        .history_ptr = sl.history.items.ptr,
+                        .history_len = sl.history.items.len,
+                        .pos_start = pos_start,
+                        .tok_off = 0,
+                        .len = @intCast(ver_n),
+                    };
+                    try self.ple_worker.startJob(buf_idx, @intCast(ver_n), ple_e_stride, ng_eos, self.batch_ple_slices[0..1]);
+                    ple_async_active = true;
+                } else {
+                    const rid_stride: usize = @as(usize, mc.ngram_size) * @as(usize, mc.heads_per_ngram);
+                    var n_disk: usize = 0;
+                    for (self.w.layers) |*lw| {
+                        const pw = if (lw.ple) |*p| p else continue;
+                        const n_ng_heads: usize = pw.ngram_offsets.len;
+                        const rids_slice = self.host_ngram_rids[lw.ple_idx * rid_stride ..][0 .. ver_n * n_ng_heads];
+                        const e_slice = self.host_ngram_f16[lw.ple_idx * (ple_e_stride / 2) ..][0 .. ver_n * ple_dim];
+                        try ngram.computeNgramRowIdsFromHistory(
+                            sl.history.items,
+                            pos_start,
+                            @intCast(ver_n),
+                            ng_eos,
+                            mc.ngram_size,
+                            mc.heads_per_ngram,
+                            pw.layer_multipliers,
+                            pw.ngram_vocab_sizes,
+                            pw.ngram_offsets,
+                            rids_slice,
+                        );
+                        switch (pw.ngram_backing) {
+                            .ram => |rb| try ngram.gatherInt8ShardsToF16(rids_slice, rb.views, pw.ngram_spec, e_slice),
+                            .disk => |descs| {
+                                self.disk_ple_jobs[n_disk] = .{ .row_ids = rids_slice, .shards = descs, .spec = pw.ngram_spec, .out_f16 = e_slice };
+                                n_disk += 1;
+                            },
+                        }
+                    }
+                    if (n_disk > 0) try self.disk_ple_reader.?.gatherManyToF16(self.disk_ple_jobs[0..n_disk]);
+                    const up_bytes = (self.w.num_ple_layers - 1) * ple_e_stride + ver_n * ple_dim * 2;
+                    for (0..w) |r| {
+                        const rk = self.rankAt(r);
+                        try rk.scratch_arena.copyIn(self.device, rk.scratch.ple_e, std.mem.sliceAsBytes(self.host_ngram_f16)[0..up_bytes]);
+                    }
+                }
+            }
+            try self.ensureRingCleanBeforeMegakernel();
+            var toks_buf: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32 = @splat(0);
+            @memcpy(toks_buf[0..ver_n], tokens);
+            const use_sparse: bool = forward.qsaUseSparseForSeqLen(pos_start + @as(u32, @intCast(ver_n)), mc.indexer_budget, mc.indexer_compress_ratio, util.env.getQsaSharedTopkEnabled());
+            const act_bytes: u32 = @intCast(ver_n * @as(usize, mc.hc_count) * @as(usize, mc.hidden_size) * 2);
+            var verify_seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+            for (0..w) |r| {
+                verify_seqs[r] = try self.verifyMegaWorkerAt(r).launchRunOnceStepEx(
+                    @intCast(ver_n),
+                    @intCast(sl.slot_idx),
+                    pos_start,
+                    0,
+                    use_sparse,
+                    false,
+                    @backingInt(self.cfg.kv_mode),
+                    ple_buf_idx,
+                    mc.final_logit_softcapping,
+                    toks_buf,
+                    if (!st.has_embed) self.pp_in[r] else null,
+                    if (!st.has_head) self.pp_out[r] else null,
+                    self.pp_seq,
+                    act_bytes,
+                );
+            }
+            if (st.has_head) {
+                for (0..w) |r| {
+                    const vout = try self.verifyMegaWorkerAt(r).finishRunOnceStep(verify_seqs[r]);
+                    if (r == 0) {
+                        for (0..ver_n) |ti| out_preds[ti] = vout.preds[ti];
+                    }
+                }
+            } else {
+                for (0..w) |r| {
+                    try self.verifyMegaWorkerAt(r).finishRunOnceStepNoHead();
+                }
+            }
+            self.total_megakernel_steps += 1;
+            if (ple_async_active) {
+                try self.ple_worker.waitDone();
+                ple_async_active = false;
+            }
+            if (prof_pp) {
+                self.pp_prof_verify_ns += @intCast(@max(@as(i128, 0), util.nowNs() - tv0));
+            }
+            return;
+        }
         if (self.mtp) |*mt| {
             const prof_pp = (std.c.getenv("HIX2_MTP_PROF") != null);
             const tv0 = if (prof_pp) util.nowNs() else 0;

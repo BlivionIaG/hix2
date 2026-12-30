@@ -2,6 +2,7 @@ const std = @import("std");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const p2p_pp = @import("../../hal/p2p_pp.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const model_config = @import("../../loader/model_config.zig");
 const moe_routing = @import("moe_routing.zig");
@@ -399,6 +400,8 @@ pub const VerifyBuildConfig = struct {
     moe_layer_prof_m8_k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     split_moe_eligible: bool = true,
     primary_m8: bool = false,
+    has_embed: bool = true,
+    has_head: bool = true,
 };
 
 pub const VerifyStepOut = struct {
@@ -1189,6 +1192,9 @@ pub const Qwen4VerifyMegaWorker = struct {
     profile_enabled: bool = false,
     specialized: bool = false,
     primary_m8: bool = false,
+    has_embed: bool = true,
+    has_head: bool = true,
+    s_va: u64 = 0,
     next_seq: u64 = 1,
     steps_executed: u64 = 0,
     session_steps_executed: u64 = 0,
@@ -1227,6 +1233,7 @@ pub const Qwen4VerifyMegaWorker = struct {
             (use_specialized or attn_slice_k.symbol_ptr != 0) and moe_layer_k.symbol_ptr != 0 and
             std.c.getenv("HIX2_QWEN4_VERIFY_NO_SPLIT_MOE") == null and
             std.c.getenv("HIX2_QWEN4_NO_GRAPHS") == null;
+        if ((!cfg.has_embed or !cfg.has_head) and !split_verify) return error.SplitVerifyRequiredForPp;
         const specialized = split_verify and use_specialized;
         const gdn_ctas: u32 = if (specialized) selectSliceCtas(gpu_info, gdn_slice_k) else 0;
         const qsa_ctas: u32 = if (specialized) selectSliceCtas(gpu_info, qsa_slice_k) else 0;
@@ -1478,6 +1485,8 @@ pub const Qwen4VerifyMegaWorker = struct {
                 qsa_slice_k,
                 lm_slice_k,
                 moe_layer_k,
+                cfg.has_embed,
+                cfg.has_head,
             );
         }
 
@@ -1514,6 +1523,8 @@ pub const Qwen4VerifyMegaWorker = struct {
                 qsa_m8_k,
                 lm_m8_k,
                 moe_m8_k,
+                cfg.has_embed,
+                cfg.has_head,
             );
         }
 
@@ -1546,6 +1557,9 @@ pub const Qwen4VerifyMegaWorker = struct {
             .profile_enabled = profile_enabled,
             .specialized = specialized,
             .primary_m8 = cfg.primary_m8,
+            .has_embed = cfg.has_embed,
+            .has_head = cfg.has_head,
+            .s_va = cfg.scratch.s_va,
         };
     }
 
@@ -1649,7 +1663,8 @@ pub const Qwen4VerifyMegaWorker = struct {
 
     /// Launches a single one-shot verify megakernel invocation (`CMD_RUN_ONCE`) without
     /// waiting so multi-rank TP callers can enqueue every rank before waiting.
-    pub fn launchRunOnceStep(
+    /// Optional `pp_ch_in` / `pp_ch_out` wire split-graph PP activation handoff directly on `self.q`.
+    pub fn launchRunOnceStepEx(
         self: *Qwen4VerifyMegaWorker,
         m_tokens: u32,
         slot_idx: u32,
@@ -1661,6 +1676,10 @@ pub const Qwen4VerifyMegaWorker = struct {
         ple_buf_idx: u32,
         softcap: f32,
         tokens: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32,
+        pp_ch_in: ?*const p2p_pp.StageChannel,
+        pp_ch_out: ?*const p2p_pp.StageChannel,
+        pp_seq: u32,
+        pp_act_bytes: u32,
     ) !u64 {
         if (self.worker_active) self.stopWorker();
         self.last_launched_m = m_tokens;
@@ -1676,26 +1695,89 @@ pub const Qwen4VerifyMegaWorker = struct {
         self.next_seq += 1;
         @atomicStore(u64, @as(*u64, @ptrCast(@volatileCast(&pkt.seq))), seq, .release);
 
+        const pp_opts = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
+        if (pp_ch_in) |ch_in| {
+            if (self.split_graph == null) return error.SplitVerifyRequiredForPp;
+            try ch_in.submitWaitRecvOn(self.device, self.q, pp_seq, self.s_va, pp_act_bytes, pp_opts);
+        }
+        const replay_sig: ?*hal.Signal = if (pp_ch_out != null) null else &self.worker_sig;
+
         if (m_tokens > 6) {
             if (self.primary_m8) {
                 if (self.split_graph) |*sg| {
-                    try self.device.replayGraph(self.q, sg, &self.worker_sig);
+                    try self.device.replayGraph(self.q, sg, replay_sig);
                 } else {
+                    if (pp_ch_in != null or pp_ch_out != null) return error.SplitVerifyRequiredForPp;
                     try self.submitVerifyKernel(self.verify_k, self.mega_ctas, self.state_slice.va);
                 }
             } else if (self.split_graph_m8) |*sg8| {
-                try self.device.replayGraph(self.q, sg8, &self.worker_sig);
+                try self.device.replayGraph(self.q, sg8, replay_sig);
             } else if (self.verify_m8_k.symbol_ptr != 0) {
+                if (pp_ch_in != null or pp_ch_out != null) return error.SplitVerifyRequiredForPp;
                 try self.submitVerifyKernel(self.verify_m8_k, self.mega_ctas_m8, self.state_m8_va);
             } else {
                 return error.VerifyM8Unavailable;
             }
         } else if (self.split_graph) |*sg| {
-            try self.device.replayGraph(self.q, sg, &self.worker_sig);
+            try self.device.replayGraph(self.q, sg, replay_sig);
         } else {
+            if (pp_ch_in != null or pp_ch_out != null) return error.SplitVerifyRequiredForPp;
             try self.submitVerifyKernel(self.verify_k, self.mega_ctas, self.state_slice.va);
         }
+        if (pp_ch_out) |ch_out| {
+            try ch_out.submitPushActOn(self.device, self.q, pp_seq, self.s_va, pp_act_bytes, pp_opts);
+            try self.device.submitBarrier(self.q, &.{}, &self.worker_sig);
+        }
         return seq;
+    }
+
+    pub fn launchRunOnceStep(
+        self: *Qwen4VerifyMegaWorker,
+        m_tokens: u32,
+        slot_idx: u32,
+        pos_start: u32,
+        base_bank: u32,
+        use_sparse: bool,
+        need_full_logits: bool,
+        kv_mode: u32,
+        ple_buf_idx: u32,
+        softcap: f32,
+        tokens: [abi.HIX2_QWEN4_VERIFY_MAX_M]u32,
+    ) !u64 {
+        return self.launchRunOnceStepEx(
+            m_tokens,
+            slot_idx,
+            pos_start,
+            base_bank,
+            use_sparse,
+            need_full_logits,
+            kv_mode,
+            ple_buf_idx,
+            softcap,
+            tokens,
+            null,
+            null,
+            0,
+            0,
+        );
+    }
+
+    pub fn finishRunOnceStepNoHead(self: *Qwen4VerifyMegaWorker) !void {
+        errdefer {
+            self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_ctr_slice) catch {};
+            self.mega_arena.zeroSlice(self.allocator, self.device, self.barrier_gen_slice) catch {};
+        }
+        try self.device.waitSignal(self.q, &self.worker_sig, 10_000_000_000);
+        if (self.readBarrierAbortDiag()) |h| {
+            std.log.err("verify_mega pp non-head barrier abort: dev={d} region_off={d}", .{ self.dev_idx, h.region_off });
+            mega_diag.logAbort("verify_mega", self.dev_idx, h.diag);
+            return error.BarrierAborted;
+        }
+        self.steps_executed += 1;
+        self.session_steps_executed += 1;
+        if (self.last_launched_m > self.max_m_executed) {
+            self.max_m_executed = self.last_launched_m;
+        }
     }
 
     pub fn finishRunOnceStep(self: *Qwen4VerifyMegaWorker, seq: u64) !VerifyStepOut {
@@ -1863,6 +1945,8 @@ pub const Qwen4VerifyMegaWorker = struct {
         qsa_slice_k: hal.KernelDesc,
         lm_slice_k: hal.KernelDesc,
         moe_layer_k: hal.KernelDesc,
+        has_embed: bool,
+        has_head: bool,
     ) !hal.AqlGraph {
         const ka_cap: usize = (layers.len * 2 + 4) * 512;
         var g = try hal.AqlGraph.init(allocator, device, dev_idx, ka_cap);
@@ -1878,7 +1962,8 @@ pub const Qwen4VerifyMegaWorker = struct {
             const is_qsa_layer = (lin.attn == .qsa);
             const qsa_init_cache: u32 = if (qsa_disjoint and is_qsa_layer and !seen_qsa_slice) 8 else 0;
             if (is_qsa_layer) seen_qsa_slice = true;
-            const s_flags: u32 = (if (l_idx == 0) @as(u32, 1) else 0) |
+            const init_flag: u32 = if (l_idx == 0) (if (has_embed) @as(u32, 1) else @as(u32, 8)) else 0;
+            const s_flags: u32 = init_flag |
                 (if (l_idx > 0 and lin.ple == null) @as(u32, 4) else 0) |
                 qsa_init_cache;
             const slice_args = abi.Hix2Qwen4VerifySliceArgs{
@@ -1906,8 +1991,10 @@ pub const Qwen4VerifyMegaWorker = struct {
 
             const next_norm: u64 = if (l_idx + 1 < layers.len)
                 (if (layers[l_idx + 1].ple != null) 0 else layers[l_idx + 1].attn_hc.norm_va)
+            else if (has_head)
+                final_hc_norm_va
             else
-                final_hc_norm_va;
+                0;
             const moe_args = abi.Hix2Qwen4VerifyMoeLayerArgs{
                 .state_va = state_va,
                 .next_norm_va = next_norm,
@@ -1927,21 +2014,23 @@ pub const Qwen4VerifyMegaWorker = struct {
                 .{ .barrier = true },
             );
         }
-        const lm_args = abi.Hix2Qwen4VerifySliceArgs{
-            .state_va = if (lm_disjoint) lm_state_va else state_va,
-            .layer_idx = @intCast(layers.len),
-            .flags = (2 | 4) | (if (lm_disjoint) @as(u32, 8) else 0),
-        };
-        try device.submitKernelEx(
-            q,
-            if (specialized) lm_slice_k else attn_slice_k,
-            .{ if (specialized) lm_ctas else mega_ctas, 1, 1 },
-            .{ 256, 1, 1 },
-            0,
-            std.mem.asBytes(&lm_args),
-            null,
-            .{ .barrier = true },
-        );
+        if (has_head) {
+            const lm_args = abi.Hix2Qwen4VerifySliceArgs{
+                .state_va = if (lm_disjoint) lm_state_va else state_va,
+                .layer_idx = @intCast(layers.len),
+                .flags = (2 | 4) | (if (lm_disjoint) @as(u32, 8) else 0),
+            };
+            try device.submitKernelEx(
+                q,
+                if (specialized) lm_slice_k else attn_slice_k,
+                .{ if (specialized) lm_ctas else mega_ctas, 1, 1 },
+                .{ 256, 1, 1 },
+                0,
+                std.mem.asBytes(&lm_args),
+                null,
+                .{ .barrier = true },
+            );
+        }
         try device.endGraphCapture(q);
         capture_active = false;
         return g;
