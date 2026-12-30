@@ -2732,10 +2732,10 @@ __device__ __forceinline__ void fitq2_sdot_4x4_k4(
     __builtin_amdgcn_sched_barrier(0);
 }
 
-template <uint32_t LdsRows, uint32_t LdsCols>
+template <uint32_t LdsRows, uint32_t LdsCols, uint32_t PidRows>
 __device__ __forceinline__ void fitq2_bm64_bn128_unrot128_wave_pass(
     const float (&unrot_lds)[LdsRows][LdsCols],
-    const uint32_t (&out_pid_lds)[64],
+    const uint32_t (&out_pid_lds)[PidRows],
     uint64_t out_va,
     G_CPTR(uint32_t) osig_ptr,
     uint32_t m_start,
