@@ -422,11 +422,9 @@ static inline void fitq2_decode_tile_row(
     }
 
     device const uint32_t* tile_ptr = qdata_u32 + (uint64_t(kt) * n_rt_16 + tile_r) * M::W;
-    const uint32_t wc0 = (r < M::Wc) ? tile_ptr[r] : 0u;
-    uint32_t wc1 = 0u;
-    if constexpr (M::Wc > 16u) {
-        if (r < (M::Wc - 16u)) wc1 = tile_ptr[16u + r];
-    }
+    const uint32_t wc0 = (M::V != 4u || (M::Wc == 16u && M::kS == 8u && M::L == 32u))
+        ? ((r < M::Wc) ? tile_ptr[r] : 0u)
+        : 0u;
 
     if constexpr (M::V == 16u) {
         const uint32_t pw = simd_shuffle(wc0, static_cast<ushort>(plan.lane_idx[0]));
@@ -460,17 +458,14 @@ static inline void fitq2_decode_tile_row(
     } else {
         uint32_t wf_r = 0u, wf_a = 0u, wf_b = 0u, wf_c = 0u;
         if constexpr (M::fBits == 1u) {
-            const uint32_t wf_self = (r < 8u) ? tile_ptr[M::Wc + r] : 0u;
-            wf_a = simd_shuffle(wf_self, static_cast<ushort>(half_base | (r >> 1)));
+            wf_a = tile_ptr[M::Wc + (r >> 1)];
         } else if constexpr (M::fBits == 2u) {
             wf_r = tile_ptr[M::Wc + r];
         } else if constexpr (M::fBits == 3u) {
-            const uint32_t wf0 = tile_ptr[M::Wc + r];
-            const uint32_t wf1 = (r < 8u) ? tile_ptr[M::Wc + 16u + r] : 0u;
             const uint32_t g3 = 3u * (r >> 1);
-            wf_a = fitq2_shfl_wf5(wf0, wf1, half_base, g3 + 0u);
-            wf_b = fitq2_shfl_wf5(wf0, wf1, half_base, g3 + 1u);
-            wf_c = fitq2_shfl_wf5(wf0, wf1, half_base, g3 + 2u);
+            wf_a = tile_ptr[M::Wc + g3 + 0u];
+            wf_b = tile_ptr[M::Wc + g3 + 1u];
+            wf_c = tile_ptr[M::Wc + g3 + 2u];
         } else if constexpr (M::fBits == 4u) {
             wf_a = tile_ptr[M::Wc + 2u * r + 0u];
             wf_b = tile_ptr[M::Wc + 2u * r + 1u];
@@ -478,30 +473,15 @@ static inline void fitq2_decode_tile_row(
 
         uint32_t raw_arr[4];
         if constexpr (M::Wc == 16u && M::kS == 8u && M::L == 32u) {
-            const uint32_t wc_prev = M::needsXor80
-                ? simd_shuffle(wc0, static_cast<ushort>(plan.prev_lane))
-                : tile_ptr[(r + 15u) & 15u];
+            const uint32_t wc_prev = tile_ptr[(r + 15u) & 15u];
             raw_arr[0] = hix2_metal_alignbit(wc_prev, wc0, 24u);
             raw_arr[1] = hix2_metal_alignbit(wc_prev, wc0, 16u);
             raw_arr[2] = hix2_metal_alignbit(wc_prev, wc0, 8u);
             raw_arr[3] = wc0;
         } else {
-            uint32_t w0, w1, w2;
-            if constexpr (M::Wc <= 16u) {
-                w0 = simd_shuffle(wc0, static_cast<ushort>(plan.lane_idx[0]));
-                w1 = simd_shuffle(wc0, static_cast<ushort>(plan.lane_idx[1]));
-                w2 = simd_shuffle(wc0, static_cast<ushort>(plan.lane_idx[2]));
-            } else {
-                const uint32_t a0 = simd_shuffle(wc0, static_cast<ushort>(plan.lane_idx[0]));
-                const uint32_t b0 = simd_shuffle(wc1, static_cast<ushort>(plan.lane_idx[0]));
-                w0 = (plan.j_idx[0] < 16u) ? a0 : b0;
-                const uint32_t a1 = simd_shuffle(wc0, static_cast<ushort>(plan.lane_idx[1]));
-                const uint32_t b1 = simd_shuffle(wc1, static_cast<ushort>(plan.lane_idx[1]));
-                w1 = (plan.j_idx[1] < 16u) ? a1 : b1;
-                const uint32_t a2 = simd_shuffle(wc0, static_cast<ushort>(plan.lane_idx[2]));
-                const uint32_t b2 = simd_shuffle(wc1, static_cast<ushort>(plan.lane_idx[2]));
-                w2 = (plan.j_idx[2] < 16u) ? a2 : b2;
-            }
+            const uint32_t w0 = tile_ptr[plan.j_idx[0]];
+            const uint32_t w1 = tile_ptr[plan.j_idx[1]];
+            const uint32_t w2 = tile_ptr[plan.j_idx[2]];
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 const uint8_t ps = plan.p_sel[p];
@@ -568,36 +548,20 @@ static inline void fitq2_decode_tile_row_v4(
     const uint32_t Wc = dyn.wc();
     const uint32_t fb = dyn.fbits();
     device const uint32_t* tile_ptr = qdata_u32 + (uint64_t(kt) * n_rt_16 + tile_r) * W;
-    const uint32_t wc0 = (r < Wc) ? tile_ptr[r] : 0u;
-    uint32_t wc1 = 0u;
-    if constexpr (CodeId != kFitq2V4HiId) {
-        if (Wc > 16u && r < (Wc - 16u)) wc1 = tile_ptr[16u + r];
-    }
+    (void)half_base;
 
     uint32_t raw_arr[4];
     if (dyn.is_aligned16()) {
-        const uint32_t wc_prev = simd_shuffle(wc0, static_cast<ushort>(plan.prev_lane));
+        const uint32_t wc0 = tile_ptr[r];
+        const uint32_t wc_prev = tile_ptr[(r + 15u) & 15u];
         raw_arr[0] = hix2_metal_alignbit(wc_prev, wc0, 24u);
         raw_arr[1] = hix2_metal_alignbit(wc_prev, wc0, 16u);
         raw_arr[2] = hix2_metal_alignbit(wc_prev, wc0, 8u);
         raw_arr[3] = wc0;
     } else {
-        uint32_t w0, w1, w2;
-        if (CodeId == kFitq2V4HiId || Wc <= 16u) {
-            w0 = simd_shuffle(wc0, static_cast<ushort>(plan.lane_idx[0]));
-            w1 = simd_shuffle(wc0, static_cast<ushort>(plan.lane_idx[1]));
-            w2 = simd_shuffle(wc0, static_cast<ushort>(plan.lane_idx[2]));
-        } else {
-            const uint32_t a0 = simd_shuffle(wc0, static_cast<ushort>(plan.lane_idx[0]));
-            const uint32_t b0 = simd_shuffle(wc1, static_cast<ushort>(plan.lane_idx[0]));
-            w0 = (plan.j_idx[0] < 16u) ? a0 : b0;
-            const uint32_t a1 = simd_shuffle(wc0, static_cast<ushort>(plan.lane_idx[1]));
-            const uint32_t b1 = simd_shuffle(wc1, static_cast<ushort>(plan.lane_idx[1]));
-            w1 = (plan.j_idx[1] < 16u) ? a1 : b1;
-            const uint32_t a2 = simd_shuffle(wc0, static_cast<ushort>(plan.lane_idx[2]));
-            const uint32_t b2 = simd_shuffle(wc1, static_cast<ushort>(plan.lane_idx[2]));
-            w2 = (plan.j_idx[2] < 16u) ? a2 : b2;
-        }
+        const uint32_t w0 = tile_ptr[plan.j_idx[0]];
+        const uint32_t w1 = tile_ptr[plan.j_idx[1]];
+        const uint32_t w2 = tile_ptr[plan.j_idx[2]];
         #pragma unroll
         for (int p = 0; p < 4; ++p) {
             const uint8_t ps = plan.p_sel[p];
@@ -639,8 +603,7 @@ static inline void fitq2_decode_tile_row_v4(
     if constexpr (CodeId == kFitq2V4LoId) {
         if (fb == 0u) return;
         if (fb == 1u) {
-            const uint32_t wf_self = (r < 8u) ? tile_ptr[Wc + r] : 0u;
-            const uint32_t wf_a = simd_shuffle(wf_self, static_cast<ushort>(half_base | (r >> 1)));
+            const uint32_t wf_a = tile_ptr[Wc + (r >> 1)];
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 const uint32_t sh = ((r & 1u) << 2) | static_cast<uint32_t>(p);
@@ -652,12 +615,10 @@ static inline void fitq2_decode_tile_row_v4(
             for (int p = 0; p < 4; ++p) q[p] += 4u * ((wf_r >> (2 * p)) & 0x03030303u);
         }
     } else if (fb == 3u) {
-        const uint32_t wf0 = tile_ptr[Wc + r];
-        const uint32_t wf1 = (r < 8u) ? tile_ptr[Wc + 16u + r] : 0u;
         const uint32_t g3 = 3u * (r >> 1);
-        const uint32_t wf_a = fitq2_shfl_wf5(wf0, wf1, half_base, g3 + 0u);
-        const uint32_t wf_b = fitq2_shfl_wf5(wf0, wf1, half_base, g3 + 1u);
-        const uint32_t wf_c = fitq2_shfl_wf5(wf0, wf1, half_base, g3 + 2u);
+        const uint32_t wf_a = tile_ptr[Wc + g3 + 0u];
+        const uint32_t wf_b = tile_ptr[Wc + g3 + 1u];
+        const uint32_t wf_c = tile_ptr[Wc + g3 + 2u];
         #pragma unroll
         for (int p = 0; p < 4; ++p) {
             const uint32_t s = ((r & 1u) << 2) | static_cast<uint32_t>(p);
