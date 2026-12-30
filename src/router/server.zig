@@ -2164,12 +2164,26 @@ pub const RouterServer = struct {
                             self.mu.unlock(self.io);
                         }
                     }
+                    const head_with_line_end = head_buf.items[0 .. pr.header_end - 2];
+                    const body_prefix = head_buf.items[pr.header_end..];
+                    const has_acao = http_wire.containsIgnoreCase(head_with_line_end, "\naccess-control-allow-origin:");
                     headers_sent.* = true;
-                    writeStreamAll(client, self.io, head_buf.items) catch {
+                    const write_ok = write_blk: {
+                        if (has_acao) {
+                            writeStreamAll(client, self.io, head_buf.items) catch break :write_blk false;
+                        } else {
+                            writeStreamAll(client, self.io, head_with_line_end) catch break :write_blk false;
+                            writeStreamAll(client, self.io, http_wire.CORS_HEADERS) catch break :write_blk false;
+                            writeStreamAll(client, self.io, "\r\n") catch break :write_blk false;
+                            if (body_prefix.len > 0) writeStreamAll(client, self.io, body_prefix) catch break :write_blk false;
+                        }
+                        break :write_blk true;
+                    };
+                    if (!write_ok) {
                         watcher_ctx.aborted.store(true, .release);
                         upstream.shutdownBoth(self.io);
                         return pr.status_code;
-                    };
+                    }
                     head_buf.clearAndFree(self.allocator);
                 } else if (head_buf.items.len > http_wire.MAX_HEADER_BYTES) {
                     return error.HeadersTooLarge;
@@ -2746,4 +2760,79 @@ test "RouterServer rejects mixed model_fingerprint pool with 503" {
     defer alloc.free(resp.body);
     try std.testing.expectEqual(@as(u16, 503), resp.status);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "different model fingerprints") != null);
+}
+
+test "relayRawResponse injects CORS headers when upstream omits Access-Control-Allow-Origin" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const w = try MockWorker.init(alloc, io, .both, "cors-test");
+    defer w.stopAndDeinit();
+    try w.start();
+
+    const url = try std.fmt.allocPrint(alloc, "both=http://127.0.0.1:{d}", .{w.port});
+    defer alloc.free(url);
+    const specs = [_]http_wire.WorkerSpec{try http_wire.parseWorkerSpec(url)};
+
+    var srv = try RouterServer.init(alloc, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .workers = &specs,
+        .health_poll_interval_ms = 0,
+    });
+    defer srv.deinit();
+    srv.pollAllWorkersOnce();
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    const srv_thr = try std.Thread.spawn(.{}, RouterServer.run, .{ &srv, &stop_flag });
+    defer {
+        srv.wakeStop(&stop_flag);
+        srv_thr.join();
+    }
+
+    // Spawn a tiny raw upstream that omits CORS headers entirely.
+    const raw_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var raw_srv = try raw_addr.listen(io, .{ .reuse_address = true });
+    defer raw_srv.deinit(io);
+    const raw_port = raw_srv.socket.address.getPort();
+    const raw_thr = try std.Thread.spawn(.{}, struct {
+        fn run(l: *std.Io.net.Server, thread_io: std.Io) void {
+            const c = l.accept(thread_io) catch return;
+            defer c.close(thread_io);
+            var buf: [512]u8 = undefined;
+            _ = readStreamSome(c, thread_io, &buf) catch {};
+            writeStreamAll(c, thread_io, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}") catch {};
+        }
+    }.run, .{ &raw_srv, io });
+    defer raw_thr.join();
+
+    // Connect a loopback client pair so we can inspect the exact raw relayed headers.
+    const cap_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var cap_srv = try cap_addr.listen(io, .{ .reuse_address = true });
+    defer cap_srv.deinit(io);
+    const cap_port = cap_srv.socket.address.getPort();
+    const client_end = try connectTcpHostPort(io, "127.0.0.1", cap_port);
+    defer client_end.close(io);
+    const server_end = try cap_srv.accept(io);
+    defer server_end.close(io);
+
+    const up = try connectUpstreamTimeout(io, "127.0.0.1", raw_port, 2_000, 2_000);
+    defer up.close(io);
+    try up.writeAll(io, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    var headers_sent = false;
+    const status = try srv.relayRawResponse(server_end, up, false, &headers_sent, null);
+    server_end.shutdown(io, .send) catch {};
+    try std.testing.expectEqual(@as(u16, 200), status);
+    try std.testing.expect(headers_sent);
+
+    var rbuf: [2048]u8 = undefined;
+    var rlen: usize = 0;
+    while (rlen < rbuf.len) {
+        const n = try readStreamSome(client_end, io, rbuf[rlen..]);
+        if (n == 0) break;
+        rlen += n;
+    }
+    const got = rbuf[0..rlen];
+    try std.testing.expect(std.mem.indexOf(u8, got, "Access-Control-Allow-Origin: *\r\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, got, "\r\n\r\n{}"));
 }
