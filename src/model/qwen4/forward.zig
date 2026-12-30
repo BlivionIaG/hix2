@@ -1773,12 +1773,14 @@ pub fn submitV5DenseMatmulGroupUnrot(
                 (nax8_sk == 1 or (rk.scratch.v5_splitk_partials[i].size >= nax8_partial_bytes and nax8_b32 <= 1024));
             if (metal_use_nax8_gsk) {
                 if (nax8_can_unrot) fused_unrot[i] = true;
-                const use_nax8_128db = ((nax8_sk > 1 and fd0.r_total <= 8192) or (nax8_sk == 1 and fd0.r_total >= 65536)) and fk.gemv_a8_nax8_gsk_128db != null;
+                const use_nax8_128db = ((nax8_sk > 1 and fd0.r_total <= 8192 and rk.scratch.fitq2_unrot_ctr.size >= types.fitq2_unrot_ctr_bytes) or
+                    (nax8_sk == 1 and fd0.r_total >= 65536)) and fk.gemv_a8_nax8_gsk_128db != null;
+                const nax8_af32_va: u64 = rk.scratch.fitq2_unrot_ctr.va + types.fitq2_af32_acc_offset + @as(u64, i) * types.fitq2_af32_acc_slot_bytes;
                 const na = abi.Hix2FitqGemmA8Args{
                     .x_i8_va = op.x_i8_va,
                     .x_sc_va = op.x_sc_va,
                     .x_sum_va = op.x_sum_va,
-                    .sorted_ids_va = if (nax8_sk > 1) rk.scratch.v5_splitk_partials[i].va else 0,
+                    .sorted_ids_va = if (nax8_sk > 1) (if (use_nax8_128db) nax8_af32_va else rk.scratch.v5_splitk_partials[i].va) else 0,
                     .cta_info_va = if (nax8_sk > 1) rk.scratch.fitq2_unrot_ctr.va + @as(u64, i) * 4096 else 0,
                     .num_ctas_va = 0,
                     .descs_va = op.vh.descs.va,
