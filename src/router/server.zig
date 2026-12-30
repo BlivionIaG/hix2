@@ -1876,6 +1876,12 @@ pub const RouterServer = struct {
 
     fn handleInference(self: *RouterServer, client: std.Io.net.Stream, conn_ctx: ?*ConnThreadCtx, parsed: http_wire.ParsedHttpRequest, raw_req_headers: []const u8, body: []const u8) void {
         _ = self.stats.requests_total.fetchAdd(1, .monotonic);
+        // Fail closed on compressed request bodies so encoded bytes can never bypass
+        // prompt-token context checks, vision gating, or `model` validation.
+        if (http_wire.hasNonIdentityContentEncoding(raw_req_headers)) {
+            self.sendError(client, "415 Unsupported Media Type", "unsupported_media_type", "compressed Content-Encoding is not supported by router; send uncompressed JSON");
+            return;
+        }
         const hints = http_wire.extractPromptHints(self.allocator, body);
         const requested_model = http_wire.extractRequestedModelAlloc(self.allocator, body) catch {
             self.sendError(client, "404 Not Found", "model_not_found", "requested model is not served by this pool");
@@ -2020,11 +2026,10 @@ pub const RouterServer = struct {
                 // requires external workers that advertise `pd_prefill` + `pd_ingest_addr`
                 // on `/health` and implement `POST /v1/hix2/pd_prefill` (native `hix2 serve`
                 // worker-side PD support lands in Wave PD2, PR #555). Skip the PD control
-                // round-trip when the prefill worker has not advertised PD support, either
-                // worker omits required compatibility fields, or the request body carries a
-                // compressed Content-Encoding (never embed raw compressed bytes in the JSON
-                // control envelope).
-                if (!primary_meta.pd_capable or !primary_meta.compat_known or !decode_meta.compat_known or http_wire.hasNonIdentityContentEncoding(raw_req_headers)) {
+                // round-trip when the prefill worker has not advertised PD support or
+                // either worker omits required compatibility fields. (Compressed
+                // `Content-Encoding` bodies are rejected with 415 in `handleInference`.)
+                if (!primary_meta.pd_capable or !primary_meta.compat_known or !decode_meta.compat_known) {
                     _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
                     _ = self.stats.requests_local.fetchAdd(1, .monotonic);
                     var fb_headers_sent = false;
@@ -3347,6 +3352,25 @@ test "router rejects mismatched model name with 404 model_not_found" {
         srv_thr.join();
     }
 
+    // Compressed Content-Encoding -> 415 fail-closed without forwarding to worker.
+    {
+        const s = try connectTcpHostPort(io, "127.0.0.1", srv.bound_port);
+        defer s.close(io);
+        const body = "\x1f\x8b\x08\x00fake-gzip";
+        const req = try std.fmt.allocPrint(
+            alloc,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ body.len, body },
+        );
+        defer alloc.free(req);
+        try writeStreamAll(s, io, req);
+        const resp = try readFullHttpResponse(alloc, s, io, 1024 * 1024);
+        defer alloc.free(resp.body);
+        try std.testing.expectEqual(@as(u16, 415), resp.status_code);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "unsupported_media_type") != null);
+        try std.testing.expectEqual(@as(u32, 0), w.hit_chat.load(.monotonic));
+    }
+
     // Mismatched model -> 404 without forwarding to worker.
     {
         const s = try connectTcpHostPort(io, "127.0.0.1", srv.bound_port);
@@ -3442,7 +3466,12 @@ test "PD phase-1 prefill cancels on client RST disconnect without starting decod
     try std.testing.expectEqual(@as(u32, 1), pre.hit_pd_prefill.load(.monotonic));
 
     // Send an immediate TCP RST so the disconnect watcher cancels phase 1 promptly.
-    if (comptime builtin.os.tag != .windows) {
+    if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const Linger = extern struct { l_onoff: c_int, l_linger: c_int };
+        const linger = Linger{ .l_onoff = 1, .l_linger = 0 };
+        _ = linux.setsockopt(s.socket.handle, linux.SOL.SOCKET, linux.SO.LINGER, std.mem.asBytes(&linger), @sizeOf(Linger));
+    } else if (comptime builtin.os.tag != .windows) {
         const Linger = extern struct { l_onoff: c_int, l_linger: c_int };
         const linger = Linger{ .l_onoff = 1, .l_linger = 0 };
         _ = std.c.setsockopt(s.socket.handle, std.c.SOL.SOCKET, std.c.SO.LINGER, std.mem.asBytes(&linger), @sizeOf(Linger));
