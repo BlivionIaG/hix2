@@ -2677,7 +2677,7 @@ pub fn computeScratchSizesTpForPle(
     tp_world: u32,
     qsa_ws_enabled: bool,
     num_ple_layers_override: ?usize,
-) [69 + v5_splitk_slots]usize {
+) [70 + v5_splitk_slots]usize {
     const sh = Qwen4ShardingPlan.initWithOptions(mc, tp_world, 0, .{
         .allow_hc_shard = true,
         .allow_moe_ep = Qwen4ShardingPlan.resolveAllowMoeEp(mc, tp_world),
@@ -2808,7 +2808,7 @@ pub fn computeScratchSizesTp(
     max_active_seqs: usize,
     tp_world: u32,
     qsa_ws_enabled: bool,
-) [69 + v5_splitk_slots]usize {
+) [70 + v5_splitk_slots]usize {
     return computeScratchSizesTpForPle(mc, max_seq, max_m, max_active_seqs, tp_world, qsa_ws_enabled, null);
 }
 
