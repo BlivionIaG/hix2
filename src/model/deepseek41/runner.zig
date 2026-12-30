@@ -7656,7 +7656,6 @@ pub const Runner = struct {
             cur_prev_gates_vas[ri] = rk.prev_gates_va;
         }
         var engram_wkv_prelaunched_li: ?usize = null;
-        const layer_count = mc.num_hidden_layers;
         var ep_sample_toks: u32 = 0;
         if (parity_graph == null and span_mode == .full) {
             if (self.expert_profile_sampler) |*ep| {
@@ -7673,7 +7672,7 @@ pub const Runner = struct {
         }
         for (layer_start..layer_end) |li| {
             const l_u32: u32 = @intCast(li);
-            if (manage_cold_stage and fitq2_stage and li + 1 < layer_count) {
+            if (manage_cold_stage and fitq2_stage and li + 1 < layer_end) {
                 for (self.ranks) |*rk| try rk.w.fitq2_pager.?.beginPrefillColdStage(li + 1);
             }
             var staged_banks: [abi.HIX2_TP_MAX_WORLD]?fitq2_experts.Bank = @splat(null);
@@ -11194,6 +11193,45 @@ pub const Runner = struct {
         req_alpha: ?f32,
     ) !u32 {
         return self.forwardStepWithPrefetchOpts(kv, tokens, start_pos, ngram_opt, capture_dspark_taps, next_prefetch, req_alpha, false);
+    }
+
+    /// Opt-in LOSSY prefix forward (`--approx-prefill`): runs only layers `[0, prefix_layers)`
+    /// to populate shared KV/index sources without executing upper layers or the LM head.
+    pub fn forwardPrefixStep(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+        prefix_layers: usize,
+        next_prefetch: ?EngramPrefetchHint,
+        req_alpha: ?f32,
+    ) !void {
+        const rk0 = &self.ranks[0];
+        if (tokens.len == 0 or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
+        if (prefix_layers == 0 or prefix_layers >= rk0.w.mc.num_hidden_layers) return error.InvalidArgs;
+        self.cancelPrefetchEngram();
+        const active_buf: u1 = 0;
+        if (!self.rcfg.allow_no_engram and rk0.w.engram != null) {
+            try self.prepareEngram(tokens, start_pos, ngram_opt, null);
+        }
+        for (self.ranks) |*rk| {
+            try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
+        }
+        const steer_ctx = try self.prepareSteerUniform(@intCast(tokens.len), req_alpha, true);
+        const fitq2_stage = tokens.len >= 256 and if (rk0.w.fitq2_pager) |pager| pager.canUsePrefillDualStage() else false;
+        errdefer if (fitq2_stage) {
+            self.syncAll() catch {};
+            for (self.ranks) |*rk| rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q) catch {};
+        };
+        try self.runForwardCore(kv, tokens, start_pos, null, false, false, false, active_buf, null, true, null, fitq2_stage, steer_ctx, false, .full, 0, prefix_layers, true, false);
+        if (self.ranks.len == 1) {
+            try self.device.submitBarrier(rk0.q, &.{}, rk0.sig_ptr);
+            if (next_prefetch) |np| try self.startPrefetchEngram(kv, np, active_buf ^ 1);
+            try self.device.waitSignal(rk0.q, rk0.sig_ptr, 60_000_000_000);
+        } else {
+            try self.syncAll();
+        }
     }
 
     pub fn forwardStepWithPrefetchOpts(

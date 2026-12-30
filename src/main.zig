@@ -274,6 +274,7 @@ fn makeCommonServeOpts(
         .cpu_threads = cli.cpu_threads,
         .prefill_chunk_opt = cli.prefill_chunk_opt,
         .prefill_span_opt = cli.prefill_span_opt,
+        .approx_prefill = cli.approx_prefill,
         .sdma_explicit = cli.sdma_explicit,
     };
 }
@@ -677,6 +678,7 @@ pub fn main(init: std.process.Init) !void {
     );
     try cli.validateServePrefillChunk(active_model_cfg.arch, out);
     try cli.validateServePrefillSpan(active_model_cfg.arch, out);
+    try cli.validateServeApproxPrefill(active_model_cfg.arch, out);
     const default_eos_id: ?u32 = active_model_cfg.eos_token_id;
     const is_qwen4_serve = (cli.run_test_server or cli.isServe()) and active_model_cfg.arch == .qwen4_moe;
     const is_lfm3_serve = cli.isServe() and (active_model_cfg.arch == .lfm3_omni or active_model_cfg.arch == .lfm3_vl or active_model_cfg.arch == .lfm3);

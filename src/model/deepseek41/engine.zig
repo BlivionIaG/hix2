@@ -6,6 +6,7 @@
 //! temperature/top-k/top-p sampling, plus exact continuation prefix reuse.
 
 const std = @import("std");
+const ds41_cfg = @import("config.zig");
 const abi = @import("abi");
 const util = @import("util");
 const kv_pager = @import("../../mem/kv_pager.zig");
@@ -86,6 +87,7 @@ pub const EngineConfig = struct {
     expert_profile: ?[]const u8 = null,
     expert_profile_save: ?[]const u8 = null,
     host_prefix_cache_max_bytes: usize = 0, // 0 = auto from Linux MemAvailable (capped at 16 GiB)
+    approx_prefill: bool = false, // Opt-in LOSSY layer-skipping prompt prefix (--approx-prefill)
 };
 
 pub fn autoHostPrefixCacheBudgetBytes(mem_avail: ?u64) usize {
@@ -788,6 +790,13 @@ const Slot = struct {
     pending_ckpts: std.ArrayList(WindowCheckpoint) = .empty,
 };
 
+/// Only the last hidden row and final rolling window survive DSpark seeding.
+/// Drop complete 64-row tiles to preserve the row's position in the GEMM.
+pub fn seedPrefixSkip(enabled: bool, world: usize, rows: usize, window: usize) usize {
+    if (!enabled or world != 4 or window < 64 or rows <= window) return 0;
+    return (rows - window) / 64 * 64;
+}
+
 pub const DeepSeek41Engine = struct {
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
@@ -796,6 +805,7 @@ pub const DeepSeek41Engine = struct {
     w: *ds41_weights.DeepSeek41Weights,
     rn: ds41_runner.Runner,
     mtp_rt: ?mtp_mod.MtpRuntime = null,
+    prompt_tail: ?ds41_cfg.PromptTailPlan = null,
     logits_host: []f32,
     draft_logits_host: []f32 = &.{},
     verify_logits_host: []f32 = &.{},
@@ -1224,6 +1234,10 @@ pub const DeepSeek41Engine = struct {
             !std.mem.eql(u8, std.mem.sliceTo(raw, 0), "0")
         else
             false;
+        const prompt_tail: ?ds41_cfg.PromptTailPlan = if (cfg.approx_prefill)
+            ds41_cfg.PromptTailPlan.forModel(&w_ranks[0].mc, if (mtp_rt_opt) |*mr| mr.mw.block_size else 0)
+        else
+            null;
         eng.* = .{
             .allocator = allocator,
             .device = device,
@@ -1232,6 +1246,7 @@ pub const DeepSeek41Engine = struct {
             .w = &w_ranks[0],
             .rn = rn,
             .mtp_rt = mtp_rt_opt,
+            .prompt_tail = prompt_tail,
             .logits_host = logits_host,
             .draft_logits_host = draft_logits_host,
             .verify_logits_host = verify_logits_host,
@@ -1241,7 +1256,7 @@ pub const DeepSeek41Engine = struct {
             .disk_paths = disk_paths,
             .slots = slots,
             .host_prefix_cache = .{
-                .max_bytes = if (eff_kv_ring > 0) 0 else if (cfg.host_prefix_cache_max_bytes > 0) cfg.host_prefix_cache_max_bytes else autoHostPrefixCacheBudgetBytes(readEffectiveLinuxMemAvailableBytes()),
+                .max_bytes = if (eff_kv_ring > 0 or prompt_tail != null) 0 else if (cfg.host_prefix_cache_max_bytes > 0) cfg.host_prefix_cache_max_bytes else autoHostPrefixCacheBudgetBytes(readEffectiveLinuxMemAvailableBytes()),
             },
         };
         if (backend_kind != .metal and backend_kind != .cpu) {
@@ -2327,9 +2342,10 @@ pub const DeepSeek41Engine = struct {
                 self.cfg.max_chunk,
                 has_cold_moe_sweep,
             );
-            const save_ckpts = (self.host_prefix_cache.max_bytes > 0 and !sl.kv.kv_ring_active and eff_ckpt_interval > 0);
+            const save_ckpts = (self.prompt_tail == null and self.host_prefix_cache.max_bytes > 0 and !sl.kv.kv_ring_active and eff_ckpt_interval > 0);
             const max_span_sub: usize = self.rn.spanCap();
             const can_span = !has_dec and
+                self.prompt_tail == null and
                 max_span_sub >= 2 and
                 self.rn.canSpanPrefill() and
                 self.mtp_rt == null and
@@ -2351,14 +2367,20 @@ pub const DeepSeek41Engine = struct {
                     use_span = true;
                 }
             }
+            var use_approx_prefix = false;
             if (!use_span) {
-                chunk = computeAdaptivePrefillChunk(
-                    rem,
-                    self.cfg.max_chunk,
-                    eff_has_dec,
-                    self.prefill_ms_per_tok_ema,
-                    MIXED_PREFILL_TARGET_MS,
-                );
+                if (self.prompt_tail) |pt| {
+                    chunk = pt.alignedChunk(rem, self.cfg.max_chunk, sl.cached_prompt_tokens);
+                    use_approx_prefix = pt.canShorten(rem - chunk, sl.cached_prompt_tokens);
+                } else {
+                    chunk = computeAdaptivePrefillChunk(
+                        rem,
+                        self.cfg.max_chunk,
+                        eff_has_dec,
+                        self.prefill_ms_per_tok_ema,
+                        MIXED_PREFILL_TARGET_MS,
+                    );
+                }
                 if (save_ckpts) {
                     chunk = alignChunkToCheckpointForMode(sl.processed_pos, chunk, eff_ckpt_interval, self.cfg.max_chunk, has_cold_moe_sweep);
                 }
@@ -2367,13 +2389,16 @@ pub const DeepSeek41Engine = struct {
             const start_pos = sl.processed_pos;
             const next_pos = sl.processed_pos + chunk;
             const next_hint: ?ds41_runner.EngramPrefetchHint = if (!use_span and rem > chunk) blk_nh: {
-                const raw_next = computeAdaptivePrefillChunk(
-                    rem - chunk,
-                    self.cfg.max_chunk,
-                    eff_has_dec,
-                    self.prefill_ms_per_tok_ema,
-                    MIXED_PREFILL_TARGET_MS,
-                );
+                const raw_next = if (self.prompt_tail) |pt|
+                    pt.alignedChunk(rem - chunk, self.cfg.max_chunk, sl.cached_prompt_tokens)
+                else
+                    computeAdaptivePrefillChunk(
+                        rem - chunk,
+                        self.cfg.max_chunk,
+                        eff_has_dec,
+                        self.prefill_ms_per_tok_ema,
+                        MIXED_PREFILL_TARGET_MS,
+                    );
                 const next_chunk = if (save_ckpts)
                     alignChunkToCheckpointForMode(next_pos, raw_next, eff_ckpt_interval, self.cfg.max_chunk, has_cold_moe_sweep)
                 else
@@ -2387,18 +2412,28 @@ pub const DeepSeek41Engine = struct {
             const cap_resid_here = (self.rn.resid_capture != null and next_pos == sl.orig_prompt_len);
             const t_pf0 = std.Io.Timestamp.now(self.rn.io, .awake);
             const sched_ms = if (do_prof_h) @as(f64, @floatFromInt(t_sched0.durationTo(t_pf0).nanoseconds)) / 1.0e6 else 0.0;
-            const greedy = if (use_span)
+            const greedy: u32 = if (use_approx_prefix) blk_ap: {
+                try self.rn.forwardPrefixStep(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.prompt_tail.?.prefix_layers, next_hint, sl.sampling.steer_alpha);
+                break :blk_ap 0;
+            } else if (use_span)
                 try self.rn.forwardSpanStep(&sl.kv, toks, @intCast(start_pos), &sl.ngram, sl.sampling.steer_alpha)
             else
                 try self.rn.forwardStepWithPrefetchOpts(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint, sl.sampling.steer_alpha, cap_resid_here);
-            if (self.mtp_rt) |*mr| {
-                if (sl.mtp_kv) |*mk| {
-                    var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
-                    const n_ep_peers = mr.peers.len;
-                    for (0..n_ep_peers) |pi| {
-                        peer_kv_ptrs[pi] = if (sl.mtp_kv_peers[pi]) |*pk| pk else null;
+            if (!use_approx_prefix) {
+                if (self.mtp_rt) |*mr| {
+                    if (sl.mtp_kv) |*mk| {
+                        var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+                        var taps_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                        const n_ep_peers = mr.peers.len;
+                        const skip = seedPrefixSkip(self.prompt_tail != null, self.rn.ranks.len, chunk, self.w.mc.sliding_window_size);
+                        const tap_off_bytes: u64 = @as(u64, skip) * @as(u64, mk.taps_elems) * 4;
+                        taps_vas[0] = self.rn.rank_dspark_taps_va[0] + tap_off_bytes;
+                        for (0..n_ep_peers) |pi| {
+                            peer_kv_ptrs[pi] = if (sl.mtp_kv_peers[pi]) |*pk| pk else null;
+                            taps_vas[pi + 1] = self.rn.rank_dspark_taps_va[pi + 1] + tap_off_bytes;
+                        }
+                        try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], taps_vas[0 .. n_ep_peers + 1], @intCast(chunk - skip), @intCast(start_pos + skip));
                     }
-                    try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], self.rn.rank_dspark_taps_va[0 .. n_ep_peers + 1], @intCast(chunk), @intCast(start_pos));
                 }
             }
             const t_pf1 = std.Io.Timestamp.now(self.rn.io, .awake);
@@ -4154,4 +4189,12 @@ test "deepseek41 jointDraftCap bounds per-slot acceptance depth" {
             try std.testing.expectEqual(@min(limit, expected), DeepSeek41Engine.jointDraftCap(limit, 4, rate));
         }
     }
+}
+
+test "deepseek41 seedPrefixSkip preserves rolling window and position" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 0), seedPrefixSkip(false, 4, 4096, 128));
+    try t.expectEqual(@as(usize, 0), seedPrefixSkip(true, 8, 4096, 128));
+    try t.expectEqual(@as(usize, 3968), seedPrefixSkip(true, 4, 4096, 128));
+    try t.expectEqual(@as(usize, 0), seedPrefixSkip(true, 4, 128, 128));
 }

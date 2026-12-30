@@ -770,6 +770,7 @@ pub const CommonServeOpts = struct {
     max_seq_len_opt: ?usize,
     prefill_chunk_opt: ?usize = null,
     prefill_span_opt: ?usize = null,
+    approx_prefill: bool = false,
     sdma_explicit: bool = false,
     max_active_seqs: usize,
     ram_budget_mb: usize = 0,
@@ -2997,6 +2998,9 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         )
     else
         0;
+    if (c.approx_prefill) {
+        try out.print("[hix2-serve] WARNING: --approx-prefill is LOSSY — skips upper layers on early prompt prefix; may alter outputs even at temperature=0; disables host prefix checkpoints.\n", .{});
+    }
     var ecfg = ds41_engine.EngineConfig{
         .max_seq_len = max_seq,
         .max_chunk = dsv41_chunk,
@@ -3012,6 +3016,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .kv_resident_tokens = dsv41_kv_ring,
         .kv_i8 = dsv41_kv_i8,
         .kv_mode = dsv41_kv_mode,
+        .approx_prefill = c.approx_prefill,
         .fitq2_stage_prefill = is_fitq2 and blk_sp: {
             const raw = util_mod.env.getSlice(util_mod.env.Names.ds41_fitq2_stage_prefill);
             if (raw == null or std.mem.eql(u8, raw.?, "auto")) {

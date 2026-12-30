@@ -258,6 +258,7 @@ pub const CliConfig = struct {
     prefill_len: usize = 16384,
     prefill_chunk_opt: ?usize = null,
     prefill_span_opt: ?usize = null,
+    approx_prefill: bool = false,
     golden_dir: ?[]const u8 = null,
     lfm3_vision_dir: ?[]const u8 = null,
     lfm3_video_dir: ?[]const u8 = null,
@@ -279,6 +280,13 @@ pub const CliConfig = struct {
         if (!self.isServe() or self.prefill_span_opt == null) return;
         if (arch == .deepseek41) return;
         try out.print("Error: --prefill-span is unsupported for {s} serving (supported on deepseek41)\n", .{@tagName(arch)});
+        return error.InvalidArgs;
+    }
+
+    pub fn validateServeApproxPrefill(self: *const CliConfig, arch: model_config.ModelArch, out: anytype) !void {
+        if (!self.isServe() or !self.approx_prefill) return;
+        if (arch == .deepseek41) return;
+        try out.print("Error: --approx-prefill is unsupported for {s} serving (supported on deepseek41)\n", .{@tagName(arch)});
         return error.InvalidArgs;
     }
 
@@ -409,42 +417,42 @@ pub const AUTOTUNE_HELP_LINES: []const u8 =
 fn isKnownOption(s: []const u8) bool {
     const sp = splitFlagEq(s);
     const known = [_][]const u8{
-        "-h",                          "--help",                   "--model",
-        "--revision",                  "--cache-dir",              "--hf-token",
-        "--offline",                   "--tokenizer",              "--gpus",
-        "--tp",                        "--pp",                     "--pp-splits",
-        "--arch",                      "--backend",                "--cpu-isa",
-        "--cpu-threads",               "--hsaco-dir",              "--sdma",
-        "--no-sdma",                   "--decode-qos",             "--p2p",
-        "--wmma",                      "--no-wmma",                "--host",
-        "--port",                      "--served-model-name",      "--max-seq-len",
-        "--max-active-seqs",           "--kv-cache",               "--moe-act",
-        "--kv-resident",               "--kv-host-tokens",         "--kv-o1",
-        "--kv-o1-budget",              "--gpu-memory-utilization", "--ram-budget-mb",
-        "--moe-offload-pct",           "--spill-dir",              "--moe-ssd-cache",
-        "--nvme-offload",              "--speculator",             "--spec-suffix",
-        "--mtp-steps",                 "--no-vision",              "--lm-head-i8",
-        "--spotlight",                 "--spotlight-head",         "--allow-no-engram",
-        "--mtp-model",                 "--dflash2-model",          "--solospec-adapter",
-        "--solospec-lossy-topk",       "--solospec-litetree",      "--solospec-block",
-        "--prune-safetensors",         "--iters",                  "--ref",
-        "--prefill-len",               "--prefill-chunk",          "--prefill-span",
-        "--golden-dir",                "--vision-golden-dir",      "--video-golden-dir",
-        "--audio-golden-dir",          "--speech-golden-dir",      "--profile",
-        "--autotune",                  "--tune-cache-dir",         "--base",
-        "--quant",                     "--text",                   "--max-tokens",
-        "--out",                       "--target-bpw",             "--activation",
-        "--gate-tier",                 "--bootstrap",              "--min-tokens",
-        "--steer-file",                "--steer-alpha",            "--steer-layers",
-        "--steer-allow-hook-mismatch", "--capture-resid-dir",      "--host-embed",
-        "--no-host-embed",             "--host-vision",            "--no-host-vision",
-        "--expert-profile",            "--expert-profile-save",    "--no-expert-profile-save",
-        "--corpus",                    "--moe-topk",               "--moe-token-alpha",
-        "--moe-adaptive-skip",         "--url",                    "--spotlight-url",
-        "--write",                     "--force",                  "--prompt",
-        "--duration",                  "--steps",                  "--guidance",
-        "--seed",                      "--scheduler",              "--format",
-        "--codec",                     "--encode-backend",
+        "-h",                       "--help",                      "--model",
+        "--revision",               "--cache-dir",                 "--hf-token",
+        "--offline",                "--tokenizer",                 "--gpus",
+        "--tp",                     "--pp",                        "--pp-splits",
+        "--arch",                   "--backend",                   "--cpu-isa",
+        "--cpu-threads",            "--hsaco-dir",                 "--sdma",
+        "--no-sdma",                "--decode-qos",                "--p2p",
+        "--wmma",                   "--no-wmma",                   "--host",
+        "--port",                   "--served-model-name",         "--max-seq-len",
+        "--max-active-seqs",        "--kv-cache",                  "--moe-act",
+        "--kv-resident",            "--kv-host-tokens",            "--kv-o1",
+        "--kv-o1-budget",           "--gpu-memory-utilization",    "--ram-budget-mb",
+        "--moe-offload-pct",        "--spill-dir",                 "--moe-ssd-cache",
+        "--nvme-offload",           "--speculator",                "--spec-suffix",
+        "--mtp-steps",              "--no-vision",                 "--lm-head-i8",
+        "--spotlight",              "--spotlight-head",            "--allow-no-engram",
+        "--mtp-model",              "--dflash2-model",             "--solospec-adapter",
+        "--solospec-lossy-topk",    "--solospec-litetree",         "--solospec-block",
+        "--prune-safetensors",      "--iters",                     "--ref",
+        "--prefill-len",            "--prefill-chunk",             "--prefill-span",
+        "--approx-prefill",         "--golden-dir",                "--vision-golden-dir",
+        "--video-golden-dir",       "--audio-golden-dir",          "--speech-golden-dir",
+        "--profile",                "--autotune",                  "--tune-cache-dir",
+        "--base",                   "--quant",                     "--text",
+        "--max-tokens",             "--out",                       "--target-bpw",
+        "--activation",             "--gate-tier",                 "--bootstrap",
+        "--min-tokens",             "--steer-file",                "--steer-alpha",
+        "--steer-layers",           "--steer-allow-hook-mismatch", "--capture-resid-dir",
+        "--host-embed",             "--no-host-embed",             "--host-vision",
+        "--no-host-vision",         "--expert-profile",            "--expert-profile-save",
+        "--no-expert-profile-save", "--corpus",                    "--moe-topk",
+        "--moe-token-alpha",        "--moe-adaptive-skip",         "--url",
+        "--spotlight-url",          "--write",                     "--force",
+        "--prompt",                 "--duration",                  "--steps",
+        "--guidance",               "--seed",                      "--scheduler",
+        "--format",                 "--codec",                     "--encode-backend",
     };
     for (known) |opt| {
         if (std.mem.eql(u8, sp.flag, opt)) return true;
@@ -810,6 +818,9 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.prefill_chunk_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 32, 4096);
     } else if (std.mem.eql(u8, sp.flag, "--prefill-span")) {
         c.prefill_span_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 0, 16);
+    } else if (std.mem.eql(u8, sp.flag, "--approx-prefill")) {
+        if (sp.eq_val != null) return error.InvalidArgs;
+        c.approx_prefill = true;
     } else if (std.mem.eql(u8, sp.flag, "--max-active-seqs")) {
         c.max_active_seqs = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 1, continuous_batch.MAX_ACTIVE_SEQS_LIMIT);
     } else if (std.mem.eql(u8, sp.flag, "--kv-cache")) {
@@ -1626,6 +1637,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --max-active-seqs <1..64>         Max concurrent scheduler slots (default: 8)
             \\  --prefill-chunk <32..4096>        Override prefill chunk size for DeepSeek V4.1, Hy4.1, and Qwen4 MoE
             \\  --prefill-span <0..16>            Layer-batched prefill span sub-chunks for offloaded DeepSeek V4.1 FITQ2 (0=auto, 1=off)
+            \\  --approx-prefill                  [LOSSY, opt-in] Skip upper layers on early DeepSeek V4.1 prompt prefix (disables prefix cache checkpoints)
             \\  --kv-cache <auto|fp16|int8|hi2-8b|hi2-6b|hi2-5b|hi2-4b|hi4-kv>  KV cache precision (default: auto; hi2-*/hi4-kv on DSv4.1 MLA)
             \\  --moe-act <a8|a16>                MoE prefill activation precision for Inkling2 (default: a8)
             \\  --gpu-memory-utilization <f>      Fraction of GPU VRAM for auto-sizing (default: 0.94)
@@ -3246,6 +3258,20 @@ test "parse --prefill-span validates range and deepseek41-only serve guard" {
     const argv_bad = [_][]const u8{ "serve", "org/repo", "--prefill-span", "17" };
     var it_bad = SliceArgIter{ .items = &argv_bad };
     try std.testing.expectError(error.InvalidArgs, applyArgs(&cli_bad, &it_bad, &out));
+}
+
+test "parse --approx-prefill is default-off and deepseek41-only" {
+    var out_buf: [256]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buf);
+    const cli_def = CliConfig{};
+    try std.testing.expect(!cli_def.approx_prefill);
+    var cli = CliConfig{};
+    const argv_ok = [_][]const u8{ "serve", "org/repo", "--approx-prefill", "--no-sdma" };
+    var it_ok = SliceArgIter{ .items = &argv_ok };
+    try applyArgs(&cli, &it_ok, &out);
+    try std.testing.expect(cli.approx_prefill);
+    try cli.validateServeApproxPrefill(.deepseek41, &out);
+    try std.testing.expectError(error.InvalidArgs, cli.validateServeApproxPrefill(.qwen4_moe, &out));
 }
 
 test "hix2 music CLI parsing and validation" {
