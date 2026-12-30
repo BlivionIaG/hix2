@@ -10579,6 +10579,10 @@ pub const Runner = struct {
         for (self.ranks) |*rk| {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
         }
+        const ktrace_active = self.prof_session != null;
+        var ktrace_harvested = false;
+        if (ktrace_active) self.prof_session.?.beginKernelTraceStep();
+        errdefer if (ktrace_active and !ktrace_harvested) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
         try self.runForwardImpl(slots[0].kv, tokens, 0, null, capture_dspark_taps, true, false, 0, async_ptr, true, slots, false, steer_ctx, false);
         if (has_async) {
             if (async_ptr) |ap| ap.waitIdle();
@@ -10589,6 +10593,10 @@ pub const Runner = struct {
             try self.syncRank(rk0);
         } else {
             try self.syncAll();
+        }
+        if (ktrace_active) {
+            self.prof_session.?.endKernelTraceStep(rk0.dev_idx, true);
+            ktrace_harvested = true;
         }
         try rk0.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(out_greedy), .{
             .va = rk0.next_tok_s.va,
