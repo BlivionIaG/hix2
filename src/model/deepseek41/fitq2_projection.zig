@@ -141,6 +141,7 @@ pub const Projection = struct {
         if (sopts.skip_quant and !sopts.barrier) mm_opts.barrier = false;
         const matmul = kernels.forCode(self.desc.code);
         if (tokens <= 4) {
+            const use_sk4 = (k >= 512 and matmul.gemv_a8_cta_sk4.symbol_ptr != 0);
             const gemv = abi.Hix2FitqGemvA8Args{
                 .x_i8_va = scratch.activation.va,
                 .x_sc_va = scratch.scales.va,
@@ -155,7 +156,16 @@ pub const Projection = struct {
                 .out_f32 = 0,
                 .use_slc = 0,
             };
-            try device.submitKernelEx(q, matmul.gemv_a8, .{ (n + 63) / 64, tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&gemv), null, mm_opts);
+            try device.submitKernelEx(
+                q,
+                if (use_sk4) matmul.gemv_a8_cta_sk4 else matmul.gemv_a8,
+                .{ (n + 63) / 64, tokens, 1 },
+                .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
+                0,
+                std.mem.asBytes(&gemv),
+                null,
+                mm_opts,
+            );
         } else {
             const gemm = abi.Hix2FitqGemmA8Args{
                 .x_i8_va = scratch.activation.va,
