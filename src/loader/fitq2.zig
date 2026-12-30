@@ -1353,6 +1353,7 @@ const VerifiedContainer = struct {
     every: bool = false,
     valid: bool = false,
 };
+var verify_flight_mu: common.FutexMutex = .{};
 var verified_containers_mu: common.FutexMutex = .{};
 var verified_containers: [16]VerifiedContainer = @splat(.{});
 var verified_containers_next: usize = 0;
@@ -2531,6 +2532,8 @@ pub fn open(gpa: Allocator, io: Io, dir: []const u8, options: Options) !Containe
         var manifest_sha256: [32]u8 = undefined;
         Sha256.hash(raw, &manifest_sha256, .{});
         const shards_digest = computeShardsDigest(shards);
+        verify_flight_mu.lock();
+        defer verify_flight_mu.unlock();
         const already_verified = options.reuse_verified and if (shards_digest) |sd|
             isContainerVerified(pm.head.weights_sha256, manifest_sha256, sd, pm.head.total_shard_bytes, shards.len, options.every)
         else

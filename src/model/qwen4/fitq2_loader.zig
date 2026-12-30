@@ -172,8 +172,7 @@ pub fn initFromFitq2ShardedEx(
     const t_open0 = util.nowNs();
     var threaded = std.Io.Threaded.init_single_threaded;
     const io = threaded.io();
-    const is_first_pp_stage = if (cfg.stage) |ps| ps.stage_idx == 0 else true;
-    var opened = try fitq_loader_common.openFitq2ContainerAndConfigEx(allocator, io, fitq2_path, null, !fitq_loader_common.skipVerifySha256Env(), !(is_first_pp_stage and tp_rank == 0));
+    var opened = try fitq_loader_common.openFitq2ContainerAndConfigEx(allocator, io, fitq2_path, null, !fitq_loader_common.skipVerifySha256Env(), true);
     defer opened.c.close();
 
     const src = Fitq2Source{ .head = &opened.c.head, .c_opt = &opened.c, .dir_path = opened.dir_path };
