@@ -604,14 +604,50 @@ fn extractHintsStreamingFallback(allocator: std.mem.Allocator, body: []const u8,
     }
 }
 
-fn countMediaTokensRaw(body: []const u8) struct { requires_vision: bool, media_tokens: u64 } {
+fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, media_tokens: u64, non_media_bytes: usize } {
     var img_count: u64 = 0;
     var vid_count: u64 = 0;
     var aud_count: u64 = 0;
+    var media_data_bytes: usize = 0;
     var i: usize = 0;
     while (i < body.len) : (i += 1) {
         if (body[i] != '"') continue;
         const rest = body[i..];
+        if (std.mem.startsWith(u8, rest, "\"data:")) {
+            const start = i;
+            i += 1;
+            while (i < body.len) : (i += 1) {
+                if (body[i] == '\\' and i + 1 < body.len) {
+                    i += 1;
+                } else if (body[i] == '"') {
+                    break;
+                }
+            }
+            media_data_bytes +|= (i -| start);
+            continue;
+        }
+        if (std.mem.startsWith(u8, rest, "\"data\"")) {
+            var j = i + 6;
+            while (j < body.len and (body[j] == ' ' or body[j] == '\t' or body[j] == '\r' or body[j] == '\n')) : (j += 1) {}
+            if (j < body.len and body[j] == ':') {
+                j += 1;
+                while (j < body.len and (body[j] == ' ' or body[j] == '\t' or body[j] == '\r' or body[j] == '\n')) : (j += 1) {}
+                if (j < body.len and body[j] == '"') {
+                    const start = j;
+                    j += 1;
+                    while (j < body.len) : (j += 1) {
+                        if (body[j] == '\\' and j + 1 < body.len) {
+                            j += 1;
+                        } else if (body[j] == '"') {
+                            break;
+                        }
+                    }
+                    media_data_bytes +|= (j -| start);
+                    i = j;
+                    continue;
+                }
+            }
+        }
         if (std.mem.startsWith(u8, rest, "\"image_url\"") or
             std.mem.startsWith(u8, rest, "\"input_image\""))
         {
@@ -644,6 +680,7 @@ fn countMediaTokensRaw(body: []const u8) struct { requires_vision: bool, media_t
     return .{
         .requires_vision = (img_count > 0 or vid_count > 0),
         .media_tokens = media_tokens,
+        .non_media_bytes = body.len -| media_data_bytes,
     };
 }
 
@@ -657,13 +694,18 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
     var budget = BudgetAllocator{ .child = allocator, .limit = parse_limit };
     var parsed = std.json.parseFromSlice(std.json.Value, budget.allocator(), body, .{}) catch {
         extractHintsStreamingFallback(allocator, body, &hints);
-        const media = countMediaTokensRaw(body);
+        const media = countMediaAndTextTokensRaw(body);
         if (media.requires_vision) hints.requires_vision = true;
-        // Prefer media-aware allowance over raw base64 body length when media is present.
-        hints.estimated_prompt_tokens = if (media.media_tokens > 0)
-            media.media_tokens
+        // Sum non-media text estimate and media-token allowance while excluding
+        // raw base64 media payloads from the byte-based text estimate.
+        const text_est: u64 = if (media.non_media_bytes > 0)
+            @max(@as(u64, 1), media.non_media_bytes / 4)
         else
-            @max(@as(u64, 1), body.len / 4);
+            0;
+        hints.estimated_prompt_tokens = if (media.media_tokens > 0)
+            text_est +| media.media_tokens
+        else
+            @max(@as(u64, 1), text_est);
         return hints;
     };
     defer parsed.deinit();
@@ -1301,9 +1343,21 @@ test "extractHintsStreamingFallback preserves stream, max_tokens, and vision hin
     try std.testing.expectEqual(std.hash.Wyhash.hash(0, "k1"), hints.prompt_cache_key_hash.?);
     try std.testing.expect(hints.requires_vision);
 
-    const media_aud = countMediaTokensRaw("{\"input_audio\":{\"data\":\"AAAA\"}}");
+    const media_aud = countMediaAndTextTokensRaw("{\"input_audio\":{\"data\":\"AAAA\"}}");
     try std.testing.expect(!media_aud.requires_vision);
     try std.testing.expectEqual(ESTIMATED_TOKENS_PER_AUDIO, media_aud.media_tokens);
+    const big_txt = try alloc.alloc(u8, 4_000);
+    defer alloc.free(big_txt);
+    @memset(big_txt, 't');
+    const big_b64 = try alloc.alloc(u8, 20_000);
+    defer alloc.free(big_b64);
+    @memset(big_b64, 'A');
+    const mixed_json = try std.fmt.allocPrint(alloc, "{{\"text\":\"{s}\",\"input_audio\":{{\"data\":\"{s}\"}}}}", .{ big_txt, big_b64 });
+    defer alloc.free(mixed_json);
+    const mixed = countMediaAndTextTokensRaw(mixed_json);
+    try std.testing.expectEqual(ESTIMATED_TOKENS_PER_AUDIO, mixed.media_tokens);
+    try std.testing.expect(mixed.non_media_bytes >= 4_000);
+    try std.testing.expect(mixed.non_media_bytes < 5_000);
     try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "api-key") != null);
     try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "x-auth-token") != null);
     try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "x-access-token") != null);
