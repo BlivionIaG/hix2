@@ -5259,6 +5259,17 @@ pub fn submitQsaAttnExResPatched(
     );
 }
 
+pub fn qsaRkvKernelPair(k: *const types.Qwen4Kernels, mode: KvPagerMod.KvCacheMode) !struct { attn: hal.KernelDesc, split: hal.KernelDesc } {
+    return switch (mode) {
+        .hi2_8b => .{ .attn = k.qsa_attn_rkv_8b orelse return error.MissingQsaRkvKernel, .split = k.qsa_attn_split_rkv_8b orelse return error.MissingQsaRkvKernel },
+        .hi2_6b => .{ .attn = k.qsa_attn_rkv_6b orelse return error.MissingQsaRkvKernel, .split = k.qsa_attn_split_rkv_6b orelse return error.MissingQsaRkvKernel },
+        .hi2_5b => .{ .attn = k.qsa_attn_rkv_5b orelse return error.MissingQsaRkvKernel, .split = k.qsa_attn_split_rkv_5b orelse return error.MissingQsaRkvKernel },
+        .hi2_4b => .{ .attn = k.qsa_attn_rkv_4b orelse return error.MissingQsaRkvKernel, .split = k.qsa_attn_split_rkv_4b orelse return error.MissingQsaRkvKernel },
+        .hi4_kv => .{ .attn = k.qsa_attn_rkv_hi4 orelse return error.MissingQsaRkvKernel, .split = k.qsa_attn_split_rkv_hi4 orelse return error.MissingQsaRkvKernel },
+        .fp16, .int8_per32 => error.InvalidKvMode,
+    };
+}
+
 pub fn submitQsaAttnExResGridPatched(
     self: anytype,
     rk: Qwen4RankView,
@@ -5267,6 +5278,62 @@ pub fn submitQsaAttnExResGridPatched(
     block_table_va: u64,
     sel_blocks_va: u64,
     sel_counts_va: u64,
+    tok_off: u64,
+    m_tokens: u32,
+    grid_m_tokens: u32,
+    pos_start: u32,
+    seq_len_total: u32,
+    use_sparse_i: u32,
+    max_sel: u32,
+    span_i: u32,
+    use_split: bool,
+    reduce_inline: bool,
+    split_off: u32,
+    opts: hal.DispatchOpts,
+    graph_cap: ?*aql_graph.AqlGraph,
+    batch_item_idx: usize,
+    batch_n: u32,
+    pos_patch_kind: aql_graph.PatchKind,
+    record_tok_len_patch: bool,
+) !u32 {
+    return submitQsaAttnExResGridPatchedSide(
+        self,
+        rk,
+        kv_pool_va,
+        kv_res_va,
+        block_table_va,
+        sel_blocks_va,
+        sel_counts_va,
+        0,
+        tok_off,
+        m_tokens,
+        grid_m_tokens,
+        pos_start,
+        seq_len_total,
+        use_sparse_i,
+        max_sel,
+        span_i,
+        use_split,
+        reduce_inline,
+        split_off,
+        opts,
+        graph_cap,
+        batch_item_idx,
+        batch_n,
+        pos_patch_kind,
+        record_tok_len_patch,
+    );
+}
+
+pub fn submitQsaAttnExResGridPatchedSide(
+    self: anytype,
+    rk: Qwen4RankView,
+    kv_pool_va: u64,
+    kv_res_va: u64,
+    block_table_va: u64,
+    sel_blocks_va: u64,
+    sel_counts_va: u64,
+    side_slot_va: u64,
     tok_off: u64,
     m_tokens: u32,
     grid_m_tokens: u32,
@@ -5325,7 +5392,18 @@ pub fn submitQsaAttnExResGridPatched(
             .pad = 0,
             .kv_res_va = kv_res_va,
         };
-        try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_split, .{ grid_m_tokens, h_kv, n_splits }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qsa_split), null, opts);
+        if (KvPagerMod.isHi2Kv(self.cfg.kv_mode)) {
+            const pair = try qsaRkvKernelPair(rk.k, self.cfg.kv_mode);
+            const qsa_split_rkv = abi.Hix2Qwen4QsaAttnSplitRkvArgs{
+                .base = qsa_split,
+                .side_slot_va = side_slot_va,
+                .side_sink_rows = if (side_slot_va != 0) types.QSA_RKV_SINK_ROWS else 0,
+                .side_win_cap = if (side_slot_va != 0) types.QSA_RKV_WIN_CAP else 0,
+            };
+            try self.device.submitKernelEx(rk.q, pair.split, .{ grid_m_tokens, h_kv, n_splits }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qsa_split_rkv), null, opts);
+        } else {
+            try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_split, .{ grid_m_tokens, h_kv, n_splits }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qsa_split), null, opts);
+        }
         if (graph_cap) |gc| {
             try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnSplitArgs, "pos_start"), pos_patch_kind);
             try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnSplitArgs, "seq_len_total"), .seq_len_u32);
@@ -5361,7 +5439,18 @@ pub fn submitQsaAttnExResGridPatched(
         .kv_mode = @backingInt(self.cfg.kv_mode),
         .kv_res_va = kv_res_va,
     };
-    try self.device.submitKernelEx(rk.q, rk.k.qsa_attn, .{ grid_m_tokens, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qaa), null, opts);
+    if (KvPagerMod.isHi2Kv(self.cfg.kv_mode)) {
+        const pair = try qsaRkvKernelPair(rk.k, self.cfg.kv_mode);
+        const qaa_rkv = abi.Hix2Qwen4QsaAttnRkvArgs{
+            .base = qaa,
+            .side_slot_va = side_slot_va,
+            .side_sink_rows = if (side_slot_va != 0) types.QSA_RKV_SINK_ROWS else 0,
+            .side_win_cap = if (side_slot_va != 0) types.QSA_RKV_WIN_CAP else 0,
+        };
+        try self.device.submitKernelEx(rk.q, pair.attn, .{ grid_m_tokens, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qaa_rkv), null, opts);
+    } else {
+        try self.device.submitKernelEx(rk.q, rk.k.qsa_attn, .{ grid_m_tokens, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qaa), null, opts);
+    }
     if (graph_cap) |gc| {
         try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnArgs, "pos_start"), pos_patch_kind);
         try gc.recordPatch(@intCast(batch_item_idx), @offsetOf(abi.Hix2Qwen4QsaAttnArgs, "seq_len_total"), .seq_len_u32);
@@ -8483,7 +8572,19 @@ pub fn submitLayerQsa(
                 .kv_stream_blocks = qsa_stream_blocks,
                 .kv_stream_slots = qsa_stream_slots,
             };
-            try self.device.submitKernelEx(rk.q, rk.k.qsa_prep, .{ pad_len_i, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null, if (bi == 0) q_pipe else q_par);
+            if (KvPagerMod.isHi2Kv(self.cfg.kv_mode)) {
+                const pk = rk.k.qsa_prep_rkv orelse return error.MissingQsaRkvKernel;
+                const side_va: u64 = if (it.sl.qsa_rkv_side_slot.len > lw.sub_idx) it.sl.qsa_rkv_side_slot[lw.sub_idx].va else 0;
+                const qpr = abi.Hix2Qwen4QsaPrepRkvArgs{
+                    .base = qpa,
+                    .side_slot_va = side_va,
+                    .side_sink_rows = if (side_va != 0) types.QSA_RKV_SINK_ROWS else 0,
+                    .side_win_cap = if (side_va != 0) types.QSA_RKV_WIN_CAP else 0,
+                };
+                try self.device.submitKernelEx(rk.q, pk, .{ pad_len_i, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpr), null, if (bi == 0) q_pipe else q_par);
+            } else {
+                try self.device.submitKernelEx(rk.q, rk.k.qsa_prep, .{ pad_len_i, h_q + h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qpa), null, if (bi == 0) q_pipe else q_par);
+            }
             if (graph_cap) |gc| {
                 try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "pos_start"), .pos_u32);
                 try gc.recordPatch(@intCast(bi), @offsetOf(abi.Hix2Qwen4QsaPrepArgs, "rope_delta"), .rope_delta_i32);
@@ -9034,33 +9135,65 @@ pub fn submitLayerQsa(
                             kv_bytes_per_key,
                             l3_stripe_bytes,
                         );
-                        try submitQsaAttnPrefillRes(
-                            self,
-                            rk,
-                            qsa_kv_va,
-                            attn_res_va,
-                            attn_bt_va,
-                            if (use_sparse_i != 0) rk.scratch.qsa_sel_blocks.va + (toff + sub_off) * @as(u64, max_sel) * 4 else 0,
-                            if (use_sparse_i != 0) rk.scratch.qsa_sel_counts.va + (toff + sub_off) * 4 else 0,
-                            toff + sub_off,
-                            sub_m,
-                            it.pos_start + sub_off,
-                            seq_len_total_i,
-                            use_sparse_eff_pf,
-                            max_sel,
-                            sub_splits,
-                            0,
-                            prefill_threads,
-                            q_pipe,
-                        );
-                        if (sub_splits > 1) {
+                        const side_va_pf: u64 = if (it.sl.qsa_rkv_side_slot.len > lw.sub_idx) it.sl.qsa_rkv_side_slot[lw.sub_idx].va else 0;
+                        const pf_splits: u32 = if (KvPagerMod.isHi2Kv(self.cfg.kv_mode))
+                            try submitQsaAttnExResGridPatchedSide(
+                                self,
+                                rk,
+                                qsa_kv_va,
+                                attn_res_va,
+                                attn_bt_va,
+                                if (use_sparse_i != 0) rk.scratch.qsa_sel_blocks.va + (toff + sub_off) * @as(u64, max_sel) * 4 else 0,
+                                if (use_sparse_i != 0) rk.scratch.qsa_sel_counts.va + (toff + sub_off) * 4 else 0,
+                                side_va_pf,
+                                toff + sub_off,
+                                sub_m,
+                                sub_m,
+                                it.pos_start + sub_off,
+                                seq_len_total_i,
+                                use_sparse_eff_pf,
+                                max_sel,
+                                span_i,
+                                sub_splits > 1,
+                                false,
+                                0,
+                                q_pipe,
+                                null,
+                                bi,
+                                @intCast(items.len),
+                                .pos_u32,
+                                false,
+                            )
+                        else blk_pf: {
+                            try submitQsaAttnPrefillRes(
+                                self,
+                                rk,
+                                qsa_kv_va,
+                                attn_res_va,
+                                attn_bt_va,
+                                if (use_sparse_i != 0) rk.scratch.qsa_sel_blocks.va + (toff + sub_off) * @as(u64, max_sel) * 4 else 0,
+                                if (use_sparse_i != 0) rk.scratch.qsa_sel_counts.va + (toff + sub_off) * 4 else 0,
+                                toff + sub_off,
+                                sub_m,
+                                it.pos_start + sub_off,
+                                seq_len_total_i,
+                                use_sparse_eff_pf,
+                                max_sel,
+                                sub_splits,
+                                0,
+                                prefill_threads,
+                                q_pipe,
+                            );
+                            break :blk_pf sub_splits;
+                        };
+                        if (pf_splits > 1) {
                             try submitQsaAttnReduce(
                                 self,
                                 rk,
                                 toff + sub_off,
                                 sub_m,
                                 0,
-                                sub_splits,
+                                pf_splits,
                                 q_pipe,
                             );
                         }
@@ -9085,7 +9218,8 @@ pub fn submitLayerQsa(
                         4,
                         @intCast(types.qsa_max_splits),
                     ) > 1));
-            const n_splits = try submitQsaAttnExResGridPatched(
+            const side_va_i: u64 = if (it.sl.qsa_rkv_side_slot.len > lw.sub_idx) it.sl.qsa_rkv_side_slot[lw.sub_idx].va else 0;
+            const n_splits = try submitQsaAttnExResGridPatchedSide(
                 self,
                 rk,
                 qsa_kv_va,
@@ -9093,6 +9227,7 @@ pub fn submitLayerQsa(
                 attn_bt_va,
                 if (use_sparse_i != 0) rk.scratch.qsa_sel_blocks.va + toff * @as(u64, max_sel) * 4 else 0,
                 if (use_sparse_i != 0) rk.scratch.qsa_sel_counts.va + toff * 4 else 0,
+                side_va_i,
                 toff,
                 len_i,
                 pad_len_i,
