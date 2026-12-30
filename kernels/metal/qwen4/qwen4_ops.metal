@@ -1352,41 +1352,8 @@ struct Hix2Qwen4MoeCombineHcCnDownArgs {
     float eps;
     uint32_t pad0;
     uint32_t pad1;
-    uint64_t fitq2_w2_descs_va;
-    uint64_t router_ids_va;
-    uint32_t expert_mod;
-    uint32_t pad2;
 };
-static_assert(sizeof(Hix2Qwen4MoeCombineHcCnDownArgs) == 176, "Hix2Qwen4MoeCombineHcCnDownArgs size");
-
-struct Hix2Qwen4FitqDescLite {
-    uint64_t qdata_va;
-    uint64_t eff_scale_va;
-    uint64_t sign_in_va;
-    uint64_t out_signs_va;
-    uint32_t r_total;
-    uint32_t k_cols;
-    uint32_t code;
-    uint32_t rot_in;
-    uint32_t rot_out;
-    uint32_t flags;
-    uint32_t pad[2];
-};
-static_assert(sizeof(Hix2Qwen4FitqDescLite) == 64, "Hix2Qwen4FitqDescLite size");
-
-static inline int32_t qwen4_fitq_resolve_local_eid(int32_t raw_eid, uint32_t expert_mod) {
-    if (raw_eid < 0 || uint32_t(raw_eid) == 0xFFFFFFFFu) return -1;
-    const uint32_t n_exp = expert_mod & 0xFFFFu;
-    const uint32_t ep_world = (expert_mod >> 16) & 0xFFu;
-    if (ep_world <= 1u) {
-        return (n_exp == 0u || uint32_t(raw_eid) < n_exp) ? raw_eid : -1;
-    }
-    const uint32_t ep_rank = (expert_mod >> 24) & 0xFFu;
-    const uint32_t per_rank = (n_exp + ep_world - 1u) / ep_world;
-    const uint32_t local_start = ep_rank * per_rank;
-    if (uint32_t(raw_eid) < local_start || uint32_t(raw_eid) >= local_start + per_rank) return -1;
-    return int32_t(uint32_t(raw_eid) - local_start);
-}
+static_assert(sizeof(Hix2Qwen4MoeCombineHcCnDownArgs) == 152, "Hix2Qwen4MoeCombineHcCnDownArgs size");
 
 // Fused MoE combine + HC residual combine + RMSNorm + down_silu + inj GEMV (M=1, HC=4, H=2048).
 // 1-row-per-TG zero-s_hat_tg fast path (260 TGs × 256 threads).
@@ -1428,43 +1395,18 @@ kernel void hix2_qwen4_moe_combine_hc_cn_down_silu_inj_f16(
     const bool has_rw = (a.router_wts_va != 0ull);
     const device float* rw = has_rw ? reinterpret_cast<const device float*>(a.router_wts_va) : nullptr;
     const device uint4* rt4 = reinterpret_cast<const device uint4*>(a.routed_outs_va);
-    const bool has_fitq_ur = (a.fitq2_w2_descs_va != 0ull && a.router_ids_va != 0ull);
-    const device Hix2Qwen4FitqDescLite* w2_descs = has_fitq_ur
-        ? reinterpret_cast<const device Hix2Qwen4FitqDescLite*>(a.fitq2_w2_descs_va)
-        : nullptr;
-    const device int32_t* rids = has_fitq_ur
-        ? reinterpret_cast<const device int32_t*>(a.router_ids_va)
-        : nullptr;
-    const uint32_t col_base = tid * 8u;
-    const uint32_t sign_word_idx = col_base >> 5;
-    const uint32_t sign_bit0 = col_base & 31u;
     for (uint k = 0u; k < K; ++k) {
         const float w = has_rw ? rw[k] : 1.0f;
         const uint4 rv = rt4[uint64_t(k) * nv4_h + tid];
-        float rf[8];
-        hix2_unpack_h2_word(rv.x, rf[0], rf[1]);
-        hix2_unpack_h2_word(rv.y, rf[2], rf[3]);
-        hix2_unpack_h2_word(rv.z, rf[4], rf[5]);
-        hix2_unpack_h2_word(rv.w, rf[6], rf[7]);
-        if (has_fitq_ur) {
-            const int32_t eid = qwen4_fitq_resolve_local_eid(rids[k], a.expert_mod);
-            if (eid < 0) continue;
-            const device Hix2Qwen4FitqDescLite* desc = w2_descs + uint32_t(eid);
-            if (desc->rot_out == 128u) {
-                hix2_metal::kir_metal_fwht128_norm_16t_reg(tid & 15u, rf);
-                if (desc->out_signs_va != 0ull) {
-                    const uint32_t sw = reinterpret_cast<const device uint32_t*>(desc->out_signs_va)[sign_word_idx];
-                    #pragma unroll
-                    for (uint32_t i = 0u; i < 8u; ++i) {
-                        if (((sw >> (sign_bit0 + i)) & 1u) != 0u) rf[i] = -rf[i];
-                    }
-                }
-            }
-        }
-        acc0 = fma(w, rf[0], acc0); acc1 = fma(w, rf[1], acc1);
-        acc2 = fma(w, rf[2], acc2); acc3 = fma(w, rf[3], acc3);
-        acc4 = fma(w, rf[4], acc4); acc5 = fma(w, rf[5], acc5);
-        acc6 = fma(w, rf[6], acc6); acc7 = fma(w, rf[7], acc7);
+        float r0, r1, r2, r3, r4, r5, r6, r7;
+        hix2_unpack_h2_word(rv.x, r0, r1);
+        hix2_unpack_h2_word(rv.y, r2, r3);
+        hix2_unpack_h2_word(rv.z, r4, r5);
+        hix2_unpack_h2_word(rv.w, r6, r7);
+        acc0 = fma(w, r0, acc0); acc1 = fma(w, r1, acc1);
+        acc2 = fma(w, r2, acc2); acc3 = fma(w, r3, acc3);
+        acc4 = fma(w, r4, acc4); acc5 = fma(w, r5, acc5);
+        acc6 = fma(w, r6, acc6); acc7 = fma(w, r7, acc7);
     }
     const uint4 bv = uint4(
         hix2_pack_h2_bits(acc0, acc1),
