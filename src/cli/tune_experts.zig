@@ -282,9 +282,9 @@ pub fn runTuneOnEngine(
     else
         ep.n_routed_experts;
     const hr = try expert_profile_mod.estimateBeforeAfterHitRates(allocator, ep, opts.baseline_order, res_per_layer);
-    const combined = try ep.combinedCountsAlloc(allocator);
-    defer allocator.free(combined);
-    const balance_ratio = try maxMinRankLoadRatio(allocator, combined, ep.num_layers, ep.n_routed_experts, ep.tp_world);
+    const weighted = try ep.weightedCountsAlloc(allocator, expert_profile_mod.DEFAULT_PHASE_WEIGHTS);
+    defer allocator.free(weighted);
+    const balance_ratio = try maxMinRankLoadRatio(allocator, weighted, ep.num_layers, ep.n_routed_experts, ep.tp_world);
 
     // Save atomically (merging into any matching existing sidecar) and clear sampler counter
     // so `eng.deinit()` does not double-merge the same tuning counts a second time.
@@ -306,17 +306,33 @@ pub fn runTuneOnEngine(
         },
     );
     try out.print(
-        "[hix2-tune-experts] est_resident_hit_rate ({d}/{d} slots/layer, baseline={s}): {d:.2}% -> {d:.2}% (delta {s}{d:.2}pp)\n",
+        "[hix2-tune-experts] est_resident_hit_rate ({d}/{d} slots/layer, baseline={s}, weights=p{d}/d{d}/r{d}): combined {d:.2}% -> {d:.2}% (delta {s}{d:.2}pp)",
         .{
             res_per_layer,
             ep.n_routed_experts,
             opts.baseline_label,
+            expert_profile_mod.DEFAULT_PHASE_WEIGHTS.prefill,
+            expert_profile_mod.DEFAULT_PHASE_WEIGHTS.decode,
+            expert_profile_mod.DEFAULT_PHASE_WEIGHTS.draft,
             hr.before * 100.0,
             hr.after * 100.0,
             if (hr.after >= hr.before) "+" else "",
             (hr.after - hr.before) * 100.0,
         },
     );
+    if (hr.decode_activations > 0) {
+        try out.print(
+            " | decode {d:.2}% -> {d:.2}% (delta {s}{d:.2}pp)\n",
+            .{
+                hr.decode_before * 100.0,
+                hr.decode_after * 100.0,
+                if (hr.decode_after >= hr.decode_before) "+" else "",
+                (hr.decode_after - hr.decode_before) * 100.0,
+            },
+        );
+    } else {
+        try out.print("\n", .{});
+    }
     if (balance_ratio) |br| {
         try out.print("[hix2-tune-experts] 2d_lpt_rank_balance (TP={d}): max/min={d:.4}x\n", .{ ep.tp_world, br });
     }

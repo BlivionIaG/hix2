@@ -2551,7 +2551,7 @@ fn loadFitq2LptPerms(
             var prof = prof_val;
             defer prof.deinit();
             if (prof.has_counts) {
-                const counts = try prof.combinedCountsAlloc(allocator);
+                const counts = try prof.weightedCountsAlloc(allocator, expert_profile_mod.DEFAULT_PHASE_WEIGHTS);
                 defer allocator.free(counts);
                 return try buildPermsFromCounts(allocator, counts, num_layers, n_routed_experts, tp_world, "expert-profile");
             }
