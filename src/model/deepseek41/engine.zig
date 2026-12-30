@@ -195,6 +195,20 @@ const WindowCheckpoint = struct {
         return per_rank *| kv.n_ranks;
     }
 
+    fn allocCopyD2H(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        rkv: *const ds41_runner.RankKvState,
+        va: u64,
+        nbytes: usize,
+    ) ![]u8 {
+        const buf = try allocator.alloc(u8, nbytes);
+        errdefer allocator.free(buf);
+        const off: usize = @intCast(va - rkv.arena.buf.va);
+        try device.copyD2H(buf, rkv.arena.buf, off);
+        return buf;
+    }
+
     fn capture(
         allocator: std.mem.Allocator,
         device: hal.DeviceHAL,
@@ -214,27 +228,18 @@ const WindowCheckpoint = struct {
         for (0..ckpt.n_ranks) |ri| {
             const rkv = &kv.ranks[ri];
             if (ckpt.win_bytes > 0 and rkv.window_va != 0) {
-                const buf = try allocator.alloc(u8, ckpt.win_bytes);
-                errdefer allocator.free(buf);
-                const off: usize = @intCast(rkv.window_va - rkv.arena.buf.va);
-                try device.copyD2H(buf, rkv.arena.buf, off);
+                const buf = try allocCopyD2H(allocator, device, rkv, rkv.window_va, ckpt.win_bytes);
                 ckpt.win_data[ri] = buf;
                 ckpt.total_bytes += buf.len;
             }
             for (0..ckpt.n_owners) |oi| {
                 if (rkv.owner_ratios[oi] > 1 and rkv.partial_kv_vas[oi] != 0 and rkv.partial_gate_vas[oi] != 0 and ckpt.part_bytes > 0) {
                     ckpt.owner_has_partial[oi] = true;
-                    const pkv = try allocator.alloc(u8, ckpt.part_bytes);
-                    errdefer allocator.free(pkv);
-                    const pkv_off: usize = @intCast(rkv.partial_kv_vas[oi] - rkv.arena.buf.va);
-                    try device.copyD2H(pkv, rkv.arena.buf, pkv_off);
+                    const pkv = try allocCopyD2H(allocator, device, rkv, rkv.partial_kv_vas[oi], ckpt.part_bytes);
                     ckpt.part_kv_data[ri][oi] = pkv;
                     ckpt.total_bytes += pkv.len;
 
-                    const pg = try allocator.alloc(u8, ckpt.part_bytes);
-                    errdefer allocator.free(pg);
-                    const pg_off: usize = @intCast(rkv.partial_gate_vas[oi] - rkv.arena.buf.va);
-                    try device.copyD2H(pg, rkv.arena.buf, pg_off);
+                    const pg = try allocCopyD2H(allocator, device, rkv, rkv.partial_gate_vas[oi], ckpt.part_bytes);
                     ckpt.part_gate_data[ri][oi] = pg;
                     ckpt.total_bytes += pg.len;
                 }
@@ -387,66 +392,50 @@ const HostPrefixSnapshot = struct {
 
                 const main_bytes = n_rows * @as(usize, rkv.main_kv_row_bytes);
                 if (rkv.main_kv_vas[oi] != 0 and main_bytes > 0) {
-                    const b = try allocator.alloc(u8, main_bytes);
-                    errdefer allocator.free(b);
-                    const off: usize = @intCast(rkv.main_kv_vas[oi] - rkv.arena.buf.va);
-                    try device.copyD2H(b, rkv.arena.buf, off);
+                    const b = try WindowCheckpoint.allocCopyD2H(allocator, device, rkv, rkv.main_kv_vas[oi], main_bytes);
                     snap.main_kv_data[ri][oi] = b;
                     snap.total_bytes += b.len;
                 }
                 const main_i8_bytes = n_rows * @as(usize, kv.kv_stride_elems);
                 if (rkv.main_kv_i8_vas[oi] != 0 and main_i8_bytes > 0) {
-                    const b = try allocator.alloc(u8, main_i8_bytes);
-                    errdefer allocator.free(b);
-                    const off: usize = @intCast(rkv.main_kv_i8_vas[oi] - rkv.arena.buf.va);
-                    try device.copyD2H(b, rkv.arena.buf, off);
+                    const b = try WindowCheckpoint.allocCopyD2H(allocator, device, rkv, rkv.main_kv_i8_vas[oi], main_i8_bytes);
                     snap.main_kv_i8_data[ri][oi] = b;
                     snap.total_bytes += b.len;
                 }
                 const main_sc_bytes = n_rows * kv_sc_rb;
                 if (rkv.main_kv_sc_vas[oi] != 0 and main_sc_bytes > 0) {
-                    const b = try allocator.alloc(u8, main_sc_bytes);
-                    errdefer allocator.free(b);
-                    const off: usize = @intCast(rkv.main_kv_sc_vas[oi] - rkv.arena.buf.va);
-                    try device.copyD2H(b, rkv.arena.buf, off);
+                    const b = try WindowCheckpoint.allocCopyD2H(allocator, device, rkv, rkv.main_kv_sc_vas[oi], main_sc_bytes);
                     snap.main_kv_sc_data[ri][oi] = b;
                     snap.total_bytes += b.len;
                 }
                 const idx_bytes = n_rows * @as(usize, kv.idx_stride_elems) * 2;
                 if (rkv.index_k_vas[oi] != 0 and idx_bytes > 0) {
-                    const b = try allocator.alloc(u8, idx_bytes);
-                    errdefer allocator.free(b);
-                    const off: usize = @intCast(rkv.index_k_vas[oi] - rkv.arena.buf.va);
-                    try device.copyD2H(b, rkv.arena.buf, off);
+                    const b = try WindowCheckpoint.allocCopyD2H(allocator, device, rkv, rkv.index_k_vas[oi], idx_bytes);
                     snap.index_k_data[ri][oi] = b;
                     snap.total_bytes += b.len;
                 }
                 const idx_i8_bytes = n_rows * @as(usize, kv.idx_stride_elems);
                 if (rkv.index_k_i8_vas[oi] != 0 and idx_i8_bytes > 0) {
-                    const b = try allocator.alloc(u8, idx_i8_bytes);
-                    errdefer allocator.free(b);
-                    const off: usize = @intCast(rkv.index_k_i8_vas[oi] - rkv.arena.buf.va);
-                    try device.copyD2H(b, rkv.arena.buf, off);
+                    const b = try WindowCheckpoint.allocCopyD2H(allocator, device, rkv, rkv.index_k_i8_vas[oi], idx_i8_bytes);
                     snap.index_k_i8_data[ri][oi] = b;
                     snap.total_bytes += b.len;
                 }
                 const idx_sc_bytes = n_rows * @as(usize, idx_sc_rb);
                 if (rkv.index_k_sc_vas[oi] != 0 and idx_sc_bytes > 0) {
-                    const b = try allocator.alloc(u8, idx_sc_bytes);
-                    errdefer allocator.free(b);
-                    const off: usize = @intCast(rkv.index_k_sc_vas[oi] - rkv.arena.buf.va);
-                    try device.copyD2H(b, rkv.arena.buf, off);
+                    const b = try WindowCheckpoint.allocCopyD2H(allocator, device, rkv, rkv.index_k_sc_vas[oi], idx_sc_bytes);
                     snap.index_k_sc_data[ri][oi] = b;
                     snap.total_bytes += b.len;
                 }
             }
         }
 
-        // Transfer ownership of valid pending window checkpoints strictly below `pos`.
+        // Pre-reserve before transferring ownership so an allocation failure leaves
+        // `pending_ckpts` completely intact without double-freeing transferred buffers.
+        try snap.ckpts.ensureTotalCapacity(allocator, pending_ckpts.items.len);
         for (pending_ckpts.items) |*ck| {
             if (ck.pos > 0 and ck.pos < pos and ck.n_ranks == kv.n_ranks) {
                 snap.total_bytes += ck.total_bytes;
-                try snap.ckpts.append(allocator, ck.*);
+                snap.ckpts.appendAssumeCapacity(ck.*);
             } else {
                 ck.deinit(allocator);
             }
@@ -3595,4 +3584,81 @@ test "deepseek41 HostPrefixCache bounds pending checkpoint bytes across concurre
 
     // Single request larger than max_bytes is rejected immediately.
     try std.testing.expect(!cache.reservePendingCheckpointBytes(a, 300, &slot_b));
+}
+
+test "deepseek41 WindowCheckpoint.capture and captureFromSlot avoid double-free on copy error" {
+    const a = std.testing.allocator;
+    const FailMock = struct {
+        calls: usize = 0,
+        fail_at: usize,
+        fn copyD2H(ctx: *anyopaque, dst: []u8, buf: hal.GpuBuf, offset: usize) hal.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.calls == self.fail_at) return error.Timeout;
+            @memcpy(dst, buf.host_ptr.?[offset .. offset + dst.len]);
+        }
+    };
+    const mem = try a.alloc(u8, 4096);
+    defer a.free(mem);
+    @memset(mem, 7);
+    const base = @intFromPtr(mem.ptr);
+    var kv: ds41_runner.KvState = undefined;
+    kv.n_ranks = 1;
+    kv.is_metal = false;
+    kv.n_owners = 1;
+    kv.n_layers = 1;
+    kv.kv_stride_elems = 32;
+    kv.idx_stride_elems = 8;
+    kv.window_cap = 2;
+    kv.main_kv_row_bytes = 64;
+    kv.main_kv_is_i8 = false;
+    kv.owner_ratios = @splat(1);
+    kv.owner_ratios[0] = 2;
+    kv.ranks[0] = .{
+        .arena = .{
+            .buf = .{
+                .va = base,
+                .size = mem.len,
+                .dev_idx = 0,
+                .kind = .host_pinned,
+                .handle = 0,
+                .host_ptr = mem.ptr,
+            },
+            .offset = mem.len,
+        },
+        .window_va = base,
+        .main_kv_vas = @splat(0),
+        .index_k_vas = @splat(0),
+        .partial_kv_vas = @splat(0),
+        .partial_gate_vas = @splat(0),
+        .window_backup_va = 0,
+        .verify_comp_kv_va = 0,
+        .verify_comp_gate_va = 0,
+        .owner_ratios = kv.owner_ratios,
+        .main_kv_is_i8 = false,
+        .main_kv_row_bytes = 64,
+    };
+    kv.ranks[0].main_kv_vas[0] = base + 256;
+    kv.ranks[0].partial_kv_vas[0] = base + 1024;
+    kv.ranks[0].partial_gate_vas[0] = base + 1280;
+
+    // Fail on the 3rd copyD2H (gate buffer after window + partial_kv already stored).
+    var fm = FailMock{ .fail_at = 3 };
+    var vt: hal.DeviceHAL.VTable = undefined;
+    vt.copyD2H = FailMock.copyD2H;
+    const dev: hal.DeviceHAL = .{ .ctx = &fm, .vtable = &vt };
+    try std.testing.expectError(error.Timeout, WindowCheckpoint.capture(a, dev, &kv, 4));
+
+    // Confirm captureFromSlot leaves pending_ckpts intact when an earlier copyD2H fails.
+    var ok_mock = FailMock{ .fail_at = 999 };
+    const ok_dev: hal.DeviceHAL = .{ .ctx = &ok_mock, .vtable = &vt };
+    var pending: std.ArrayList(WindowCheckpoint) = .empty;
+    defer {
+        for (pending.items) |*ck| ck.deinit(a);
+        pending.deinit(a);
+    }
+    try pending.append(a, try WindowCheckpoint.capture(a, ok_dev, &kv, 4));
+    fm = .{ .fail_at = 4 };
+    try std.testing.expectError(error.Timeout, HostPrefixSnapshot.captureFromSlot(a, dev, &kv, &.{ 1, 2, 3, 4, 5, 6 }, &.{}, 0, null, 1, &pending));
+    try std.testing.expectEqual(@as(usize, 1), pending.items.len);
 }
