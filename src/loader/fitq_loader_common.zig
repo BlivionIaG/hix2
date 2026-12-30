@@ -1377,6 +1377,8 @@ pub const Fitq2CodeKernels = struct {
     gemv_a8_cta_sk4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_m4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_m8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    gemv_a8_m4_cta_sk4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    gemv_a8_m8_cta_sk4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_grouped: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_grouped_m4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_cta_sk4_grouped: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
@@ -1391,6 +1393,7 @@ pub const Fitq2CodeKernels = struct {
     gemm_a8_bm64_bn128_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     decode_to_i8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     has_m4_m8: bool = false,
+    has_m4_m8_sk4: bool = false,
     has_bm64_bn128: bool = false,
     has_decode_to_i8: bool = false,
 
@@ -1572,6 +1575,13 @@ pub const Fitq2Kernels = struct {
                 out.has_decode_to_i8 = true;
             } else |_| {}
         }
+        if (device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_m4_cta_sk4")) |mk4| {
+            if (device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_m8_cta_sk4")) |mk8| {
+                out.gemv_a8_m4_cta_sk4 = mk4;
+                out.gemv_a8_m8_cta_sk4 = mk8;
+                out.has_m4_m8_sk4 = true;
+            } else |_| {}
+        } else |_| {}
         return out;
     }
 
