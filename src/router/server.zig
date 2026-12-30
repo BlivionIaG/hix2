@@ -2153,7 +2153,10 @@ pub const RouterServer = struct {
         try upstream.writeAll(self.io, aw.written());
         if (body.len > 0) try upstream.writeAll(self.io, body);
 
-        return try self.relayRawResponse(client, upstream, stream_requested, headers_sent, affinity_on_200);
+        _ = stream_requested;
+        // Watch client disconnect for both streaming and non-streaming inference
+        // requests so abandoned upstream generation is cancelled promptly.
+        return try self.relayRawResponse(client, upstream, true, headers_sent, affinity_on_200);
     }
 
     const DisconnectWatcher = struct {
