@@ -2778,9 +2778,7 @@ kernel void hix2_qwen4_gdn_chunk_scan_nax_32_f32(
         for (uint e = 0u; e < 16u; ++e) {
             const uint idx = tid + e * 256u;
             const uint r = idx >> 7, c = idx & 127u;
-            const float v = state_base[uint64_t(r) * 128u + c];
-            s_reg[e] = v;
-            tg_sh[idx] = half(v);
+            s_reg[e] = state_base[uint64_t(r) * 128u + c];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2844,37 +2842,59 @@ kernel void hix2_qwen4_gdn_chunk_scan_nax_32_f32(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         } else {
-            // Exact scalar tail fallback (executes only when M is not a multiple of 32).
-            for (uint idx = tid; idx < 1024u; idx += 256u) {
-                const uint r = idx >> 5, c = idx & 31u;
-                float vn = 0.0f;
-                if (r < c_len) {
-                    float ws = 0.0f;
-                    for (uint k = 0u; k < 128u; ++k) ws = fma(float(w_head[uint64_t(c_start + r) * 128u + k]), float(tg_sh[c * 128u + k]), ws);
-                    vn = uv_head[uint64_t(c_start + r) * 128u + v0 + c] - ws;
+            // Exact FP32 scalar tail fallback (executes only when M is not a multiple of 32).
+            // Reuses tg_sh (8 KiB) as float tg_sf[16 * 128] in two row halves to keep 10 KiB peak TG.
+            threadgroup float* tg_sf = reinterpret_cast<threadgroup float*>(tg_sh);
+            for (uint ch = 0u; ch < 2u; ++ch) {
+                const uint r_lo = ch * 16u;
+                const uint r_hi = r_lo + 16u;
+                #pragma unroll
+                for (uint e = 0u; e < 16u; ++e) {
+                    const uint idx = tid + e * 256u;
+                    const uint r = idx >> 7;
+                    if (r >= r_lo && r < r_hi) tg_sf[idx - r_lo * 128u] = s_reg[e];
                 }
-                tg_vn[idx] = half(vn);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint idx = tid; idx < 1024u; idx += 256u) {
-                const uint r = idx >> 5, c = idx & 31u;
-                if (r < c_len) {
-                    float yv = 0.0f;
-                    for (uint k = 0u; k < 128u; ++k) yv = fma(float(qeff_head[uint64_t(c_start + r) * 128u + k]), float(tg_sh[c * 128u + k]), yv);
-                    for (uint j = 0u; j <= r; ++j) yv = fma(float(p_head[uint64_t(c_idx) * 1024u + r * 32u + j]), float(tg_vn[j * 32u + c]), yv);
-                    y_raw_base[uint64_t(c_start + r) * y_stride + hv * 128u + v0 + c] = yv;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint idx = tid; idx < 512u; idx += 256u) {
+                    const uint r = idx >> 4, cl = idx & 15u, c = r_lo + cl;
+                    float vn = 0.0f;
+                    if (r < c_len) {
+                        float ws = 0.0f;
+                        for (uint k = 0u; k < 128u; ++k) ws = fma(float(w_head[uint64_t(c_start + r) * 128u + k]), tg_sf[cl * 128u + k], ws);
+                        vn = uv_head[uint64_t(c_start + r) * 128u + v0 + c] - ws;
+                    }
+                    tg_vn[r * 32u + c] = half(vn);
                 }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint ch = 0u; ch < 2u; ++ch) {
+                const uint r_lo = ch * 16u;
+                const uint r_hi = r_lo + 16u;
+                #pragma unroll
+                for (uint e = 0u; e < 16u; ++e) {
+                    const uint idx = tid + e * 256u;
+                    const uint r = idx >> 7;
+                    if (r >= r_lo && r < r_hi) tg_sf[idx - r_lo * 128u] = s_reg[e];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint idx = tid; idx < 512u; idx += 256u) {
+                    const uint r = idx >> 4, cl = idx & 15u, c = r_lo + cl;
+                    if (r < c_len) {
+                        float yv = 0.0f;
+                        for (uint k = 0u; k < 128u; ++k) yv = fma(float(qeff_head[uint64_t(c_start + r) * 128u + k]), tg_sf[cl * 128u + k], yv);
+                        for (uint j = 0u; j <= r; ++j) yv = fma(float(p_head[uint64_t(c_idx) * 1024u + r * 32u + j]), float(tg_vn[j * 32u + c]), yv);
+                        y_raw_base[uint64_t(c_start + r) * y_stride + hv * 128u + v0 + c] = yv;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
             #pragma unroll
             for (uint e = 0u; e < 16u; ++e) {
                 const uint idx = tid + e * 256u;
                 const uint r = idx >> 7, k = idx & 127u;
                 float upd = 0.0f;
                 for (uint j = 0u; j < c_len; ++j) upd = fma(float(tg_vn[j * 32u + r]), float(kend_head[uint64_t(c_start + j) * 128u + k]), upd);
-                const float s = fma(s_reg[e], decay_end, upd);
-                s_reg[e] = s;
-                tg_sh[idx] = half(s);
+                s_reg[e] = fma(s_reg[e], decay_end, upd);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
