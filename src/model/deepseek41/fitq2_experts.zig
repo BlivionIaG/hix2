@@ -598,7 +598,7 @@ pub const Forward = struct {
             ._pad = 0,
         };
         try device.submitKernelEx(q, self.kernels.quant_a8_blk128, .{ tokens, 1, 1 }, .{ 256, 1, 1 }, fitq.quantDynLdsBytes(bank.gate_up_rot_in), std.mem.asBytes(&quant), null, opts);
-        try self.submitMixedMatmul(device, q, bank.gate_up_codes, hidden, .{
+        try self.submitMixedMatmul(device, q, bank.gate_up_codes, hidden, tokens, .{
             .x_i8_va = self.input.activation.va,
             .x_sc_va = self.input.scales.va,
             .x_sum_va = self.input.sums.va,
@@ -631,7 +631,7 @@ pub const Forward = struct {
             ._pad = 0,
         };
         try device.submitKernelEx(q, self.kernels.clamped_swiglu_quant_a8_blk128.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&swiglu), null, opts);
-        try self.submitMixedMatmul(device, q, bank.down_codes, inter, .{
+        try self.submitMixedMatmul(device, q, bank.down_codes, inter, tokens, .{
             .x_i8_va = self.intermediate.activation.va,
             .x_sc_va = self.intermediate.scales.va,
             .x_sum_va = self.intermediate.sums.va,
@@ -666,12 +666,13 @@ pub const Forward = struct {
         q: hal.QueueHandle,
         codes: u32,
         k_cols: u32,
+        tokens: u32,
         args: abi.Hix2FitqGemvA8Args,
         dispatch: Dispatch,
         opts: hal.DispatchOpts,
     ) !void {
         if (dispatch == .routed) {
-            return self.submitMixedMatmulRouted(device, q, codes, k_cols, args, opts);
+            return self.submitMixedMatmulRouted(device, q, codes, k_cols, tokens, args, opts);
         }
         var pending = codes;
         for ([_]struct { mask: u32, kernels: fitq.Fitq2CodeKernels, bm32: ?hal.KernelDesc }{
@@ -702,19 +703,23 @@ pub const Forward = struct {
         q: hal.QueueHandle,
         codes: u32,
         k_cols: u32,
+        tokens: u32,
         args: abi.Hix2FitqGemvA8Args,
         opts: hal.DispatchOpts,
     ) !void {
+        const small_m = (tokens <= 4);
         var pending = codes;
         var first_dispatch = true;
         for ([_]struct { mask: u32, kernels: fitq.Fitq2CodeKernels }{
             .{ .mask = fitq.FITQ2_V4_LO_CODE_MASK, .kernels = self.kernels.v4_lo },
             .{ .mask = fitq.FITQ2_V4_HI_CODE_MASK, .kernels = self.kernels.v4_hi },
         }) |group| {
+            // Preserve non-small-M routed prefill launches (e.g. TP8 where grouped prefill is off).
+            if (!small_m and group.mask == fitq.FITQ2_V4_HI_CODE_MASK) break;
             if (self.kernels.has_v4_split and @popCount(pending & group.mask) > 1) {
                 var k_opts = opts;
-                if (!first_dispatch) k_opts.barrier = false;
-                try submitRoutedGemv(device, q, group.kernels, k_cols, args, k_opts);
+                if (small_m and !first_dispatch) k_opts.barrier = false;
+                try submitRoutedGemv(device, q, group.kernels, k_cols, small_m, args, k_opts);
                 first_dispatch = false;
                 pending &= ~group.mask;
             }
@@ -723,8 +728,8 @@ pub const Forward = struct {
             const code = @ctz(pending);
             pending &= pending - 1;
             var k_opts = opts;
-            if (!first_dispatch) k_opts.barrier = false;
-            try submitRoutedGemv(device, q, self.kernels.forCode(code), k_cols, args, k_opts);
+            if (small_m and !first_dispatch) k_opts.barrier = false;
+            try submitRoutedGemv(device, q, self.kernels.forCode(code), k_cols, small_m, args, k_opts);
             first_dispatch = false;
         }
     }
@@ -734,10 +739,11 @@ pub const Forward = struct {
         q: hal.QueueHandle,
         kernels: fitq.Fitq2CodeKernels,
         k_cols: u32,
+        small_m: bool,
         args: abi.Hix2FitqGemvA8Args,
         opts: hal.DispatchOpts,
     ) !void {
-        const use_sk4 = (k_cols >= 512 and kernels.gemv_a8_cta_sk4.symbol_ptr != 0);
+        const use_sk4 = (small_m and k_cols >= 512 and kernels.gemv_a8_cta_sk4.symbol_ptr != 0);
         try device.submitKernelEx(
             q,
             if (use_sk4) kernels.gemv_a8_cta_sk4 else kernels.gemv_a8,
