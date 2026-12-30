@@ -2521,9 +2521,12 @@ fn fitq2StagedPoolMb(fp: anytype, initial_mb: usize, available: u64, floor: u64)
     return null;
 }
 
-/// Auto-select the largest layer-batched prefill span sub-chunk count (8 -> 4 -> 2)
+/// Auto-select the preferred layer-batched prefill span sub-chunk count (4 -> 2)
 /// that fits cleanly alongside the FITQ2 expert pool, both staging banks, KV cache,
 /// and chunk scratch on homogeneous RDNA2/offloaded DeepSeek V4.1 serves.
+/// Empirically on 4x 175 W gfx1030, span=4 matches span=8 on 128K/200K prefill, beats
+/// span=8 on 262K (+16.9%), and retains +642 MiB/GPU for resident experts and decode.
+/// Explicit --prefill-span 8..16 remains available for manual tuning.
 fn resolveFitq2AutoPrefillSpan(
     mc: *const model_config.ModelConfig,
     fp: anytype,
@@ -2536,7 +2539,7 @@ fn resolveFitq2AutoPrefillSpan(
     const mib: u64 = 1024 * 1024;
     // Keep meaningful VRAM residency alongside span scratch (e.g. >= 12 GiB pool when available).
     const pref_pool_floor: u64 = @max(min_pool, @min(@as(u64, 12 * 1024) * mib, budget / 2));
-    for ([_]u32{ 8, 4, 2 }) |cand| {
+    for ([_]u32{ 4, 2 }) |cand| {
         const span_b: u64 = ds41_runner.Runner.estimateSpanScratchBytes(mc, max_chunk, cand);
         const floor = fixed_floor_no_span +| span_b;
         if (off_weights +| floor +| pref_pool_floor > budget) continue;
@@ -2576,8 +2579,8 @@ test "DeepSeek FITQ2 auto prefill span selects largest span fitting VRAM budget"
         }
     }{};
     // Match 4x32 GiB V620 budget: 28.19 GiB budget, ~3.43 GiB non-MoE weights, 2.56 GiB kv+base scratch, 4.86 GiB dual banks.
-    const span_8 = try resolveFitq2AutoPrefillSpan(&mc, model, 2048, 28866 * mib, 3512 * mib, 2619 * mib, 512 * mib);
-    try std.testing.expectEqual(@as(u32, 8), span_8);
+    const span_default = try resolveFitq2AutoPrefillSpan(&mc, model, 2048, 28866 * mib, 3512 * mib, 2619 * mib, 512 * mib);
+    try std.testing.expectEqual(@as(u32, 4), span_default);
     // Tighter budget allows span=4 (~642 MiB) but not span=8 (~1284 MiB).
     const min_p = 12 * 1024 * mib;
     const tight_room: u64 = 3512 * mib + 2619 * mib + min_p + 4974 * mib + 800 * mib;
