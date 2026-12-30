@@ -265,6 +265,53 @@ template <int BM_, int BN_, int BK_, int ExecSg_ = 8, int PadElems_ = 0>
 using KirMetalNaxAttnPv = KirMetalNaxTileSpec<
     BM_, BN_, BK_, ExecSg_, half, half, float, false, false, true, 1, PadElems_>;
 
+/// Metal 4 NAX split-K FP16 router/small-M GEMM writing unreduced FP32 partials [SK, M, N].
+/// Uses non-const device half tensors (required by MPP cooperative_tensor static_assert) and
+/// guards cooperative_tensor accesses with `is_valid_element(i)` (required for BM=8 on Apple10).
+/// Caller guarantees `M in [1, 8]`, `(K % BK) == 0`, and `partial_va` holds `SK * M * N` floats.
+template <int BN_, int BK_, int ExecSg_, int SK_>
+static inline void kir_metal_nax_router_logits_sk_f32(
+    uint64_t x_va,
+    uint64_t gate_w_va,
+    uint64_t partial_va,
+    uint32_t m_tokens,
+    uint32_t hidden_size,
+    uint32_t num_experts,
+    uint3 bg) {
+    const uint n0 = bg.x * uint(BN_);
+    const uint skp = bg.y;
+    if (n0 >= num_experts || skp >= uint(SK_) || m_tokens == 0u || m_tokens > 8u) return;
+    using ten_t = metal::tensor<device half, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        8, BN_, BK_, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<ExecSg_>> op;
+    auto cT = op.template get_destination_cooperative_tensor<ten_t, ten_t, float>();
+    #pragma unroll
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+    device half* xp = reinterpret_cast<device half*>(x_va);
+    device half* wp = reinterpret_cast<device half*>(gate_w_va) + uint64_t(n0) * hidden_size;
+    const int32_t n_ext = int32_t(metal::min(uint(BN_), num_experts - n0));
+    for (uint k0 = skp * uint(BK_); k0 < hidden_size; k0 += uint(SK_ * BK_)) {
+        ten_t tA(xp + k0, metal::dextents<int32_t, 2>(BK_, int32_t(m_tokens)), metal::array<int32_t, 2>{1, int32_t(hidden_size)});
+        ten_t tB(wp + k0, metal::dextents<int32_t, 2>(BK_, n_ext), metal::array<int32_t, 2>{1, int32_t(hidden_size)});
+        op.run(tA, tB, cT);
+    }
+    device float* out = reinterpret_cast<device float*>(partial_va) + uint64_t(skp) * m_tokens * num_experts;
+    #pragma unroll
+    for (uint16_t i = 0u; i < cT.get_capacity(); ++i) {
+        if (!cT.is_valid_element(i)) continue;
+        auto coord = cT.get_multidimensional_index(i);
+        const uint ln = uint(coord[0]);
+        const uint lm = uint(coord[1]);
+        if (lm < m_tokens && (n0 + ln) < num_experts) {
+            out[uint64_t(lm) * num_experts + n0 + ln] = cT[i];
+        }
+    }
+}
+
 #endif // HIX2_METAL_HAS_NAX
 
 // ---------------------------------------------------------------------------
