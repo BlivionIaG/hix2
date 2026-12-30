@@ -2823,14 +2823,7 @@ pub const Runner = struct {
         if (cli_prof_mode == .full and !is_metal and device.vtable.setQueueKernelTrace != null) {
             prof_session = prof_mod.ProfSession.initOnDevice(allocator, device, ranks[0].q, dev_indices[0], .full) catch null;
         }
-        var mega_prof_buf: ?hal.GpuBuf = null;
-        errdefer if (mega_prof_buf) |mb| device.freeMem(mb);
-        if (prof_phases and !is_metal) {
-            if (device.allocMem(dev_indices[0], 256, .host_pinned)) |mb| {
-                if (mb.host_ptr) |hp| @memset(hp[0..256], 0);
-                mega_prof_buf = mb;
-            } else |_| {}
-        }
+        const mega_prof_buf: ?hal.GpuBuf = null;
         const w4a4_prefill = (!is_metal and util.env.getW4A4Prefill());
         const dlc_bypass_mode: hi2_cache_hint.DlcBypassMode = hi2_cache_hint.parseDlcBypassMode(
             if (std.c.getenv("HIX2_KIR_DLC_BYPASS")) |raw| std.mem.sliceTo(raw, 0) else null,
@@ -2852,7 +2845,7 @@ pub const Runner = struct {
             .prof_ts_buckets = prof_ts_buckets,
             .prof_session = prof_session,
             .mega_prof_buf = mega_prof_buf,
-            .mega_profile_va = if (mega_prof_buf) |mb| mb.va else 0,
+            .mega_profile_va = 0,
             .w4a4_prefill = w4a4_prefill,
             .dlc_bypass_mode = dlc_bypass_mode,
             .m1_kernel_override = m1_ov,
@@ -9241,6 +9234,7 @@ pub const Runner = struct {
                         }
                     },
                 }
+                if (do_prof) try profTick.tick(self, &p_acc, 9, &t_ph, use_gpu_ts, &ts_len);
             } else if (!need_wave_host) {
                 for (self.ranks, 0..) |*rk, ri| {
                     const lay = &rk.w.layers[li];
@@ -9349,6 +9343,7 @@ pub const Runner = struct {
                     .res_is_f32 = res_f32,
                     .pad0 = 0,
                 });
+                if (do_prof) try profTick.tick(self, &p_acc, 11, &t_ph, use_gpu_ts, &ts_len);
             } else {
                 const lay0_is_ep: bool = switch (lay0.experts) {
                     .hi2v6 => |eb| eb.is_ep,
@@ -10104,11 +10099,6 @@ pub const Runner = struct {
             return res.preds[0];
         }
         var seqs: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        if (self.prof_phases) {
-            if (self.mega_prof_buf) |mb| {
-                if (mb.host_ptr) |hp| @memset(hp[0..256], 0);
-            }
-        }
         for (self.ranks, 0..) |*rk, ri| {
             seqs[ri] = try ms.m1[ri].?.submitStep(rk.q, rk.sig_ptr, &toks, start_pos, pkt_flags, engram_ready);
         }
@@ -10119,31 +10109,10 @@ pub const Runner = struct {
             if (ri == 0) res0 = res;
         }
         if (self.prof_phases) {
-            if (self.mega_prof_buf) |mb| {
-                if (mb.host_ptr) |hp| {
-                    const slots: [*]const u64 = @ptrCast(@alignCast(hp));
-                    const f: f64 = 1000.0 / @as(f64, @floatFromInt(@max(@as(u64, 1), self.prof_sys_freq)));
-                    std.debug.print(
-                        "[DSV41-MEGA-PROF m=1 pos={d} path=mega] s0={d:.2}ms s1={d:.2}ms s2={d:.2}ms s3={d:.2}ms s4={d:.2}ms s5={d:.2}ms s6={d:.2}ms s7={d:.2}ms s8={d:.2}ms ar1={d:.2}ms ar2={d:.2}ms moe_st={d:.2}ms aux={d:.2}ms\n",
-                        .{
-                            start_pos,
-                            @as(f64, @floatFromInt(slots[0])) * f,
-                            @as(f64, @floatFromInt(slots[1])) * f,
-                            @as(f64, @floatFromInt(slots[2])) * f,
-                            @as(f64, @floatFromInt(slots[3])) * f,
-                            @as(f64, @floatFromInt(slots[4])) * f,
-                            @as(f64, @floatFromInt(slots[5])) * f,
-                            @as(f64, @floatFromInt(slots[6])) * f,
-                            @as(f64, @floatFromInt(slots[7])) * f,
-                            @as(f64, @floatFromInt(slots[8])) * f,
-                            @as(f64, @floatFromInt(slots[20])) * f,
-                            @as(f64, @floatFromInt(slots[21])) * f,
-                            @as(f64, @floatFromInt(slots[22])) * f,
-                            @as(f64, @floatFromInt(slots[23])) * f,
-                        },
-                    );
-                }
-            }
+            std.debug.print(
+                "[DSV41-MEGA-PROF m=1 pos={d} path=mega] unavailable (EnableProfile=false)\n",
+                .{start_pos},
+            );
         }
         self.total_megakernel_steps += 1;
         return res0.preds[0];
@@ -10589,15 +10558,23 @@ pub const Runner = struct {
         }
         const rk0 = &self.ranks[0];
         self.cancelPrefetchEngram();
+        const do_prof_b = self.prof_phases or self.prof_prefill;
+        self.last_step_path = .eager;
+        self.last_engram_host_ms = 0.0;
+        self.last_d2h_sync_ms = 0.0;
         const can_async_engram = (!rk0.w.has_offloaded_moe and !self.prof_phases and !self.rcfg.allow_no_engram and rk0.w.engram != null and (tokens.len >= 16 or (tokens.len >= 2 and self.ranks.len == 1)));
         var has_async = false;
         var async_ptr: ?*AsyncEngramState = null;
         defer if (has_async) if (async_ptr) |ap| ap.waitIdle();
+        const t_eng_b = if (do_prof_b) std.Io.Timestamp.now(self.io, .awake) else undefined;
         if (can_async_engram) {
             has_async = try self.startEngramAsync(tokens, 0, null, slots, 0, &self.engram_async_slots[0]);
             if (has_async) async_ptr = &self.engram_async_slots[0];
         } else {
             try self.prepareEngram(tokens, 0, null, slots);
+        }
+        if (do_prof_b) {
+            self.last_engram_host_ms = @as(f64, @floatFromInt(t_eng_b.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds)) / 1.0e6;
         }
         for (self.ranks) |*rk| {
             try rk.scratch_arena.copyIn(self.device, rk.ids_s, std.mem.sliceAsBytes(tokens));
@@ -10607,6 +10584,7 @@ pub const Runner = struct {
             if (async_ptr) |ap| ap.waitIdle();
             has_async = false;
         }
+        const t_sync_b = if (do_prof_b) std.Io.Timestamp.now(self.io, .awake) else undefined;
         if (self.ranks.len == 1) {
             try self.syncRank(rk0);
         } else {
@@ -10617,6 +10595,9 @@ pub const Runner = struct {
             .offset = rk0.next_tok_s.offset,
             .size = tokens.len * 4,
         });
+        if (do_prof_b) {
+            self.last_d2h_sync_ms = @as(f64, @floatFromInt(t_sync_b.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds)) / 1.0e6;
+        }
     }
 
     pub fn forwardVerifyStep(

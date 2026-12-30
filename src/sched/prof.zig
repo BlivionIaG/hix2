@@ -1032,7 +1032,7 @@ pub const ProfSession = struct {
         if (self.mode == .full and self.kernel_stats.items.len > 0) {
             var total_ticks: u64 = 0;
             for (self.kernel_stats.items) |ks| total_ticks += ks.gpu_ticks;
-            const ticks_per_us: f64 = @as(f64, @floatFromInt(@max(@as(u64, 1), self.sys_freq))) / 1.0e6;
+            const ticks_per_us: f64 = @as(f64, @floatFromInt(@max(@as(u64, 1), self.gpu_tick_hz))) / 1.0e6;
             const total_us: f64 = @as(f64, @floatFromInt(total_ticks)) / ticks_per_us;
             out.print("[PROF-KERNELS] unique={d} total_us={d:.1} (top 20 by GPU time):\n", .{ self.kernel_stats.items.len, total_us }) catch {};
             const n_show = @min(self.kernel_stats.items.len, 20);

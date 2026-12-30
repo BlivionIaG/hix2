@@ -1363,7 +1363,7 @@ pub const DeepSeek41Engine = struct {
         }
     }
 
-    fn maybeSnapshotSlot(self: *DeepSeek41Engine, sl: *Slot, pinned_idx: ?*usize) struct { ms: f64, bytes: usize } {
+    fn maybeSnapshotSlot(self: *DeepSeek41Engine, sl: *Slot, pinned_idx: ?*usize) struct { ms: f64, bytes: usize, failed: bool = false } {
         if (self.host_prefix_cache.max_bytes == 0 or sl.kv.kv_ring_active) return .{ .ms = 0.0, .bytes = 0 };
         const pos = sl.processed_pos;
         if (pos < self.host_prefix_cache.min_tokens or pos > sl.history.items.len) return .{ .ms = 0.0, .bytes = 0 };
@@ -1400,7 +1400,10 @@ pub const DeepSeek41Engine = struct {
             sl.sampling.prompt_cache_key_hash,
             sl.last_used,
             &sl.pending_ckpts,
-        ) catch return .{ .ms = 0.0, .bytes = 0 };
+        ) catch {
+            const err_ms = if (do_prof_h) @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(self.rn.io, .awake)).nanoseconds)) / 1.0e6 else 0.0;
+            return .{ .ms = err_ms, .bytes = 0, .failed = true };
+        };
         const snap_bytes = snap.total_bytes -| moved_pending_bytes;
         // Ownership of `sl.pending_ckpts` transferred into `snap`; debit pending before `insert()` charges `used_bytes`.
         self.host_prefix_cache.pending_ckpt_bytes -|= moved_pending_bytes;
@@ -1996,6 +1999,11 @@ pub const DeepSeek41Engine = struct {
         return aligned;
     }
 
+    pub fn crossedCheckpointBoundary(start_pos: usize, end_pos: usize, ckpt_interval: usize) bool {
+        if (ckpt_interval == 0 or end_pos <= start_pos) return false;
+        return (start_pos / ckpt_interval) < (end_pos / ckpt_interval);
+    }
+
     pub fn capFitq2AutoDraftK(auto_k: u32, is_fitq2_mtp: bool, has_cold_moe: bool) u32 {
         // Offloaded FITQ2 TP4 hits a cold-expert PCIe cliff and switches to gemm_a8 at m_ver >= 5;
         // capping auto depth to 3 (m_ver = 4) stays on gemv_a8_cta_sk4 (bit-exact to m=1 and faster).
@@ -2020,6 +2028,8 @@ pub const DeepSeek41Engine = struct {
             const idx = (self.pf_cursor + off) % n;
             const sl = &self.slots[idx];
             if (!sl.in_use or sl.processed_pos >= sl.orig_prompt_len) continue;
+            const do_prof_h = self.rn.prof_phases or self.rn.prof_prefill;
+            const t_sched0 = if (do_prof_h) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
             const rem = sl.orig_prompt_len - sl.processed_pos;
             const has_dec = self.hasReadyDecode();
             // On RAM-offloaded MoE (FITQ2/HI2/TrellisMX) with actual cold experts in RAM, every
@@ -2067,8 +2077,6 @@ pub const DeepSeek41Engine = struct {
                     .ngram_opt = &sl.ngram,
                 };
             } else null;
-            const do_prof_h = self.rn.prof_phases or self.rn.prof_prefill;
-            const t_sched0 = if (do_prof_h) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
             const cap_resid_here = (self.rn.resid_capture != null and next_pos == sl.orig_prompt_len);
             const t_pf0 = std.Io.Timestamp.now(self.rn.io, .awake);
             const sched_ms = if (do_prof_h) @as(f64, @floatFromInt(t_sched0.durationTo(t_pf0).nanoseconds)) / 1.0e6 else 0.0;
@@ -2095,9 +2103,13 @@ pub const DeepSeek41Engine = struct {
 
             var ckpt_d2h_ms: f64 = 0.0;
             var ckpt_d2h_bytes: usize = 0;
+            const hit_ckpt_boundary = if (has_cold_moe_sweep)
+                crossedCheckpointBoundary(start_pos, sl.processed_pos, eff_ckpt_interval)
+            else
+                (sl.processed_pos % eff_ckpt_interval) == 0;
             if (save_ckpts and
                 sl.processed_pos < sl.orig_prompt_len and
-                (sl.processed_pos % eff_ckpt_interval) == 0 and
+                hit_ckpt_boundary and
                 sl.pending_ckpts.items.len < MAX_PENDING_PREFIX_CHECKPOINTS)
             {
                 const est_ck_bytes = WindowCheckpoint.estimateBytes(&sl.kv);
@@ -2121,11 +2133,13 @@ pub const DeepSeek41Engine = struct {
 
             var snap_d2h_ms: f64 = 0.0;
             var snap_d2h_bytes: usize = 0;
+            var snap_failed = false;
             var sampling_ms: f64 = 0.0;
             if (sl.processed_pos == sl.orig_prompt_len) {
                 const snap_res = self.maybeSnapshotSlot(sl, null);
                 snap_d2h_ms = snap_res.ms;
                 snap_d2h_bytes = snap_res.bytes;
+                snap_failed = snap_res.failed;
                 if (sl.sampling.max_tokens == 0) {
                     sl.generated_count = 0;
                     try self.finishSlot(sl, null, "length");
@@ -2138,8 +2152,9 @@ pub const DeepSeek41Engine = struct {
                 }
             }
             if (do_prof_h) {
+                const snap_tag: []const u8 = if (snap_failed) ", FAILED" else "";
                 std.debug.print(
-                    "[DSV41-HOST-PROF m={d} pos={d} path={s}] engram_host={d:.2}ms ckpt_d2h={d:.2}ms ({d:.1}MB) snap_d2h={d:.2}ms ({d:.1}MB) sampling={d:.2}ms d2h_sync={d:.2}ms sched={d:.2}ms\n",
+                    "[DSV41-HOST-PROF m={d} pos={d} path={s}] engram_host={d:.2}ms ckpt_d2h={d:.2}ms ({d:.1}MB) snap_d2h={d:.2}ms ({d:.1}MB{s}) sampling={d:.2}ms d2h_sync={d:.2}ms sched={d:.2}ms\n",
                     .{
                         chunk,
                         start_pos,
@@ -2149,6 +2164,7 @@ pub const DeepSeek41Engine = struct {
                         @as(f64, @floatFromInt(ckpt_d2h_bytes)) / (1024.0 * 1024.0),
                         snap_d2h_ms,
                         @as(f64, @floatFromInt(snap_d2h_bytes)) / (1024.0 * 1024.0),
+                        snap_tag,
                         sampling_ms,
                         self.rn.last_d2h_sync_ms,
                         sched_ms,
@@ -3448,6 +3464,11 @@ test "deepseek41 computeAdaptivePrefillChunk and alignChunkToCheckpoint prevent 
     try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.alignChunkToCheckpointForMode(0, 4096, 4096, 4096, true));
     try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.alignChunkToCheckpointForMode(512, 4096, 4096, 4096, true));
     try std.testing.expectEqual(@as(usize, 3584), DeepSeek41Engine.alignChunkToCheckpointForMode(512, 4096, 4096, 4096, false));
+    try std.testing.expect(DeepSeek41Engine.crossedCheckpointBoundary(512, 4608, 4096));
+    try std.testing.expect(DeepSeek41Engine.crossedCheckpointBoundary(4608, 8704, 4096));
+    try std.testing.expect(DeepSeek41Engine.crossedCheckpointBoundary(0, 4096, 4096));
+    try std.testing.expect(!DeepSeek41Engine.crossedCheckpointBoundary(512, 1024, 4096));
+    try std.testing.expect(!DeepSeek41Engine.crossedCheckpointBoundary(512, 4608, 0));
 }
 
 test "deepseek41 HostPrefixCache supports exact reuse, divergent-suffix checkpoint reuse, salt isolation, key affinity, and LRU eviction" {
