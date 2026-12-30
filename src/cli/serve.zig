@@ -294,23 +294,13 @@ fn buildPdHealthCaps(c: anytype, quant_format: ?model_config.QuantFormat, kv_dty
         .pointer => |p| p.child,
         else => @TypeOf(c),
     };
-    var steer_salt: [16]u8 = @splat(0);
+    var steer_salt: ?[16]u8 = @splat(0);
     if (comptime @hasField(T, "steer_file")) {
-        if (c.steer_file) |sf| {
-            var ss_hasher = std.crypto.hash.Blake3.init(.{});
-            ss_hasher.update(sf);
-            if (comptime @hasField(T, "steer_layers")) {
-                if (c.steer_layers) |sl| {
-                    ss_hasher.update("\x00");
-                    ss_hasher.update(sl);
-                }
-            }
-            if (comptime @hasField(T, "steer_alpha")) {
-                if (c.steer_alpha) |sa| {
-                    ss_hasher.update(std.mem.asBytes(&sa));
-                }
-            }
-            ss_hasher.final(&steer_salt);
+        if (c.steer_file != null) {
+            // Never hash the steering filename (`c.steer_file`) — different files
+            // can share a path and omitted alpha resolves from file contents.
+            // Leave null until wired to the loaded runtime's `cacheSalt`.
+            steer_salt = null;
         }
     }
 

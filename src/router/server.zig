@@ -2212,8 +2212,13 @@ pub const RouterServer = struct {
                     var pfd = [_]linux.pollfd{.{ .fd = ctx.client.socket.handle, .events = 0, .revents = 0 }};
                     const rc = linux.poll(&pfd, 1, 25);
                     if (linux.errno(rc) != .SUCCESS or rc <= 0) continue;
-                    // Only treat socket error / hangup / invalid fd as a disconnect;
-                    // a clean write-half EOF (shutdown(SHUT_WR)) still awaits the response.
+                    // Policy trade-off: TCP sends the same FIN for `close()` and
+                    // `shutdown(SHUT_WR)`, so passive `poll()` cannot distinguish
+                    // them before response bytes are written. We intentionally
+                    // ignore clean read-side FIN (`POLLRDHUP`) so valid half-closed
+                    // clients still receive their response; disconnects cancel on
+                    // `POLLERR | POLLHUP | POLLNVAL` (including RST once relay writes
+                    // resume) and on router shutdown.
                     if ((pfd[0].revents & (linux.POLL.ERR | linux.POLL.HUP | linux.POLL.NVAL)) != 0) {
                         if (!ctx.done.load(.acquire)) {
                             ctx.aborted.store(true, .release);

@@ -689,8 +689,7 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
         max_pixels: ?u64 = null,
         img_w: ?u64 = null,
         img_h: ?u64 = null,
-        detail_high: bool = false,
-        detail_low: bool = false,
+        detail: enum { none, low, high, other } = .none,
         /// For `arr`: frame-counting state.
         is_frames_arr: bool = false,
         elem_count: u64 = 0,
@@ -745,7 +744,7 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
                                 @max(ESTIMATED_TOKENS_PER_IMAGE, mp / 1024)
                             else if (closed.img_w != null and closed.img_h != null)
                                 @max(ESTIMATED_TOKENS_PER_IMAGE, (closed.img_w.? *| closed.img_h.?) / 1024)
-                            else if (closed.detail_high)
+                            else if (closed.detail == .high)
                                 ESTIMATED_TOKENS_PER_HIGH_RES_IMAGE
                             else
                                 ESTIMATED_TOKENS_PER_IMAGE;
@@ -753,13 +752,13 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
                         } else if (closed.has_audio) {
                             aud_count +|= 1;
                         } else if (depth > 0 and stack[depth - 1].kind == .obj) {
-                            // Propagate nested `image_url: { max_pixels, width, height, detail }` hints.
+                            // Propagate nested `image_url: { max_pixels, width, height, detail }` hints
+                            // without letting nested values override explicit outer fields.
                             const parent = &stack[depth - 1];
                             if (parent.max_pixels == null) parent.max_pixels = closed.max_pixels;
                             if (parent.img_w == null) parent.img_w = closed.img_w;
                             if (parent.img_h == null) parent.img_h = closed.img_h;
-                            if (closed.detail_high) parent.detail_high = true;
-                            if (closed.detail_low) parent.detail_low = true;
+                            if (parent.detail == .none) parent.detail = closed.detail;
                         }
                     }
                 }
@@ -895,11 +894,12 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
                                 top.has_audio = true;
                             }
                         } else if (top.pending_key == .detail_key and !has_escape) {
-                            if (std.ascii.eqlIgnoreCase(str_val, "high")) {
-                                top.detail_high = true;
-                            } else if (std.ascii.eqlIgnoreCase(str_val, "low")) {
-                                top.detail_low = true;
-                            }
+                            top.detail = if (std.ascii.eqlIgnoreCase(str_val, "high"))
+                                .high
+                            else if (std.ascii.eqlIgnoreCase(str_val, "low"))
+                                .low
+                            else
+                                .other;
                         } else if (top.pending_key == .data_key and !is_data_uri) {
                             media_data_bytes +|= (i -| start);
                         }
@@ -1745,6 +1745,19 @@ test "extractHintsStreamingFallback preserves stream, max_tokens, and vision hin
         "{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://a.example/x.png\",\"detail\":\"high\"}}",
     );
     try std.testing.expectEqual(ESTIMATED_TOKENS_PER_HIGH_RES_IMAGE, raw_hi_det.media_tokens);
+    // Outer `detail` overrides nested `image_url.detail` in both field orders (matches DOM).
+    const raw_outer_low_first = countMediaAndTextTokensRaw(
+        "{\"type\":\"image_url\",\"detail\":\"low\",\"image_url\":{\"url\":\"https://a.example/x.png\",\"detail\":\"high\"}}",
+    );
+    try std.testing.expectEqual(ESTIMATED_TOKENS_PER_IMAGE, raw_outer_low_first.media_tokens);
+    const raw_outer_low_last = countMediaAndTextTokensRaw(
+        "{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://a.example/x.png\",\"detail\":\"high\"},\"detail\":\"low\"}",
+    );
+    try std.testing.expectEqual(ESTIMATED_TOKENS_PER_IMAGE, raw_outer_low_last.media_tokens);
+    const raw_outer_auto = countMediaAndTextTokensRaw(
+        "{\"type\":\"image_url\",\"detail\":\"auto\",\"image_url\":{\"url\":\"https://a.example/x.png\",\"detail\":\"high\"}}",
+    );
+    try std.testing.expectEqual(ESTIMATED_TOKENS_PER_IMAGE, raw_outer_auto.media_tokens);
 
     // Plain-text `data:` URIs must stay in `non_media_bytes`, while media `data:` URIs are excluded.
     const payload = try alloc.alloc(u8, 256);
