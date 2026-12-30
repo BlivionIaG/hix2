@@ -5820,6 +5820,8 @@ fn submitHcUpCopySQuantA8(
     self: anytype,
     rk: Qwen4RankView,
     up_va: u64,
+    up_i8_va: u64,
+    up_sc_va: u64,
     out_va: u64,
     has_inj: bool,
     vh: types.V5WeightHandle,
@@ -5830,6 +5832,74 @@ fn submitHcUpCopySQuantA8(
     const R: u32 = mc.hc_lowrank;
     const s_bytes: u64 = @as(u64, HC) * H * 2;
     const hc_ctr_off: u64 = (types.v5_splitk_slots - 1) * 4096 + 3072;
+    if (rk.k.hc_up_i8_1cw_m != null and rk.k.fitq2_quant_a8_wave != null and
+        up_i8_va != 0 and up_sc_va != 0 and HC == 4 and R == 256 and H >= 128 and (H & 127) == 0 and
+        ((rk.scratch.hc_u.va | up_i8_va | up_sc_va | rk.scratch.s_hat.va | out_va | rk.scratch.s.va | rk.scratch.gu.va) & 15) == 0)
+    {
+        const UpI8Args = extern struct {
+            hc_u_va: u64,
+            up_i8_va: u64,
+            up_sc_va: u64,
+            s_hat_va: u64,
+            out_va: u64,
+            s_dst_va: u64,
+            s_src_va: u64,
+            inj_dst_va: u64,
+            inj_src_va: u64,
+            m_tokens: u32,
+            hidden_size: u32,
+            hc_count: u32,
+            inv_hc: f32,
+        };
+        const u8a = UpI8Args{
+            .hc_u_va = rk.scratch.hc_u.va,
+            .up_i8_va = up_i8_va,
+            .up_sc_va = up_sc_va,
+            .s_hat_va = rk.scratch.s_hat.va,
+            .out_va = out_va,
+            .s_dst_va = rk.scratch.s.va,
+            .s_src_va = rk.scratch.gu.va,
+            .inj_dst_va = if (has_inj) rk.scratch.hc_inj.va else 0,
+            .inj_src_va = if (has_inj) rk.scratch.gu.va + s_bytes else 0,
+            .m_tokens = 1,
+            .hidden_size = H,
+            .hc_count = HC,
+            .inv_hc = 1.0 / @as(f32, @floatFromInt(HC)),
+        };
+        const QuantMArgs = extern struct {
+            hc_u_va: u64,
+            up_w_va: u64,
+            s_hat_va: u64,
+            out_va: u64,
+            sign_in_va: u64,
+            out_i8_va: u64,
+            out_sc_va: u64,
+            out_sum_va: u64,
+            ctr_va: u64,
+            m_tokens: u32,
+            hidden_size: u32,
+            hc_count: u32,
+            inv_hc: f32,
+        };
+        const qa = QuantMArgs{
+            .hc_u_va = rk.scratch.hc_u.va,
+            .up_w_va = up_va,
+            .s_hat_va = rk.scratch.s_hat.va,
+            .out_va = out_va,
+            .sign_in_va = vh.fitq_desc0.sign_in_va,
+            .out_i8_va = rk.scratch.x_i8.va,
+            .out_sc_va = rk.scratch.x_sc.va,
+            .out_sum_va = rk.scratch.x_sum.va,
+            .ctr_va = rk.scratch.fitq2_unrot_ctr.va + hc_ctr_off,
+            .m_tokens = 1,
+            .hidden_size = H,
+            .hc_count = HC,
+            .inv_hc = 1.0 / @as(f32, @floatFromInt(HC)),
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.hc_up_i8_1cw_m.?, .{ H >> 3, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&u8a), null, q_pipe);
+        try self.device.submitKernelEx(rk.q, rk.k.fitq2_quant_a8_wave.?, .{ H >> 7, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&qa), null, q_pipe);
+        return;
+    }
     const CopyQuantArgs = extern struct {
         hc_u_va: u64,
         up_w_va: u64,
@@ -5892,6 +5962,8 @@ fn submitHcUpGateMixQuantA8M(
     rk: Qwen4RankView,
     s_hat_va: u64,
     up_va: u64,
+    up_i8_va: u64,
+    up_sc_va: u64,
     out_va: u64,
     m_tokens: u32,
     vh: types.V5WeightHandle,
@@ -5930,6 +6002,44 @@ fn submitHcUpGateMixQuantA8M(
         .hc_count = HC,
         .inv_hc = 1.0 / @as(f32, @floatFromInt(HC)),
     };
+    if (rk.k.hc_up_i8_1cw_m != null and rk.k.fitq2_quant_a8_wave != null and
+        up_i8_va != 0 and up_sc_va != 0 and m_tokens >= 2 and m_tokens <= 8 and
+        ((rk.scratch.hc_u.va | up_i8_va | up_sc_va | s_hat_va | out_va) & 15) == 0)
+    {
+        const UpI8Args = extern struct {
+            hc_u_va: u64,
+            up_i8_va: u64,
+            up_sc_va: u64,
+            s_hat_va: u64,
+            out_va: u64,
+            s_dst_va: u64,
+            s_src_va: u64,
+            inj_dst_va: u64,
+            inj_src_va: u64,
+            m_tokens: u32,
+            hidden_size: u32,
+            hc_count: u32,
+            inv_hc: f32,
+        };
+        const u8a = UpI8Args{
+            .hc_u_va = rk.scratch.hc_u.va,
+            .up_i8_va = up_i8_va,
+            .up_sc_va = up_sc_va,
+            .s_hat_va = s_hat_va,
+            .out_va = out_va,
+            .s_dst_va = 0,
+            .s_src_va = 0,
+            .inj_dst_va = 0,
+            .inj_src_va = 0,
+            .m_tokens = m_tokens,
+            .hidden_size = H,
+            .hc_count = HC,
+            .inv_hc = 1.0 / @as(f32, @floatFromInt(HC)),
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.hc_up_i8_1cw_m.?, .{ H >> 4, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&u8a), null, q_pipe);
+        try self.device.submitKernelEx(rk.q, rk.k.fitq2_quant_a8_wave.?, .{ H >> 7, m_tokens, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
+        return;
+    }
     if (rk.k.hc_up_gate_mix_1cw_m != null and rk.k.fitq2_quant_a8_wave != null and m_tokens >= 2 and m_tokens <= 8) {
         try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix_1cw_m.?, .{ H >> 3, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
         try self.device.submitKernelEx(rk.q, rk.k.fitq2_quant_a8_wave.?, .{ H >> 7, m_tokens, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
@@ -6084,6 +6194,41 @@ fn submitHcDownPhase(
 
     if (rk.k.is_metal) {
         if (sharded) return error.UnsupportedMetalQwen4Tp;
+        if (m <= 8 and rk.k.hc_down_i8_m != null and down_i8_va != 0 and down_sc_va != 0 and
+            HC == 4 and (HCH & 15) == 0 and ((s_hat_va | down_i8_va | down_sc_va | inj_va) & 15) == 0)
+        {
+            const DownI8Args = extern struct {
+                s_hat_va: u64,
+                down_i8_va: u64,
+                down_sc_va: u64,
+                inj_w_va: u64,
+                hc_u_out_va: u64,
+                hc_inj_out_va: u64,
+                m_tokens: u32,
+                r_hc: u32,
+                hc_count: u32,
+                hch_cols: u32,
+                inv_hc: f32,
+                pad: u32,
+            };
+            const d8a = DownI8Args{
+                .s_hat_va = s_hat_va,
+                .down_i8_va = down_i8_va,
+                .down_sc_va = down_sc_va,
+                .inj_w_va = inj_va,
+                .hc_u_out_va = u_out_va,
+                .hc_inj_out_va = if (inj_va != 0) rk.scratch.hc_inj.va else 0,
+                .m_tokens = m,
+                .r_hc = R_loc,
+                .hc_count = HC,
+                .hch_cols = HCH,
+                .inv_hc = inv_hc,
+                .pad = 0,
+            };
+            const n_rows_tot: u32 = R_loc + (if (inj_va != 0) HC else 0);
+            try self.device.submitKernelEx(rk.q, rk.k.hc_down_i8_m.?, .{ n_rows_tot, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&d8a), null, q_pipe);
+            return;
+        }
         if (m <= 32 and rk.k.hc_down_silu_inj.symbol_ptr != 0) {
             const dsi = abi.Hix2Qwen4HcDownSiluInjArgs{
                 .s_hat_va = s_hat_va,
@@ -10081,7 +10226,7 @@ fn submitLayerMoePreRouter(
         const rk0 = self.rankAt(0);
         const lw0 = &rk0.w.layers[l];
         if (!lw0.moe.w13.needs_pair_quant and canUseMetalHcUpCopySQuantA8(rk0, lw0.moe.w13)) {
-            try submitHcUpCopySQuantA8(self, rk0, mlp_up_vas[0], mlp_out_vas[0], mlp_inj_vas[0] != 0, lw0.moe.w13);
+            try submitHcUpCopySQuantA8(self, rk0, mlp_up_vas[0], mlp_up_i8_vas[0], mlp_up_sc_vas[0], mlp_out_vas[0], mlp_inj_vas[0] != 0, lw0.moe.w13);
             state.early_fwht_w13[0] = true;
         } else {
             try submitHcUpCopyS(self, rk0, mlp_up_vas[0], mlp_out_vas[0], mlp_inj_vas[0] != 0);
@@ -10092,14 +10237,14 @@ fn submitLayerMoePreRouter(
         if (w == 1 and !mlp_prequant and !mlp_precomp_inj and !mlp_skip_shat_f16 and
             !lw0.moe.w13.needs_pair_quant and canUseMetalHcUpGateMixQuantA8M(rk0, m_tot, lw0.moe.w13))
         {
-            try submitHcDownPhase(self, rk0, mlp_s_hat_vas[0], mlp_down_vas[0], 0, 0, mlp_inj_vas[0], m_tot, false, false, false, false);
-            try submitHcUpGateMixQuantA8M(self, rk0, mlp_s_hat_vas[0], mlp_up_vas[0], mlp_out_vas[0], m_tot, lw0.moe.w13);
+            try submitHcDownPhase(self, rk0, mlp_s_hat_vas[0], mlp_down_vas[0], mlp_down_i8_vas[0], mlp_down_sc_vas[0], mlp_inj_vas[0], m_tot, false, false, false, false);
+            try submitHcUpGateMixQuantA8M(self, rk0, mlp_s_hat_vas[0], mlp_up_vas[0], mlp_up_i8_vas[0], mlp_up_sc_vas[0], mlp_out_vas[0], m_tot, lw0.moe.w13);
             state.early_fwht_w13[0] = true;
         } else if (w == 1 and !mlp_prequant and !mlp_precomp_inj and !mlp_skip_shat_f16 and
             lw0.moe.w13.isV7() and v5InputQuantMatches(lw0.moe.sh_gate, lw0.moe.sh_up) and
             canUseMetalHcUpGateMixQuantV5M(rk0, m_tot, lw0.moe.sh_gate))
         {
-            try submitHcDownPhase(self, rk0, mlp_s_hat_vas[0], mlp_down_vas[0], 0, 0, mlp_inj_vas[0], m_tot, false, false, false, false);
+            try submitHcDownPhase(self, rk0, mlp_s_hat_vas[0], mlp_down_vas[0], mlp_down_i8_vas[0], mlp_down_sc_vas[0], mlp_inj_vas[0], m_tot, false, false, false, false);
             try submitHcUpGateMixQuantV5M(self, rk0, mlp_s_hat_vas[0], mlp_up_vas[0], mlp_out_vas[0], m_tot, lw0.moe.sh_gate);
             state.sh_states[0] = .gate_up_mm_main;
         } else {
@@ -13466,7 +13611,7 @@ fn forwardBatchImpl(
                         .qsa => |*qw| qw.q,
                     };
                     if (canUseMetalHcUpCopySQuantA8(rk0, attn_q_vh)) {
-                        try submitHcUpCopySQuantA8(self, rk0, attn_up_vas[0], attn_out_vas[0], attn_inj_vas[0] != 0, attn_q_vh);
+                        try submitHcUpCopySQuantA8(self, rk0, attn_up_vas[0], attn_up_i8_vas[0], attn_up_sc_vas[0], attn_out_vas[0], attn_inj_vas[0] != 0, attn_q_vh);
                         attn_early_q_quant_done = true;
                     } else {
                         try submitHcUpCopyS(self, rk0, attn_up_vas[0], attn_out_vas[0], attn_inj_vas[0] != 0);
@@ -13480,13 +13625,13 @@ fn forwardBatchImpl(
                     if (w == 1 and !cur_s_hat_i8 and !cur_inj_ready and !cur_s_hat_skip_f16 and
                         canUseMetalHcUpGateMixQuantA8M(rk0, m_tot, attn_q_vh))
                     {
-                        try submitHcDownPhase(self, rk0, attn_s_hat_vas[0], attn_down_vas[0], 0, 0, attn_inj_vas[0], m_tot, false, false, false, false);
-                        try submitHcUpGateMixQuantA8M(self, rk0, attn_s_hat_vas[0], attn_up_vas[0], attn_out_vas[0], m_tot, attn_q_vh);
+                        try submitHcDownPhase(self, rk0, attn_s_hat_vas[0], attn_down_vas[0], attn_down_i8_vas[0], attn_down_sc_vas[0], attn_inj_vas[0], m_tot, false, false, false, false);
+                        try submitHcUpGateMixQuantA8M(self, rk0, attn_s_hat_vas[0], attn_up_vas[0], attn_up_i8_vas[0], attn_up_sc_vas[0], attn_out_vas[0], m_tot, attn_q_vh);
                         attn_early_q_quant_done = true;
                     } else if (w == 1 and !cur_s_hat_i8 and !cur_inj_ready and !cur_s_hat_skip_f16 and
                         canUseMetalHcUpGateMixQuantV5M(rk0, m_tot, attn_q_vh))
                     {
-                        try submitHcDownPhase(self, rk0, attn_s_hat_vas[0], attn_down_vas[0], 0, 0, attn_inj_vas[0], m_tot, false, false, false, false);
+                        try submitHcDownPhase(self, rk0, attn_s_hat_vas[0], attn_down_vas[0], attn_down_i8_vas[0], attn_down_sc_vas[0], attn_inj_vas[0], m_tot, false, false, false, false);
                         try submitHcUpGateMixQuantV5M(self, rk0, attn_s_hat_vas[0], attn_up_vas[0], attn_out_vas[0], m_tot, attn_q_vh);
                         attn_early_q_quant_done = true;
                     } else {
