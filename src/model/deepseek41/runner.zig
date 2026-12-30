@@ -961,7 +961,10 @@ pub const Ds41Kernels = struct {
     sparse_mla_mqa8_splitk_i8: ?hal.KernelDesc = null,
     sparse_mla_mqa8_splitk_ring: ?hal.KernelDesc = null,
     sparse_mla_mqa8_splitk_i8_ring: ?hal.KernelDesc = null,
-    sparse_mla_rkv: ?hal.KernelDesc = null,
+    sparse_mla_rkv_8b: ?hal.KernelDesc = null,
+    sparse_mla_rkv_6b: ?hal.KernelDesc = null,
+    sparse_mla_rkv_5b: ?hal.KernelDesc = null,
+    sparse_mla_rkv_4b: ?hal.KernelDesc = null,
     sparse_mla_splitk_reduce: ?hal.KernelDesc = null,
     mla_kv_resolve_meta: ?hal.KernelDesc = null,
     mla_kv_copy_misses: ?hal.KernelDesc = null,
@@ -1248,7 +1251,10 @@ pub const Ds41Kernels = struct {
         if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_rkv_mla.hsaco")) |rkv_mod| {
             try kernel_bundle.loadOptionalInto(&out, device, rkv_mod, .{
                 .kv_quant_rkv = "hix2_ds41_kv_quant_rkv",
-                .sparse_mla_rkv = "hix2_ds41_sparse_mla_rkv",
+                .sparse_mla_rkv_8b = "hix2_ds41_sparse_mla_rkv_8b",
+                .sparse_mla_rkv_6b = "hix2_ds41_sparse_mla_rkv_6b",
+                .sparse_mla_rkv_5b = "hix2_ds41_sparse_mla_rkv_5b",
+                .sparse_mla_rkv_4b = "hix2_ds41_sparse_mla_rkv_4b",
             }, .allow_missing);
         } else |_| {}
         if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_megakernel.hsaco")) |mega_mod| {
@@ -6918,7 +6924,13 @@ pub const Runner = struct {
                 }
                 if (need_mid_win_store) did_ring_win_store = true;
             } else if (rkv.main_kv_is_rkv) {
-                const rkv_mla_k = rk.k.sparse_mla_rkv orelse return error.MissingRkvKernel;
+                const rkv_mla_k = (switch (rkv.kv_mode) {
+                    .hi2_8b => rk.k.sparse_mla_rkv_8b,
+                    .hi2_6b => rk.k.sparse_mla_rkv_6b,
+                    .hi2_5b => rk.k.sparse_mla_rkv_5b,
+                    .hi2_4b => rk.k.sparse_mla_rkv_4b,
+                    else => null,
+                }) orelse return error.MissingRkvKernel;
                 const split_k: u32 = selectMlaSplitK(rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k);
                 const eff_split_k: u32 = if (slot_m <= 8) split_k else 1;
                 const main_va_rkv = if (kv_owner_opt) |ko| rkv.main_kv_vas[ko] else 0;
@@ -6951,7 +6963,7 @@ pub const Runner = struct {
                     .sink_rows = @intCast(RKV_SINK_ROWS),
                     .pad0 = 0,
                 };
-                try self.sub(rk, rkv_mla_k, .{ (n_heads_loc + 7) / 8, slot_m, eff_split_k }, .{ 256, 1, 1 }, rkv_args);
+                try self.sub(rk, rkv_mla_k, .{ (n_heads_loc + 3) / 4, slot_m, eff_split_k }, .{ 256, 1, 1 }, rkv_args);
                 if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_rkv_pos });
                 if (eff_split_k > 1) {
                     const red_args = abi.Hix2Ds41SparseMlaMqaArgs{
