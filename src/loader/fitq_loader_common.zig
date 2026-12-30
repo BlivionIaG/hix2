@@ -1498,12 +1498,21 @@ test "FITQ2 sorted BM16 Wave32 stays off for TP8 and unsupported shapes" {
     try t.expect(!ok(4, 0x1000, 2304, 5120, 5119));
 }
 
+pub const MoeTwoPassKernels = struct {
+    partition_hot: hal.KernelDesc,
+    gemm_i8_bm64_bn128: hal.KernelDesc,
+    decode_v4_lo: hal.KernelDesc,
+    decode_v4_hi: hal.KernelDesc,
+    decode_low: [5]?hal.KernelDesc = @splat(null), // fq0p5..fq1p5
+};
+
 pub const Fitq2Kernels = struct {
     grouped_wave32: ?hal.KernelDesc = null,
     plain8_wave32: ?hal.KernelDesc = null,
     bm16_wave32: ?hal.KernelDesc = null,
     v4_lo_bm32_bn64: ?hal.KernelDesc = null,
     v4_hi_bm32_bn64: ?hal.KernelDesc = null,
+    moe_twopass: ?MoeTwoPassKernels = null,
 
     loaded: bool = false,
     has_v4_split: bool = false,
@@ -1774,6 +1783,25 @@ pub const Fitq2Kernels = struct {
                         fk.by_code[ci].expand_tile = device.getKernel(verifier, "hix2_ds41_expand_tile_" ++ code_names[ci]) catch null;
                         fk.by_code[ci].verify_bytes = device.getKernel(verifier, "hix2_ds41_verify_bytes_" ++ code_names[ci]) catch null;
                     }
+                }
+            } else |_| {}
+            if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_fitq2_moe_twopass.hsaco")) |mtp_mod| {
+                const part_k = device.getKernel(mtp_mod, "hix2_ds41_fitq2_moe_partition_hot") catch null;
+                const gemm_k = device.getKernel(mtp_mod, "hix2_ds41_fitq2_moe_i8_gemm_a8_bm64_bn128") catch null;
+                const lo_k = device.getKernel(mtp_mod, "hix2_ds41_fitq2_moe_v4_lo_decode_hot_to_i8") catch null;
+                const hi_k = device.getKernel(mtp_mod, "hix2_ds41_fitq2_moe_v4_hi_decode_hot_to_i8") catch null;
+                if (part_k != null and gemm_k != null and lo_k != null and hi_k != null) {
+                    var low: [5]?hal.KernelDesc = @splat(null);
+                    inline for (.{ "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5" }, 0..) |nm, li| {
+                        low[li] = device.getKernel(mtp_mod, "hix2_ds41_fitq2_moe_" ++ nm ++ "_decode_hot_to_i8") catch null;
+                    }
+                    fk.moe_twopass = .{
+                        .partition_hot = part_k.?,
+                        .gemm_i8_bm64_bn128 = gemm_k.?,
+                        .decode_v4_lo = lo_k.?,
+                        .decode_v4_hi = hi_k.?,
+                        .decode_low = low,
+                    };
                 }
             } else |_| {}
         }

@@ -649,16 +649,202 @@ pub const Dispatch = union(enum) {
     grouped_verify: VerifyGroups,
 };
 
+pub const moe_twopass_max_slots: usize = 8;
+pub const moe_twopass_min_hot_tokens: u32 = 65; // ceil(M_e / 64) >= 2 -> strictly saves >= 1 full decode
+pub const moe_twopass_max_pool_bytes: usize = 64 * 1024 * 1024;
+pub const moe_twopass_max_experts: u32 = 512;
+
+pub const MoeTwoPassPartitionArgs = extern struct {
+    descs_va: u64,
+    cta_info_va: u64,
+    num_ctas_va: u64,
+    hot_cta_info_va: u64,
+    hot_num_ctas_va: u64,
+    cold_cta_info_va: u64,
+    cold_num_ctas_va: u64,
+    hot_slot_eids_va: u64,
+    num_hot_va: u64,
+    expert_mod: u32,
+    max_hot_slots: u32,
+    min_hot_tokens: u32,
+    eligible_mask: u32,
+};
+
+pub const MoeTwoPassDecodeHotArgs = extern struct {
+    descs_va: u64,
+    hot_slot_eids_va: u64,
+    num_hot_va: u64,
+    w_i8_base_va: u64,
+    slot_bytes: u64,
+    r0: u32,
+    ns: u32,
+    n_kt: u32,
+    expert_mod: u32,
+};
+
+pub const MoeTwoPassI8GemmArgs = extern struct {
+    x_i8_va: u64,
+    x_sc_va: u64,
+    x_sum_va: u64,
+    sorted_ids_va: u64,
+    hot_cta_info_va: u64,
+    hot_num_ctas_va: u64,
+    descs_va: u64,
+    w_i8_base_va: u64,
+    slot_bytes: u64,
+    out_va: u64,
+    x_src_div: u32,
+    expert_mod: u32,
+    r0: u32,
+    ns: u32,
+    K: u32,
+    out_stride: u32,
+    out_f32: u32,
+    _pad: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(MoeTwoPassPartitionArgs) != 88) @compileError("MoeTwoPassPartitionArgs size mismatch");
+    if (@sizeOf(MoeTwoPassDecodeHotArgs) != 56) @compileError("MoeTwoPassDecodeHotArgs size mismatch");
+    if (@sizeOf(MoeTwoPassI8GemmArgs) != 112) @compileError("MoeTwoPassI8GemmArgs size mismatch");
+}
+
+pub const MoeTwoPassPlan = struct {
+    r_total: u32,
+    k_total: u32,
+    n_kt: u32,
+    n_chunk: u32,
+    max_slots: u32,
+    slot_bytes: u64,
+    eligible_mask: u32,
+};
+
+fn alignUp256(v: u64) u64 {
+    return (v + 255) & ~@as(u64, 255);
+}
+
+pub fn moeTwoPassEligibleMask(kernels: *const fitq.MoeTwoPassKernels) u32 {
+    var mask: u32 = fitq.FITQ2_V4_LO_CODE_MASK | fitq.FITQ2_V4_HI_CODE_MASK;
+    inline for (0..5) |li| {
+        if (kernels.decode_low[li] != null) {
+            mask |= @as(u32, 1) << @intCast(abi.HIX2_FITQ_CODE_FQ0P5 + li);
+        }
+    }
+    return mask;
+}
+
+pub fn moeTwoPassPoolBytes(tokens: usize, hidden: u32, inter: u32) usize {
+    if (tokens < moe_twopass_min_hot_tokens or hidden == 0 or inter == 0) return 0;
+    const half_w13 = alignUp256(@as(u64, inter) * @as(u64, hidden));
+    const full_w2 = alignUp256(@as(u64, hidden) * @as(u64, inter));
+    const single_slot = @max(half_w13, full_w2);
+    if (single_slot == 0) return 0;
+    return @intCast(@min(@as(u64, moe_twopass_max_slots) * single_slot, @as(u64, moe_twopass_max_pool_bytes)));
+}
+
+pub fn moeTwoPassMetaBytes(tokens: usize, top_k: u32) usize {
+    if (tokens < moe_twopass_min_hot_tokens or top_k == 0) return 0;
+    const pairs = tokens * top_k;
+    const max_ctas_cap = (pairs / 64) + @min(pairs, moe_twopass_max_experts);
+    const cta_arr = std.mem.alignForward(usize, max_ctas_cap * @sizeOf(abi.Hix2MoeCtaInfo), 256);
+    const eids_arr = std.mem.alignForward(usize, moe_twopass_max_slots * @sizeOf(u32), 256);
+    return 2 * cta_arr + eids_arr + 3 * 256;
+}
+
+pub fn planMoeTwoPass(
+    r_total: u32,
+    k_total: u32,
+    pool_bytes: u64,
+    codes: u32,
+    eligible_mask: u32,
+    expert_count: u32,
+    m_tokens: u32,
+) ?MoeTwoPassPlan {
+    if (m_tokens < moe_twopass_min_hot_tokens) return null;
+    if (expert_count == 0 or expert_count > moe_twopass_max_experts) return null;
+    if (r_total == 0 or k_total == 0 or (r_total & 15) != 0 or (k_total & 15) != 0) return null;
+    if ((codes & eligible_mask) == 0) return null;
+
+    const k64: u64 = k_total;
+    const full_slot_bytes = alignUp256(@as(u64, r_total) * k64);
+    const min_chunk_bytes = alignUp256(@as(u64, @min(r_total, 128)) * k64);
+    if (pool_bytes < min_chunk_bytes) return null;
+
+    // Prefer keeping full matrix per slot if >= 2 slots fit; else chunk r_total in 128-row steps.
+    var n_chunk: u32 = r_total;
+    var slot_bytes: u64 = full_slot_bytes;
+    const target_per_slot = @max(min_chunk_bytes, pool_bytes / moe_twopass_max_slots);
+    if (full_slot_bytes > target_per_slot) {
+        const max_fit_rows: u32 = @intCast(@min(@as(u64, r_total), target_per_slot / k64));
+        const aligned_rows: u32 = (max_fit_rows / 128) * 128;
+        if (aligned_rows == 0) return null;
+        n_chunk = aligned_rows;
+        slot_bytes = alignUp256(@as(u64, n_chunk) * k64);
+        if (slot_bytes > pool_bytes) return null;
+    }
+    const max_slots: u32 = @intCast(@min(@as(u64, moe_twopass_max_slots), pool_bytes / slot_bytes));
+    if (max_slots == 0) return null;
+    return .{
+        .r_total = r_total,
+        .k_total = k_total,
+        .n_kt = k_total / 16,
+        .n_chunk = n_chunk,
+        .max_slots = max_slots,
+        .slot_bytes = slot_bytes,
+        .eligible_mask = eligible_mask,
+    };
+}
+
+pub const MoeTwoPassScratch = struct {
+    pool_va: u64,
+    pool_bytes: u64,
+    hot_cta_info_va: u64,
+    cold_cta_info_va: u64,
+    hot_num_ctas_va: u64,
+    cold_num_ctas_va: u64,
+    hot_slot_eids_va: u64,
+    num_hot_va: u64,
+    max_ctas_cap: usize,
+
+    pub fn alloc(arena: *arena_mod.VramArena, tokens: u32, top_k: u32, hidden: u32, inter: u32) !?MoeTwoPassScratch {
+        const pool_bytes = moeTwoPassPoolBytes(tokens, hidden, inter);
+        if (pool_bytes == 0) return null;
+        const pairs = @as(usize, tokens) * top_k;
+        const max_ctas_cap = (pairs / 64) + @min(pairs, moe_twopass_max_experts);
+        const cta_bytes = max_ctas_cap * @sizeOf(abi.Hix2MoeCtaInfo);
+        const pool = try arena.alloc(pool_bytes, 256);
+        const hot_ci = try arena.alloc(cta_bytes, 256);
+        const cold_ci = try arena.alloc(cta_bytes, 256);
+        const hot_n = try arena.alloc(@sizeOf(u32), 256);
+        const cold_n = try arena.alloc(@sizeOf(u32), 256);
+        const slot_eids = try arena.alloc(moe_twopass_max_slots * @sizeOf(u32), 256);
+        const num_hot = try arena.alloc(@sizeOf(u32), 256);
+        return .{
+            .pool_va = pool.va,
+            .pool_bytes = pool.size,
+            .hot_cta_info_va = hot_ci.va,
+            .cold_cta_info_va = cold_ci.va,
+            .hot_num_ctas_va = hot_n.va,
+            .cold_num_ctas_va = cold_n.va,
+            .hot_slot_eids_va = slot_eids.va,
+            .num_hot_va = num_hot.va,
+            .max_ctas_cap = max_ctas_cap,
+        };
+    }
+};
+
 pub const Forward = struct {
     kernels: fitq.Fitq2Kernels,
     input: fitq2_projection.Scratch,
     intermediate: fitq2_projection.Scratch,
     gate_up: arena_mod.VramSlice,
+    moe_twopass: ?MoeTwoPassScratch = null,
 
     pub fn scratchBytes(tokens: usize, top_k: u32, hidden: u32, inter: u32) usize {
         const pairs = tokens * top_k;
         return tokens * (hidden + 8 * ((@as(usize, hidden) + 127) / 128)) +
-            pairs * (5 * @as(usize, inter) + 8 * ((@as(usize, inter) + 127) / 128)) + 7 * 128;
+            pairs * (5 * @as(usize, inter) + 8 * ((@as(usize, inter) + 127) / 128)) + 7 * 128 +
+            moeTwoPassPoolBytes(tokens, hidden, inter) + moeTwoPassMetaBytes(tokens, top_k);
     }
 
     pub fn init(arena: *arena_mod.VramArena, kernels: fitq.Fitq2Kernels, tokens: u32, top_k: u32, hidden: u32, inter: u32) !Forward {
@@ -669,6 +855,10 @@ pub const Forward = struct {
             .input = try fitq2_projection.Scratch.alloc(arena, tokens, hidden),
             .intermediate = try fitq2_projection.Scratch.alloc(arena, pairs, inter),
             .gate_up = try arena.alloc(@as(usize, pairs) * 2 * inter * @sizeOf(f16), 128),
+            .moe_twopass = if (kernels.moe_twopass != null)
+                try MoeTwoPassScratch.alloc(arena, tokens, top_k, hidden, inter)
+            else
+                null,
         };
     }
 
@@ -779,6 +969,104 @@ pub const Forward = struct {
         if (dispatch == .routed) {
             return self.submitMixedMatmulRouted(device, q, codes, k_cols, tokens, args, opts);
         }
+        var effective_dispatch = dispatch;
+        var cold_first_barrier = opts.barrier;
+        if (dispatch == .grouped_prefill and dispatch.grouped_prefill.rows == 64) {
+            if (self.kernels.moe_twopass) |mtp_k| {
+                if (self.moe_twopass) |tp_s| {
+                    const eligible_mask = moeTwoPassEligibleMask(&mtp_k);
+                    if (planMoeTwoPass(args.out_stride, k_cols, tp_s.pool_bytes, codes, eligible_mask, args.expert_mod, args.m_tokens)) |plan| {
+                        const tiles = dispatch.grouped_prefill;
+                        const padding = @as(u64, 63) * @min(args.m_tokens, args.expert_mod);
+                        const max_ctas: u32 = @intCast((args.m_tokens + padding) / 64);
+                        if (max_ctas <= tp_s.max_ctas_cap) {
+                            const part_args: MoeTwoPassPartitionArgs = .{
+                                .descs_va = args.desc_va,
+                                .cta_info_va = tiles.cta_info_va,
+                                .num_ctas_va = tiles.num_ctas_va,
+                                .hot_cta_info_va = tp_s.hot_cta_info_va,
+                                .hot_num_ctas_va = tp_s.hot_num_ctas_va,
+                                .cold_cta_info_va = tp_s.cold_cta_info_va,
+                                .cold_num_ctas_va = tp_s.cold_num_ctas_va,
+                                .hot_slot_eids_va = tp_s.hot_slot_eids_va,
+                                .num_hot_va = tp_s.num_hot_va,
+                                .expert_mod = args.expert_mod,
+                                .max_hot_slots = plan.max_slots,
+                                .min_hot_tokens = moe_twopass_min_hot_tokens,
+                                .eligible_mask = plan.eligible_mask,
+                            };
+                            try device.submitKernelEx(q, mtp_k.partition_hot, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&part_args), null, opts);
+
+                            var r0: u32 = 0;
+                            while (r0 < plan.r_total) : (r0 += plan.n_chunk) {
+                                const ns = @min(plan.n_chunk, plan.r_total - r0);
+                                const dec_args: MoeTwoPassDecodeHotArgs = .{
+                                    .descs_va = args.desc_va,
+                                    .hot_slot_eids_va = tp_s.hot_slot_eids_va,
+                                    .num_hot_va = tp_s.num_hot_va,
+                                    .w_i8_base_va = tp_s.pool_va,
+                                    .slot_bytes = plan.slot_bytes,
+                                    .r0 = r0,
+                                    .ns = ns,
+                                    .n_kt = plan.n_kt,
+                                    .expert_mod = args.expert_mod,
+                                };
+                                const dec_tiles = ((ns + 15) / 16) * plan.n_kt;
+                                const dec_gx = (dec_tiles + 15) / 16;
+                                var dec_first = true;
+                                if ((codes & fitq.FITQ2_V4_LO_CODE_MASK) != 0) {
+                                    const d_opts: hal.DispatchOpts = .{ .flush_doorbell = false, .barrier = dec_first };
+                                    try device.submitKernelEx(q, mtp_k.decode_v4_lo, .{ dec_gx, plan.max_slots, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dec_args), null, d_opts);
+                                    dec_first = false;
+                                }
+                                if ((codes & fitq.FITQ2_V4_HI_CODE_MASK) != 0) {
+                                    const d_opts: hal.DispatchOpts = .{ .flush_doorbell = false, .barrier = dec_first };
+                                    try device.submitKernelEx(q, mtp_k.decode_v4_hi, .{ dec_gx, plan.max_slots, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dec_args), null, d_opts);
+                                    dec_first = false;
+                                }
+                                inline for (0..5) |li| {
+                                    const bit = @as(u32, 1) << @intCast(abi.HIX2_FITQ_CODE_FQ0P5 + li);
+                                    if ((codes & bit) != 0) {
+                                        if (mtp_k.decode_low[li]) |dk| {
+                                            const d_opts: hal.DispatchOpts = .{ .flush_doorbell = false, .barrier = dec_first };
+                                            try device.submitKernelEx(q, dk, .{ dec_gx, plan.max_slots, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&dec_args), null, d_opts);
+                                            dec_first = false;
+                                        }
+                                    }
+                                }
+                                const mm_args: MoeTwoPassI8GemmArgs = .{
+                                    .x_i8_va = args.x_i8_va,
+                                    .x_sc_va = args.x_sc_va,
+                                    .x_sum_va = args.x_sum_va,
+                                    .sorted_ids_va = tiles.sorted_ids_va,
+                                    .hot_cta_info_va = tp_s.hot_cta_info_va,
+                                    .hot_num_ctas_va = tp_s.hot_num_ctas_va,
+                                    .descs_va = args.desc_va,
+                                    .w_i8_base_va = tp_s.pool_va,
+                                    .slot_bytes = plan.slot_bytes,
+                                    .out_va = args.out_va,
+                                    .x_src_div = args.x_src_div,
+                                    .expert_mod = args.expert_mod,
+                                    .r0 = r0,
+                                    .ns = ns,
+                                    .K = plan.k_total,
+                                    .out_stride = args.out_stride,
+                                    .out_f32 = args.out_f32,
+                                };
+                                try device.submitKernelEx(q, mtp_k.gemm_i8_bm64_bn128, .{ max_ctas, (ns + 127) / 128, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mm_args), null, .{ .flush_doorbell = false, .barrier = true });
+                            }
+                            effective_dispatch = .{ .grouped_prefill = .{
+                                .sorted_ids_va = tiles.sorted_ids_va,
+                                .cta_info_va = tp_s.cold_cta_info_va,
+                                .num_ctas_va = tp_s.cold_num_ctas_va,
+                                .rows = 64,
+                            } };
+                            cold_first_barrier = false;
+                        }
+                    }
+                }
+            }
+        }
         var pending = codes;
         var first_dispatch = true;
         for ([_]struct { mask: u32, kernels: fitq.Fitq2CodeKernels, bm32: ?hal.KernelDesc }{
@@ -787,8 +1075,8 @@ pub const Forward = struct {
         }) |group| {
             if (self.kernels.has_v4_split and @popCount(pending & group.mask) > 1) {
                 var k_opts = opts;
-                if (!first_dispatch) k_opts.barrier = false;
-                try submitMatmul(device, q, group.kernels, group.bm32, args, dispatch, k_opts);
+                k_opts.barrier = if (first_dispatch) cold_first_barrier else false;
+                try submitMatmul(device, q, group.kernels, group.bm32, args, effective_dispatch, k_opts);
                 first_dispatch = false;
                 pending &= ~group.mask;
             }
@@ -803,8 +1091,8 @@ pub const Forward = struct {
             else
                 null;
             var k_opts = opts;
-            if (!first_dispatch) k_opts.barrier = false;
-            try submitMatmul(device, q, self.kernels.forCode(code), bm32, args, dispatch, k_opts);
+            k_opts.barrier = if (first_dispatch) cold_first_barrier else false;
+            try submitMatmul(device, q, self.kernels.forCode(code), bm32, args, effective_dispatch, k_opts);
             first_dispatch = false;
         }
     }
@@ -1464,4 +1752,35 @@ test "GroupedTiles.selectRows picks BM16/BM32/BM64 for DSv4.1 TP4 shapes" {
     try t.expectEqual(@as(u32, 64), GroupedTiles.selectRows(12288, 96, true, true, true, true));
     // Fallback to BM16 when BM64 kernels are not loaded
     try t.expectEqual(@as(u32, 16), GroupedTiles.selectRows(12288, 96, true, false, true, false));
+}
+
+test "planMoeTwoPass handles DSv4.1 TP4 gate_up/down chunking, plain8 skip, and small-M gating" {
+    const t = std.testing;
+    const pool = moeTwoPassPoolBytes(2048, 5120, 1536);
+    try t.expectEqual(@as(usize, 8 * 7_864_320), pool); // 60 MiB (8 x 7.5 MiB)
+    try t.expectEqual(@as(usize, 0), moeTwoPassPoolBytes(64, 5120, 1536));
+    try t.expectEqual(@as(usize, 0), moeTwoPassMetaBytes(64, 8));
+
+    const v4_mask = fitq.FITQ2_V4_LO_CODE_MASK | fitq.FITQ2_V4_HI_CODE_MASK;
+    // DSv4.1 TP4 gate_up: 3072 x 5120 -> 2 chunks of 1536 rows (7.5 MiB/slot x 8 slots)
+    const gu = planMoeTwoPass(3072, 5120, pool, @as(u32, 1) << abi.HIX2_FITQ_CODE_FQ4, v4_mask, 96, 16384).?;
+    try t.expectEqual(@as(u32, 1536), gu.n_chunk);
+    try t.expectEqual(@as(u32, 8), gu.max_slots);
+    try t.expectEqual(@as(u32, 320), gu.n_kt);
+    try t.expect(gu.slot_bytes * gu.max_slots <= pool);
+
+    // DSv4.1 TP4 down: 5120 x 1536 -> 1 full chunk of 5120 rows (7.5 MiB/slot x 8 slots)
+    const dn = planMoeTwoPass(5120, 1536, pool, @as(u32, 1) << abi.HIX2_FITQ_CODE_FQ5, v4_mask, 96, 16384).?;
+    try t.expectEqual(@as(u32, 5120), dn.n_chunk);
+    try t.expectEqual(@as(u32, 8), dn.max_slots);
+    try t.expectEqual(@as(u32, 96), dn.n_kt);
+
+    // Plain8-only bank is skipped
+    try t.expect(planMoeTwoPass(5120, 1536, pool, @as(u32, 1) << abi.HIX2_FITQ_CODE_V2_PLAIN8, v4_mask, 96, 16384) == null);
+    // Below min_hot_tokens threshold (<= 64) is skipped
+    try t.expect(planMoeTwoPass(5120, 1536, pool, @as(u32, 1) << abi.HIX2_FITQ_CODE_FQ4, v4_mask, 96, 64) == null);
+    // Too many experts for LDS table is skipped
+    try t.expect(planMoeTwoPass(5120, 1536, pool, @as(u32, 1) << abi.HIX2_FITQ_CODE_FQ4, v4_mask, 513, 16384) == null);
+    // Unaligned K or R is skipped
+    try t.expect(planMoeTwoPass(5120, 1528, pool, @as(u32, 1) << abi.HIX2_FITQ_CODE_FQ4, v4_mask, 96, 16384) == null);
 }

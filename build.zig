@@ -3269,6 +3269,18 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_ds41_fitq2_decode_loan_copy_gate", .max_vgprs = "40", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_fitq2_decode_loan_copy_pipelined", .max_vgprs = "40", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
+
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_fitq2_moe_twopass.hip", "dsv41_fitq2_moe_twopass", isa_audit_step, &.{
+        .{ .name = "hix2_ds41_fitq2_moe_partition_hot", .max_vgprs = "48", .max_sgprs = "64", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_ds41_fitq2_moe_fq0p5_decode_hot_to_i8", .max_vgprs = "48", .max_sgprs = "64", .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_ds41_fitq2_moe_fq0p75_decode_hot_to_i8", .max_vgprs = "48", .max_sgprs = "64", .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_ds41_fitq2_moe_fq1_decode_hot_to_i8", .max_vgprs = "48", .max_sgprs = "64", .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_ds41_fitq2_moe_fq1p25_decode_hot_to_i8", .max_vgprs = "48", .max_sgprs = "64", .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_ds41_fitq2_moe_fq1p5_decode_hot_to_i8", .max_vgprs = "48", .max_sgprs = "64", .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_ds41_fitq2_moe_v4_lo_decode_hot_to_i8", .max_vgprs = "48", .max_sgprs = "64", .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_ds41_fitq2_moe_v4_hi_decode_hot_to_i8", .max_vgprs = "48", .max_sgprs = "64", .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_ds41_fitq2_moe_i8_gemm_a8_bm64_bn128", .max_vgprs = i8_gemm_vgprs, .max_sgprs = "92", .require_insns = req_gemm_bn128, .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+    });
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_moe.hip", "dsv41_moe", isa_audit_step, &.{
         .{ .name = "hix2_ds41_router", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_router_p1", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
