@@ -1363,14 +1363,14 @@ pub const DeepSeek41Engine = struct {
         }
     }
 
-    fn maybeSnapshotSlot(self: *DeepSeek41Engine, sl: *Slot, pinned_idx: ?*usize) void {
-        if (self.host_prefix_cache.max_bytes == 0 or sl.kv.kv_ring_active) return;
+    fn maybeSnapshotSlot(self: *DeepSeek41Engine, sl: *Slot, pinned_idx: ?*usize) struct { ms: f64, bytes: usize } {
+        if (self.host_prefix_cache.max_bytes == 0 or sl.kv.kv_ring_active) return .{ .ms = 0.0, .bytes = 0 };
         const pos = sl.processed_pos;
-        if (pos < self.host_prefix_cache.min_tokens or pos > sl.history.items.len) return;
+        if (pos < self.host_prefix_cache.min_tokens or pos > sl.history.items.len) return .{ .ms = 0.0, .bytes = 0 };
         const toks = sl.history.items[0..pos];
         if (self.host_prefix_cache.hasExact(toks, sl.steer_cache_salt)) {
             self.clearSlotPendingCkpts(sl);
-            return;
+            return .{ .ms = 0.0, .bytes = 0 };
         }
         var moved_pending_bytes: usize = 0;
         for (sl.pending_ckpts.items) |*ck| moved_pending_bytes +|= ck.total_bytes;
@@ -1380,14 +1380,16 @@ pub const DeepSeek41Engine = struct {
         const need_total = est_snap_bytes +| moved_pending_bytes;
         if (est_snap_bytes == 0 or need_total > self.host_prefix_cache.max_bytes) {
             self.clearSlotPendingCkpts(sl);
-            return;
+            return .{ .ms = 0.0, .bytes = 0 };
         }
         while (self.host_prefix_cache.used_bytes +| self.host_prefix_cache.pending_ckpt_bytes +| est_snap_bytes > self.host_prefix_cache.max_bytes) {
             if (!self.host_prefix_cache.evictOneLru(self.allocator, pinned_idx)) {
                 self.clearSlotPendingCkpts(sl);
-                return;
+                return .{ .ms = 0.0, .bytes = 0 };
             }
         }
+        const do_prof_h = self.rn.prof_phases or self.rn.prof_prefill;
+        const t0 = if (do_prof_h) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
         const snap = HostPrefixSnapshot.captureFromSlot(
             self.allocator,
             self.device,
@@ -1398,10 +1400,13 @@ pub const DeepSeek41Engine = struct {
             sl.sampling.prompt_cache_key_hash,
             sl.last_used,
             &sl.pending_ckpts,
-        ) catch return;
+        ) catch return .{ .ms = 0.0, .bytes = 0 };
+        const snap_bytes = snap.total_bytes -| moved_pending_bytes;
         // Ownership of `sl.pending_ckpts` transferred into `snap`; debit pending before `insert()` charges `used_bytes`.
         self.host_prefix_cache.pending_ckpt_bytes -|= moved_pending_bytes;
         self.host_prefix_cache.insert(self.allocator, snap, pinned_idx) catch {};
+        const ms = if (do_prof_h) @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(self.rn.io, .awake)).nanoseconds)) / 1.0e6 else 0.0;
+        return .{ .ms = ms, .bytes = snap_bytes };
     }
 
     pub fn computeAdaptivePrefillChunk(
@@ -1508,7 +1513,7 @@ pub const DeepSeek41Engine = struct {
             var pinned_entry_idx: usize = if (use_snap) snap_match.?.entry_idx else 0;
             if (use_snap or hit_slot != sl) {
                 const pinned_ptr: ?*usize = if (use_snap) &pinned_entry_idx else null;
-                self.maybeSnapshotSlot(sl, pinned_ptr);
+                _ = self.maybeSnapshotSlot(sl, pinned_ptr);
             }
             self.clearSlotPendingCkpts(sl);
 
@@ -1910,6 +1915,9 @@ pub const DeepSeek41Engine = struct {
                 }
                 break :blk_ba batch_alphas_buf[0..batch_len];
             } else null;
+            var dec_sampling_ms: f64 = 0.0;
+            const do_prof_d = self.rn.prof_phases;
+            const t_d_sched0 = if (do_prof_d) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
             try self.rn.forwardBatchStepWithOptAlphas(
                 batch_refs[0..batch_len],
                 batch_toks[0..batch_len],
@@ -1917,6 +1925,7 @@ pub const DeepSeek41Engine = struct {
                 self.mtp_rt != null,
                 batch_alphas,
             );
+            const t_d_after_fwd = if (do_prof_d) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
             for (0..batch_len) |bi| {
                 const sl_b = &self.slots[batch_idxs[bi]];
                 const pos_b = batch_refs[bi].start_pos;
@@ -1936,8 +1945,17 @@ pub const DeepSeek41Engine = struct {
                         try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], taps_vas[0 .. n_ep_peers + 1], 1, pos_b);
                     }
                 }
+                const t_ds0 = if (do_prof_d) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
                 const tok_b = try self.pickNextTokenAtRow(sl_b, batch_greedy[bi], bi);
+                if (do_prof_d) dec_sampling_ms += @as(f64, @floatFromInt(t_ds0.durationTo(std.Io.Timestamp.now(self.rn.io, .awake)).nanoseconds)) / 1.0e6;
                 _ = try self.emitSlotToken(sl_b, tok_b, pos_b + 1);
+            }
+            if (do_prof_d) {
+                const fwd_ms = @as(f64, @floatFromInt(t_d_sched0.durationTo(t_d_after_fwd).nanoseconds)) / 1.0e6;
+                std.debug.print(
+                    "[DSV41-HOST-PROF m={d} pos={d} path={s}] engram_host={d:.2}ms fwd={d:.2}ms sampling={d:.2}ms d2h_sync={d:.2}ms\n",
+                    .{ batch_len, batch_refs[0].start_pos, @tagName(self.rn.last_step_path), self.rn.last_engram_host_ms, fwd_ms, dec_sampling_ms, self.rn.last_d2h_sync_ms },
+                );
             }
             self.rr_cursor = nextBatchCursor(n, first_skipped_ready, batch_idxs[batch_len - 1]);
             return true;
@@ -2014,8 +2032,11 @@ pub const DeepSeek41Engine = struct {
                     .ngram_opt = &sl.ngram,
                 };
             } else null;
+            const do_prof_h = self.rn.prof_phases or self.rn.prof_prefill;
+            const t_sched0 = if (do_prof_h) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
             const cap_resid_here = (self.rn.resid_capture != null and next_pos == sl.orig_prompt_len);
             const t_pf0 = std.Io.Timestamp.now(self.rn.io, .awake);
+            const sched_ms = if (do_prof_h) @as(f64, @floatFromInt(t_sched0.durationTo(t_pf0).nanoseconds)) / 1.0e6 else 0.0;
             const greedy = try self.rn.forwardStepWithPrefetchOpts(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint, sl.sampling.steer_alpha, cap_resid_here);
             if (self.mtp_rt) |*mr| {
                 if (sl.mtp_kv) |*mk| {
@@ -2037,6 +2058,8 @@ pub const DeepSeek41Engine = struct {
             self.total_prefill_tokens_computed += chunk;
             self.pf_cursor = (idx + 1) % n;
 
+            var ckpt_d2h_ms: f64 = 0.0;
+            var ckpt_d2h_bytes: usize = 0;
             if (save_ckpts and
                 sl.processed_pos < sl.orig_prompt_len and
                 (sl.processed_pos % eff_ckpt_interval) == 0 and
@@ -2044,8 +2067,13 @@ pub const DeepSeek41Engine = struct {
             {
                 const est_ck_bytes = WindowCheckpoint.estimateBytes(&sl.kv);
                 if (self.host_prefix_cache.reservePendingCheckpointBytes(self.allocator, est_ck_bytes, &sl.pending_ckpts)) {
+                    const t_ck0 = if (do_prof_h) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
                     if (WindowCheckpoint.capture(self.allocator, self.device, &sl.kv, sl.processed_pos)) |ck| {
                         const ck_bytes = ck.total_bytes;
+                        if (do_prof_h) {
+                            ckpt_d2h_ms = @as(f64, @floatFromInt(t_ck0.durationTo(std.Io.Timestamp.now(self.rn.io, .awake)).nanoseconds)) / 1.0e6;
+                            ckpt_d2h_bytes = ck_bytes;
+                        }
                         if (sl.pending_ckpts.append(self.allocator, ck)) {
                             self.host_prefix_cache.pending_ckpt_bytes +|= ck_bytes;
                         } else |_| {
@@ -2056,16 +2084,41 @@ pub const DeepSeek41Engine = struct {
                 }
             }
 
+            var snap_d2h_ms: f64 = 0.0;
+            var snap_d2h_bytes: usize = 0;
+            var sampling_ms: f64 = 0.0;
             if (sl.processed_pos == sl.orig_prompt_len) {
-                self.maybeSnapshotSlot(sl, null);
+                const snap_res = self.maybeSnapshotSlot(sl, null);
+                snap_d2h_ms = snap_res.ms;
+                snap_d2h_bytes = snap_res.bytes;
                 if (sl.sampling.max_tokens == 0) {
                     sl.generated_count = 0;
                     try self.finishSlot(sl, null, "length");
                 } else {
+                    const t_s0 = if (do_prof_h) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
                     const tok = try self.pickNextToken(sl, greedy);
+                    if (do_prof_h) sampling_ms = @as(f64, @floatFromInt(t_s0.durationTo(std.Io.Timestamp.now(self.rn.io, .awake)).nanoseconds)) / 1.0e6;
                     sl.generated_count = 0;
                     _ = try self.emitSlotToken(sl, tok, sl.processed_pos);
                 }
+            }
+            if (do_prof_h) {
+                std.debug.print(
+                    "[DSV41-HOST-PROF m={d} pos={d} path={s}] engram_host={d:.2}ms ckpt_d2h={d:.2}ms ({d:.1}MB) snap_d2h={d:.2}ms ({d:.1}MB) sampling={d:.2}ms d2h_sync={d:.2}ms sched={d:.2}ms\n",
+                    .{
+                        chunk,
+                        start_pos,
+                        @tagName(self.rn.last_step_path),
+                        self.rn.last_engram_host_ms,
+                        ckpt_d2h_ms,
+                        @as(f64, @floatFromInt(ckpt_d2h_bytes)) / (1024.0 * 1024.0),
+                        snap_d2h_ms,
+                        @as(f64, @floatFromInt(snap_d2h_bytes)) / (1024.0 * 1024.0),
+                        sampling_ms,
+                        self.rn.last_d2h_sync_ms,
+                        sched_ms,
+                    },
+                );
             }
             return true;
         }
