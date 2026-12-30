@@ -903,15 +903,30 @@ pub const LayerPlan = struct {
         tp: weights.TpShardPlan,
         layer: u32,
     ) !LayerPlan {
+        return resolveWithPerm(allocator, src, mc, tp, layer, null);
+    }
+
+    pub fn resolveWithPerm(
+        allocator: std.mem.Allocator,
+        src: fitq.Fitq2Source,
+        mc: *const model_config.ModelConfig,
+        tp: weights.TpShardPlan,
+        layer: u32,
+        expert_perm: ?[]const u32,
+    ) !LayerPlan {
         if (tp.moe_tp_world != 1 or tp.moe_ep_world == 0 or tp.moe_ep_rank >= tp.moe_ep_world or
             tp.n_experts_local == 0 or tp.n_experts_local * tp.moe_ep_world != mc.n_routed_experts)
         {
             return error.UnsupportedFitq2ExpertPlacement;
         }
+        if (expert_perm) |p| {
+            if (p.len != mc.n_routed_experts) return error.InvalidFitq2ExpertOrder;
+        }
         const experts = try allocator.alloc(Expert, tp.n_experts_local);
         errdefer allocator.free(experts);
         for (experts, 0..) |*expert, local_id| {
-            const global_id: u32 = @intCast(local_id * tp.moe_ep_world + tp.moe_ep_rank);
+            const striped_id: u32 = @intCast(local_id * tp.moe_ep_world + tp.moe_ep_rank);
+            const global_id: u32 = if (expert_perm) |p| p[striped_id] else striped_id;
             const records = try weights.fitq2ExpertRecords(&src, mc, layer, global_id);
             expert.* = .{
                 .local_id = @intCast(local_id),
@@ -1182,6 +1197,208 @@ test "DecodeStage.tagStride keeps per-layer tags and frequency history disjoint"
     const desc_and_list = 2 * experts * @sizeOf(abi.Hix2FitqDesc) +
         DecodeStage.copy_list_words * @sizeOf(u32) + 3 * 64;
     try t.expectEqual(desc_and_list + min_cache_bytes, DecodeStage.scratchBytes(experts, layers));
+}
+
+/// Parses `layers.{l}.ffn.experts.{e}.gate_up.n` activation counts from `fitq_stats.json`.
+/// Returns null if the JSON is incomplete or malformed so model load never fails.
+pub fn parseFitq2StatsCounts(
+    allocator: std.mem.Allocator,
+    json: []const u8,
+    num_layers: usize,
+    n_routed_experts: usize,
+) !?[]u64 {
+    if (num_layers == 0 or n_routed_experts == 0) return null;
+    const total = try std.math.mul(usize, num_layers, n_routed_experts);
+    const counts = try allocator.alloc(u64, total);
+    errdefer allocator.free(counts);
+    const seen = try allocator.alloc(bool, total);
+    defer allocator.free(seen);
+    @memset(counts, 0);
+    @memset(seen, false);
+    var seen_count: usize = 0;
+
+    var scanner = std.json.Scanner.initCompleteInput(allocator, json);
+    defer scanner.deinit();
+    var depth: usize = 0;
+    var in_stats = false;
+    var stats_depth: usize = 0;
+    var cur_layer: usize = 0;
+    var cur_expert: usize = 0;
+    var has_entry = false;
+    var cur_entry_depth: usize = 0;
+    var want_n = false;
+
+    while (true) {
+        const tok = scanner.next() catch {
+            allocator.free(counts);
+            return null;
+        };
+        switch (tok) {
+            .end_of_document => break,
+            .object_begin => depth += 1,
+            .object_end => {
+                if (in_stats and has_entry and depth == cur_entry_depth) {
+                    has_entry = false;
+                    want_n = false;
+                }
+                if (in_stats and depth == stats_depth) in_stats = false;
+                if (depth > 0) depth -= 1;
+            },
+            .string, .allocated_string => |s| {
+                if (!in_stats and depth == 1 and std.mem.eql(u8, s, "stats")) {
+                    in_stats = true;
+                    stats_depth = 2;
+                } else if (in_stats and depth == stats_depth and !has_entry) {
+                    const pfx = "layers.";
+                    const sfx = ".gate_up";
+                    const sep = ".ffn.experts.";
+                    if (std.mem.startsWith(u8, s, pfx) and std.mem.endsWith(u8, s, sfx)) {
+                        const mid = s[pfx.len .. s.len - sfx.len];
+                        if (std.mem.indexOf(u8, mid, sep)) |pos| {
+                            const li = std.fmt.parseInt(usize, mid[0..pos], 10) catch continue;
+                            const ei = std.fmt.parseInt(usize, mid[pos + sep.len ..], 10) catch continue;
+                            if (li < num_layers and ei < n_routed_experts) {
+                                cur_layer = li;
+                                cur_expert = ei;
+                                has_entry = true;
+                                cur_entry_depth = stats_depth + 1;
+                            }
+                        }
+                    }
+                } else if (in_stats and has_entry and depth == cur_entry_depth) {
+                    want_n = std.mem.eql(u8, s, "n");
+                } else {
+                    want_n = false;
+                }
+            },
+            .number, .allocated_number => |num_s| {
+                if (want_n) {
+                    want_n = false;
+                    if (has_entry) {
+                        const idx = cur_layer * n_routed_experts + cur_expert;
+                        const val = std.fmt.parseInt(u64, num_s, 10) catch blk_f: {
+                            const f = std.fmt.parseFloat(f64, num_s) catch {
+                                allocator.free(counts);
+                                return null;
+                            };
+                            if (!(f >= 0)) {
+                                allocator.free(counts);
+                                return null;
+                            }
+                            break :blk_f @as(u64, @intFromFloat(f));
+                        };
+                        if (!seen[idx]) {
+                            seen[idx] = true;
+                            seen_count += 1;
+                        }
+                        counts[idx] = val;
+                    }
+                }
+            },
+            else => {
+                if (want_n) want_n = false;
+            },
+        }
+    }
+    if (seen_count != total) {
+        allocator.free(counts);
+        return null;
+    }
+    return counts;
+}
+
+/// 2D LPT EP expert dealing: balances total activation mass across all `ep_world`
+/// ranks while keeping each rank's experts sorted descending by heat at striped
+/// global IDs `local_id * ep_world + rank` (so `perm[new_global_id] = old_global_id`).
+/// Permuting router gate rows by `perm` lets existing kernels route with zero overhead.
+pub fn buildLptEpPerm(
+    allocator: std.mem.Allocator,
+    layer_counts: []const u64,
+    ep_world: u32,
+    layer: u32,
+) ![]u32 {
+    const ne = layer_counts.len;
+    const perm = try allocator.alloc(u32, ne);
+    errdefer allocator.free(perm);
+    if (ep_world <= 1 or ne == 0 or (ne % ep_world) != 0) {
+        for (0..ne) |i| perm[i] = @intCast(i);
+        return perm;
+    }
+    const w: usize = ep_world;
+    const n_per_rank: usize = ne / w;
+    const order = try allocator.alloc(u32, ne);
+    defer allocator.free(order);
+    for (0..ne) |i| order[i] = @intCast(i);
+    std.mem.sort(u32, order, layer_counts, struct {
+        fn gt(ctx: []const u64, a: u32, b: u32) bool {
+            if (ctx[a] != ctx[b]) return ctx[a] > ctx[b];
+            return a < b;
+        }
+    }.gt);
+
+    const rank_mass = try allocator.alloc(u128, w);
+    defer allocator.free(rank_mass);
+    const rank_fill = try allocator.alloc(usize, w);
+    defer allocator.free(rank_fill);
+    @memset(rank_mass, 0);
+    @memset(rank_fill, 0);
+
+    for (order) |old_geid| {
+        var best_r: usize = 0;
+        var found = false;
+        for (0..w) |step| {
+            const r = (step + layer) % w;
+            if (rank_fill[r] >= n_per_rank) continue;
+            if (!found or rank_mass[r] < rank_mass[best_r] or
+                (rank_mass[r] == rank_mass[best_r] and rank_fill[r] < rank_fill[best_r]))
+            {
+                best_r = r;
+                found = true;
+            }
+        }
+        const local_id = rank_fill[best_r];
+        perm[local_id * w + best_r] = old_geid;
+        rank_fill[best_r] += 1;
+        rank_mass[best_r] += layer_counts[old_geid];
+    }
+    return perm;
+}
+
+test "parseFitq2StatsCounts and buildLptEpPerm balance skewed EP ranks deterministically" {
+    const t = std.testing;
+    const json =
+        \\{
+        \\  "stats": {
+        \\    "layers.0.ffn.experts.0.gate_up": {"n": 1000},
+        \\    "layers.0.ffn.experts.1.gate_up": {"n": 50},
+        \\    "layers.0.ffn.experts.2.gate_up": {"n": 900},
+        \\    "layers.0.ffn.experts.3.gate_up": {"n": 40},
+        \\    "layers.0.ffn.experts.4.gate_up": {"n": 800},
+        \\    "layers.0.ffn.experts.5.gate_up": {"n": 30},
+        \\    "layers.0.ffn.experts.6.gate_up": {"n": 700},
+        \\    "layers.0.ffn.experts.7.gate_up": {"n": 20}
+        \\  }
+        \\}
+    ;
+    const counts = (try parseFitq2StatsCounts(t.allocator, json, 1, 8)).?;
+    defer t.allocator.free(counts);
+    const perm = try buildLptEpPerm(t.allocator, counts, 4, 0);
+    defer t.allocator.free(perm);
+
+    // Must be a bijection on 0..8 and put the 4 hottest experts (0,2,4,6) on 4 distinct ranks.
+    var seen: std.StaticBitSet(8) = .empty;
+    for (perm) |old_id| {
+        try t.expect(old_id < 8 and !seen.isSet(old_id));
+        seen.set(old_id);
+    }
+    for (0..4) |r| {
+        // Every rank gets exactly one of {1000,900,800,700} at local_id=0 and one cold at local_id=1.
+        const c0 = counts[perm[r]];
+        const c1 = counts[perm[4 + r]];
+        try t.expect(c0 >= 700);
+        try t.expect(c1 <= 50);
+    }
+    try t.expect((try parseFitq2StatsCounts(t.allocator, json, 1, 9)) == null);
 }
 
 test "GroupedTiles.selectRows picks BM16/BM32/BM64 for DSv4.1 TP4 shapes" {
