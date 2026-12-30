@@ -3567,6 +3567,38 @@ kernel void hix2_fitq2_##NAME##_gemm_a8_bm64_bn128( \
     constant Hix2FitqGemmA8Args& args [[buffer(0)]], \
     uint3 tg_id [[threadgroup_position_in_grid]], \
     uint tid [[thread_index_in_threadgroup]]) { \
+    threadgroup union { \
+        struct { \
+            int8_t A[64u * 128u]; \
+            int8_t B0[64u * 128u]; \
+            int8_t B1[64u * 128u]; \
+        } ab; \
+        int32_t C[64u * 64u]; \
+    } s_mem; \
+    threadgroup float tg_sc[64u]; \
+    threadgroup float tg_sm[64u]; \
+    threadgroup uint32_t out_pid_tg[64u]; \
+    threadgroup uint32_t src_row_tg[64u]; \
+    uint32_t eid_chk = 0u; \
+    if (args.sorted_ids_va != 0ull) { \
+        const uint32_t n_ctas = reinterpret_cast<device const uint32_t*>(args.num_ctas_va)[0]; \
+        if (tg_id.x >= n_ctas) return; \
+        eid_chk = (args.expert_mod > 0u) ? (uint32_t(reinterpret_cast<device const Hix2MoeCtaInfo*>(args.cta_info_va)[tg_id.x].eid) % args.expert_mod) : 0u; \
+    } \
+    const uint32_t k_chk = (reinterpret_cast<device const Hix2FitqDesc*>(args.descs_va) + eid_chk)->k_cols; \
+    if ((k_chk & 127u) == 0u) { \
+        fitq2_gemm_bm64_bn128_bk128_nax_impl<CODE_ID>( \
+            args, tg_id, tid, s_mem.ab.A, s_mem.ab.B0, tg_sc, tg_sm, out_pid_tg, src_row_tg); \
+    } else { \
+        fitq2_gemm_bm64_bn128_impl<CODE_ID, false>( \
+            args, tg_id, tid, s_mem.ab.A, s_mem.ab.B0, s_mem.ab.B1, s_mem.C, out_pid_tg, src_row_tg); \
+    } \
+} \
+/* Precondition: k_cols % 128 == 0. Separate entry avoids non-NAX fallback register bloat. */ \
+kernel void hix2_fitq2_##NAME##_gemm_a8_bm64_bn128_bk128( \
+    constant Hix2FitqGemmA8Args& args [[buffer(0)]], \
+    uint3 tg_id [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]]) { \
     threadgroup int8_t tg_a[64u * 128u]; \
     threadgroup int8_t tg_b[128u * 128u]; \
     threadgroup float tg_sc[64u]; \
@@ -3575,23 +3607,6 @@ kernel void hix2_fitq2_##NAME##_gemm_a8_bm64_bn128( \
     threadgroup uint32_t src_row_tg[64u]; \
     fitq2_gemm_bm64_bn128_bk128_nax_impl<CODE_ID>( \
         args, tg_id, tid, tg_a, tg_b, tg_sc, tg_sm, out_pid_tg, src_row_tg); \
-} \
-kernel void hix2_fitq2_##NAME##_gemm_a8_bm64_bn128_kany( \
-    constant Hix2FitqGemmA8Args& args [[buffer(0)]], \
-    uint3 tg_id [[threadgroup_position_in_grid]], \
-    uint tid [[thread_index_in_threadgroup]]) { \
-    threadgroup union { \
-        struct { \
-            int8_t A[64u * 32u]; \
-            int8_t B0[64u * 32u]; \
-            int8_t B1[64u * 32u]; \
-        } ab; \
-        int32_t C[64u * 64u]; \
-    } s_mem; \
-    threadgroup uint32_t out_pid_tg[64u]; \
-    threadgroup uint32_t src_row_tg[64u]; \
-    fitq2_gemm_bm64_bn128_impl<CODE_ID, false>( \
-        args, tg_id, tid, s_mem.ab.A, s_mem.ab.B0, s_mem.ab.B1, s_mem.C, out_pid_tg, src_row_tg); \
 } \
 kernel void hix2_fitq2_##NAME##_gemm_a8_bm64_bn128_splitk( \
     constant Hix2FitqGemmA8Args& args [[buffer(0)]], \

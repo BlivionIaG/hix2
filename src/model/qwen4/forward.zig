@@ -1077,8 +1077,8 @@ fn submitFitqMoeMatmulEx(
                 else if (is_bm16)
                     fk.gemm_a8_bm16
                 else if (use_bn128)
-                    (if (rk.k.is_metal and (fd0.k_cols & 127) != 0 and fk.gemm_a8_bm64_bn128_kany != null)
-                        fk.gemm_a8_bm64_bn128_kany.?
+                    (if (rk.k.is_metal and (fd0.k_cols & 127) == 0 and fk.gemm_a8_bm64_bn128_bk128 != null)
+                        fk.gemm_a8_bm64_bn128_bk128.?
                     else
                         fk.gemm_a8_bm64_bn128)
                 else if (is_bm64)
@@ -1971,8 +1971,8 @@ pub fn submitV5DenseMatmulGroupUnrot(
                 else if (use_bn128)
                     (if (sk > 1)
                         bn_fk.gemm_a8_bm64_bn128_splitk
-                    else if (rk.k.is_metal and (fd0.k_cols & 127) != 0 and bn_fk.gemm_a8_bm64_bn128_kany != null)
-                        bn_fk.gemm_a8_bm64_bn128_kany.?
+                    else if (rk.k.is_metal and (fd0.k_cols & 127) == 0 and bn_fk.gemm_a8_bm64_bn128_bk128 != null)
+                        bn_fk.gemm_a8_bm64_bn128_bk128.?
                     else
                         bn_fk.gemm_a8_bm64_bn128)
                 else if (is_bm64)
