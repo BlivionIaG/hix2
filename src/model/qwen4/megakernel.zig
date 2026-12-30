@@ -125,7 +125,8 @@ fn selectSliceCtas(gpu_info: hal.GpuInfo, kernel: hal.KernelDesc) u32 {
     // trigger intermittent long-context needle corruption; cap to 1 CTA/CU (36) while
     // leaving moe_ctas (72) and RDNA2/RDNA3 unaffected.
     const is_rdna1 = (gpu_info.gfx_target >= 100100 and gpu_info.gfx_target < 100200);
-    return selectMegaCtasImpl(gpu_info, maxResidentCtasWithSgpr(gpu_info, 256, 0, kernel), !is_rdna1);
+    const ctas = selectMegaCtasImpl(gpu_info, maxResidentCtasWithSgpr(gpu_info, 256, 0, kernel), !is_rdna1);
+    return if (is_rdna1) @min(ctas, resolveMegaCtas(gpu_info.simd_count)) else ctas;
 }
 
 pub const PleLayerInput = struct {
