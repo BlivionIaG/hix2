@@ -1345,7 +1345,12 @@ pub const RankState = struct {
     fitq2_decode_stage: ?fitq2_experts.DecodeStage = null,
     fitq2_stage_overlap: ?fitq2_experts.DecodeStageOverlap = null,
     /// FITQ2 dense projections (`Ds41Mat.fitq2`): kernels plus activation scratch for the widest K.
-    dense_fitq2: ?struct { kernels: fitq_loader_common.Fitq2Kernels, scratch: fitq2_projection.Scratch } = null,
+    dense_fitq2: ?struct {
+        kernels: fitq_loader_common.Fitq2Kernels,
+        scratch: fitq2_projection.Scratch,
+        twopass_va: u64 = 0,
+        twopass_bytes: u64 = 0,
+    } = null,
     dspark_concat_taps_k: ?hal.KernelDesc = null,
     engram_arena: ?VramArena = null,
     engram_raw_q_s: [2][engram_mod.MAX_ENGRAM_LAYERS]VramSlice = @splat(@splat(.{ .va = 0, .offset = 0, .size = 0 })),
@@ -2304,6 +2309,7 @@ pub const Runner = struct {
         if (quant_mode == .fitq2) {
             tot += fitq2_experts.Forward.scratchBytes(m, @intCast(tk), @intCast(h), mc.intermediate_size);
             tot += denseFitq2ScratchBytes(m, @intCast(@max(max_k, o_grp_in)));
+            if (!is_metal) tot += 12 * 1024 * 1024 + 256; // dense FITQ2 two-pass decoded int8 weight buffer
             if (has_engram) tot += denseFitq2ScratchBytes(m, mc.engram_head_dim * mc.engram_n_heads * (@max(mc.engram_max_ngram_size, 2) - 1));
         }
         tot += estimateSpanScratchBytes(mc, rcfg.max_chunk, rcfg.prefill_span);
@@ -2510,9 +2516,13 @@ pub const Runner = struct {
             else
                 null;
             errdefer if (fitq2_stage_overlap) |stage| stage.deinit(allocator, device, dev_i);
+            const fitq2_tp_bytes: u64 = if (!is_metal and dense_fitq_k > 0 and fitq2_kernels.?.has_twopass) 12 * 1024 * 1024 else 0;
+            const fitq2_tp_va: u64 = if (fitq2_tp_bytes > 0) (try arena.alloc(@intCast(fitq2_tp_bytes), 256)).va else 0;
             const dense_fitq2: @FieldType(RankState, "dense_fitq2") = if (dense_fitq_k > 0) .{
                 .kernels = fitq2_kernels.?,
                 .scratch = try fitq2_projection.Scratch.alloc(&arena, @intCast(m), dense_fitq_k),
+                .twopass_va = fitq2_tp_va,
+                .twopass_bytes = fitq2_tp_bytes,
             } else null;
 
             const ids_s = try arena.alloc(m * 4, 256);
@@ -4167,6 +4177,10 @@ pub const Runner = struct {
         const is_tp4_rdna2 = (self.ranks.len == 4 and rk.w.quant_mode == .fitq2 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"));
         proj.multi_row_gemv = is_tp4_rdna2;
         if (is_tp4_rdna2) proj.row_select_world = 4;
+        if (rk.dense_fitq2) |st| {
+            proj.twopass_va = st.twopass_va;
+            proj.twopass_bytes = st.twopass_bytes;
+        }
         return proj;
     }
 
@@ -7666,13 +7680,14 @@ pub const Runner = struct {
                         q_proj.prefill = self.fitq2_prefill;
                         try q_proj.submitQuant(self.device, rk.q, &st.kernels, st.scratch, rk.norm_out_va, ref.desc.k_cols, m_tokens, .{ .flush_doorbell = false });
                         const overlap_dense = (m_tokens <= 4);
+                        var fused_unrot_flags: [6]bool = @splat(false);
                         for (shared_buf[0..shared_n], 0..) |item, idx| {
                             const p = self.configureFitq2Proj(rk, item.proj);
-                            try p.submitMatmul(self.device, rk.q, &st.kernels, st.scratch, item.out_va, p.desc.r_total, m_tokens, .{ .flush_doorbell = false, .barrier = (idx == 0 or !overlap_dense) });
+                            fused_unrot_flags[idx] = try p.submitMatmulOrTwoPass(self.device, rk.q, &st.kernels, st.scratch, item.out_va, p.desc.r_total, m_tokens, p.desc.rot_out > 1, .{ .flush_doorbell = false, .barrier = (idx == 0 or !overlap_dense) });
                         }
                         var first_u = true;
-                        for (shared_buf[0..shared_n]) |item| {
-                            if (item.proj.desc.rot_out <= 1) continue;
+                        for (shared_buf[0..shared_n], 0..) |item, idx| {
+                            if (item.proj.desc.rot_out <= 1 or fused_unrot_flags[idx]) continue;
                             var p = item.proj;
                             p.prefill = self.fitq2_prefill;
                             try p.submitUnrot(self.device, rk.q, &st.kernels, item.out_va, p.desc.r_total, m_tokens, .{ .flush_doorbell = false, .barrier = (first_u or !overlap_dense) });
@@ -8344,8 +8359,13 @@ pub const Runner = struct {
                             const skip_in_copy = can_strided_in and (mat_g == .hi2v6);
                             const skip_in_copy_trellis = (!self.is_metal and rk.w.quant_mode == .trellismx and mat_g == .i8_blk and
                                 rk.k.trellis_quant_i8_row != null and (o_grp_in & 3) == 0 and (row_in_stride & 3) == 0);
+                            const skip_in_copy_fitq2 = (!self.is_metal and mat_g == .fitq2 and rk.dense_fitq2 != null);
                             const skip_out_copy = (!self.is_metal and mat_g != .f16_or_bf16);
-                            if (skip_in_copy) {
+                            if (skip_in_copy_fitq2) {
+                                const st = &rk.dense_fitq2.?;
+                                try self.submitFitq2Dense(rk, mat_g.fitq2, &st.kernels, st.scratch, grp_in_va, row_in_stride, grp_out_va, row_out_stride, m_tokens);
+                                continue;
+                            } else if (skip_in_copy) {
                                 try self.sub(rk, rk.k.ds41_fwht_quant_i8_strided.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41FwhtQuantStridedArgs{
                                     .x_va = grp_in_va,
                                     .out_i8_va = rk.x_i8_va,
