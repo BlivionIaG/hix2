@@ -340,6 +340,9 @@ const EngineEvent = union(enum) {
         conn_gen: u32,
         err: anyerror,
     },
+    step_err: struct {
+        err: anyerror,
+    },
 };
 
 const OwnedLogprobAcc = struct {
@@ -3506,6 +3509,31 @@ pub const IoUringHttpServer = struct {
                         }
                     }
                 },
+                .step_err => |se| {
+                    // Contained decode-step failure from the worker: fail every
+                    // in-flight request instead of tearing down the server.
+                    // Streaming conns already have their 200-OK SSE headers
+                    // queued (onRequestEnqueued), so they can only be closed
+                    // mid-stream; everything else gets a status-line error.
+                    // With nothing in flight the engine broke while idle, which
+                    // containment cannot recover from — keep the fatal path.
+                    var contained: usize = 0;
+                    for (self.conns, 0..) |*c, idx| {
+                        if (!c.in_use or c.closing or c.req_id == 0) continue;
+                        contained += 1;
+                        if (c.stream) {
+                            self.beginCloseConn(idx);
+                        } else {
+                            self.cancelDisconnectPoll(idx);
+                            self.handleApiError(idx, se.err);
+                        }
+                    }
+                    std.debug.print(
+                        "[hix2-serve] decode step failed: {s}; failed {d} in-flight request(s){s}\n",
+                        .{ @errorName(se.err), contained, if (contained > 0) " and continuing" else "" },
+                    );
+                    if (contained == 0) return se.err;
+                },
                 .delta => |d| {
                     try self.processSingleDelta(d);
                 },
@@ -3814,6 +3842,7 @@ pub const IoUringHttpServer = struct {
             async_spotlights.deinit(self.allocator);
         }
         const use_async_spotlight = self.engine.supportsAsyncSpotlight();
+        var pause_stepping = false;
         var local_events = std.ArrayList(EngineEvent).empty;
         defer {
             for (local_events.items) |ev| switch (ev) {
@@ -3843,6 +3872,9 @@ pub const IoUringHttpServer = struct {
                 switch (cmd) {
                     .cancel => |rid| {
                         _ = self.engine.cancelRequest(rid);
+                        // Cancelling the batch a failed step left behind is what
+                        // makes stepping safe again.
+                        pause_stepping = false;
                     },
                     .decisions => |dc| {
                         defer self.allocator.free(dc.body);
@@ -4081,13 +4113,48 @@ pub const IoUringHttpServer = struct {
                 }
             }
 
-            if (self.engine.hasActiveWork()) {
+            if (self.engine.hasActiveWork() and !pause_stepping) {
                 const stepped = self.engine.step() catch |err| {
-                    self.io_mu.lock();
-                    self.worker_err = err;
-                    self.io_mu.unlock();
-                    self.notifyHttpLoop();
-                    return;
+                    // Contain decode-step failures (e.g. EagerDecodeForbidden from
+                    // a batch shape the graph recorder cannot represent) to the
+                    // in-flight requests instead of tearing down the server.
+                    // Async spotlights are worker-owned, so cancel them here; the
+                    // connection table is io-thread-owned, so hand it one step_err
+                    // event to fail the conns and post per-request cancels back
+                    // through the inbox. Stepping pauses until those cancels
+                    // arrive — a failed step is never retried blindly.
+                    var it_sp = async_spotlights.iterator();
+                    while (it_sp.next()) |entry| {
+                        _ = self.engine.cancelSpotlight(entry.key_ptr.*);
+                        const sp = entry.value_ptr;
+                        if (self.isConnLive(sp.conn_idx, sp.conn_gen)) {
+                            local_events.append(self.allocator, .{ .spotlight_err = .{
+                                .conn_idx = sp.conn_idx,
+                                .conn_gen = sp.conn_gen,
+                                .err = err,
+                                .req_id_str = sp.pending.req_id_str,
+                                .req_id_len = sp.pending.req_id_len,
+                            } }) catch |append_err| {
+                                sp.pending.destroy();
+                                self.io_mu.lock();
+                                self.worker_err = append_err;
+                                self.io_mu.unlock();
+                                self.notifyHttpLoop();
+                                return;
+                            };
+                        }
+                        sp.pending.destroy();
+                    }
+                    async_spotlights.clearRetainingCapacity();
+                    local_events.append(self.allocator, .{ .step_err = .{ .err = err } }) catch {
+                        self.io_mu.lock();
+                        self.worker_err = err;
+                        self.io_mu.unlock();
+                        self.notifyHttpLoop();
+                        return;
+                    };
+                    pause_stepping = true;
+                    continue;
                 };
                 if (stepped) {
                     if (self.engine.takeDeltas(self.allocator)) |deltas| {
@@ -4210,7 +4277,7 @@ pub const IoUringHttpServer = struct {
             const has_deferred_sp = (deferred_sp_head < deferred_spotlights.items.len);
             const has_deferred_eq = (deferred_eq_head < deferred_enqueues.items.len);
             const has_deferred_pl = (deferred_pl_head < deferred_prompt_lp.items.len);
-            if (!more_inbox and !self.engine.hasActiveWork() and
+            if (!more_inbox and (!self.engine.hasActiveWork() or pause_stepping) and
                 !has_deferred_sp and !has_deferred_eq and !has_deferred_pl and async_spotlights.count() == 0 and
                 !self.worker_stop.load(.acquire) and !stop_flag.load(.acquire))
             {
@@ -5270,6 +5337,119 @@ test "HTTP/1.1 parser handles partial, complete, and hardened error Content-Leng
     const sc = try (ServerConfig{ .max_conns = 64, .max_header_bytes = 8192, .max_body_bytes = 4 * 1024 * 1024 }).validate();
     try std.testing.expectEqual(@as(usize, 8192 + 4 * 1024 * 1024), sc.maxRxBytes());
     try std.testing.expectError(error.InvalidArgs, (ServerConfig{ .max_conns = 0 }).validate());
+}
+
+test "decode step error fails in-flight request and server keeps serving" {
+    if (comptime @import("builtin").os.tag != .linux) return;
+
+    const StepFailEngine = struct {
+        next_rid: u64 = 1,
+        active_rid: u64 = 0,
+        steps_left: std.atomic.Value(u32) = .init(0),
+        pending_finish_rid: u64 = 0,
+        fail_armed: std.atomic.Value(bool) = .init(true),
+
+        pub fn enqueue(self: *@This(), _: []const u32, _: []mm.DecodedImage, _: api.SamplingParams, _: ?u32) !u64 {
+            const rid = self.next_rid;
+            self.next_rid += 1;
+            self.active_rid = rid;
+            self.steps_left.store(6, .release);
+            return rid;
+        }
+        pub fn cancelRequest(self: *@This(), rid: u64) bool {
+            if (self.active_rid == rid) {
+                self.active_rid = 0;
+                self.steps_left.store(0, .release);
+                return true;
+            }
+            return false;
+        }
+        pub fn step(self: *@This()) !bool {
+            const rem = self.steps_left.load(.acquire);
+            if (rem == 0) return false;
+            // Arm the failure only on the first step ever: the follow-up
+            // request must succeed against the same engine.
+            if (self.fail_armed.swap(false, .acq_rel)) return error.EagerDecodeForbidden;
+            self.steps_left.store(rem - 1, .release);
+            if (rem - 1 == 0) {
+                self.pending_finish_rid = self.active_rid;
+                self.active_rid = 0;
+                return true;
+            }
+            return false;
+        }
+        pub fn takeDeltas(self: *@This(), alloc: std.mem.Allocator) ![]backend_mod.TokenDelta {
+            if (self.pending_finish_rid == 0) return alloc.alloc(backend_mod.TokenDelta, 0);
+            const rid = self.pending_finish_rid;
+            self.pending_finish_rid = 0;
+            const out = try alloc.alloc(backend_mod.TokenDelta, 1);
+            out[0] = .{
+                .req_id = rid,
+                .token_id = 42,
+                .finished = true,
+                .finish_reason = "stop",
+                .prompt_tokens = 1,
+                .completion_tokens = 1,
+            };
+            return out;
+        }
+        pub fn hasActiveWork(self: *const @This()) bool {
+            return self.steps_left.load(.acquire) > 0;
+        }
+        pub fn snapshotMetrics(_: *const @This()) api.EngineMetricsSnapshot {
+            return .{};
+        }
+        pub fn modelInfo(_: *const @This()) backend_mod.ModelInfo {
+            return .{ .chat_template = .chatml };
+        }
+        pub fn clearRadixCache(_: *@This()) void {}
+    };
+
+    const allocator = std.testing.allocator;
+    var eng = StepFailEngine{};
+    const backend = backend_mod.EngineBackend.from(StepFailEngine, &eng);
+    var srv = (try initTestServerOrSkip(allocator, backend, .{
+        .served_model_name = "inkling-2-mini",
+        .chat_template = .chatml,
+    })) orelse return;
+    defer srv.deinit();
+
+    const ClientCtx = struct {
+        port: u16,
+        stop_flag: *std.atomic.Value(bool),
+        ok: std.atomic.Value(bool) = .init(false),
+        fn run(c: *@This()) void {
+            defer c.stop_flag.store(true, .release);
+            const alloc = std.heap.page_allocator;
+
+            // 1. First completion hits the failing step: the in-flight request
+            // must get a clean 500 naming the error, not a dead connection,
+            // and the server itself must keep running (srv.run below must
+            // return without error).
+            const body1 = "{\"model\":\"inkling-2-mini\",\"prompt\":\"Hello HIX2\",\"max_tokens\":4,\"temperature\":0,\"stream\":false}";
+            const req1 = std.fmt.allocPrint(alloc, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body1.len, body1 }) catch return;
+            defer alloc.free(req1);
+            const r1 = tcpExchange(alloc, c.port, req1, "500 Internal Server Error") catch return;
+            alloc.free(r1);
+
+            // 2. A follow-up request must succeed against the same engine:
+            // containment cancelled the failed batch and stepping resumed.
+            const body2 = "{\"model\":\"inkling-2-mini\",\"prompt\":\"Hello again\",\"max_tokens\":4,\"temperature\":0,\"stream\":false}";
+            const req2 = std.fmt.allocPrint(alloc, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body2.len, body2 }) catch return;
+            defer alloc.free(req2);
+            const r2 = tcpExchange(alloc, c.port, req2, "\"object\":\"text_completion\"") catch return;
+            alloc.free(r2);
+
+            c.ok.store(true, .release);
+        }
+    };
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var ctx = ClientCtx{ .port = srv.bound_port, .stop_flag = &stop_flag };
+    const thr = try std.Thread.spawn(.{}, ClientCtx.run, .{&ctx});
+    try srv.run(&stop_flag);
+    thr.join();
+    try std.testing.expect(ctx.ok.load(.acquire));
 }
 
 fn initTestServerOrSkip(
