@@ -3124,7 +3124,7 @@ pub const Runner = struct {
             if (a8_on) return error.EagerDecodeForbidden;
             if (refs.len == 1) {
                 if (!all_rows_one) return error.EagerDecodeForbidden;
-            } else if (!all_rows_one or steer_enabled or (!self.canMegaDecode(refs.len) and !self.isHi2KvEnabled())) {
+            } else if (!all_rows_one or steer_enabled or !self.canMegaDecode(refs.len)) {
                 try validateZeroEagerMixedRefs(refs);
                 var i: usize = 0;
                 var h_cur = h;
