@@ -312,7 +312,7 @@ pub fn groupedVerifyEnabled() bool {
 }
 
 pub fn overlapStageEnabled() bool {
-    return util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_overlap_stage) orelse "0");
+    return util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_overlap_stage) orelse "1");
 }
 
 pub fn decodeStageTableBytes(experts: usize) usize {
