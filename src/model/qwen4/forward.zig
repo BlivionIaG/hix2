@@ -3460,6 +3460,7 @@ fn submitRoutedMoeHi2V7Grouped(
     const use_bm64: bool = pairs >= @as(u32, n_exp) * 24 and
         kv7.moe_gemm_nax_w13_bm64 != null and
         kv7.moe_gemm_nax_w2_unrot128_bm64 != null and
+        (inter & 127) == 0 and
         ((2 * inter) % 64 == 0);
     const nax_tile_bm: u32 = if (use_bm64) 64 else 16;
     const max_tiles: u32 = types.moeMaxCtas(pairs, n_exp, nax_tile_bm);
@@ -3551,7 +3552,8 @@ fn submitRoutedMoeHi2V7Grouped(
                 .pad0 = 0,
             };
             const w2_nax_kern = if (use_bm64) kv7.moe_gemm_nax_w2_unrot128_bm64.? else kv7.moe_gemm_nax_w2_unrot128.?;
-            try self.device.submitKernelEx(rk.q, w2_nax_kern, .{ H / 128, max_tiles, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w2_nax), null, q_pipe);
+            const w2_threads: u32 = if (use_bm64) 256 else 128;
+            try self.device.submitKernelEx(rk.q, w2_nax_kern, .{ H / 128, max_tiles, 1 }, .{ w2_threads, 1, 1 }, 0, std.mem.asBytes(&w2_nax), null, q_pipe);
             return;
         }
     }
