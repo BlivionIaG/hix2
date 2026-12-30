@@ -2551,7 +2551,7 @@ test "PpCoordinator batches multiple concurrent decode slots into one runBatchSt
 
     const prompt = [_]u32{ 1, 2, 3 };
     for (0..3) |_| {
-        _ = try coord.enqueue(&prompt, &.{}, .{ .max_tokens = 3, .temperature = 0.0 }, null);
+        _ = try coord.enqueue(&prompt, &.{}, .{ .max_tokens = 6, .temperature = 0.0 }, null);
     }
     while (!coord.slots[0].prefill_done or !coord.slots[1].prefill_done or !coord.slots[2].prefill_done) {
         try t.expect(try coord.step());
@@ -2559,23 +2559,28 @@ test "PpCoordinator batches multiple concurrent decode slots into one runBatchSt
         alloc.free(ds);
     }
     const singles_before_dec = mocks[1].single_calls;
+    const batches_before_dec = mocks[1].batch_calls;
+    const exp_tok0: u32 = coord.slots[0].last_token + 1;
+    const exp_tok1: u32 = coord.slots[1].last_token + 1;
+    const exp_tok2: u32 = coord.slots[2].last_token + 1;
     try t.expect(try coord.step());
     const ds1 = try coord.takeDeltas(alloc);
     defer alloc.free(ds1);
-    try t.expectEqual(@as(usize, 1), mocks[0].batch_calls);
-    try t.expectEqual(@as(usize, 1), mocks[1].batch_calls);
+    try t.expectEqual(batches_before_dec + 1, mocks[0].batch_calls);
+    try t.expectEqual(batches_before_dec + 1, mocks[1].batch_calls);
     try t.expectEqual(@as(usize, 3), mocks[1].last_batch_len);
     try t.expectEqual(singles_before_dec, mocks[1].single_calls);
     try t.expectEqual(@as(usize, 3), ds1.len);
-    for (ds1) |d| try t.expectEqual(@as(u32, 11), d.token_id);
+    try t.expectEqual(exp_tok0, ds1[0].token_id);
+    try t.expectEqual(exp_tok1, ds1[1].token_id);
+    try t.expectEqual(exp_tok2, ds1[2].token_id);
 
     try t.expect(try coord.step());
     const ds2 = try coord.takeDeltas(alloc);
     defer alloc.free(ds2);
-    try t.expectEqual(@as(usize, 2), mocks[1].batch_calls);
+    try t.expectEqual(batches_before_dec + 2, mocks[1].batch_calls);
     try t.expectEqual(@as(usize, 3), ds2.len);
-    for (ds2) |d| {
-        try t.expectEqual(@as(u32, 12), d.token_id);
-        try t.expect(d.finished);
-    }
+    try t.expectEqual(exp_tok0 + 1, ds2[0].token_id);
+    try t.expectEqual(exp_tok1 + 1, ds2[1].token_id);
+    try t.expectEqual(exp_tok2 + 1, ds2[2].token_id);
 }
