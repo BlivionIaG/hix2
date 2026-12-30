@@ -385,10 +385,10 @@ pub fn main(init: std.process.Init) !void {
             _ = WinCtrl.SetConsoleCtrlHandler(WinCtrl.handle, 1);
             defer _ = WinCtrl.SetConsoleCtrlHandler(WinCtrl.handle, 0);
             var wctx = StopWatcher{ .srv = &srv, .stop_flag = &stop_flag, .done = &watcher_done, .io = io };
-            const wthr = std.Thread.spawn(.{}, StopWatcher.run, .{&wctx}) catch null;
+            const wthr = try std.Thread.spawn(.{}, StopWatcher.run, .{&wctx});
             defer {
                 watcher_done.store(true, .release);
-                if (wthr) |t| t.join();
+                wthr.join();
             }
             try srv.run(&stop_flag);
             return;
@@ -418,10 +418,10 @@ pub fn main(init: std.process.Init) !void {
             std.posix.sigaction(std.posix.SIG.TERM, &sa_dfl, null);
         }
         var wctx = StopWatcher{ .srv = &srv, .stop_flag = &stop_flag, .done = &watcher_done, .io = io };
-        const wthr = std.Thread.spawn(.{}, StopWatcher.run, .{&wctx}) catch null;
+        const wthr = try std.Thread.spawn(.{}, StopWatcher.run, .{&wctx});
         defer {
             watcher_done.store(true, .release);
-            if (wthr) |t| t.join();
+            wthr.join();
         }
         try srv.run(&stop_flag);
         return;

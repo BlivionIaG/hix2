@@ -739,22 +739,24 @@ fn readFullHttpRequestWithBudget(
                     errdefer allocator.free(decoded);
                     buf.shrinkAndFree(allocator, pr.header_end);
                     const raw = try buf.toOwnedSlice(allocator);
+                    const final_parsed = (try http_wire.parseRequestHeaders(raw)) orelse return error.InvalidHttpRequest;
                     if (inflight_counter) |ctr| {
                         if (reserved > decoded.len) {
                             _ = ctr.fetchSub(reserved - decoded.len, .release);
                             reserved = decoded.len;
                         }
                     }
-                    return .{ .raw = raw, .parsed = pr, .body = decoded, .body_owned = true, .reserved_bytes = reserved };
+                    return .{ .raw = raw, .parsed = final_parsed, .body = decoded, .body_owned = true, .reserved_bytes = reserved };
                 }
             } else {
                 const need = pr.content_length orelse 0;
                 if (buf.items.len >= pr.header_end + need) {
                     const raw = try buf.toOwnedSlice(allocator);
+                    const final_parsed = (try http_wire.parseRequestHeaders(raw)) orelse return error.InvalidHttpRequest;
                     return .{
                         .raw = raw,
-                        .parsed = pr,
-                        .body = raw[pr.header_end .. pr.header_end + need],
+                        .parsed = final_parsed,
+                        .body = raw[final_parsed.header_end .. final_parsed.header_end + need],
                         .body_owned = false,
                         .reserved_bytes = reserved,
                     };
@@ -1007,8 +1009,13 @@ pub const RouterServer = struct {
                 } };
             },
         };
-        const s = wake_addr.connect(self.io, .{ .mode = .stream }) catch return;
-        s.close(self.io);
+        if (comptime builtin.os.tag == .windows) {
+            const s = WinSock.connectIpTimeout(wake_addr, 1_000) catch return;
+            _ = WinSock.closesocket(s);
+        } else {
+            const s = connectIpWithTimeoutPosix(wake_addr, 1_000) catch return;
+            s.close(self.io);
+        }
     }
 
     fn findMetaLocked(self: *const RouterServer, worker_id: u32) ?WorkerMeta {
@@ -1265,10 +1272,31 @@ pub const RouterServer = struct {
         server: *RouterServer,
         stream: std.Io.net.Stream,
         done: std.atomic.Value(bool) = .init(false),
+        upstream_mu: std.Io.Mutex = .init,
+        active_upstream: ?UpstreamConn = null,
+
+        fn setUpstream(ctx: *@This(), io: std.Io, conn: UpstreamConn) void {
+            ctx.upstream_mu.lockUncancelable(io);
+            ctx.active_upstream = conn;
+            ctx.upstream_mu.unlock(io);
+        }
+
+        fn clearUpstream(ctx: *@This(), io: std.Io) void {
+            ctx.upstream_mu.lockUncancelable(io);
+            ctx.active_upstream = null;
+            ctx.upstream_mu.unlock(io);
+        }
+
+        fn shutdownUpstream(ctx: *@This(), io: std.Io) void {
+            ctx.upstream_mu.lockUncancelable(io);
+            const up = ctx.active_upstream;
+            if (up) |u| u.shutdownBoth(io);
+            ctx.upstream_mu.unlock(io);
+        }
 
         fn run(ctx: *@This()) void {
             defer ctx.done.store(true, .release);
-            ctx.server.handleConnection(ctx.stream);
+            ctx.server.handleConnection(ctx.stream, ctx);
             ctx.stream.shutdown(ctx.server.io, .send) catch {};
         }
     };
@@ -1300,6 +1328,7 @@ pub const RouterServer = struct {
             for (active.items) |ac| {
                 if (!ac.ctx.done.load(.acquire)) {
                     ac.ctx.stream.shutdown(self.io, .both) catch {};
+                    ac.ctx.shutdownUpstream(self.io);
                 }
             }
             for (active.items) |ac| {
@@ -1366,7 +1395,7 @@ pub const RouterServer = struct {
         writeStreamAll(client, self.io, resp) catch {};
     }
 
-    fn handleConnection(self: *RouterServer, client: std.Io.net.Stream) void {
+    fn handleConnection(self: *RouterServer, client: std.Io.net.Stream, conn_ctx: ?*ConnThreadCtx) void {
         const req = readFullHttpRequestWithBudget(
             self.allocator,
             client,
@@ -1427,7 +1456,7 @@ pub const RouterServer = struct {
                 self.sendError(client, "405 Method Not Allowed", "invalid_request_error", "GET required");
                 return;
             }
-            self.handleModels(client, req.raw[0..req.parsed.header_end]);
+            self.handleModels(client, conn_ctx, req.raw[0..req.parsed.header_end]);
             return;
         }
         if (std.mem.eql(u8, path, "/v1/chat/completions") or
@@ -1439,7 +1468,7 @@ pub const RouterServer = struct {
                 self.sendError(client, "405 Method Not Allowed", "invalid_request_error", "POST required");
                 return;
             }
-            self.handleInference(client, req.parsed, req.raw[0..req.parsed.header_end], req.body);
+            self.handleInference(client, conn_ctx, req.parsed, req.raw[0..req.parsed.header_end], req.body);
             return;
         }
 
@@ -1514,7 +1543,7 @@ pub const RouterServer = struct {
         writeStreamAll(client, self.io, resp) catch {};
     }
 
-    fn handleModels(self: *RouterServer, client: std.Io.net.Stream, raw_req_headers: []const u8) void {
+    fn handleModels(self: *RouterServer, client: std.Io.net.Stream, conn_ctx: ?*ConnThreadCtx, raw_req_headers: []const u8) void {
         self.mu.lockUncancelable(self.io);
         var target: ?http_wire.WorkerSpec = null;
         for (self.registry.workers.items) |w| {
@@ -1532,6 +1561,11 @@ pub const RouterServer = struct {
             return;
         };
 
+        if (!http_wire.isLoopbackHost(spec.host) and http_wire.hasCredentialHeader(raw_req_headers)) {
+            self.sendError(client, "403 Forbidden", "insecure_transport", "refusing to send credentials over plaintext HTTP to non-loopback worker");
+            return;
+        }
+
         const upstream = connectUpstreamTimeout(
             self.io,
             spec.host,
@@ -1543,6 +1577,8 @@ pub const RouterServer = struct {
             return;
         };
         defer upstream.close(self.io);
+        if (conn_ctx) |c| c.setUpstream(self.io, upstream);
+        defer if (conn_ctx) |c| c.clearUpstream(self.io);
 
         const host_hdr = http_wire.formatHostPortAlloc(self.allocator, spec.host, spec.port) catch return;
         defer self.allocator.free(host_hdr);
@@ -1550,7 +1586,7 @@ pub const RouterServer = struct {
         defer aw.deinit();
         const w = &aw.writer;
         w.print("GET /v1/models HTTP/1.1\r\nHost: {s}\r\nConnection: close\r\n", .{host_hdr}) catch return;
-        http_wire.writeForwardedRequestHeaders(w, raw_req_headers, false) catch return;
+        http_wire.writeForwardedRequestHeaders(w, raw_req_headers, false, false) catch return;
         w.writeAll("\r\n") catch return;
         upstream.writeAll(self.io, aw.written()) catch {
             self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream write failed");
@@ -1564,7 +1600,12 @@ pub const RouterServer = struct {
         };
     }
 
-    fn buildRouteRequestLocked(self: *const RouterServer, hints: http_wire.PromptHints) !pd_registry.PdRouteRequest {
+    const RouteBuildResult = struct {
+        req: pd_registry.PdRouteRequest,
+        found_compat: bool,
+    };
+
+    fn buildRouteRequestLocked(self: *const RouterServer, hints: http_wire.PromptHints) !RouteBuildResult {
         // Prefer the first healthy decode/both worker that explicitly advertises
         // all compatibility fields. Refuse to route across multiple workers when
         // none advertise compatibility (preventing silent cross-model/quant mixing).
@@ -1586,17 +1627,20 @@ pub const RouterServer = struct {
             return error.CompatibilityUnknown;
         }
         return .{
-            .prompt_tokens = hints.estimated_prompt_tokens,
-            .max_output_tokens = hints.max_output_tokens,
-            .estimated_kv_bytes = 0,
-            .requires_vision = hints.requires_vision,
-            .prompt_cache_key_hash = hints.prompt_cache_key_hash,
-            .prefix_hash = hints.prefix_hash,
-            .model_fingerprint = caps.model_fingerprint,
-            .quant_kind = caps.quant_kind,
-            .kv_dtype = caps.kv_dtype,
-            .tp_size = caps.tp_size,
-            .steer_salt = caps.steer_salt,
+            .found_compat = found_compat,
+            .req = .{
+                .prompt_tokens = hints.estimated_prompt_tokens,
+                .max_output_tokens = hints.max_output_tokens,
+                .estimated_kv_bytes = 0,
+                .requires_vision = hints.requires_vision,
+                .prompt_cache_key_hash = hints.prompt_cache_key_hash,
+                .prefix_hash = hints.prefix_hash,
+                .model_fingerprint = caps.model_fingerprint,
+                .quant_kind = caps.quant_kind,
+                .kv_dtype = caps.kv_dtype,
+                .tp_size = caps.tp_size,
+                .steer_salt = caps.steer_salt,
+            },
         };
     }
 
@@ -1668,17 +1712,38 @@ pub const RouterServer = struct {
         }
     }
 
-    fn handleInference(self: *RouterServer, client: std.Io.net.Stream, parsed: http_wire.ParsedHttpRequest, raw_req_headers: []const u8, body: []const u8) void {
+    fn handleInference(self: *RouterServer, client: std.Io.net.Stream, conn_ctx: ?*ConnThreadCtx, parsed: http_wire.ParsedHttpRequest, raw_req_headers: []const u8, body: []const u8) void {
         _ = self.stats.requests_total.fetchAdd(1, .monotonic);
         const hints = http_wire.extractPromptHints(self.allocator, body);
 
         self.mu.lockUncancelable(self.io);
-        const route_req = self.buildRouteRequestLocked(hints) catch {
+        const route_build = self.buildRouteRequestLocked(hints) catch {
             self.mu.unlock(self.io);
             self.sendError(client, "503 Service Unavailable", "service_unavailable", "worker compatibility fields missing; cannot safely route across multiple workers");
             return;
         };
-        const decision = self.registry.route(route_req) catch {
+        // When routing with a known-compatibility anchor, temporarily mask out
+        // any workers whose compatibility fields are unknown so stale values
+        // can never match during selection (always restored under `self.mu`).
+        var masked_indices: [64]usize = undefined;
+        var masked_count: usize = 0;
+        if (route_build.found_compat) {
+            for (self.registry.workers.items, 0..) |*w, wi| {
+                if (!w.health.healthy) continue;
+                const m = self.findMetaLocked(w.id) orelse continue;
+                if (!m.compat_known and masked_count < masked_indices.len) {
+                    w.health.healthy = false;
+                    masked_indices[masked_count] = wi;
+                    masked_count += 1;
+                }
+            }
+        }
+        defer {
+            for (masked_indices[0..masked_count]) |wi| {
+                self.registry.workers.items[wi].health.healthy = true;
+            }
+        }
+        const decision = self.registry.route(route_build.req) catch {
             self.mu.unlock(self.io);
             self.sendError(client, "503 Service Unavailable", "service_unavailable", "no compatible healthy worker");
             return;
@@ -1742,6 +1807,7 @@ pub const RouterServer = struct {
                 var headers_sent = false;
                 _ = self.proxyPost(
                     client,
+                    conn_ctx,
                     primary_meta.spec,
                     parsed.target,
                     parsed.content_type,
@@ -1752,9 +1818,13 @@ pub const RouterServer = struct {
                     null,
                     .{ .hints = hints, .worker_id = loc.worker_id },
                     &headers_sent,
-                ) catch {
+                ) catch |err| {
                     if (!headers_sent) {
-                        self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream request failed");
+                        if (err == error.InsecureCredentialTransport) {
+                            self.sendError(client, "403 Forbidden", "insecure_transport", "refusing to send credentials over plaintext HTTP to non-loopback worker");
+                        } else {
+                            self.sendError(client, "502 Bad Gateway", "bad_gateway", "upstream request failed");
+                        }
                     }
                     return;
                 };
@@ -1774,6 +1844,7 @@ pub const RouterServer = struct {
                     var fb_headers_sent = false;
                     _ = self.proxyPost(
                         client,
+                        conn_ctx,
                         decode_meta.spec,
                         parsed.target,
                         parsed.content_type,
@@ -1784,9 +1855,13 @@ pub const RouterServer = struct {
                         null,
                         .{ .hints = hints, .worker_id = dis.decode_worker_id },
                         &fb_headers_sent,
-                    ) catch {
+                    ) catch |err| {
                         if (!fb_headers_sent) {
-                            self.sendError(client, "502 Bad Gateway", "bad_gateway", "fallback decode worker failed");
+                            if (err == error.InsecureCredentialTransport) {
+                                self.sendError(client, "403 Forbidden", "insecure_transport", "refusing to send credentials over plaintext HTTP to non-loopback worker");
+                            } else {
+                                self.sendError(client, "502 Bad Gateway", "bad_gateway", "fallback decode worker failed");
+                            }
                         }
                         return;
                     };
@@ -1798,19 +1873,26 @@ pub const RouterServer = struct {
                     self.adjustInflight(dis.prefill_worker_id, 1);
                     defer self.adjustInflight(dis.prefill_worker_id, -1);
                     break :blk self.invokePdPrefillControl(
+                        conn_ctx,
                         primary_meta.spec,
                         decode_ingest_owned.?,
                         parsed.path,
+                        raw_req_headers,
                         hints,
                         body,
                     );
-                } catch {
+                } catch |err| {
+                    if (err == error.InsecureCredentialTransport) {
+                        self.sendError(client, "403 Forbidden", "insecure_transport", "refusing to send credentials over plaintext HTTP to non-loopback worker");
+                        return;
+                    }
                     // Graceful local fallback to decode worker when PD handoff fails.
                     _ = self.stats.requests_fallback_local.fetchAdd(1, .monotonic);
                     _ = self.stats.requests_local.fetchAdd(1, .monotonic);
                     var fb_headers_sent = false;
                     _ = self.proxyPost(
                         client,
+                        conn_ctx,
                         decode_meta.spec,
                         parsed.target,
                         parsed.content_type,
@@ -1821,9 +1903,13 @@ pub const RouterServer = struct {
                         null,
                         .{ .hints = hints, .worker_id = dis.decode_worker_id },
                         &fb_headers_sent,
-                    ) catch {
+                    ) catch |fb_err| {
                         if (!fb_headers_sent) {
-                            self.sendError(client, "502 Bad Gateway", "bad_gateway", "fallback decode worker failed");
+                            if (fb_err == error.InsecureCredentialTransport) {
+                                self.sendError(client, "403 Forbidden", "insecure_transport", "refusing to send credentials over plaintext HTTP to non-loopback worker");
+                            } else {
+                                self.sendError(client, "502 Bad Gateway", "bad_gateway", "fallback decode worker failed");
+                            }
                         }
                         return;
                     };
@@ -1837,6 +1923,7 @@ pub const RouterServer = struct {
                 var dec_headers_sent = false;
                 _ = self.proxyPost(
                     client,
+                    conn_ctx,
                     decode_meta.spec,
                     parsed.target,
                     parsed.content_type,
@@ -1847,9 +1934,13 @@ pub const RouterServer = struct {
                     dis.prefill_worker_id,
                     .{ .hints = hints, .worker_id = dis.decode_worker_id },
                     &dec_headers_sent,
-                ) catch {
+                ) catch |err| {
                     if (!dec_headers_sent) {
-                        self.sendError(client, "502 Bad Gateway", "bad_gateway", "decode worker request failed");
+                        if (err == error.InsecureCredentialTransport) {
+                            self.sendError(client, "403 Forbidden", "insecure_transport", "refusing to send credentials over plaintext HTTP to non-loopback worker");
+                        } else {
+                            self.sendError(client, "502 Bad Gateway", "bad_gateway", "decode worker request failed");
+                        }
                     }
                     return;
                 };
@@ -1859,12 +1950,17 @@ pub const RouterServer = struct {
 
     fn invokePdPrefillControl(
         self: *RouterServer,
+        conn_ctx: ?*ConnThreadCtx,
         prefill_spec: http_wire.WorkerSpec,
         target_decode_addr: []const u8,
         request_path: []const u8,
+        raw_req_headers: []const u8,
         hints: http_wire.PromptHints,
         body: []const u8,
     ) ![]u8 {
+        if (!http_wire.isLoopbackHost(prefill_spec.host) and http_wire.hasCredentialHeader(raw_req_headers)) {
+            return error.InsecureCredentialTransport;
+        }
         var aw = std.Io.Writer.Allocating.init(self.allocator);
         defer aw.deinit();
         const w = &aw.writer;
@@ -1890,16 +1986,22 @@ pub const RouterServer = struct {
             self.cfg.upstream_io_timeout_ms,
         );
         defer upstream.close(self.io);
+        if (conn_ctx) |c| c.setUpstream(self.io, upstream);
+        defer if (conn_ctx) |c| c.clearUpstream(self.io);
 
         const host_hdr = try http_wire.formatHostPortAlloc(self.allocator, prefill_spec.host, prefill_spec.port);
         defer self.allocator.free(host_hdr);
-        const req = try std.fmt.allocPrint(
-            self.allocator,
-            "POST /v1/hix2/pd_prefill HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-            .{ host_hdr, payload.len, payload },
+        var req_aw = std.Io.Writer.Allocating.init(self.allocator);
+        defer req_aw.deinit();
+        const rw = &req_aw.writer;
+        try rw.print(
+            "POST /v1/hix2/pd_prefill HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n",
+            .{ host_hdr, payload.len },
         );
-        defer self.allocator.free(req);
-        try upstream.writeAll(self.io, req);
+        try http_wire.writeForwardedRequestHeaders(rw, raw_req_headers, true, true);
+        try rw.writeAll("\r\n");
+        try rw.writeAll(payload);
+        try upstream.writeAll(self.io, req_aw.written());
 
         const resp = try readFullHttpResponseFrom(self.allocator, upstream, self.io, 1024 * 1024);
         defer self.allocator.free(resp.body);
@@ -1924,6 +2026,7 @@ pub const RouterServer = struct {
     fn proxyPost(
         self: *RouterServer,
         client: std.Io.net.Stream,
+        conn_ctx: ?*ConnThreadCtx,
         spec: http_wire.WorkerSpec,
         target: []const u8,
         content_type: []const u8,
@@ -1935,6 +2038,9 @@ pub const RouterServer = struct {
         affinity_on_200: ?AffinityOn200,
         headers_sent: *bool,
     ) !u16 {
+        if (!http_wire.isLoopbackHost(spec.host) and http_wire.hasCredentialHeader(raw_req_headers)) {
+            return error.InsecureCredentialTransport;
+        }
         const upstream = try connectUpstreamTimeout(
             self.io,
             spec.host,
@@ -1943,6 +2049,8 @@ pub const RouterServer = struct {
             self.cfg.upstream_io_timeout_ms,
         );
         defer upstream.close(self.io);
+        if (conn_ctx) |c| c.setUpstream(self.io, upstream);
+        defer if (conn_ctx) |c| c.clearUpstream(self.io);
 
         const host_hdr = try http_wire.formatHostPortAlloc(self.allocator, spec.host, spec.port);
         defer self.allocator.free(host_hdr);
@@ -1953,7 +2061,7 @@ pub const RouterServer = struct {
             "POST {s} HTTP/1.1\r\nHost: {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n",
             .{ target, host_hdr, content_type, body.len },
         );
-        try http_wire.writeForwardedRequestHeaders(w, raw_req_headers, true);
+        try http_wire.writeForwardedRequestHeaders(w, raw_req_headers, true, false);
         if (pd_session) |sh| {
             try w.print("X-Hix2-Pd-Session: {s}\r\n", .{sh});
         }

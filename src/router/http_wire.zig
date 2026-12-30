@@ -188,10 +188,13 @@ pub fn parseResponseHeaders(buf: []const u8) !?ParsedHttpResponse {
 }
 
 /// Incremental HTTP/1.1 chunked transfer-encoding decoder.
-/// Maintains a read cursor so callers feeding a growing raw buffer scan and
-/// copy each byte at most once (O(N) total across fragmented reads).
+/// Maintains a read cursor and line-scan cursor so callers feeding a growing
+/// raw buffer scan and copy each byte at most once (O(N) total across fragmented reads).
+pub const MAX_CHUNK_LINE_BYTES: usize = 4096;
+
 pub const ChunkedDecoder = struct {
     pos: usize = 0,
+    scan_pos: usize = 0,
     out: std.ArrayList(u8) = .empty,
     done: bool = false,
 
@@ -204,7 +207,13 @@ pub const ChunkedDecoder = struct {
     pub fn advance(self: *ChunkedDecoder, allocator: std.mem.Allocator, raw: []const u8) !bool {
         if (self.done) return true;
         while (true) {
-            const line_end = std.mem.indexOfPos(u8, raw, self.pos, "\r\n") orelse return false;
+            const search_start = @max(self.pos, self.scan_pos);
+            const line_end = std.mem.indexOfPos(u8, raw, search_start, "\r\n") orelse {
+                if (raw.len -| self.pos > MAX_CHUNK_LINE_BYTES) return error.InvalidChunkedEncoding;
+                self.scan_pos = if (raw.len > self.pos) raw.len - 1 else self.pos;
+                return false;
+            };
+            if (line_end - self.pos > MAX_CHUNK_LINE_BYTES) return error.InvalidChunkedEncoding;
             const size_field = raw[self.pos..line_end];
             const semi = std.mem.indexOfScalar(u8, size_field, ';') orelse size_field.len;
             const hex = std.mem.trim(u8, size_field[0..semi], " \t");
@@ -214,6 +223,7 @@ pub const ChunkedDecoder = struct {
                 const end_pos = std.math.add(usize, data_start, 2) catch return error.InvalidChunkedEncoding;
                 if (end_pos > raw.len) return false;
                 self.pos = end_pos;
+                self.scan_pos = end_pos;
                 self.done = true;
                 return true;
             }
@@ -225,6 +235,7 @@ pub const ChunkedDecoder = struct {
             }
             try self.out.appendSlice(allocator, raw[data_start..payload_end]);
             self.pos = next_pos;
+            self.scan_pos = next_pos;
         }
     }
 
@@ -421,7 +432,21 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
         }
     }
 
-    if (root.get("max_output_tokens") orelse root.get("max_completion_tokens") orelse root.get("max_tokens")) |mv| {
+    // Match `openai_anthropic.zig` precedence and null-skipping:
+    // `max_output_tokens` > `max_tokens` > `max_completion_tokens`.
+    const max_tok_val: ?std.json.Value = blk: {
+        if (root.get("max_output_tokens")) |mt0| {
+            if (mt0 != .null) break :blk mt0;
+        }
+        if (root.get("max_tokens")) |mt1| {
+            if (mt1 != .null) break :blk mt1;
+        }
+        if (root.get("max_completion_tokens")) |mt2| {
+            if (mt2 != .null) break :blk mt2;
+        }
+        break :blk null;
+    };
+    if (max_tok_val) |mv| {
         switch (mv) {
             .integer => |i| {
                 if (i >= 0) hints.max_output_tokens = @intCast(i);
@@ -522,10 +547,12 @@ pub fn parseHex16(hex: []const u8) ?[16]u8 {
 
 /// Removes top-level `"prompt_cache_key"` from a JSON object body when forwarding
 /// to a worker that has not advertised `accept_prompt_cache_key: true`.
+/// Uses `.parse_numbers = false` so unrelated high-precision decimals are preserved
+/// verbatim, and does not short-circuit on raw byte spelling (handles `\uXXXX` escapes).
 /// Returns `null` when the key is absent or the body is not a JSON object.
 pub fn stripPromptCacheKeyAlloc(allocator: std.mem.Allocator, body: []const u8) !?[]u8 {
-    if (body.len == 0 or std.mem.indexOf(u8, body, "prompt_cache_key") == null) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return null;
+    if (body.len == 0) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{ .parse_numbers = false }) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     if (!parsed.value.object.swapRemove("prompt_cache_key")) return null;
@@ -533,6 +560,44 @@ pub fn stripPromptCacheKeyAlloc(allocator: std.mem.Allocator, body: []const u8) 
     errdefer aw.deinit();
     try std.json.Stringify.value(parsed.value, .{}, &aw.writer);
     return try aw.toOwnedSlice();
+}
+
+/// Returns true only for loopback hostnames/addresses where plaintext HTTP
+/// credential forwarding does not leave the local host.
+pub fn isLoopbackHost(host: []const u8) bool {
+    const trimmed = if (std.mem.startsWith(u8, host, "[") and std.mem.endsWith(u8, host, "]"))
+        host[1 .. host.len - 1]
+    else
+        host;
+    if (std.ascii.eqlIgnoreCase(trimmed, "localhost")) return true;
+    if (std.mem.eql(u8, trimmed, "::1") or std.mem.eql(u8, trimmed, "0:0:0:0:0:0:0:1")) return true;
+    if (std.Io.net.IpAddress.parse(trimmed, 80)) |addr| {
+        const loopback_v6 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        return switch (addr) {
+            .ip4 => |ip4| ip4.bytes[0] == 127,
+            .ip6 => |ip6| std.mem.eql(u8, &ip6.bytes, &loopback_v6),
+        };
+    } else |_| {}
+    return false;
+}
+
+/// Returns true when the raw HTTP request header block carries auth credentials.
+pub fn hasCredentialHeader(raw_request: []const u8) bool {
+    const head_end = findHeaderEnd(raw_request) orelse return false;
+    var lines = std.mem.splitSequence(u8, raw_request[0 .. head_end - 4], "\r\n");
+    _ = lines.next();
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "authorization") or
+            std.ascii.eqlIgnoreCase(name, "proxy-authorization") or
+            std.ascii.eqlIgnoreCase(name, "x-api-key"))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn isConnectionOption(raw_headers: []const u8, name: []const u8) bool {
@@ -553,7 +618,7 @@ fn isConnectionOption(raw_headers: []const u8, name: []const u8) bool {
 
 /// Writes end-to-end request headers from `raw_request` to `w`, skipping
 /// hop-by-hop, Connection-nominated, and router-managed headers.
-pub fn writeForwardedRequestHeaders(w: *std.Io.Writer, raw_request: []const u8, skip_content_type: bool) !void {
+pub fn writeForwardedRequestHeaders(w: *std.Io.Writer, raw_request: []const u8, skip_content_type: bool, skip_content_encoding: bool) !void {
     const head_end = findHeaderEnd(raw_request) orelse return;
     var lines = std.mem.splitSequence(u8, raw_request[0 .. head_end - 4], "\r\n");
     _ = lines.next();
@@ -577,6 +642,7 @@ pub fn writeForwardedRequestHeaders(w: *std.Io.Writer, raw_request: []const u8, 
             std.ascii.eqlIgnoreCase(name, "x-hix2-pd-session") or
             std.ascii.eqlIgnoreCase(name, "x-hix2-pd-prefill-worker") or
             (skip_content_type and std.ascii.eqlIgnoreCase(name, "content-type")) or
+            (skip_content_encoding and std.ascii.eqlIgnoreCase(name, "content-encoding")) or
             isConnectionOption(raw_request, name))
         {
             continue;
@@ -685,6 +751,12 @@ test "parseRequestHeaders, parseResponseHeaders, and tryDecodeChunked" {
     defer std.testing.allocator.free(inc_decoded);
     try std.testing.expectEqualStrings("hello world", inc_decoded);
 
+    // Oversized chunk-size line is rejected without unbounded scanning.
+    var bad_line_buf: [MAX_CHUNK_LINE_BYTES + 8]u8 = @splat('0');
+    var bad_dec = ChunkedDecoder{};
+    defer bad_dec.deinit(std.testing.allocator);
+    try std.testing.expectError(error.InvalidChunkedEncoding, bad_dec.advance(std.testing.allocator, &bad_line_buf));
+
     const h4 = try formatHostPortAlloc(std.testing.allocator, "127.0.0.1", 8001);
     defer std.testing.allocator.free(h4);
     try std.testing.expectEqualStrings("127.0.0.1:8001", h4);
@@ -752,6 +824,10 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
     try std.testing.expectEqual(@as(u64, 512), h3.max_output_tokens);
     const h4 = extractPromptHints(alloc, "{\"max_tokens\":256}");
     try std.testing.expectEqual(@as(u64, 256), h4.max_output_tokens);
+    const h_null_fallback = extractPromptHints(alloc, "{\"max_completion_tokens\":null,\"max_tokens\":64}");
+    try std.testing.expectEqual(@as(u64, 64), h_null_fallback.max_output_tokens);
+    const h_prec = extractPromptHints(alloc, "{\"max_tokens\":128,\"max_completion_tokens\":512}");
+    try std.testing.expectEqual(@as(u64, 128), h_prec.max_output_tokens);
 
     const no_tools = extractPromptHints(alloc, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}");
     const with_tools = extractPromptHints(
@@ -783,6 +859,22 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
     try std.testing.expect(std.mem.indexOf(u8, stripped, "\"model\":\"q\"") != null);
     try std.testing.expect((try stripPromptCacheKeyAlloc(alloc, "{\"model\":\"q\"}")) == null);
 
+    // Unicode-escaped key name + high-precision decimal preserved verbatim.
+    const stripped_esc = (try stripPromptCacheKeyAlloc(alloc, "{\"model\":\"q\",\"\\u0070rompt_cache_key\":\"sess-2\",\"temp\":0.123456789012345678901}")).?;
+    defer alloc.free(stripped_esc);
+    try std.testing.expect(std.mem.indexOf(u8, stripped_esc, "sess-2") == null);
+    try std.testing.expect(std.mem.indexOf(u8, stripped_esc, "0.123456789012345678901") != null);
+
+    // Plaintext non-loopback credential guard helpers.
+    try std.testing.expect(isLoopbackHost("127.0.0.1"));
+    try std.testing.expect(isLoopbackHost("localhost"));
+    try std.testing.expect(isLoopbackHost("::1"));
+    try std.testing.expect(!isLoopbackHost("10.0.0.5"));
+    try std.testing.expect(!isLoopbackHost("worker.internal"));
+    try std.testing.expect(hasCredentialHeader("POST /v1/models HTTP/1.1\r\nAuthorization: Bearer x\r\n\r\n"));
+    try std.testing.expect(hasCredentialHeader("POST /v1/models HTTP/1.1\r\nx-api-key: k\r\n\r\n"));
+    try std.testing.expect(!hasCredentialHeader("GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n"));
+
     const exp_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n{}";
     const exp_pr = (try parseRequestHeaders(exp_req)).?;
     try std.testing.expect(exp_pr.expect_continue);
@@ -803,7 +895,7 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
         "X-Hix2-Pd-Session: spoofed\r\n\r\n{}";
     var fwd_aw = std.Io.Writer.Allocating.init(alloc);
     defer fwd_aw.deinit();
-    try writeForwardedRequestHeaders(&fwd_aw.writer, fwd_req, true);
+    try writeForwardedRequestHeaders(&fwd_aw.writer, fwd_req, true, false);
     const fwd = fwd_aw.written();
     try std.testing.expect(std.mem.indexOf(u8, fwd, "Authorization: Bearer tok-123\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, fwd, "x-api-key: sk-ant\r\n") != null);

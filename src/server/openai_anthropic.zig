@@ -2114,16 +2114,48 @@ pub fn formatHealthJson(allocator: std.mem.Allocator) ![]u8 {
     return try allocator.dupe(u8, "{\"status\":\"ok\",\"engine\":\"hix2\",\"backend\":\"kfd_aql\",\"zero_rocm\":true}\n");
 }
 
+pub const PdHealthCapabilities = struct {
+    model_fingerprint: ?[16]u8 = null,
+    quant_kind: ?u16 = null,
+    kv_dtype: ?u16 = null,
+    tp_size: ?u16 = null,
+};
+
+pub fn formatHealthJsonWithPdCapabilities(
+    allocator: std.mem.Allocator,
+    max_seq_len: usize,
+    supports_vision: bool,
+    pd: PdHealthCapabilities,
+) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.print(
+        allocator,
+        "{{\"status\":\"ok\",\"engine\":\"hix2\",\"backend\":\"kfd_aql\",\"zero_rocm\":true,\"max_seq_len\":{d},\"supports_vision\":{}",
+        .{ max_seq_len, supports_vision },
+    );
+    if (pd.quant_kind) |qk| try out.print(allocator, ",\"quant_kind\":{d}", .{qk});
+    if (pd.kv_dtype) |kv| try out.print(allocator, ",\"kv_dtype\":{d}", .{kv});
+    if (pd.tp_size) |tp| try out.print(allocator, ",\"tp_size\":{d}", .{tp});
+    if (pd.model_fingerprint) |fp| {
+        try out.appendSlice(allocator, ",\"model_fingerprint\":\"");
+        const hex = "0123456789abcdef";
+        for (fp) |b| {
+            try out.append(allocator, hex[b >> 4]);
+            try out.append(allocator, hex[b & 0x0f]);
+        }
+        try out.append(allocator, '"');
+    }
+    try out.appendSlice(allocator, "}\n");
+    return try out.toOwnedSlice(allocator);
+}
+
 pub fn formatHealthJsonWithCapabilities(
     allocator: std.mem.Allocator,
     max_seq_len: usize,
     supports_vision: bool,
 ) ![]u8 {
-    return try std.fmt.allocPrint(
-        allocator,
-        "{{\"status\":\"ok\",\"engine\":\"hix2\",\"backend\":\"kfd_aql\",\"zero_rocm\":true,\"max_seq_len\":{d},\"supports_vision\":{}}}\n",
-        .{ max_seq_len, supports_vision },
-    );
+    return try formatHealthJsonWithPdCapabilities(allocator, max_seq_len, supports_vision, .{});
 }
 
 pub const ModelCapabilities = struct {
