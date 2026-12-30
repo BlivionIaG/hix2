@@ -322,6 +322,10 @@ fn buildPdHealthCaps(c: anytype, quant_format: ?model_config.QuantFormat, kv_dty
 }
 
 fn makeServerConfig(c: anytype, image_token_id: u32) io_uring_http.ServerConfig {
+    const T = switch (@typeInfo(@TypeOf(c))) {
+        .pointer => |p| p.child,
+        else => @TypeOf(c),
+    };
     return .{
         .max_conns = io_uring_http.MAX_CONNS,
         .max_header_bytes = io_uring_http.MAX_HEADER_BYTES,
@@ -331,6 +335,7 @@ fn makeServerConfig(c: anytype, image_token_id: u32) io_uring_http.ServerConfig 
         .default_eos_id = c.default_eos_id,
         .image_token_id = image_token_id,
         .pd_health_caps = buildPdHealthCaps(c, null, null),
+        .pd_role = if (comptime @hasField(T, "pd_role")) c.pd_role else .both,
     };
 }
 
