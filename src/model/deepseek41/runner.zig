@@ -9163,7 +9163,7 @@ pub const Runner = struct {
                     if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 8, &t_ph, use_gpu_ts, &ts_len);
                     try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rids_va, n_exp_arg, pairs, fitq2_stage, staged_banks[ri]);
                     if (do_prof and ri == 0) {
-                        const fitq2_pcie_direct = (!fitq2_stage and lay.experts == .fitq2 and lay.experts.fitq2.cold_pages_va != 0);
+                        const fitq2_pcie_direct = (!fitq2_stage and lay.experts == .fitq2 and (lay.experts.fitq2.host_experts != 0 or lay.experts.fitq2.cold_pages_va != 0));
                         try profTick.tick(self, &p_acc, if (fitq2_pcie_direct) 10 else 9, &t_ph, use_gpu_ts, &ts_len);
                     }
                     if (fitq2_stage) try rk.w.fitq2_pager.?.releasePrefillColdStage(li, rk.q);
@@ -10353,7 +10353,7 @@ pub const Runner = struct {
             };
             const ktrace_active = self.prof_session != null and (tokens.len >= 16 or tokens.len == 1);
             if (ktrace_active) self.prof_session.?.beginKernelTraceStep();
-            errdefer if (ktrace_active) self.prof_session.?.endKernelTraceStep(0, false);
+            errdefer if (ktrace_active) self.prof_session.?.endKernelTraceStep(self.ranks[0].dev_idx, false);
             try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true, null, fitq2_stage, steer_ctx, do_cap_resid);
             if (has_async) {
                 if (async_ptr) |ap| ap.join();
@@ -10372,7 +10372,7 @@ pub const Runner = struct {
                 }
                 try self.syncAll();
             }
-            if (ktrace_active) self.prof_session.?.endKernelTraceStep(0, true);
+            if (ktrace_active) self.prof_session.?.endKernelTraceStep(self.ranks[0].dev_idx, true);
             if (self.prof_phases or self.prof_prefill) {
                 self.last_d2h_sync_ms = @as(f64, @floatFromInt(t_sync0.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds)) / 1.0e6;
             }

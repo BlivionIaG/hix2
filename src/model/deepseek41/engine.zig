@@ -2000,7 +2000,7 @@ pub const DeepSeek41Engine = struct {
         if (w.has_offloaded_moe) return true;
         for (w.layers) |lay| {
             switch (lay.experts) {
-                .fitq2 => |b| if (b.cold_pages_va != 0) return true,
+                .fitq2 => |b| if (b.host_experts != 0 or b.cold_pages_va != 0) return true,
                 else => {},
             }
         }
@@ -3623,11 +3623,21 @@ test "deepseek41 hasColdMoeExperts distinguishes resident vs cold FITQ2 banks" {
     var layer_res: ds41_weights.LayerWeights = undefined;
     var bank_res: @FieldType(ds41_weights.Ds41ExpertBank, "fitq2") = undefined;
     bank_res.cold_pages_va = 0;
+    bank_res.host_experts = 0;
     layer_res.experts = .{ .fitq2 = bank_res };
     var w_res: ds41_weights.DeepSeek41Weights = undefined;
     w_res.has_offloaded_moe = false;
     w_res.layers = @constCast(&[_]ds41_weights.LayerWeights{layer_res});
     try std.testing.expect(!DeepSeek41Engine.hasColdMoeExperts(&w_res));
+
+    var layer_host = layer_res;
+    var bank_host = bank_res;
+    bank_host.host_experts = 46;
+    layer_host.experts = .{ .fitq2 = bank_host };
+    var w_host: ds41_weights.DeepSeek41Weights = undefined;
+    w_host.has_offloaded_moe = false;
+    w_host.layers = @constCast(&[_]ds41_weights.LayerWeights{layer_host});
+    try std.testing.expect(DeepSeek41Engine.hasColdMoeExperts(&w_host));
 
     var layer_cold = layer_res;
     var bank_cold = bank_res;

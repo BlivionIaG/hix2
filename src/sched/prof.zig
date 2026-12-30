@@ -1029,6 +1029,41 @@ pub const ProfSession = struct {
                 .{ self.spec_steps_total, self.spec_proposed_total, self.spec_accepted_total, spec_alpha, avg_tps },
             ) catch {};
         }
+        if (self.mode == .full and self.kernel_stats.items.len > 0) {
+            var total_ticks: u64 = 0;
+            for (self.kernel_stats.items) |ks| total_ticks += ks.gpu_ticks;
+            const ticks_per_us: f64 = @as(f64, @floatFromInt(@max(@as(u64, 1), self.sys_freq))) / 1.0e6;
+            const total_us: f64 = @as(f64, @floatFromInt(total_ticks)) / ticks_per_us;
+            out.print("[PROF-KERNELS] unique={d} total_us={d:.1} (top 20 by GPU time):\n", .{ self.kernel_stats.items.len, total_us }) catch {};
+            const n_show = @min(self.kernel_stats.items.len, 20);
+            var picked: [20]usize = @splat(0);
+            for (0..n_show) |rank_i| {
+                var best_idx: ?usize = null;
+                var best_ticks: u64 = 0;
+                for (self.kernel_stats.items, 0..) |ks, ki| {
+                    var seen = false;
+                    for (picked[0..rank_i]) |pi| {
+                        if (pi == ki) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (seen) continue;
+                    if (best_idx == null or ks.gpu_ticks > best_ticks) {
+                        best_idx = ki;
+                        best_ticks = ks.gpu_ticks;
+                    }
+                }
+                if (best_idx) |bi| {
+                    picked[rank_i] = bi;
+                    const ks = self.kernel_stats.items[bi];
+                    const ks_us = @as(f64, @floatFromInt(ks.gpu_ticks)) / ticks_per_us;
+                    const avg_us = if (ks.count > 0) ks_us / @as(f64, @floatFromInt(ks.count)) else 0.0;
+                    const pct = if (total_ticks > 0) @as(f64, @floatFromInt(ks.gpu_ticks)) * 100.0 / @as(f64, @floatFromInt(total_ticks)) else 0.0;
+                    out.print("  {s:44} total_us={d:10.1} calls={d:6} avg_us={d:8.2} pct={d:5.1}%\n", .{ ks.name, ks_us, ks.count, avg_us, pct }) catch {};
+                }
+            }
+        }
         out.flush() catch {};
     }
 
