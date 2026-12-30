@@ -169,14 +169,14 @@ test "DecodeStage.selectStageSlots preserves adaptive LoanCache while expanding 
     try t.expectEqual(@as(u32, DecodeStage.max_slots), DecodeStage.selectStageSlots(48, 24));
     try t.expectEqual(@as(u32, DecodeStage.max_slots), DecodeStage.selectStageSlots(128, 50));
 
-    // With adaptive LoanCache active (e.g. wide_loan=1, 40 layers * 8 = 320 reserved, both_banks=336):
-    // never expand past free headroom (16) so all 320 adaptive LRU slots stay warm across c=4 steps.
+    // With adaptive LoanCache active (reserved > 0), keep stage_slots fixed at default_single_slots
+    // so slot_base never shifts between single-token and multi-token batches without invalidating tags.
     try t.expectEqual(@as(u32, 16), DecodeStage.selectStageSlotsWithReserved(32, 168, 320));
     try t.expectEqual(@as(u32, 16), DecodeStage.selectStageSlotsWithReserved(48, 168, 320));
-    // With extra headroom (e.g. 40 * 2 = 80 reserved, both_banks=108 -> 28 free slots): expand safely to 28.
-    try t.expectEqual(@as(u32, 28), DecodeStage.selectStageSlotsWithReserved(32, 54, 80));
-    // Single-token decode keeps 16-slot transient budget.
+    try t.expectEqual(@as(u32, 16), DecodeStage.selectStageSlotsWithReserved(32, 54, 80));
     try t.expectEqual(@as(u32, 16), DecodeStage.selectStageSlotsWithReserved(8, 54, 80));
+    // Tiny loan bank with LoanCache active still respects loan_slots cap.
+    try t.expectEqual(@as(u32, 12), DecodeStage.selectStageSlotsWithReserved(32, 12, 80));
 }
 
 pub fn stagedTableBytes(expert_count: u32) usize {
@@ -409,12 +409,10 @@ pub const DecodeStage = struct {
     }
 
     pub fn selectStageSlotsWithReserved(pairs: u32, loan_slots: usize, reserved_slots: usize) u32 {
-        if (pairs <= default_single_slots) return @intCast(@min(default_single_slots, loan_slots));
-        const both_banks = loan_slots *| 2;
-        if (reserved_slots > 0 and reserved_slots +| default_single_slots <= both_banks) {
-            return @intCast(@min(max_slots, both_banks - reserved_slots));
-        }
-        return @intCast(@min(max_slots, both_banks));
+        // When an adaptive LoanCache is active, keep the transient staging prefix fixed so
+        // slot_base never shifts between single-token and multi-token batches without bumping generation.
+        if (reserved_slots > 0 or pairs <= default_single_slots) return @intCast(@min(default_single_slots, loan_slots));
+        return @intCast(@min(max_slots, loan_slots *| 2));
     }
 
     pub fn wouldClobberLoanCache(self: DecodeStage, pairs: u32, loan_slots: usize, layer: u32) bool {
@@ -1334,7 +1332,7 @@ pub fn parseFitq2StatsCounts(
                                 allocator.free(counts);
                                 return null;
                             };
-                            if (!(f >= 0)) {
+                            if (!std.math.isFinite(f) or f < 0 or f >= 18446744073709551616.0) {
                                 allocator.free(counts);
                                 return null;
                             }

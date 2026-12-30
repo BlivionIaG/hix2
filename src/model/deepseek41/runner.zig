@@ -9137,6 +9137,15 @@ pub const Runner = struct {
 
             // 7. Routed MoE
             if (do_prof) try profTick.tick(self, &p_acc, 7, &t_ph, use_gpu_ts, &ts_len);
+            if (ep_sample_toks > 0) {
+                if (self.expert_profile_sampler) |*ep| {
+                    // Copy raw router IDs before offloaded HI2/MXFP wave staging overwrites rk0.eids_s.
+                    const rk0_ep = &self.ranks[0];
+                    const n_bytes: usize = @as(usize, ep_sample_toks) * @as(usize, ep.top_k) * @sizeOf(u32);
+                    const dst_va = ep.dev_buf.va + @as(u64, li) * ep.layer_stride_elems * @sizeOf(u32);
+                    try self.device.submitCopyAsync(rk0_ep.q, dst_va, rk0_ep.eids_va, n_bytes, null);
+                }
+            }
             const lay0 = &self.ranks[0].w.layers[li];
             const need_wave_host: bool = switch (lay0.experts) {
                 .hi2v6 => |eb| eb.offloaded,
@@ -10018,14 +10027,6 @@ pub const Runner = struct {
                     const src_va = rk0_c.res_va + @as(u64, m_tokens - 1) * row_bytes;
                     const dst_va = rc.dev_buf.va + @as(u64, li) * row_bytes;
                     try self.device.submitCopyAsync(rk0_c.q, dst_va, src_va, row_bytes, null);
-                }
-            }
-            if (ep_sample_toks > 0) {
-                if (self.expert_profile_sampler) |*ep| {
-                    const rk0_ep = &self.ranks[0];
-                    const n_bytes: usize = @as(usize, ep_sample_toks) * @as(usize, ep.top_k) * @sizeOf(u32);
-                    const dst_va = ep.dev_buf.va + @as(u64, li) * ep.layer_stride_elems * @sizeOf(u32);
-                    try self.device.submitCopyAsync(rk0_ep.q, dst_va, rk0_ep.eids_va, n_bytes, null);
                 }
             }
             has_prev = true;
@@ -11005,7 +11006,7 @@ pub const Runner = struct {
             }
         } else {
             self.last_step_path = .eager;
-            if (self.spotlight == null and self.rcfg.enforce_zero_eager_decode and !self.is_metal and tokens.len == 1 and start_pos >= 2) {
+            if (self.spotlight == null and self.expert_profile_sampler == null and self.rcfg.enforce_zero_eager_decode and !self.is_metal and tokens.len == 1 and start_pos >= 2) {
                 return error.EagerDecodeForbidden;
             }
             const fitq2_stage = tokens.len >= 256 and if (rk0.w.fitq2_pager) |pager| pager.canUsePrefillDualStage() else false;
@@ -11533,7 +11534,7 @@ pub const Runner = struct {
         } else {
             try self.prepareEngram(tokens, start_pos, ngram_opt, null);
         }
-        if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and !use_graph and
+        if (self.rcfg.enforce_zero_eager_decode and self.expert_profile_sampler == null and !self.is_metal and !use_graph and
             start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap and
             !(self.isMegaEnabled(kv) and tokens.len <= 8))
         {
@@ -11648,7 +11649,7 @@ pub const Runner = struct {
                 ktrace_vg_done = true;
             }
         } else {
-            if (self.rcfg.enforce_zero_eager_decode and !self.is_metal and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap) {
+            if (self.rcfg.enforce_zero_eager_decode and self.expert_profile_sampler == null and !self.is_metal and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap) {
                 return error.EagerDecodeForbidden;
             }
             const ktrace_ve = self.prof_session != null;

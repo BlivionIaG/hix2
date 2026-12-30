@@ -3172,7 +3172,9 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
 
         // On offloaded DSv4.1, keeping embed.weight in pinned host RAM reclaims ~1.23 GiB/rank
         // for permanent resident experts with negligible decode lookup cost (one 10 KiB row/step).
-        if (!offload_plan.can_fit and c.host_embed_opt == null and !ecfg.host_embed and fp.embed_bytes > 0 and host_embed_fits) {
+        // When both --moe-offload-pct and --ram-budget are explicit, do not auto-enable host_embed
+        // because host_embed_fits only checked embed bytes, not cold_experts + embed.
+        if (!offload_plan.can_fit and c.host_embed_opt == null and !ecfg.host_embed and fp.embed_bytes > 0 and host_embed_fits and (explicit_moe_mb == null or c.ram_budget_mb == 0)) {
             ecfg.host_embed = true;
             if (c.ram_budget_mb > 0) {
                 const host_embed_mb: usize = @intCast((host_embed_total_bytes + 1024 * 1024 - 1) / (1024 * 1024));

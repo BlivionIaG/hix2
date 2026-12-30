@@ -50,6 +50,25 @@ pub const CheckpointIdentity = struct {
 /// shard filenames + byte sizes (so distinct checkpoints sharing `config.json` diverge).
 pub fn computeCheckpointFingerprint(allocator: std.mem.Allocator, io: std.Io, model_path: []const u8) ![]u8 {
     const cwd = std.Io.Dir.cwd();
+    if (cwd.statFile(io, model_path, .{})) |st| {
+        if (st.kind == .file) {
+            var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            hasher.update("file\x00");
+            hasher.update(std.fs.path.basename(model_path));
+            var sz_buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &sz_buf, st.size, .little);
+            hasher.update(&sz_buf);
+            var f = try cwd.openFile(io, model_path, .{});
+            defer f.close(io);
+            var hdr_buf: [65536]u8 = undefined;
+            const n = try f.readPositionalAll(io, &hdr_buf, 0);
+            hasher.update(hdr_buf[0..n]);
+            var digest: [32]u8 = undefined;
+            hasher.final(&digest);
+            const hex = std.fmt.bytesToHex(digest, .lower);
+            return allocator.dupe(u8, &hex);
+        }
+    } else |_| {}
     const sha_path = try std.fmt.allocPrint(allocator, "{s}/fitq_manifest.json.sha256", .{model_path});
     defer allocator.free(sha_path);
     if (cwd.readFileAlloc(io, sha_path, allocator, .limited(4096))) |raw| {
@@ -613,11 +632,24 @@ pub const ExpertProfile = struct {
             var existing = existing_val;
             defer existing.deinit();
             if (existing.has_counts) {
-                if (existing.validateIdentity(self_id)) |_| {
-                    try merged.mergeFrom(&existing);
-                } else |_| {}
+                existing.validateIdentity(self_id) catch |err| {
+                    std.debug.print(
+                        "[hix2-expert-profile] refusing to merge/overwrite '{s}': checkpoint identity mismatch ({s})\n",
+                        .{ path, @errorName(err) },
+                    );
+                    return err;
+                };
+                try merged.mergeFrom(&existing);
             }
-        } else |_| {}
+        } else |err| {
+            if (err != error.FileNotFound) {
+                std.debug.print(
+                    "[hix2-expert-profile] refusing to overwrite unreadable existing profile '{s}' ({s})\n",
+                    .{ path, @errorName(err) },
+                );
+                return err;
+            }
+        }
         try merged.mergeFrom(self);
         merged.updated_unix = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
 
@@ -768,4 +800,35 @@ test "ExpertProfile round-trip save, reload, merge, legacy order, and missing-fi
     try t.expect(!leg.has_counts);
     try t.expectEqualSlices(u32, &.{ 3, 2, 1, 0 }, leg.order()[0]);
     try t.expectEqualSlices(u32, &.{ 1, 0, 3, 2 }, leg.order()[1]);
+
+    // 5. Regular-file (.hix2pack) checkpoint fingerprint succeeds and diverges on content change.
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.hix2pack", .data = "HIX2PACK_HEADER_A" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.hix2pack", .data = "HIX2PACK_HEADER_B" });
+    const pack_a = try std.fmt.allocPrint(t.allocator, "{s}/a.hix2pack", .{base_dir});
+    defer t.allocator.free(pack_a);
+    const pack_b = try std.fmt.allocPrint(t.allocator, "{s}/b.hix2pack", .{base_dir});
+    defer t.allocator.free(pack_b);
+    const pfp_a = try computeCheckpointFingerprint(t.allocator, io, pack_a);
+    defer t.allocator.free(pfp_a);
+    const pfp_b = try computeCheckpointFingerprint(t.allocator, io, pack_b);
+    defer t.allocator.free(pfp_b);
+    try t.expect(!std.mem.eql(u8, pfp_a, pfp_b));
+
+    // 6. saveAtomicMerge refuses to overwrite corrupt JSON or mismatched checkpoint identity.
+    const bad_path = try std.fmt.allocPrint(t.allocator, "{s}/corrupt.json", .{base_dir});
+    defer t.allocator.free(bad_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "corrupt.json", .data = "{not valid json" });
+    try t.expectError(error.SyntaxError, p_esc.saveAtomicMerge(io, bad_path));
+    const wrong_id: CheckpointIdentity = .{
+        .model_id = "other",
+        .checkpoint_fingerprint = "deadbeef",
+        .arch = "deepseek41",
+        .quant_format = "fitq2",
+        .num_layers = 2,
+        .n_routed_experts = 4,
+    };
+    var p_wrong = try ExpertProfile.initForCheckpoint(t.allocator, wrong_id, 4);
+    defer p_wrong.deinit();
+    p_wrong.recordPhaseTokens(.decode, 1);
+    try t.expectError(error.ExpertProfileIdentityMismatch, p_wrong.saveAtomicMerge(io, esc_path));
 }
