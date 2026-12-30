@@ -2355,17 +2355,25 @@ pub const DeepSeek41Engine = struct {
             );
             const save_ckpts = (self.prompt_tail == null and self.host_prefix_cache.max_bytes > 0 and !sl.kv.kv_ring_active and eff_ckpt_interval > 0);
             const max_span_sub: usize = resolvePrefillSpanCap(has_dec, has_cold_moe_sweep, self.rn.spanCap());
-            // Reserve a full tail chunk for lossless DSpark window seeding when MTP is active.
-            const mtp_win_keep: usize = if (self.mtp_rt) |*mr|
-                @max(@as(usize, self.cfg.max_chunk), @as(usize, self.w.mc.sliding_window_size) +| mr.mw.block_size)
+            const mtp_min_tail: usize = if (self.mtp_rt) |*mr|
+                @as(usize, self.w.mc.sliding_window_size) +| mr.mw.block_size
+            else
+                0;
+            // forwardSpanStepOpts captures DSpark taps directly on the balanced final sub-chunk,
+            // eliminating the 16.4s eager tail (e.g. pos=61440 m=2048 + pos=63488 m=498).
+            const span_cap_ok = max_span_sub >= 2 and
+                self.prompt_tail == null and
+                self.rn.canSpanPrefill() and
+                self.rn.resid_capture == null;
+            const mtp_win_keep: usize = if (span_cap_ok)
+                0
+            else if (self.mtp_rt != null)
+                @max(@as(usize, self.cfg.max_chunk), mtp_min_tail)
             else
                 0;
             const span_rem = rem -| mtp_win_keep;
-            const can_span = max_span_sub >= 2 and
-                self.prompt_tail == null and
-                self.rn.canSpanPrefill() and
-                self.rn.resid_capture == null and
-                span_rem >= @as(usize, self.cfg.max_chunk) * 2;
+            const min_span_toks: usize = if (span_cap_ok) self.cfg.max_chunk + 1 else @as(usize, self.cfg.max_chunk) * 2;
+            const can_span = span_cap_ok and span_rem >= min_span_toks;
             var chunk: usize = 0;
             var use_span = false;
             if (can_span) {
@@ -2377,7 +2385,7 @@ pub const DeepSeek41Engine = struct {
                         span_toks = aligned_end - sl.processed_pos;
                     }
                 }
-                if (span_toks >= @as(usize, self.cfg.max_chunk) * 2) {
+                if (span_toks >= min_span_toks) {
                     chunk = span_toks;
                     use_span = true;
                 }
@@ -2427,15 +2435,39 @@ pub const DeepSeek41Engine = struct {
             const cap_resid_here = (self.rn.resid_capture != null and next_pos == sl.orig_prompt_len);
             const t_pf0 = std.Io.Timestamp.now(self.rn.io, .awake);
             const sched_ms = if (do_prof_h) @as(f64, @floatFromInt(t_sched0.durationTo(t_pf0).nanoseconds)) / 1.0e6 else 0.0;
+            var span_tap_start_rel: usize = 0;
+            var span_tap_len: usize = 0;
+            const capture_span_taps = (use_span and self.mtp_rt != null and next_pos == sl.orig_prompt_len);
             const greedy: u32 = if (use_approx_prefix) blk_ap: {
                 try self.rn.forwardPrefixStep(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.prompt_tail.?.prefix_layers, next_hint, sl.sampling.steer_alpha);
                 break :blk_ap 0;
-            } else if (use_span)
-                try self.rn.forwardSpanStep(&sl.kv, toks, @intCast(start_pos), &sl.ngram, sl.sampling.steer_alpha)
-            else
-                try self.rn.forwardStepWithPrefetchOpts(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint, sl.sampling.steer_alpha, cap_resid_here);
+            } else if (use_span) blk_sp: {
+                const sp = try self.rn.forwardSpanStepOpts(&sl.kv, toks, @intCast(start_pos), &sl.ngram, sl.sampling.steer_alpha, capture_span_taps, mtp_min_tail);
+                span_tap_start_rel = sp.tap_start_rel;
+                span_tap_len = sp.tap_len;
+                break :blk_sp sp.next_tok;
+            } else try self.rn.forwardStepWithPrefetchOpts(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.mtp_rt != null, next_hint, sl.sampling.steer_alpha, cap_resid_here);
             if (use_span) {
-                if (self.mtp_rt != null) sl.mtp_window_valid_from = next_pos;
+                if (capture_span_taps and span_tap_len > 0) {
+                    if (self.mtp_rt) |*mr| {
+                        if (sl.mtp_kv) |*mk| {
+                            var peer_kv_ptrs: [abi.HIX2_TP_MAX_WORLD]?*mtp_mod.MtpKvState = @splat(null);
+                            var taps_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
+                            const n_ep_peers = mr.peers.len;
+                            const skip = seedPrefixSkip(false, self.rn.ranks.len, span_tap_len, self.w.mc.sliding_window_size);
+                            const tap_off_bytes: u64 = @as(u64, skip) * @as(u64, mk.taps_elems) * 4;
+                            taps_vas[0] = self.rn.rank_dspark_taps_va[0] + tap_off_bytes;
+                            for (0..n_ep_peers) |pi| {
+                                peer_kv_ptrs[pi] = if (sl.mtp_kv_peers[pi]) |*pk| pk else null;
+                                taps_vas[pi + 1] = self.rn.rank_dspark_taps_va[pi + 1] + tap_off_bytes;
+                            }
+                            try mr.seedFromTapsEx(mk, peer_kv_ptrs[0..n_ep_peers], taps_vas[0 .. n_ep_peers + 1], @intCast(span_tap_len - skip), @intCast(start_pos + span_tap_start_rel + skip));
+                        }
+                    }
+                    sl.mtp_window_valid_from = start_pos + span_tap_start_rel;
+                } else if (self.mtp_rt != null) {
+                    sl.mtp_window_valid_from = next_pos;
+                }
             } else if (!use_approx_prefix) {
                 if (self.mtp_rt) |*mr| {
                     if (sl.mtp_kv) |*mk| {

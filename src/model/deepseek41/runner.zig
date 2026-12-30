@@ -3957,7 +3957,7 @@ pub const Runner = struct {
         const cus = @max(@as(u32, 1), live_cus);
         const m_tiles = (m_tokens + 31) / 32;
         const max_chunks = @max(@as(u32, 1), @min(@as(u32, 64), hidden));
-        const target_ctas = cus * 2;
+        const target_ctas = cus * 8;
         var chunks: u32 = 8;
         while (chunks < max_chunks and m_tiles * chunks < target_ctas) : (chunks *= 2) {}
         return @min(chunks, max_chunks);
@@ -11561,6 +11561,32 @@ pub const Runner = struct {
         return .{ .start = start, .len = @min(sub_max, total_tokens - start) };
     }
 
+    pub fn computeSpanSubChunkRangeBalanced(
+        total_tokens: usize,
+        sub_max: usize,
+        sub_idx: usize,
+        min_tail: usize,
+    ) SpanSubChunk {
+        const n_subs: usize = (total_tokens + sub_max - 1) / sub_max;
+        if (n_subs >= 2 and min_tail > 0 and min_tail * 2 <= sub_max) {
+            const raw_last = total_tokens - (n_subs - 1) * sub_max;
+            if (raw_last < min_tail) {
+                const tail_base = (n_subs - 2) * sub_max;
+                const pair = sub_max + raw_last;
+                const penult_len = (pair + 1) / 2;
+                if (sub_idx == n_subs - 2) return .{ .start = tail_base, .len = penult_len };
+                if (sub_idx == n_subs - 1) return .{ .start = tail_base + penult_len, .len = pair - penult_len };
+            }
+        }
+        return computeSpanSubChunkRange(total_tokens, sub_max, sub_idx);
+    }
+
+    pub const SpanStepResult = struct {
+        next_tok: u32,
+        tap_start_rel: usize = 0,
+        tap_len: usize = 0,
+    };
+
     /// Layer-batched spanned prefill: runs `S` sub-chunks of up to `max_chunk` tokens through
     /// each layer's attention/MLA/indexer/router (Phase A), waits ONCE for that layer's cold
     /// expert bank to arrive over PCIe, then runs all `S` sub-chunks' shared+routed MoE and
@@ -11573,16 +11599,33 @@ pub const Runner = struct {
         ngram_opt: ?*engram_mod.NgramHashState,
         req_alpha: ?f32,
     ) !u32 {
+        return (try self.forwardSpanStepOpts(kv, tokens, start_pos, ngram_opt, req_alpha, false, 0)).next_tok;
+    }
+
+    pub fn forwardSpanStepOpts(
+        self: *Runner,
+        kv: *KvState,
+        tokens: []const u32,
+        start_pos: u32,
+        ngram_opt: ?*engram_mod.NgramHashState,
+        req_alpha: ?f32,
+        capture_last_taps: bool,
+        min_tail_tokens: usize,
+    ) !SpanStepResult {
         const rk0 = &self.ranks[0];
         const sub_max: usize = self.rcfg.max_chunk;
         const span_cap: usize = rk0.span_cap;
         if (span_cap < 2 or tokens.len <= sub_max or tokens.len > sub_max * span_cap) {
-            return self.forwardStepWithPrefetchOpts(kv, tokens, start_pos, ngram_opt, false, null, req_alpha, false);
+            const nt = try self.forwardStepWithPrefetchOpts(kv, tokens, start_pos, ngram_opt, capture_last_taps, null, req_alpha, false);
+            return .{ .next_tok = nt, .tap_start_rel = 0, .tap_len = if (capture_last_taps) tokens.len else 0 };
         }
         const n_subs: usize = (tokens.len + sub_max - 1) / sub_max;
         if (n_subs < 2) {
-            return self.forwardStepWithPrefetchOpts(kv, tokens, start_pos, ngram_opt, false, null, req_alpha, false);
+            const nt = try self.forwardStepWithPrefetchOpts(kv, tokens, start_pos, ngram_opt, capture_last_taps, null, req_alpha, false);
+            return .{ .next_tok = nt, .tap_start_rel = 0, .tap_len = if (capture_last_taps) tokens.len else 0 };
         }
+        const eff_min_tail: usize = if (capture_last_taps) min_tail_tokens else 0;
+        const last_r = computeSpanSubChunkRangeBalanced(tokens.len, sub_max, n_subs - 1, eff_min_tail);
 
         const mc = &rk0.w.mc;
         const h: usize = mc.hidden_size;
@@ -11675,7 +11718,7 @@ pub const Runner = struct {
                 .size = tokens.len * @sizeOf(u32),
             }, std.mem.sliceAsBytes(tokens));
             for (0..n_subs) |si| {
-                const sub_r = computeSpanSubChunkRange(tokens.len, sub_max, si);
+                const sub_r = computeSpanSubChunkRangeBalanced(tokens.len, sub_max, si, eff_min_tail);
                 const sub_m: u32 = @intCast(sub_r.len);
                 const sub_ids_va = rk.span_ids_s.va + @as(u64, sub_r.start) * @sizeOf(u32);
                 const sub_res_va = rk.span_res_va + @as(u64, si * rk.span_sub_res_bytes);
@@ -11728,7 +11771,7 @@ pub const Runner = struct {
             // Phase A: run Engram + attention/MLA/indexer/wo/AR + FFN mHC/router directly in span_* slots (zero-copy).
             const ebuf_count: usize = @max(@as(usize, 2), rk0.engram_buf_count);
             for (0..n_subs) |si| {
-                const sub_r = computeSpanSubChunkRange(tokens.len, sub_max, si);
+                const sub_r = computeSpanSubChunkRangeBalanced(tokens.len, sub_max, si, eff_min_tail);
                 const sub_toks = tokens[sub_r.start .. sub_r.start + sub_r.len];
                 const sub_pos: u32 = start_pos + @as(u32, @intCast(sub_r.start));
                 const ebuf: u3 = @intCast(si % ebuf_count);
@@ -11739,12 +11782,13 @@ pub const Runner = struct {
                 }
                 bindSpanSlot(self.ranks, si, sub_r.len * tk * @sizeOf(i32), sub_r.len * tk * @sizeOf(f32));
                 const steer_ctx = try self.prepareSteerUniform(@intCast(sub_r.len), req_alpha, true);
+                const is_last_sub = (si + 1 == n_subs);
                 try self.runForwardCore(
                     kv,
                     sub_toks,
                     sub_pos,
                     null,
-                    false,
+                    capture_last_taps and is_last_sub,
                     false,
                     false,
                     ebuf,
@@ -11784,7 +11828,7 @@ pub const Runner = struct {
             self.span_shared_predecoded = shared_predecoded;
             errdefer self.span_shared_predecoded = prev_predecoded;
             for (0..n_subs) |si| {
-                const sub_r = computeSpanSubChunkRange(tokens.len, sub_max, si);
+                const sub_r = computeSpanSubChunkRangeBalanced(tokens.len, sub_max, si, eff_min_tail);
                 const sub_toks = tokens[sub_r.start .. sub_r.start + sub_r.len];
                 const sub_pos: u32 = start_pos + @as(u32, @intCast(sub_r.start));
                 const is_final_sub = (li + 1 == layer_count and si + 1 == n_subs);
@@ -11863,7 +11907,11 @@ pub const Runner = struct {
             .offset = rk0.next_tok_s.offset,
             .size = 4,
         });
-        return next_tok;
+        return .{
+            .next_tok = next_tok,
+            .tap_start_rel = if (capture_last_taps) last_r.start else 0,
+            .tap_len = if (capture_last_taps) last_r.len else 0,
+        };
     }
 
     pub fn forwardBatchStep(
@@ -13395,13 +13443,33 @@ test "deepseek41 #307 and #308 policy gates and deterministic merge" {
 }
 
 test "selectMhcGatesP1Chunks scales chunks dynamically from live_cus and caps at 64" {
-    try std.testing.expectEqual(@as(u32, 8), Runner.selectMhcGatesP1Chunks(72, 2048, 5120));
-    try std.testing.expectEqual(@as(u32, 8), Runner.selectMhcGatesP1Chunks(72, 1024, 5120));
-    try std.testing.expectEqual(@as(u32, 16), Runner.selectMhcGatesP1Chunks(72, 512, 5120));
-    try std.testing.expectEqual(@as(u32, 32), Runner.selectMhcGatesP1Chunks(72, 256, 5120));
+    try std.testing.expectEqual(@as(u32, 16), Runner.selectMhcGatesP1Chunks(72, 2048, 5120));
+    try std.testing.expectEqual(@as(u32, 32), Runner.selectMhcGatesP1Chunks(72, 1024, 5120));
+    try std.testing.expectEqual(@as(u32, 64), Runner.selectMhcGatesP1Chunks(72, 512, 5120));
+    try std.testing.expectEqual(@as(u32, 64), Runner.selectMhcGatesP1Chunks(72, 256, 5120));
     try std.testing.expectEqual(@as(u32, 64), Runner.selectMhcGatesP1Chunks(72, 64, 5120));
-    try std.testing.expectEqual(@as(u32, 8), Runner.selectMhcGatesP1Chunks(96, 2048, 5120));
+    try std.testing.expectEqual(@as(u32, 16), Runner.selectMhcGatesP1Chunks(96, 2048, 5120));
     try std.testing.expectEqual(@as(u32, 16), Runner.selectMhcGatesP1Chunks(72, 16, 16));
+}
+
+test "computeSpanSubChunkRangeBalanced keeps final DSpark tap sub-chunk >= min_tail" {
+    // 14834 = 7*2048 + 498 -> rebalance last 2 chunks (2546) to 1273 + 1273 >= 517
+    const r5 = Runner.computeSpanSubChunkRangeBalanced(14_834, 2048, 5, 517);
+    const r6 = Runner.computeSpanSubChunkRangeBalanced(14_834, 2048, 6, 517);
+    const r7 = Runner.computeSpanSubChunkRangeBalanced(14_834, 2048, 7, 517);
+    try std.testing.expectEqual(@as(usize, 10_240), r5.start);
+    try std.testing.expectEqual(@as(usize, 2048), r5.len);
+    try std.testing.expectEqual(@as(usize, 12_288), r6.start);
+    try std.testing.expectEqual(@as(usize, 1273), r6.len);
+    try std.testing.expectEqual(@as(usize, 13_561), r7.start);
+    try std.testing.expectEqual(@as(usize, 1273), r7.len);
+    // Already large enough tail -> unchanged
+    const r_ok = Runner.computeSpanSubChunkRangeBalanced(15_360, 2048, 7, 517);
+    try std.testing.expectEqual(@as(usize, 14_336), r_ok.start);
+    try std.testing.expectEqual(@as(usize, 1024), r_ok.len);
+    // min_tail=0 -> unchanged
+    const r_off = Runner.computeSpanSubChunkRangeBalanced(14_834, 2048, 7, 0);
+    try std.testing.expectEqual(@as(usize, 498), r_off.len);
 }
 
 test "deepseek41 TP=W mhc_gates sharding handles uneven tails, empty ranks, gating, and allGather sizing" {
