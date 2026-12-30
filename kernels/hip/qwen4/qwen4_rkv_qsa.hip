@@ -696,37 +696,6 @@ __device__ __forceinline__ void qsa_rkv_attn_nonsplit_entry(const Hix2Qwen4QsaAt
         t, kh, 0u, 1u, a, 0ull, 0ull, args.side_slot_va, args.side_sink_rows, args.side_win_cap);
 }
 
-template <uint32_t KBits, uint32_t VBits, bool UseHi4>
-__device__ __forceinline__ void qsa_rkv_attn_split_entry(const Hix2Qwen4QsaAttnSplitRkvArgs& args) {
-    const Hix2Qwen4QsaAttnSplitArgs& sa = args.base;
-    const uint32_t t = static_cast<uint32_t>(blockIdx.x);
-    const uint32_t kh = static_cast<uint32_t>(blockIdx.y);
-    const uint32_t sp = static_cast<uint32_t>(blockIdx.z);
-    if (t >= sa.m_tokens || kh >= sa.num_kv_heads || sp >= sa.num_splits || sa.head_dim != 256u || sa.num_kv_heads == 0u) return;
-    Hix2Qwen4QsaAttnArgs a{};
-    a.q_va = sa.q_va;
-    a.kv_pool_va = sa.kv_pool_va;
-    a.block_table_va = sa.block_table_va;
-    a.sel_blocks_va = sa.sel_blocks_va;
-    a.sel_counts_va = sa.sel_counts_va;
-    a.m_tokens = sa.m_tokens;
-    a.pos_start = sa.pos_start;
-    a.seq_len_total = sa.seq_len_total;
-    a.num_q_heads = sa.num_q_heads;
-    a.num_kv_heads = sa.num_kv_heads;
-    a.head_dim = sa.head_dim;
-    a.block_size = sa.block_size;
-    a.compress_ratio = sa.compress_ratio;
-    a.max_sel_blocks = sa.max_sel_blocks;
-    a.use_sparse = sa.use_sparse;
-    a.attn_scale = sa.attn_scale;
-    a.kv_mode = sa.kv_mode;
-    a.kv_res_va = sa.kv_res_va;
-    // Reuse a.out_va / a.gate_va unused fields via direct split impl signature? No, keep clean helper!
-    // Pass split pointers cleanly through a tiny overload below.
-    (void)a;
-}
-
 } // namespace
 
 // Prep/append for Qwen4 QSA under HI2-KV (D=256, optional race-free S4+W32 FP16 side-slot).

@@ -1073,9 +1073,14 @@ pub const Qwen4Engine = struct {
             eff_cfg.enable_megakernel = false;
             std.debug.print("[hix2-steer] GLP steering enabled; auto-disabling decode/verify megakernels to use per-layer AQL graph/forward steering\n", .{});
         }
-        if (KvPagerMod.isHi2Kv(eff_cfg.kv_mode) and eff_cfg.enable_megakernel) {
-            eff_cfg.enable_megakernel = false;
-            std.debug.print("[hix2-rkv] HI2-KV ({s}) enabled; routing QSA decode/verify/prefill through qwen4_rkv_qsa kernels\n", .{@tagName(eff_cfg.kv_mode)});
+        if (KvPagerMod.isHi2Kv(eff_cfg.kv_mode)) {
+            if (tp_world == 1 and eff_cfg.qsa_ws_vram_slots > 0) {
+                return error.UnsupportedHi2KvWorkingSet;
+            }
+            if (eff_cfg.enable_megakernel) {
+                eff_cfg.enable_megakernel = false;
+                std.debug.print("[hix2-rkv] HI2-KV ({s}) enabled; routing QSA decode/verify/prefill through qwen4_rkv_qsa kernels\n", .{@tagName(eff_cfg.kv_mode)});
+            }
         }
         const simd_cnt = device.simdCount(0);
         const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;

@@ -9010,7 +9010,7 @@ pub fn submitLayerQsa(
                 if (bi < split_cnts.len) split_cnts[bi] = 0;
                 continue;
             }
-            if (!rk.k.is_metal and len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
+            if (!rk.k.is_metal and !KvPagerMod.isHi2Kv(self.cfg.kv_mode) and len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
                 const tile_q_i: u32 = if (len_i >= 12) (if (prefill_threads == 128) 16 else 8) else 4;
                 const min_blks_per_split: u32 = if (use_sparse_i != 0) 8 else 4;
                 const target_waves: u32 = if (span_i >= 512 and len_i <= self.max_split_toks) 2 else 1;
