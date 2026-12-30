@@ -5174,7 +5174,7 @@ pub const Qwen4Engine = struct {
         const ms = &mt.slots[slot_idx];
         if (ms.last_req_id != sl.req_id or !ms.next_draft_valid or ms.synced_pos != pos_before) return 0;
         const prof_pp = (std.c.getenv("HIX2_MTP_PROF") != null);
-        const t0 = if (prof_pp) util.common.nowNs() else 0;
+        const t0 = if (prof_pp) util.nowNs() else 0;
         if (max_draft > self.pp_last_max_draft) self.pp_last_max_draft = max_draft;
         const cap: u32 = @min(max_draft, @min(mt.max_draft_cap, @as(u32, @intCast(out_drafts.len))));
         const k_draft: usize = @intCast(ms.selectAdaptiveK(1, cap, true, cap + 1));
@@ -5196,7 +5196,7 @@ pub const Qwen4Engine = struct {
             ms.prefetched_draft_toks = @splat(0);
             if (prof_pp) {
                 self.pp_prof_pf_hits += 1;
-                self.pp_prof_draft_ns += @intCast(@max(@as(i128, 0), util.common.nowNs() - t0));
+                self.pp_prof_draft_ns += @intCast(@max(@as(i128, 0), util.nowNs() - t0));
             }
             return @intCast(k_draft);
         }
@@ -5249,7 +5249,7 @@ pub const Qwen4Engine = struct {
             );
         }
         if (prof_pp) {
-            self.pp_prof_draft_ns += @intCast(@max(@as(i128, 0), util.common.nowNs() - t0));
+            self.pp_prof_draft_ns += @intCast(@max(@as(i128, 0), util.nowNs() - t0));
         }
         return @intCast(k_draft);
     }
@@ -5302,7 +5302,7 @@ pub const Qwen4Engine = struct {
         }};
         if (self.mtp) |*mt| {
             const prof_pp = (std.c.getenv("HIX2_MTP_PROF") != null);
-            const tv0 = if (prof_pp) util.common.nowNs() else 0;
+            const tv0 = if (prof_pp) util.nowNs() else 0;
             const vio = spec_common.fillVerifyIoVas(mt.ranks, w, true);
             try forward.forwardBatchVerify(self, &item, .{
                 .need_full_logits = false,
@@ -5319,7 +5319,7 @@ pub const Qwen4Engine = struct {
             });
             try spec.driver.readVerifyPreds(self.device, &mt.ranks[0], out_preds[0..tokens.len]);
             if (prof_pp) {
-                self.pp_prof_verify_ns += @intCast(@max(@as(i128, 0), util.common.nowNs() - tv0));
+                self.pp_prof_verify_ns += @intCast(@max(@as(i128, 0), util.nowNs() - tv0));
             }
         } else {
             const zero_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
@@ -5356,7 +5356,7 @@ pub const Qwen4Engine = struct {
         const w: usize = @intCast(self.tp_world);
         const commit_n: u32 = n_accepted + 1;
         const prof_pp = (self.mtp != null) and (std.c.getenv("HIX2_MTP_PROF") != null);
-        const tc0 = if (prof_pp) util.common.nowNs() else 0;
+        const tc0 = if (prof_pp) util.nowNs() else 0;
         const restore_ring: bool = (self.mtp != null) and shouldRestorePpMtpDraftState(ver_n);
         if (n_accepted > 0 or restore_ring) {
             for (0..w) |r| {
@@ -5409,7 +5409,7 @@ pub const Qwen4Engine = struct {
             self.truncateSequenceAllRanks(slot_idx, pos_before + commit_n);
         }
         if (self.mtp) |*mt| {
-            const tm0 = if (prof_pp) util.common.nowNs() else 0;
+            const tm0 = if (prof_pp) util.nowNs() else 0;
             if (prof_pp) {
                 self.pp_prof_copy_ns += @intCast(@max(@as(i128, 0), tm0 - tc0));
             }
@@ -5492,7 +5492,7 @@ pub const Qwen4Engine = struct {
                 ms.prefetched_draft_toks = @splat(0);
             }
             if (prof_pp) {
-                const tm1 = util.common.nowNs();
+                const tm1 = util.nowNs();
                 self.pp_prof_mtp_ns += @intCast(@max(@as(i128, 0), tm1 - tm0));
                 self.pp_prof_steps += 1;
                 self.pp_prof_k_sum += if (ver_n > 1) ver_n - 1 else 0;
