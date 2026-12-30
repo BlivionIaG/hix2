@@ -154,6 +154,13 @@ test "deepseek41 FITQ2 prefill tiles are opt-in for TP4 gfx1030 only" {
     const cfg = PrefillTile.m64.launch(fake, 193, 5120, 1280);
     try std.testing.expectEqual([3]u32{ 4, 20, 1 }, cfg.grid);
     try std.testing.expectEqual([3]u32{ 256, 1, 1 }, cfg.block);
+
+    // Ensure legacy Prefill.wide remains active when prefill_tile stays .base.
+    var wide_k = fake;
+    wide_k.has_bm64_bn128 = true;
+    const legacy = Prefill.wide.launch(wide_k, 193, 5120, 1280);
+    try std.testing.expectEqual([3]u32{ 4, 10, 1 }, legacy.grid);
+    try std.testing.expectEqual([3]u32{ 256, 1, 1 }, legacy.block);
 }
 
 /// Measured TP4 verifier choices. Unknown widths and codecs keep the caller's path.
@@ -407,8 +414,16 @@ pub const Projection = struct {
                 .out_f32 = 0,
                 .split_k = 0,
             };
-            const cfg = if (dispatch.useWide(matmul)) RowDispatch.launchWide(matmul, n) else self.prefill_tile.launch(matmul, tokens, k, n);
-            try device.submitKernelEx(q, cfg.kernel, cfg.grid, cfg.block, 0, std.mem.asBytes(&gemm), null, opts);
+            if (dispatch.useWide(matmul)) {
+                const cfg = RowDispatch.launchWide(matmul, n);
+                try device.submitKernelEx(q, cfg.kernel, cfg.grid, cfg.block, 0, std.mem.asBytes(&gemm), null, opts);
+            } else if (self.prefill_tile != .base) {
+                const cfg = self.prefill_tile.launch(matmul, tokens, k, n);
+                try device.submitKernelEx(q, cfg.kernel, cfg.grid, cfg.block, 0, std.mem.asBytes(&gemm), null, opts);
+            } else {
+                const cfg = self.prefill.launch(matmul, tokens, k, n);
+                try device.submitKernelEx(q, cfg.kernel, cfg.grid, cfg.block, 0, std.mem.asBytes(&gemm), null, opts);
+            }
         }
     }
 

@@ -4144,6 +4144,15 @@ pub const Runner = struct {
         return self.submitFitq2DenseOpts(rk, fm, kernels, scratch, x_va, x_stride, out_va, out_stride, tokens, .{});
     }
 
+    fn configureFitq2Proj(self: *const Runner, rk: *const RankState, fm: fitq2_projection.Projection) fitq2_projection.Projection {
+        var proj = fm;
+        proj.prefill = self.fitq2_prefill;
+        const is_tp4_rdna2 = (self.ranks.len == 4 and rk.w.quant_mode == .fitq2 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"));
+        proj.multi_row_gemv = is_tp4_rdna2;
+        if (is_tp4_rdna2) proj.row_select_world = 4;
+        return proj;
+    }
+
     fn submitFitq2DenseOpts(
         self: *const Runner,
         rk: *const RankState,
@@ -4157,8 +4166,7 @@ pub const Runner = struct {
         tokens: u32,
         sopts: fitq2_projection.SubmitOpts,
     ) !void {
-        var proj = fm;
-        proj.prefill = self.fitq2_prefill;
+        const proj = self.configureFitq2Proj(rk, fm);
         return proj.submitWithOpts(self.device, rk.q, kernels, scratch, x_va, x_stride, out_va, out_stride, tokens, .{ .flush_doorbell = false }, sopts);
     }
 
@@ -7642,8 +7650,7 @@ pub const Runner = struct {
                         try q_proj.submitQuant(self.device, rk.q, &st.kernels, st.scratch, rk.norm_out_va, ref.desc.k_cols, m_tokens, .{ .flush_doorbell = false });
                         const overlap_dense = (m_tokens <= 4);
                         for (shared_buf[0..shared_n], 0..) |item, idx| {
-                            var p = item.proj;
-                            p.prefill = self.fitq2_prefill;
+                            const p = self.configureFitq2Proj(rk, item.proj);
                             try p.submitMatmul(self.device, rk.q, &st.kernels, st.scratch, item.out_va, p.desc.r_total, m_tokens, .{ .flush_doorbell = false, .barrier = (idx == 0 or !overlap_dense) });
                         }
                         var first_u = true;
