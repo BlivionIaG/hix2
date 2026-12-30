@@ -252,7 +252,7 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_accum_m(
                 hix2_kir::fitq2_decode_tile_row_v4<CodeId, false, false, true, true>(
                     qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, 0u, q, pf_cur);
             } else if constexpr (hix2_kir::fitq2_is_v4_template<CodeId>()) {
-                hix2_kir::fitq2_decode_tile_row_v4<CodeId, false, false, true>(
+                hix2_kir::fitq2_decode_tile_row_v4<CodeId, false, false, (MaxM <= 6u) || !IdentityRows>(
                     qdata_u32, tile_r, n_rt_16, kt_cur, r, half_base, plan, dyn, 0u, q);
             } else {
                 hix2_kir::fitq2_decode_tile_row<CodeId, false, false>(
@@ -606,7 +606,7 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_sk_slice_dispatch(
     uint4* lds_x_buf = nullptr,
     uint32_t lds_x_cap_u4 = 0u,
     bool uniform_x_i8 = false) {
-    constexpr bool kAllowSkLds = IdentityRows;
+    constexpr bool kAllowSkLds = IdentityRows && (MaxM <= 6u);
     uint32_t staged_kt = 0u;
     const bool use_staged_x = kAllowSkLds && qwen4_fitq2_try_stage_x_lds(
         tot_tasks, wave, lane, lds_x_buf, lds_x_cap_u4, uniform_x_i8, resolve_m_task, staged_kt);
