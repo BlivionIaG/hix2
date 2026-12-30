@@ -5825,7 +5825,7 @@ fn submitHcUpCopySQuantA8(
     out_va: u64,
     has_inj: bool,
     vh: types.V5WeightHandle,
-) !void {
+) !bool {
     const mc = &rk.w.mc;
     const H: u32 = mc.hidden_size;
     const HC: u32 = mc.hc_count;
@@ -5898,7 +5898,7 @@ fn submitHcUpCopySQuantA8(
         };
         try self.device.submitKernelEx(rk.q, rk.k.hc_up_i8_1cw_m.?, .{ H >> 3, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&u8a), null, q_pipe);
         try self.device.submitKernelEx(rk.q, rk.k.fitq2_quant_a8_wave.?, .{ H >> 7, 1, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&qa), null, q_pipe);
-        return;
+        return true;
     }
     const CopyQuantArgs = extern struct {
         hc_u_va: u64,
@@ -5939,6 +5939,7 @@ fn submitHcUpCopySQuantA8(
         .inv_hc = 1.0 / @as(f32, @floatFromInt(HC)),
     };
     try self.device.submitKernelEx(rk.q, rk.k.hc_up_copy_s_quant_a8.?, .{ (H + 7) / 8, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
+    return false;
 }
 
 fn canUseMetalHcUpGateMixQuantA8M(rk: Qwen4RankView, m_tokens: u32, vh: types.V5WeightHandle) bool {
@@ -5967,7 +5968,7 @@ fn submitHcUpGateMixQuantA8M(
     out_va: u64,
     m_tokens: u32,
     vh: types.V5WeightHandle,
-) !void {
+) !bool {
     const mc = &rk.w.mc;
     const H: u32 = mc.hidden_size;
     const HC: u32 = mc.hc_count;
@@ -6038,14 +6039,15 @@ fn submitHcUpGateMixQuantA8M(
         };
         try self.device.submitKernelEx(rk.q, rk.k.hc_up_i8_1cw_m.?, .{ H >> 4, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&u8a), null, q_pipe);
         try self.device.submitKernelEx(rk.q, rk.k.fitq2_quant_a8_wave.?, .{ H >> 7, m_tokens, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
-        return;
+        return true;
     }
     if (rk.k.hc_up_gate_mix_1cw_m != null and rk.k.fitq2_quant_a8_wave != null and m_tokens >= 2 and m_tokens <= 8) {
         try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix_1cw_m.?, .{ H >> 3, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
         try self.device.submitKernelEx(rk.q, rk.k.fitq2_quant_a8_wave.?, .{ H >> 7, m_tokens, 1 }, .{ 32, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
-        return;
+        return true;
     }
     try self.device.submitKernelEx(rk.q, rk.k.hc_up_gate_mix_quant_a8_m.?, .{ H >> 5, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
+    return false;
 }
 
 fn canUseMetalHcUpGateMixQuantV5M(rk: Qwen4RankView, m_tokens: u32, vh: types.V5WeightHandle) bool {
@@ -9707,6 +9709,7 @@ fn submitSteerSite(
 const MoePreRouterState = struct {
     sh_states: [abi.HIX2_TP_MAX_WORLD]SharedStage = @splat(.fwht_in),
     early_fwht_w13: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false),
+    early_fwht_blk_in_ready: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false),
 };
 
 fn dedupActiveLocalEids(
@@ -10329,7 +10332,7 @@ fn submitLayerMoePreRouter(
         const rk0 = self.rankAt(0);
         const lw0 = &rk0.w.layers[l];
         if (!lw0.moe.w13.needs_pair_quant and canUseMetalHcUpCopySQuantA8(rk0, lw0.moe.w13)) {
-            try submitHcUpCopySQuantA8(self, rk0, mlp_up_vas[0], mlp_up_i8_vas[0], mlp_up_sc_vas[0], mlp_out_vas[0], mlp_inj_vas[0] != 0, lw0.moe.w13);
+            state.early_fwht_blk_in_ready[0] = try submitHcUpCopySQuantA8(self, rk0, mlp_up_vas[0], mlp_up_i8_vas[0], mlp_up_sc_vas[0], mlp_out_vas[0], mlp_inj_vas[0] != 0, lw0.moe.w13);
             state.early_fwht_w13[0] = true;
         } else {
             try submitHcUpCopyS(self, rk0, mlp_up_vas[0], mlp_out_vas[0], mlp_inj_vas[0] != 0);
@@ -10341,7 +10344,7 @@ fn submitLayerMoePreRouter(
             !lw0.moe.w13.needs_pair_quant and canUseMetalHcUpGateMixQuantA8M(rk0, m_tot, lw0.moe.w13))
         {
             try submitHcDownPhase(self, rk0, mlp_s_hat_vas[0], mlp_down_vas[0], mlp_down_i8_vas[0], mlp_down_sc_vas[0], mlp_inj_vas[0], m_tot, false, false, false, false);
-            try submitHcUpGateMixQuantA8M(self, rk0, mlp_s_hat_vas[0], mlp_up_vas[0], mlp_up_i8_vas[0], mlp_up_sc_vas[0], mlp_out_vas[0], m_tot, lw0.moe.w13);
+            state.early_fwht_blk_in_ready[0] = try submitHcUpGateMixQuantA8M(self, rk0, mlp_s_hat_vas[0], mlp_up_vas[0], mlp_up_i8_vas[0], mlp_up_sc_vas[0], mlp_out_vas[0], m_tot, lw0.moe.w13);
             state.early_fwht_w13[0] = true;
         } else if (w == 1 and !mlp_prequant and !mlp_precomp_inj and !mlp_skip_shat_f16 and
             lw0.moe.w13.isV7() and v5InputQuantMatches(lw0.moe.sh_gate, lw0.moe.sh_up) and
@@ -10506,6 +10509,7 @@ fn submitLayerMoePreRouter(
             }
         } else if (n_exp <= 512 and @as(u64, m_tot) * n_exp * 4 <= rk.scratch.r_out.size and (m_tot <= 16 or (H & 7) == 0) and (!rk.k.is_metal or rk.k.router_logits.symbol_ptr != 0)) {
             const use_rtr_sk32 = canUseMetalRouterNaxSk32(rk, m_tot, H, n_exp, use_solospec_shared_router);
+            const rtr_opts = if (rk.k.is_metal and state.early_fwht_blk_in_ready[r]) q_par else q_pipe;
             if (use_rtr_sk32) {
                 const rl = abi.Hix2Qwen4RouterLogitsArgs{
                     .x_va = rk.scratch.blk_in.va,
@@ -10516,7 +10520,7 @@ fn submitLayerMoePreRouter(
                     .num_experts = n_exp,
                     .pad = 0,
                 };
-                try self.device.submitKernelEx(rk.q, rk.k.router_logits_nax_sk32.?, .{ (n_exp + 31) / 32, 32, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&rl), null, q_pipe);
+                try self.device.submitKernelEx(rk.q, rk.k.router_logits_nax_sk32.?, .{ (n_exp + 31) / 32, 32, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&rl), null, rtr_opts);
             } else if (m_tot <= 32 or (H & 7) != 0) {
                 const rl = abi.Hix2Qwen4RouterLogitsArgs{
                     .x_va = rk.scratch.blk_in.va,
@@ -10528,9 +10532,9 @@ fn submitLayerMoePreRouter(
                     .pad = 0,
                 };
                 if (rk.k.is_metal and m_tot >= 2 and m_tot <= 8 and rk.k.router_logits_m8 != null) {
-                    try self.device.submitKernelEx(rk.q, rk.k.router_logits_m8.?, .{ (n_exp + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rl), null, q_pipe);
+                    try self.device.submitKernelEx(rk.q, rk.k.router_logits_m8.?, .{ (n_exp + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rl), null, rtr_opts);
                 } else {
-                    try self.device.submitKernelEx(rk.q, rk.k.router_logits, .{ (n_exp + 7) / 8, (m_tot + 3) / 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rl), null, q_pipe);
+                    try self.device.submitKernelEx(rk.q, rk.k.router_logits, .{ (n_exp + 7) / 8, (m_tot + 3) / 4, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&rl), null, rtr_opts);
                 }
             } else {
                 const rtr_seg = [_]abi.Hix2DenseGemmSeg{.{
@@ -13714,7 +13718,7 @@ fn forwardBatchImpl(
                         .qsa => |*qw| qw.q,
                     };
                     if (canUseMetalHcUpCopySQuantA8(rk0, attn_q_vh)) {
-                        try submitHcUpCopySQuantA8(self, rk0, attn_up_vas[0], attn_up_i8_vas[0], attn_up_sc_vas[0], attn_out_vas[0], attn_inj_vas[0] != 0, attn_q_vh);
+                        _ = try submitHcUpCopySQuantA8(self, rk0, attn_up_vas[0], attn_up_i8_vas[0], attn_up_sc_vas[0], attn_out_vas[0], attn_inj_vas[0] != 0, attn_q_vh);
                         attn_early_q_quant_done = true;
                     } else {
                         try submitHcUpCopyS(self, rk0, attn_up_vas[0], attn_out_vas[0], attn_inj_vas[0] != 0);
@@ -13729,7 +13733,7 @@ fn forwardBatchImpl(
                         canUseMetalHcUpGateMixQuantA8M(rk0, m_tot, attn_q_vh))
                     {
                         try submitHcDownPhase(self, rk0, attn_s_hat_vas[0], attn_down_vas[0], attn_down_i8_vas[0], attn_down_sc_vas[0], attn_inj_vas[0], m_tot, false, false, false, false);
-                        try submitHcUpGateMixQuantA8M(self, rk0, attn_s_hat_vas[0], attn_up_vas[0], attn_up_i8_vas[0], attn_up_sc_vas[0], attn_out_vas[0], m_tot, attn_q_vh);
+                        _ = try submitHcUpGateMixQuantA8M(self, rk0, attn_s_hat_vas[0], attn_up_vas[0], attn_up_i8_vas[0], attn_up_sc_vas[0], attn_out_vas[0], m_tot, attn_q_vh);
                         attn_early_q_quant_done = true;
                     } else if (w == 1 and !cur_s_hat_i8 and !cur_inj_ready and !cur_s_hat_skip_f16 and
                         canUseMetalHcUpGateMixQuantV5M(rk0, m_tot, attn_q_vh))
