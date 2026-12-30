@@ -33,6 +33,8 @@ const glimmer_types = @import("../model/glimmer/types.zig");
 const glimmer_weights = @import("../model/glimmer/weights.zig");
 const glimmer_engine = @import("../model/glimmer/engine.zig");
 const hy41_engine = @import("../model/hy41/engine.zig");
+const expert_profile_mod = @import("../sched/expert_profile.zig");
+const tune_experts_mod = @import("tune_experts.zig");
 const hy41_runner = @import("../model/hy41/runner.zig");
 const ds41_cfg = @import("../model/deepseek41/config.zig");
 const ds41_engine = @import("../model/deepseek41/engine.zig");
@@ -807,6 +809,11 @@ pub const CommonServeOpts = struct {
     capture_resid_dir: ?[]const u8 = null,
     expert_profile: ?[]const u8 = null,
     expert_profile_save: ?[]const u8 = null,
+    no_expert_profile_save: bool = false,
+    tune_experts_mode: bool = false,
+    tune_corpus_path: ?[]const u8 = null,
+    tune_out_path: ?[]const u8 = null,
+    tune_max_tokens: u32 = 64,
     moe_topk: ?u32 = null,
     moe_token_alpha: model_config.MoeTokenAlphaMode = .auto,
     moe_token_alpha_explicit: bool = false,
@@ -3469,6 +3476,63 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     defer if (ds41_auto_sh_path) |p| c.allocator.free(p);
     ecfg.spotlight_head_path = c.spotlight_head_path orelse ds41_auto_sh_path;
 
+    // Resolve default per-checkpoint sidecar path for `tune-experts` or auto-save when MoE offload is active.
+    var auto_sidecar_path: ?[]u8 = null;
+    defer if (auto_sidecar_path) |p| c.allocator.free(p);
+    var tune_baseline_prof: ?expert_profile_mod.ExpertProfile = null;
+    defer if (tune_baseline_prof) |*bp| bp.deinit();
+    var tune_baseline_label: []const u8 = "natural";
+    var tune_out_resolved: ?[]const u8 = null;
+    if (c.tune_experts_mode or (c.topo.backend != .metal and c.expert_profile == null and c.expert_profile_save == null and !c.no_expert_profile_save and ecfg.moe_offload_vram_mb > 0)) {
+        const id_sc = try ds41_weights.checkpointIdentity(c.allocator, c.io, pfp, &c.active_model_cfg, try ds41_weights.QuantMode.fromModelConfig(&c.active_model_cfg));
+        defer c.allocator.free(id_sc.checkpoint_fingerprint);
+        if (c.tune_experts_mode and c.tune_out_path != null) {
+            tune_out_resolved = c.tune_out_path.?;
+        } else {
+            auto_sidecar_path = try expert_profile_mod.resolveSidecarPathWithFallback(
+                c.allocator,
+                c.io,
+                pfp,
+                id_sc.checkpoint_fingerprint,
+                util_mod.env.getSlice("XDG_CACHE_HOME"),
+                util_mod.env.getSlice("HOME"),
+            );
+            tune_out_resolved = auto_sidecar_path.?;
+        }
+        if (c.tune_experts_mode) {
+            const target_path = tune_out_resolved.?;
+            if (expert_profile_mod.ExpertProfile.loadWithBootstrapForCheckpoint(c.allocator, c.io, target_path, target_path, id_sc)) |bp_opt| {
+                if (bp_opt) |bp| {
+                    tune_baseline_prof = bp;
+                    tune_baseline_label = "prior-sidecar";
+                }
+            } else |err| {
+                try out.print("[hix2-tune-experts] WARNING: ignoring existing sidecar {s} ({s})\n", .{ target_path, @errorName(err) });
+            }
+            ecfg.expert_profile = if (tune_baseline_prof != null) target_path else null;
+            ecfg.expert_profile_save = target_path;
+        } else if (auto_sidecar_path) |sc_path| {
+            // Auto-load only if present & identity matches; mismatch warns and bootstraps cleanly.
+            if (expert_profile_mod.ExpertProfile.loadWithBootstrapForCheckpoint(c.allocator, c.io, sc_path, sc_path, id_sc)) |existing_opt| {
+                if (existing_opt) |existing_val| {
+                    var ex = existing_val;
+                    ex.deinit();
+                    ecfg.expert_profile = sc_path;
+                    ecfg.expert_profile_save = sc_path;
+                    try out.print("[hix2-serve] deepseek41 auto-loaded expert profile sidecar: {s} (opt out: --no-expert-profile-save)\n", .{sc_path});
+                } else {
+                    ecfg.expert_profile = sc_path;
+                    ecfg.expert_profile_save = sc_path;
+                    try out.print("[hix2-serve] deepseek41 auto expert-profile sidecar enabled: {s} (bootstrap from fitq_stats.json; opt out: --no-expert-profile-save)\n", .{sc_path});
+                }
+            } else |err| {
+                try out.print("[hix2-serve] WARNING: auto expert-profile sidecar {s} rejected ({s}); bootstrapping from fitq_stats.json\n", .{ sc_path, @errorName(err) });
+                ecfg.expert_profile = null;
+                ecfg.expert_profile_save = sc_path;
+            }
+        }
+    }
+
     var hal_devs: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
     const dev_indices = collectHalDevIndices(c.topo, c.tp_world, &hal_devs);
     const eng = try ds41_engine.DeepSeek41Engine.initEx(
@@ -3487,6 +3551,26 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         out,
     );
     defer eng.deinit();
+
+    if (c.tune_experts_mode) {
+        const tok_path = c.tokenizer_path orelse try std.fmt.allocPrint(c.allocator, "{s}/tokenizer.json", .{pfp});
+        defer if (c.tokenizer_path == null) c.allocator.free(tok_path);
+        const res_local = eng.w_ranks[0].fitq2_vram_slots_per_layer;
+        const res_global: usize = if (res_local > 0)
+            @min(@as(usize, eng.w.mc.n_routed_experts), @as(usize, res_local) * eng.w_ranks.len)
+        else
+            eng.w.mc.n_routed_experts;
+        try tune_experts_mod.runTuneOnEngine(c.allocator, c.io, eng, .{
+            .tokenizer_path = tok_path,
+            .corpus_path = c.tune_corpus_path,
+            .out_path = tune_out_resolved.?,
+            .max_tokens = c.tune_max_tokens,
+            .resident_per_layer = res_global,
+            .baseline_order = if (tune_baseline_prof) |*bp| bp.order() else null,
+            .baseline_label = tune_baseline_label,
+        }, out);
+        return;
+    }
 
     try serveHttpWithModel(
         c,
