@@ -316,13 +316,6 @@ static inline float fitq2_blk_contrib_i32(int32_t dot_i, float unit, float x_sc,
 constant constexpr uint32_t kFitq2CoarseK0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
 constant constexpr uint32_t kFitq2CoarseK1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
 
-static inline uint32_t fitq2_shfl_wf5(uint32_t wf0, uint32_t wf1, uint32_t half_base, uint32_t idx) {
-    const uint16_t src = static_cast<uint16_t>(half_base | (idx & 15u));
-    const uint32_t a = simd_shuffle(wf0, src);
-    const uint32_t b = simd_shuffle(wf1, src);
-    return (idx < 16u) ? a : b;
-}
-
 struct Fitq2LanePlan {
     uint8_t prev_lane;
     uint8_t j_idx[3];
