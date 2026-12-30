@@ -5082,6 +5082,7 @@ pub const Qwen4Engine = struct {
         }
         sl.in_use = true;
         sl.processed_pos = pos_start;
+        sl.sampling = sampling;
         self.pp_seq = if (pp_seq == 0) 1 else pp_seq;
         if (self.kv_pager != null) {
             try self.ensureRangeAllRanks(slot_idx, pos_start, tokens.len);
@@ -5428,7 +5429,12 @@ pub const Qwen4Engine = struct {
             }
             const target_s_vas = try mt.stageTargetSFromScratch(self, 0, commit_n);
             const pp_cap: u32 = @min(self.pp_last_max_draft, @min(mt.max_draft_cap, @as(u32, mtp_mod.MAX_MTP_DRAFT)));
-            const next_max_room: usize = self.cfg.max_seq_len -| (sl.processed_pos + 1);
+            const next_rem_toks: usize = if (sl.sampling.max_tokens > 0)
+                @as(usize, sl.sampling.max_tokens) -| sl.generated_count
+            else
+                std.math.maxInt(usize);
+            const next_rem_seq: usize = self.cfg.max_seq_len -| (sl.processed_pos + 1);
+            const next_max_room: usize = @min(next_rem_toks, next_rem_seq);
             const next_k: usize = if (next_max_room <= 1 or sl.processed_pos + (@as(usize, pp_cap) + 1) + 2 >= self.cfg.max_seq_len)
                 0
             else
