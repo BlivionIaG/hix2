@@ -164,7 +164,7 @@ __device__ __forceinline__ void qwen4_fitq2_fused_m3_m4_row(
     }
 }
 
-template <uint32_t CodeId, uint32_t MaxM, bool IdentityRows = false, uint32_t OutAccStride = 1u, bool PrefetchV4Lo = false>
+template <uint32_t CodeId, uint32_t MaxM, bool IdentityRows = false, uint32_t OutAccStride = 1u, bool PrefetchV4Lo = false, bool AllowLds = true>
 __device__ __forceinline__ void qwen4_fitq2_gemm_wave_accum_m(
     G_CPTR(Hix2FitqDesc) desc,
     uint32_t code,
@@ -262,21 +262,22 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_accum_m(
             #pragma unroll
             for (uint32_t m0 = 0u; m0 < MaxM; m0 += kBatch) {
                 uint4 xv[kBatch];
-            if (lds_xi != nullptr) {
-                #pragma unroll
-                for (uint32_t j = 0u; j < kBatch; ++j) {
-                    const uint32_t m = m0 + j;
-                    if (m < MaxM && m < m_act) {
-                        const uint32_t xr = IdentityRows
-                            ? m
-                            : static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
-                        const uint32_t lr = (!IdentityRows && lds_row_map != nullptr)
-                            ? static_cast<uint32_t>(lds_row_map[xr])
-                            : xr;
-                        xv[j] = lds_xi[lr * lds_row_u4 + kt_cur];
+            if constexpr (AllowLds) {
+                if (lds_xi != nullptr) {
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < kBatch; ++j) {
+                        const uint32_t m = m0 + j;
+                        if (m < MaxM && m < m_act) {
+                            const uint32_t xr = IdentityRows
+                                ? m
+                                : static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
+                            const uint32_t lr = (!IdentityRows && lds_row_map != nullptr)
+                                ? static_cast<uint32_t>(lds_row_map[xr])
+                                : xr;
+                            xv[j] = lds_xi[lr * lds_row_u4 + kt_cur];
+                        }
                     }
-                }
-            } else if constexpr (IdentityRows) {
+                } else if constexpr (IdentityRows) {
                     const uint4* __restrict__ xi_p = reinterpret_cast<const uint4* __restrict__>(xi_base + kt_cur);
                     #pragma unroll
                     for (uint32_t j = 0u; j < kBatch; ++j) {
@@ -294,6 +295,24 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_accum_m(
                         }
                     }
                 }
+            } else if constexpr (IdentityRows) {
+                const uint4* __restrict__ xi_p = reinterpret_cast<const uint4* __restrict__>(xi_base + kt_cur);
+                #pragma unroll
+                for (uint32_t j = 0u; j < kBatch; ++j) {
+                    const uint32_t m = m0 + j;
+                    if (m < MaxM && m < m_act) xv[j] = xi_p[static_cast<uint64_t>(m) * k_tiles_v];
+                }
+            } else {
+                #pragma unroll
+                for (uint32_t j = 0u; j < kBatch; ++j) {
+                    const uint32_t m = m0 + j;
+                    if (m < MaxM && m < m_act) {
+                        uint32_t xr_v = static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
+                        asm volatile("" : "+v"(xr_v));
+                        xv[j] = xi_base[static_cast<uint64_t>(xr_v) * k_tiles_v + kt_cur];
+                    }
+                }
+            }
                 #pragma unroll
                 for (uint32_t j = 0u; j < kBatch; ++j) {
                     const uint32_t m = m0 + j;
@@ -343,7 +362,7 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_accum_m(
     }
 }
 
-template <uint32_t MaxM, bool IdentityRows = false>
+template <uint32_t MaxM, bool IdentityRows = false, bool AllowLds = true>
 __device__ __forceinline__ void qwen4_fitq2_plain8_gemm_wave_m(
     G_CPTR(Hix2FitqDesc) desc,
     uint32_t rt,
@@ -435,8 +454,13 @@ __device__ __forceinline__ void qwen4_fitq2_plain8_gemm_wave_m(
                             uint32_t xr_v = IdentityRows
                                 ? m
                                 : static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
-                            if (lds_xi != nullptr) {
-                                xv_b[j] = lds_xi[xr_v * lds_row_u4 + kt];
+                            if constexpr (AllowLds) {
+                                if (lds_xi != nullptr) {
+                                    xv_b[j] = lds_xi[xr_v * lds_row_u4 + kt];
+                                } else {
+                                    asm volatile("" : "+v"(xr_v));
+                                    xv_b[j] = xi_base[static_cast<uint64_t>(xr_v) * k_tiles_v + kt];
+                                }
                             } else {
                                 asm volatile("" : "+v"(xr_v));
                                 xv_b[j] = xi_base[static_cast<uint64_t>(xr_v) * k_tiles_v + kt];
@@ -516,7 +540,7 @@ __device__ __forceinline__ bool qwen4_fitq2_try_stage_x_lds(
     return true;
 }
 
-template <uint32_t MaxM, bool IdentityRows = false, typename Fn>
+template <uint32_t MaxM, bool IdentityRows = false, bool AllowLds = true, typename Fn>
 __device__ __forceinline__ void qwen4_fitq2_gemm_wave_m_dispatch(
     uint32_t tot_tasks,
     uint32_t cta,
@@ -527,11 +551,12 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_m_dispatch(
     uint4* lds_x_buf = nullptr,
     uint32_t lds_x_cap_u4 = 0u,
     bool uniform_x_i8 = false) {
+    constexpr bool kDoLds = IdentityRows && AllowLds;
     uint32_t out_kt = 0u;
-    const bool use_staged_x = IdentityRows && qwen4_fitq2_try_stage_x_lds(
+    const bool use_staged_x = kDoLds && qwen4_fitq2_try_stage_x_lds(
         tot_tasks, wave, lane, lds_x_buf, lds_x_cap_u4, uniform_x_i8, resolve_m_task, out_kt);
-    const uint4* const use_lds = use_staged_x ? lds_x_buf : nullptr;
-    const uint32_t staged_kt = use_staged_x ? out_kt : 0u;
+    const uint4* const use_lds = (kDoLds && use_staged_x) ? lds_x_buf : nullptr;
+    const uint32_t staged_kt = (kDoLds && use_staged_x) ? out_kt : 0u;
     const uint32_t tot_halves = tot_tasks * 2u;
     const uint32_t total_waves = mega_ctas * static_cast<uint32_t>(kQwen4MegaWaves);
     const uint32_t g_wave = cta * static_cast<uint32_t>(kQwen4MegaWaves) + wave;
@@ -546,19 +571,19 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_m_dispatch(
         G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(d_va);
         const uint32_t code = desc->code;
         if (code == HIX2_FITQ_CODE_V2_PLAIN8) {
-            qwen4_fitq2_plain8_gemm_wave_m<MaxM, IdentityRows>(
+            qwen4_fitq2_plain8_gemm_wave_m<MaxM, IdentityRows, kDoLds>(
                 desc, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
                 0u, 1u, use_lds, staged_kt);
         } else if (code == HIX2_FITQ_CODE_FQ6) {
-            qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ6, MaxM, IdentityRows>(
+            qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ6, MaxM, IdentityRows, 1u, false, kDoLds>(
                 desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
                 use_lds, staged_kt);
         } else if (hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) {
-            qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4LoId, MaxM, IdentityRows>(
+            qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4LoId, MaxM, IdentityRows, 1u, false, kDoLds>(
                 desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
                 use_lds, staged_kt);
         } else if (hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4HiId>(code)) {
-            qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4HiId, MaxM, IdentityRows>(
+            qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4HiId, MaxM, IdentityRows, 1u, false, kDoLds>(
                 desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
                 use_lds, staged_kt);
         }
@@ -618,21 +643,21 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_sk_slice_dispatch(
             const uint4* use_lds = (kAllowSkLds && use_staged_x) ? lds_x_buf : nullptr;
             const uint32_t use_kt = kAllowSkLds ? staged_kt : 0u;
             if (AllowPlain8 && code == HIX2_FITQ_CODE_V2_PLAIN8) {
-                qwen4_fitq2_plain8_gemm_wave_m<MaxM, IdentityRows>(
+                qwen4_fitq2_plain8_gemm_wave_m<MaxM, IdentityRows, kAllowSkLds>(
                     desc, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
                     sk_part, s_splits, use_lds, use_kt);
             } else {
                 float* my_acc = (StaticSplits > 1u || s_shift > 0u) ? &tile_f32[wave][0][lane] : nullptr;
                 if (code == HIX2_FITQ_CODE_FQ6) {
-                    qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ6, MaxM, IdentityRows, 32u>(
+                    qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ6, MaxM, IdentityRows, 32u, false, kAllowSkLds>(
                         desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
                         use_lds, use_kt, sk_part, s_splits, my_acc, nullptr);
                 } else if (hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) {
-                    qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4LoId, MaxM, IdentityRows, 32u>(
+                    qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4LoId, MaxM, IdentityRows, 32u, false, kAllowSkLds>(
                         desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
                         use_lds, use_kt, sk_part, s_splits, my_acc, nullptr);
                 } else if (hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4HiId>(code)) {
-                    qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4HiId, MaxM, IdentityRows, 32u>(
+                    qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4HiId, MaxM, IdentityRows, 32u, false, kAllowSkLds>(
                         desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
                         use_lds, use_kt, sk_part, s_splits, my_acc, nullptr);
                 }

@@ -9567,9 +9567,8 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                     smem.sk.v6_non_soa.tile_f32, tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task,
                                     kFitq2SliceLdsBuf, kFitq2SliceLdsCapU4, fitq2_unif_x);
                             } else {
-                                qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, true>(
-                                    tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task,
-                                    kFitq2SliceLdsBuf, kFitq2SliceLdsCapU4, fitq2_unif_x);
+                                qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, true, false>(
+                                    tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
                             }
                         } else if constexpr (SplitSlice && SliceKind == kSliceQsa) {
                             if (fitq2_site == 1u || fitq2_site == 2u) {
@@ -9577,16 +9576,15 @@ __device__ __forceinline__ void qwen4_megakernel_body(
                                     smem.sk.v6_non_soa.tile_f32, tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task,
                                     kFitq2SliceLdsBuf, kFitq2SliceLdsCapU4, fitq2_unif_x);
                             } else {
-                                qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, true>(
-                                    tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task,
-                                    kFitq2SliceLdsBuf, kFitq2SliceLdsCapU4, fitq2_unif_x);
+                                qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, true, false>(
+                                    tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
                             }
                         } else if constexpr (SplitSlice) {
-                            qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, true>(
+                            qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, true, true>(
                                 tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task,
                                 kFitq2SliceLdsBuf, kFitq2SliceLdsCapU4, fitq2_unif_x);
                         } else {
-                            qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, false>(
+                            qwen4_fitq2_gemm_wave_m_dispatch<kBodyMaxM, false, false>(
                                 tot_tasks, cta, mega_ctas, wave, lane, resolve_m_task);
                         }
 #endif
