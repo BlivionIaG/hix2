@@ -1722,6 +1722,7 @@ pub const RouterServer = struct {
         var found_compat = false;
         var healthy_decode_count: usize = 0;
         var pool_model_id: ?[]const u8 = null;
+        var missing_model_id = false;
         for (self.registry.workers.items) |w| {
             if (!w.health.healthy or (w.role != .decode and w.role != .both)) continue;
             healthy_decode_count += 1;
@@ -1732,6 +1733,8 @@ pub const RouterServer = struct {
                 } else {
                     pool_model_id = mid;
                 }
+            } else {
+                missing_model_id = true;
             }
             if (meta.compat_known) {
                 if (!found_compat) {
@@ -1752,13 +1755,19 @@ pub const RouterServer = struct {
                 const meta = self.findMetaLocked(w.id) orelse continue;
                 if (meta.model_id) |mid| {
                     if (!std.mem.eql(u8, pmid, mid)) return error.MixedModelPool;
+                } else {
+                    missing_model_id = true;
                 }
             }
             if (requested_model) |rm| {
-                if (rm.len > 0 and !std.mem.eql(u8, rm, pmid)) {
+                if (rm.len > 0 and (missing_model_id or !std.mem.eql(u8, rm, pmid))) {
                     return error.ModelNotFound;
                 }
             }
+        } else if (requested_model) |rm| {
+            // Fail closed when a client requests a named model but the pool
+            // cannot attest which checkpoint is loaded.
+            if (rm.len > 0) return error.ModelNotFound;
         }
         if (!found_compat and healthy_decode_count > 1) {
             return error.CompatibilityUnknown;
@@ -3405,6 +3414,27 @@ test "router rejects mismatched model name with 404 model_not_found" {
         const resp = try readFullHttpResponse(alloc, s, io, 1024 * 1024);
         defer alloc.free(resp.body);
         try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+        try std.testing.expectEqual(@as(u32, 1), w.hit_chat.load(.monotonic));
+    }
+
+    // Worker omitting `model_id` on /health -> named model fails closed with 404.
+    {
+        w.minimal_health.store(true, .release);
+        srv.pollAllWorkersOnce();
+        const s = try connectTcpHostPort(io, "127.0.0.1", srv.bound_port);
+        defer s.close(io);
+        const body = "{\"model\":\"mock-qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        const req = try std.fmt.allocPrint(
+            alloc,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ body.len, body },
+        );
+        defer alloc.free(req);
+        try writeStreamAll(s, io, req);
+        const resp = try readFullHttpResponse(alloc, s, io, 1024 * 1024);
+        defer alloc.free(resp.body);
+        try std.testing.expectEqual(@as(u16, 404), resp.status_code);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "model_not_found") != null);
         try std.testing.expectEqual(@as(u32, 1), w.hit_chat.load(.monotonic));
     }
 }
