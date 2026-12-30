@@ -1881,7 +1881,7 @@ pub const DeepSeek41Engine = struct {
                             }
                             const trim = self.stopTrimAcceptedCount(sl, p_pos, draft_out.tokens[0..n_acc]);
                             const keep_acc = trim.keep_acc;
-                            sl.spec_sched.observe(@intCast(n_acc), @intCast(eff_k));
+                            sl.spec_sched.observeRenewal(@intCast(n_acc), @intCast(eff_k));
                             self.total_mtp_drafted += eff_k;
                             self.total_mtp_accepted += n_acc;
                             self.total_mtp_verify_steps += 1;
