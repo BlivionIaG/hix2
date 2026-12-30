@@ -2319,6 +2319,16 @@ pub const DeepSeek41Engine = struct {
         return false;
     }
 
+    /// Choose the maximum prefill span width for the current step.
+    /// On RAM-offloaded MoE (cold PCIe sweeps), disabling span completely during mixed
+    /// prefill/decode multiplies PCIe sweeps 8x (236 tok/s, 9.1s ITL max on mixed_64k).
+    /// Capping mixed cold-MoE spans at 4 cuts sweeps 4x while lowering worst-case ITL.
+    pub fn resolvePrefillSpanCap(has_dec: bool, has_cold_moe_sweep: bool, span_cap: usize) usize {
+        if (!has_dec) return span_cap;
+        if (has_cold_moe_sweep) return @min(span_cap, 4);
+        return 0;
+    }
+
     fn stepPrefillTurn(self: *DeepSeek41Engine) !bool {
         const n = self.slots.len;
         for (0..n) |off| {
@@ -2343,16 +2353,15 @@ pub const DeepSeek41Engine = struct {
                 has_cold_moe_sweep,
             );
             const save_ckpts = (self.prompt_tail == null and self.host_prefix_cache.max_bytes > 0 and !sl.kv.kv_ring_active and eff_ckpt_interval > 0);
-            const max_span_sub: usize = self.rn.spanCap();
+            const max_span_sub: usize = resolvePrefillSpanCap(has_dec, has_cold_moe_sweep, self.rn.spanCap());
             // Reserve a full tail chunk for lossless DSpark window seeding when MTP is active.
             const mtp_win_keep: usize = if (self.mtp_rt) |*mr|
                 @max(@as(usize, self.cfg.max_chunk), @as(usize, self.w.mc.sliding_window_size) +| mr.mw.block_size)
             else
                 0;
             const span_rem = rem -| mtp_win_keep;
-            const can_span = !has_dec and
+            const can_span = max_span_sub >= 2 and
                 self.prompt_tail == null and
-                max_span_sub >= 2 and
                 self.rn.canSpanPrefill() and
                 self.rn.resid_capture == null and
                 span_rem >= @as(usize, self.cfg.max_chunk) * 2;
@@ -3823,6 +3832,12 @@ test "deepseek41 computeAdaptivePrefillChunk and alignChunkToCheckpoint prevent 
     try std.testing.expectEqual(@as(usize, 2048), DeepSeek41Engine.effectiveCkptIntervalForMode(65_536, 4096, 4096, false));
     try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.effectiveCkptIntervalForMode(65_536, 4096, 4096, true));
     try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.effectiveCkptIntervalForMode(65_536, 2048, 4096, true));
+    // Mixed prefill/decode span policy: keep full span when idle, cap cold-MoE mixed at 4, disable when all-resident.
+    try std.testing.expectEqual(@as(usize, 8), DeepSeek41Engine.resolvePrefillSpanCap(false, true, 8));
+    try std.testing.expectEqual(@as(usize, 8), DeepSeek41Engine.resolvePrefillSpanCap(false, false, 8));
+    try std.testing.expectEqual(@as(usize, 4), DeepSeek41Engine.resolvePrefillSpanCap(true, true, 8));
+    try std.testing.expectEqual(@as(usize, 2), DeepSeek41Engine.resolvePrefillSpanCap(true, true, 2));
+    try std.testing.expectEqual(@as(usize, 0), DeepSeek41Engine.resolvePrefillSpanCap(true, false, 8));
     try std.testing.expectEqual(@as(usize, 0), DeepSeek41Engine.effectiveCkptIntervalForMode(65_536, 0, 4096, true));
     try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.alignChunkToCheckpointForMode(0, 4096, 4096, 4096, true));
     try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.alignChunkToCheckpointForMode(512, 4096, 4096, 4096, true));
