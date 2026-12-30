@@ -1584,7 +1584,7 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
             .max_active_seqs = q4_max_seqs,
             .owns_stages = true,
             .owns_mesh = true,
-            .spec_verify_max_draft = if (want_pp_mtp) 5 else 0,
+            .spec_verify_max_draft = if (want_pp_mtp) 7 else 0,
             .spec_verify_banks = 1,
         },
     );
