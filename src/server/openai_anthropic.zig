@@ -2116,6 +2116,7 @@ pub fn formatHealthJson(allocator: std.mem.Allocator) ![]u8 {
 
 pub const PdHealthCapabilities = struct {
     model_fingerprint: ?[16]u8 = null,
+    model_id: ?[]const u8 = null,
     quant_kind: ?u16 = null,
     kv_dtype: ?u16 = null,
     tp_size: ?u16 = null,
@@ -2149,6 +2150,12 @@ pub fn formatHealthJsonWithPdCapabilities(
     if (pd.kv_dtype) |kv| try out.print(allocator, ",\"kv_dtype\":{d}", .{kv});
     if (pd.tp_size) |tp| try out.print(allocator, ",\"tp_size\":{d}", .{tp});
     if (pd.model_fingerprint) |fp| try appendHex16JsonField(allocator, &out, "model_fingerprint", fp);
+    if (pd.model_id) |mid| {
+        if (mid.len > 0) {
+            try out.appendSlice(allocator, ",\"model_id\":");
+            try appendJsonEscaped(allocator, &out, mid);
+        }
+    }
     if (pd.steer_salt) |ss| try appendHex16JsonField(allocator, &out, "steer_salt", ss);
     try out.appendSlice(allocator, "}\n");
     return try out.toOwnedSlice(allocator);

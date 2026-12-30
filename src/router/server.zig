@@ -96,6 +96,8 @@ pub const RouterStats = struct {
 const WorkerMeta = struct {
     id: u32,
     spec: http_wire.WorkerSpec,
+    /// Optional advertised model ID from `/health` (`"model_id"` or `"model"`).
+    model_id: ?[]u8 = null,
     /// Optional advertised direct P->D ingest `host:port` (defaults to worker `host:port`).
     pd_ingest_addr: []u8 = &.{},
     pd_ingest_owned: bool = false,
@@ -1031,6 +1033,7 @@ pub const RouterServer = struct {
         self.listener.deinit(self.io);
         for (self.metas.items) |*m| {
             if (m.pd_ingest_owned) self.allocator.free(m.pd_ingest_addr);
+            if (m.model_id) |mid| self.allocator.free(mid);
         }
         self.metas.deinit(self.allocator);
         self.prefix_ring.deinit(self.allocator);
@@ -1106,6 +1109,7 @@ pub const RouterServer = struct {
             return;
         };
         defer if (res.ingest_addr) |ia| self.allocator.free(ia);
+        defer if (res.model_id) |mid| self.allocator.free(mid);
 
         self.mu.lockUncancelable(self.io);
         var merged_health = res.health;
@@ -1114,6 +1118,18 @@ pub const RouterServer = struct {
                 m.pd_capable = res.pd_capable;
                 m.accept_prompt_cache_key = res.accept_prompt_cache_key;
                 m.compat_known = res.compat_known;
+                if (res.model_id) |mid| {
+                    const same = if (m.model_id) |cur_mid| std.mem.eql(u8, cur_mid, mid) else false;
+                    if (!same) {
+                        if (self.allocator.dupe(u8, mid)) |new_mid| {
+                            if (m.model_id) |old_mid| self.allocator.free(old_mid);
+                            m.model_id = new_mid;
+                        } else |_| {}
+                    }
+                } else {
+                    if (m.model_id) |old_mid| self.allocator.free(old_mid);
+                    m.model_id = null;
+                }
                 // Clear `reported_active_seqs` when a successful poll omits it so
                 // stale worker load never persists while preserving `local_inflight`.
                 m.reported_active_seqs = res.active_seqs_reported orelse 0;
@@ -1208,6 +1224,7 @@ pub const RouterServer = struct {
         /// Present only when `/health` explicitly reported `"active_seqs"`, so
         /// router-tracked `local_inflight` is never promoted into `reported_active_seqs`.
         active_seqs_reported: ?u32 = null,
+        model_id: ?[]u8 = null,
         ingest_addr: ?[]u8 = null,
         pd_capable: bool = false,
         accept_prompt_cache_key: bool = false,
@@ -1248,7 +1265,10 @@ pub const RouterServer = struct {
 
         health.healthy = (resp.status_code == 200);
         var active_seqs_reported: ?u32 = null;
+        var model_id: ?[]u8 = null;
+        errdefer if (model_id) |mid| self.allocator.free(mid);
         var ingest_addr: ?[]u8 = null;
+        errdefer if (ingest_addr) |ia| self.allocator.free(ia);
         var pd_capable = false;
         var accept_prompt_cache_key = false;
         var saw_fp = false;
@@ -1313,11 +1333,16 @@ pub const RouterServer = struct {
                             pd_capable = true;
                         }
                     }
+                    if (obj.get("model_id") orelse obj.get("model")) |mv| {
+                        if (mv == .string and mv.string.len > 0) {
+                            model_id = try self.allocator.dupe(u8, mv.string);
+                        }
+                    }
                 }
             } else |_| {}
         }
         const compat_known = saw_fp and saw_quant and saw_kv and saw_tp and saw_steer_salt;
-        return .{ .caps = caps, .health = health, .active_seqs_reported = active_seqs_reported, .ingest_addr = ingest_addr, .pd_capable = pd_capable, .accept_prompt_cache_key = accept_prompt_cache_key, .compat_known = compat_known };
+        return .{ .caps = caps, .health = health, .active_seqs_reported = active_seqs_reported, .model_id = model_id, .ingest_addr = ingest_addr, .pd_capable = pd_capable, .accept_prompt_cache_key = accept_prompt_cache_key, .compat_known = compat_known };
     }
 
     const HealthPollerCtx = struct {
@@ -1689,17 +1714,25 @@ pub const RouterServer = struct {
         found_compat: bool,
     };
 
-    fn buildRouteRequestLocked(self: *const RouterServer, hints: http_wire.PromptHints) !RouteBuildResult {
+    fn buildRouteRequestLocked(self: *const RouterServer, hints: http_wire.PromptHints, requested_model: ?[]const u8) !RouteBuildResult {
         // Prefer the first healthy decode/both worker that explicitly advertises
         // all compatibility fields. Refuse to route across multiple workers when
         // none advertise compatibility (preventing silent cross-model/quant mixing).
         var caps = defaultCaps();
         var found_compat = false;
         var healthy_decode_count: usize = 0;
+        var pool_model_id: ?[]const u8 = null;
         for (self.registry.workers.items) |w| {
             if (!w.health.healthy or (w.role != .decode and w.role != .both)) continue;
             healthy_decode_count += 1;
             const meta = self.findMetaLocked(w.id) orelse continue;
+            if (meta.model_id) |mid| {
+                if (pool_model_id) |pmid| {
+                    if (!std.mem.eql(u8, pmid, mid)) return error.MixedModelPool;
+                } else {
+                    pool_model_id = mid;
+                }
+            }
             if (meta.compat_known) {
                 if (!found_compat) {
                     caps = w.capabilities;
@@ -1710,6 +1743,21 @@ pub const RouterServer = struct {
                 }
             } else if (!found_compat and healthy_decode_count == 1) {
                 caps = w.capabilities;
+            }
+        }
+        if (pool_model_id) |pmid| {
+            // Ensure dedicated prefill workers in the same pool agree on model_id.
+            for (self.registry.workers.items) |w| {
+                if (!w.health.healthy or w.role != .prefill) continue;
+                const meta = self.findMetaLocked(w.id) orelse continue;
+                if (meta.model_id) |mid| {
+                    if (!std.mem.eql(u8, pmid, mid)) return error.MixedModelPool;
+                }
+            }
+            if (requested_model) |rm| {
+                if (rm.len > 0 and !std.mem.eql(u8, rm, pmid)) {
+                    return error.ModelNotFound;
+                }
             }
         }
         if (!found_compat and healthy_decode_count > 1) {
@@ -1829,11 +1877,17 @@ pub const RouterServer = struct {
     fn handleInference(self: *RouterServer, client: std.Io.net.Stream, conn_ctx: ?*ConnThreadCtx, parsed: http_wire.ParsedHttpRequest, raw_req_headers: []const u8, body: []const u8) void {
         _ = self.stats.requests_total.fetchAdd(1, .monotonic);
         const hints = http_wire.extractPromptHints(self.allocator, body);
+        const requested_model = http_wire.extractRequestedModelAlloc(self.allocator, body) catch {
+            self.sendError(client, "404 Not Found", "model_not_found", "requested model is not served by this pool");
+            return;
+        };
+        defer if (requested_model) |rm| self.allocator.free(rm);
 
         self.mu.lockUncancelable(self.io);
-        const route_build = self.buildRouteRequestLocked(hints) catch |err| {
+        const route_build = self.buildRouteRequestLocked(hints, requested_model) catch |err| {
             self.mu.unlock(self.io);
             switch (err) {
+                error.ModelNotFound => self.sendError(client, "404 Not Found", "model_not_found", "requested model is not served by this pool"),
                 error.MixedModelPool => self.sendError(client, "503 Service Unavailable", "service_unavailable", "healthy workers advertise different model fingerprints"),
                 else => self.sendError(client, "503 Service Unavailable", "service_unavailable", "worker compatibility fields missing; cannot safely route across multiple workers"),
             }
@@ -1999,6 +2053,7 @@ pub const RouterServer = struct {
                     self.adjustInflight(dis.prefill_worker_id, 1);
                     defer self.adjustInflight(dis.prefill_worker_id, -1);
                     break :blk self.invokePdPrefillControl(
+                        client,
                         conn_ctx,
                         primary_meta.spec,
                         decode_ingest_owned.?,
@@ -2008,6 +2063,10 @@ pub const RouterServer = struct {
                         body,
                     );
                 } catch |err| {
+                    if (err == error.ClientDisconnected) {
+                        // Do not fall back to local decode when the client is already gone.
+                        return;
+                    }
                     if (err == error.InsecureCredentialTransport or err == error.TooManyConnectionOptions) {
                         self.sendProxyError(client, err, "prefill control request failed");
                         return;
@@ -2064,6 +2123,7 @@ pub const RouterServer = struct {
 
     fn invokePdPrefillControl(
         self: *RouterServer,
+        client: std.Io.net.Stream,
         conn_ctx: ?*ConnThreadCtx,
         prefill_spec: http_wire.WorkerSpec,
         target_decode_addr: []const u8,
@@ -2116,14 +2176,43 @@ pub const RouterServer = struct {
         try http_wire.writeForwardedRequestHeaders(rw, raw_req_headers, true, true);
         try rw.writeAll("\r\n");
 
-        // Stream headers + JSON envelope + body directly (zero full-body copy).
-        try upstream.writeAll(self.io, hdr_aw.written());
-        try upstream.writeAll(self.io, prefix);
-        try upstream.writeAll(self.io, body_slice);
-        try upstream.writeAll(self.io, suffix);
+        // Watch client disconnect during phase 1 so abandoned prefill/KV-transfer
+        // work is cancelled promptly and never triggers phase-2 decode.
+        var watcher = DisconnectWatcher{ .io = self.io, .client = client, .upstream = upstream };
+        const watcher_thread = std.Thread.spawn(.{}, DisconnectWatcher.run, .{&watcher}) catch null;
+        defer {
+            watcher.done.store(true, .release);
+            if (watcher_thread) |wt| wt.join();
+        }
 
-        const resp = try readFullHttpResponseFrom(self.allocator, upstream, self.io, 1024 * 1024);
+        // Stream headers + JSON envelope + body directly (zero full-body copy).
+        const send_ok = send_blk: {
+            upstream.writeAll(self.io, hdr_aw.written()) catch break :send_blk false;
+            upstream.writeAll(self.io, prefix) catch break :send_blk false;
+            upstream.writeAll(self.io, body_slice) catch break :send_blk false;
+            upstream.writeAll(self.io, suffix) catch break :send_blk false;
+            break :send_blk true;
+        };
+        if (!send_ok) {
+            if (watcher.aborted.load(.acquire)) {
+                _ = self.stats.requests_aborted_disconnect.fetchAdd(1, .monotonic);
+                return error.ClientDisconnected;
+            }
+            return error.PdPrefillFailed;
+        }
+
+        const resp = readFullHttpResponseFrom(self.allocator, upstream, self.io, 1024 * 1024) catch |err| {
+            if (watcher.aborted.load(.acquire)) {
+                _ = self.stats.requests_aborted_disconnect.fetchAdd(1, .monotonic);
+                return error.ClientDisconnected;
+            }
+            return err;
+        };
         defer self.allocator.free(resp.body);
+        if (watcher.aborted.load(.acquire)) {
+            _ = self.stats.requests_aborted_disconnect.fetchAdd(1, .monotonic);
+            return error.ClientDisconnected;
+        }
         if (resp.status_code != 200) return error.PdPrefillFailed;
 
         var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, resp.body, .{});
@@ -2230,16 +2319,32 @@ pub const RouterServer = struct {
                 return;
             } else if (comptime builtin.os.tag != .windows) {
                 while (!ctx.done.load(.acquire)) {
-                    var pfd = [_]std.c.pollfd{.{ .fd = ctx.client.socket.handle, .events = 0, .revents = 0 }};
+                    // On macOS/BSD, `poll(events = 0)` ignores TCP RST; request `POLL.IN`
+                    // and check `SO_ERROR` when `POLL.HUP` fires so RST cancels promptly
+                    // while clean `shutdown(SHUT_WR)` (SO_ERROR == 0) still completes.
+                    var pfd = [_]std.c.pollfd{.{ .fd = ctx.client.socket.handle, .events = std.c.POLL.IN, .revents = 0 }};
                     const rc = std.c.poll(&pfd, 1, 25);
                     if (rc <= 0) continue;
-                    if ((pfd[0].revents & (std.c.POLL.ERR | std.c.POLL.HUP | std.c.POLL.NVAL)) != 0) {
+                    const ev = pfd[0].revents;
+                    const hard_err = (ev & (std.c.POLL.ERR | std.c.POLL.NVAL)) != 0;
+                    const hup = (ev & std.c.POLL.HUP) != 0;
+                    var so_err: c_int = 0;
+                    if (hup and !hard_err) {
+                        var err_len: std.c.socklen_t = @sizeOf(c_int);
+                        if (std.c.getsockopt(ctx.client.socket.handle, std.c.SOL.SOCKET, std.c.SO.ERROR, std.mem.asBytes(&so_err), &err_len) != 0) {
+                            so_err = 0;
+                        }
+                    }
+                    if (hard_err or (hup and so_err != 0)) {
                         if (!ctx.done.load(.acquire)) {
                             ctx.aborted.store(true, .release);
                             ctx.upstream.shutdownBoth(ctx.io);
                         }
                         return;
                     }
+                    // Avoid busy-spinning when `POLL.IN`/`POLL.HUP` stays asserted on a
+                    // clean write-half EOF or unread pipelined bytes.
+                    ctx.io.sleep(.fromMilliseconds(25), .awake) catch return;
                 }
                 return;
             }
@@ -2395,6 +2500,7 @@ const MockWorker = struct {
     healthy: std.atomic.Value(bool) = .init(true),
     minimal_health: std.atomic.Value(bool) = .init(false),
     alt_fingerprint: std.atomic.Value(bool) = .init(false),
+    prefill_hold: std.atomic.Value(bool) = .init(false),
     stop_flag: std.atomic.Value(bool) = .init(false),
     hit_chat: std.atomic.Value(u32) = .init(0),
     hit_pd_prefill: std.atomic.Value(u32) = .init(0),
@@ -2469,7 +2575,7 @@ const MockWorker = struct {
             else
                 std.fmt.allocPrint(
                     self.allocator,
-                    "{{\"status\":\"ok\",\"active_seqs\":0,\"queued_prefill_tokens\":0,\"free_kv_bytes\":40000000000,\"ewma_itl_p95_ms\":15.0,\"max_seq_len\":262144,\"supports_vision\":true,\"kv_dtype\":1,\"tp_size\":2,\"quant_kind\":5,\"model_fingerprint\":\"{s}\",\"steer_salt\":\"00000000000000000000000000000000\",\"pd_ingest_addr\":\"127.0.0.1:{d}\"}}",
+                    "{{\"status\":\"ok\",\"active_seqs\":0,\"queued_prefill_tokens\":0,\"free_kv_bytes\":40000000000,\"ewma_itl_p95_ms\":15.0,\"max_seq_len\":262144,\"supports_vision\":true,\"kv_dtype\":1,\"tp_size\":2,\"quant_kind\":5,\"model_fingerprint\":\"{s}\",\"model_id\":\"mock-qwen4\",\"steer_salt\":\"00000000000000000000000000000000\",\"pd_ingest_addr\":\"127.0.0.1:{d}\"}}",
                     .{ fp_hex, self.port },
                 ) catch return;
             defer self.allocator.free(body);
@@ -2491,6 +2597,17 @@ const MockWorker = struct {
             _ = self.hit_pd_prefill.fetchAdd(1, .monotonic);
             if (std.mem.indexOf(u8, req.body, "\"target_decode_addr\":\"127.0.0.1:") != null) {
                 self.saw_target_decode_addr.store(true, .release);
+            }
+            if (self.prefill_hold.load(.acquire)) {
+                // Hold phase-1 open until the router cancels the socket or stop_flag fires.
+                var drain: [64]u8 = undefined;
+                var waited: usize = 0;
+                while (!self.stop_flag.load(.acquire) and waited < 40) : (waited += 1) {
+                    const n = readStreamSome(client, self.io, &drain) catch break;
+                    if (n == 0) break;
+                    self.io.sleep(.fromMilliseconds(25), .awake) catch break;
+                }
+                return;
             }
             if (self.mode == .prefill_fail) {
                 const r = http_wire.buildJsonErrorResponse(self.allocator, "500 Internal Server Error", "pd_error", "prefill failed") catch return;
@@ -3200,4 +3317,142 @@ test "proxyPost completes response when client half-closes via shutdown(.send)" 
     try std.testing.expectEqual(@as(u16, 200), resp.status_code);
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"worker\":\"half-close\"") != null);
     try std.testing.expectEqual(@as(u64, 0), srv.stats.requests_aborted_disconnect.load(.monotonic));
+}
+
+test "router rejects mismatched model name with 404 model_not_found" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const w = try MockWorker.init(alloc, io, .both, "model-check");
+    defer w.stopAndDeinit();
+    try w.start();
+
+    const url = try std.fmt.allocPrint(alloc, "both=http://127.0.0.1:{d}", .{w.port});
+    defer alloc.free(url);
+    const specs = [_]http_wire.WorkerSpec{try http_wire.parseWorkerSpec(url)};
+
+    var srv = try RouterServer.init(alloc, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .workers = &specs,
+        .health_poll_interval_ms = 0,
+    });
+    defer srv.deinit();
+    srv.pollAllWorkersOnce();
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    const srv_thr = try std.Thread.spawn(.{}, RouterServer.run, .{ &srv, &stop_flag });
+    defer {
+        srv.wakeStop(&stop_flag);
+        srv_thr.join();
+    }
+
+    // Mismatched model -> 404 without forwarding to worker.
+    {
+        const s = try connectTcpHostPort(io, "127.0.0.1", srv.bound_port);
+        defer s.close(io);
+        const body = "{\"model\":\"wrong-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        const req = try std.fmt.allocPrint(
+            alloc,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ body.len, body },
+        );
+        defer alloc.free(req);
+        try writeStreamAll(s, io, req);
+        const resp = try readFullHttpResponse(alloc, s, io, 1024 * 1024);
+        defer alloc.free(resp.body);
+        try std.testing.expectEqual(@as(u16, 404), resp.status_code);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "model_not_found") != null);
+        try std.testing.expectEqual(@as(u32, 0), w.hit_chat.load(.monotonic));
+    }
+
+    // Matching model -> 200 forwarded to worker.
+    {
+        const s = try connectTcpHostPort(io, "127.0.0.1", srv.bound_port);
+        defer s.close(io);
+        const body = "{\"model\":\"mock-qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        const req = try std.fmt.allocPrint(
+            alloc,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ body.len, body },
+        );
+        defer alloc.free(req);
+        try writeStreamAll(s, io, req);
+        const resp = try readFullHttpResponse(alloc, s, io, 1024 * 1024);
+        defer alloc.free(resp.body);
+        try std.testing.expectEqual(@as(u16, 200), resp.status_code);
+        try std.testing.expectEqual(@as(u32, 1), w.hit_chat.load(.monotonic));
+    }
+}
+
+test "PD phase-1 prefill cancels on client RST disconnect without starting decode" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const pre = try MockWorker.init(alloc, io, .prefill_ok, "prefill-hold");
+    defer pre.stopAndDeinit();
+    pre.prefill_hold.store(true, .release);
+    try pre.start();
+
+    const dec = try MockWorker.init(alloc, io, .decode, "decode-unused");
+    defer dec.stopAndDeinit();
+    try dec.start();
+
+    const u_pre = try std.fmt.allocPrint(alloc, "prefill=http://127.0.0.1:{d}", .{pre.port});
+    defer alloc.free(u_pre);
+    const u_dec = try std.fmt.allocPrint(alloc, "decode=http://127.0.0.1:{d}", .{dec.port});
+    defer alloc.free(u_dec);
+    const specs = [_]http_wire.WorkerSpec{
+        try http_wire.parseWorkerSpec(u_pre),
+        try http_wire.parseWorkerSpec(u_dec),
+    };
+
+    var srv = try RouterServer.init(alloc, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .workers = &specs,
+        .pd_threshold_tokens = 10,
+        .health_poll_interval_ms = 0,
+    });
+    defer srv.deinit();
+    srv.pollAllWorkersOnce();
+
+    var stop_flag = std.atomic.Value(bool).init(false);
+    const srv_thr = try std.Thread.spawn(.{}, RouterServer.run, .{ &srv, &stop_flag });
+    defer {
+        srv.wakeStop(&stop_flag);
+        srv_thr.join();
+    }
+
+    const s = try connectTcpHostPort(io, "127.0.0.1", srv.bound_port);
+    const body = "{\"model\":\"mock-qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"this prompt easily exceeds the ten token disaggregation threshold for phase one testing\"}]}";
+    const req = try std.fmt.allocPrint(
+        alloc,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ body.len, body },
+    );
+    defer alloc.free(req);
+    try writeStreamAll(s, io, req);
+
+    // Wait until phase-1 prefill worker actually receives the request.
+    var spins: usize = 0;
+    while (pre.hit_pd_prefill.load(.monotonic) == 0 and spins < 100) : (spins += 1) {
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(u32, 1), pre.hit_pd_prefill.load(.monotonic));
+
+    // Send an immediate TCP RST so the disconnect watcher cancels phase 1 promptly.
+    if (comptime builtin.os.tag != .windows) {
+        const Linger = extern struct { l_onoff: c_int, l_linger: c_int };
+        const linger = Linger{ .l_onoff = 1, .l_linger = 0 };
+        _ = std.c.setsockopt(s.socket.handle, std.c.SOL.SOCKET, std.c.SO.LINGER, std.mem.asBytes(&linger), @sizeOf(Linger));
+    }
+    s.close(io);
+
+    spins = 0;
+    while (srv.stats.requests_aborted_disconnect.load(.monotonic) == 0 and spins < 100) : (spins += 1) {
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expect(srv.stats.requests_aborted_disconnect.load(.monotonic) >= 1);
+    try std.testing.expectEqual(@as(u32, 0), dec.hit_chat.load(.monotonic));
 }

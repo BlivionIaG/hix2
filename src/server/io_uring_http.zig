@@ -1540,6 +1540,9 @@ pub const IoUringHttpServer = struct {
                 if (pd_caps.quant_kind == null) {
                     pd_caps.quant_kind = @backingInt(self.model_info.quant_format);
                 }
+                if (pd_caps.model_id == null and self.served_model_name.len > 0) {
+                    pd_caps.model_id = self.served_model_name;
+                }
                 const body = try api.formatHealthJsonWithPdCapabilities(
                     self.allocator,
                     self.model_info.max_seq_len,

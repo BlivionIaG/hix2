@@ -959,6 +959,66 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
     };
 }
 
+/// Extracts the top-level `"model"` string from a JSON request body using a
+/// bounded streaming scanner (zero DOM build). Returns `null` when absent or
+/// non-string/empty; returns `error.ModelTooLong` if the `"model"` string
+/// exceeds `max_model_len` bytes.
+pub fn extractRequestedModelAlloc(allocator: std.mem.Allocator, body: []const u8) !?[]u8 {
+    if (body.len == 0) return null;
+    const max_model_len: usize = 512;
+    var budget = BudgetAllocator{ .child = allocator, .limit = 64 * 1024 };
+    const ba = budget.allocator();
+    var scanner = std.json.Scanner.initCompleteInput(ba, body);
+    defer scanner.deinit();
+
+    const first = scanner.next() catch return null;
+    if (first != .object_begin) return null;
+
+    var found: ?[]u8 = null;
+    errdefer if (found) |s| allocator.free(s);
+
+    while (true) {
+        const key_tok = scanner.nextAllocMax(ba, .alloc_if_needed, 256) catch |err| switch (err) {
+            error.ValueTooLong => {
+                scanner.skipValue() catch return found;
+                continue;
+            },
+            else => return found,
+        };
+        const key: []const u8 = switch (key_tok) {
+            .object_end => break,
+            .string => |s| s,
+            .allocated_string => |s| s,
+            else => return found,
+        };
+        defer if (key_tok == .allocated_string) ba.free(key_tok.allocated_string);
+
+        if (std.mem.eql(u8, key, "model")) {
+            const v = scanner.nextAllocMax(ba, .alloc_if_needed, max_model_len) catch |err| switch (err) {
+                error.ValueTooLong => return error.ModelTooLong,
+                else => return found,
+            };
+            defer if (v == .allocated_string) ba.free(v.allocated_string);
+            const raw_val: ?[]const u8 = switch (v) {
+                .string => |s| s,
+                .allocated_string => |s| s,
+                .object_begin, .array_begin => blk: {
+                    scanner.skipValue() catch return found;
+                    break :blk null;
+                },
+                else => null,
+            };
+            if (raw_val) |s| {
+                if (found) |old| allocator.free(old);
+                found = if (s.len > 0) try allocator.dupe(u8, s) else null;
+            }
+        } else {
+            scanner.skipValue() catch return found;
+        }
+    }
+    return found;
+}
+
 /// Extracts routing hints from an OpenAI or Anthropic JSON request body.
 /// Uses the exact same `Wyhash(0, key)` hash as `openai_anthropic.zig:promptCacheKeyHash`.
 pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) PromptHints {
