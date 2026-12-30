@@ -1766,6 +1766,8 @@ pub fn loadQwen4WeightsFromSource(
     defer ctx.sign_cache.deinit();
     errdefer if (ctx.host_embed_buf) |hb| device.freeMem(hb);
 
+    const open_done_ns: u64 = @intCast(@max(@as(i128, 0), t_total0 - t_open0));
+    const t_emb0 = util.nowNs();
     const empty_sl = arena_mod.VramSlice{ .va = 0, .offset = 0, .size = 0 };
     const emb: Ctx.EmbedSlices = if (stage.has_embed or load_mtp)
         try ctx.uploadEmbed(nm.embedding)
@@ -1799,6 +1801,11 @@ pub fn loadQwen4WeightsFromSource(
             .row_shard = .{ .row_lo = sh.lm_block_lo * 64, .row_count = sh.vocab_local },
         });
     }
+    const embed_lm_ns: u64 = @intCast(@max(@as(i128, 0), util.nowNs() - t_emb0));
+    var ple_ns: u64 = 0;
+    var hc_ns: u64 = 0;
+    var attn_ns: u64 = 0;
+    var moe_ns: u64 = 0;
 
     var ple_disk = PleDiskState.init(allocator);
     var ple_fds_owned = false;
@@ -1844,6 +1851,8 @@ pub fn loadQwen4WeightsFromSource(
         };
 
         if (mc.isPleLayer(@intCast(l))) {
+            const t_ple0 = util.nowNs();
+            defer ple_ns += @intCast(@max(@as(i128, 0), util.nowNs() - t_ple0));
             var ple_owned = false;
             const mults = try src.decodeExactI64Alloc(allocator, try ctx.layerName(&nbuf, l, "ple.ple_embedding.layer_multipliers"));
             errdefer if (!ple_owned) allocator.free(mults);
@@ -1979,6 +1988,7 @@ pub fn loadQwen4WeightsFromSource(
             num_ple_layers += 1;
         }
 
+        const t_hc0 = util.nowNs();
         const attn_hc_down = try ctx.uploadHcProjectionWithI8(.down, try ctx.layerName(&nbuf, l, "attn_hyper_connection.input_mix_weight_down.weight"), true);
         const attn_hc_up = try ctx.uploadHcProjectionWithI8(.up, try ctx.layerName(&nbuf, l, "attn_hyper_connection.input_mix_weight_up.weight"), true);
         lw.attn_hc = .{
@@ -2004,6 +2014,8 @@ pub fn loadQwen4WeightsFromSource(
             .up_sc = mlp_hc_up.sc_slice,
             .inj = try ctx.uploadExactOrConvertedF16(try ctx.layerName(&nbuf, l, "mlp_hyper_connection.block_inject_weight.weight")),
         };
+        const t_attn0 = util.nowNs();
+        hc_ns += @intCast(@max(@as(i128, 0), t_attn0 - t_hc0));
 
         if (!mc.isFullAttnLayer(@intCast(l))) {
             const gdn_k_dim = mc.linear_num_key_heads * mc.linear_key_head_dim;
@@ -2049,6 +2061,8 @@ pub fn loadQwen4WeightsFromSource(
             num_qsa_layers += 1;
         }
 
+        const t_moe0 = util.nowNs();
+        attn_ns += @intCast(@max(@as(i128, 0), t_moe0 - t_attn0));
         const moe_sh = sh.moeShardForLayer(&mc, l);
         const sh_sh = sh.shShardForLayer(&mc, l);
         const shards = fitqMoeShardsForLayer(&mc, sh, l);
@@ -2098,15 +2112,39 @@ pub fn loadQwen4WeightsFromSource(
         layers[l] = lw;
         loaded_layers = l + 1;
         layer_committed = true;
+        moe_ns += @intCast(@max(@as(i128, 0), util.nowNs() - t_moe0));
     }
 
+    const t_mtp0 = util.nowNs();
     const mtp_weights: ?types.Qwen4MtpWeights = if (load_mtp) try ctx.loadMtpWeights() else null;
+    const mtp_ns: u64 = @intCast(@max(@as(i128, 0), util.nowNs() - t_mtp0));
     const ple_fds = try ple_disk.takeOwnedFds();
     ple_fds_owned = true;
     const eff_ple_storage: ngram.PleStorageMode = if (num_ple_layers > 0) ple_mode_est else .ram;
 
     const tot_ns: u64 = @intCast(@max(@as(i128, 0), util.nowNs() - t_total0));
     const open_ns: u64 = @intCast(@max(@as(i128, 0), util.nowNs() - t_open0));
+    if (num_layers >= 40 or std.c.getenv("HIX2_LOAD_PROF") != null) {
+        const ns_to_ms = 1.0 / 1_000_000.0;
+        std.log.info(
+            "fitq_load_profile tag={s} rank={d}/{d} ple_mode={s} total={d:.1}ms open_verify={d:.1}ms embed_lm={d:.1}ms ple={d:.1}ms hc={d:.1}ms attn={d:.1}ms moe={d:.1}ms mtp={d:.1}ms upload={d:.1}ms",
+            .{
+                opts.tag,
+                tp_rank,
+                tp_world,
+                @tagName(eff_ple_storage),
+                @as(f64, @floatFromInt(open_ns)) * ns_to_ms,
+                @as(f64, @floatFromInt(open_done_ns)) * ns_to_ms,
+                @as(f64, @floatFromInt(embed_lm_ns)) * ns_to_ms,
+                @as(f64, @floatFromInt(ple_ns)) * ns_to_ms,
+                @as(f64, @floatFromInt(hc_ns)) * ns_to_ms,
+                @as(f64, @floatFromInt(attn_ns)) * ns_to_ms,
+                @as(f64, @floatFromInt(moe_ns)) * ns_to_ms,
+                @as(f64, @floatFromInt(mtp_ns)) * ns_to_ms,
+                @as(f64, @floatFromInt(ctx.upload_ns)) * ns_to_ms,
+            },
+        );
+    }
     return .{
         .allocator = allocator,
         .device = device,
