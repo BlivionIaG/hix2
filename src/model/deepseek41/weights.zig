@@ -2864,7 +2864,7 @@ pub fn loadFromPathEx(
                 tp_rank, fixed_placement.vram_slots, placement.vram_slots, fixed_placement.vram_bytes,
             });
         }
-        if (opts.fitq2_stage_prefill) {
+        if (opts.fitq2_stage_prefill and placement.vram_slots < plan.n_experts_local) {
             const cold = plan.n_experts_local - placement.vram_slots;
             const slots = fitq2_experts.prefillBankSlots(cold, fitq2_expert_plans.len);
             const bank_bytes = try std.math.mul(usize, slots, max_page_bytes);

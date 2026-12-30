@@ -101,7 +101,7 @@ pub fn compactResidencyEnabled() bool {
 
 pub fn hotLoanSlots() u32 {
     const env = util.env;
-    return if (env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_wide_loan) orelse "0")) abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS else 2;
+    return if (env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_wide_loan) orelse "1")) abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS else 2;
 }
 
 pub fn prefillBankSlots(cold: usize, layers: usize) usize {
@@ -248,12 +248,12 @@ test "DeepSeek FITQ2 grouped prefill auto requires homogeneous gfx1030 TP2 or TP
 
 pub fn decodeStageEnabled() bool {
     const env = util.env;
-    return env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_decode_stage) orelse "0");
+    return env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_decode_stage) orelse "1");
 }
 
 pub fn hotLoanEnabled() bool {
     const env = util.env;
-    return env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_hot_loan) orelse "0");
+    return env.parseBoolTrue(env.getSlice(env.Names.ds41_fitq2_hot_loan) orelse "1");
 }
 
 pub fn groupedVerifyEnabled() bool {
