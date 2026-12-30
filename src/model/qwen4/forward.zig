@@ -1773,7 +1773,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
                 (nax8_sk == 1 or (rk.scratch.v5_splitk_partials[i].size >= nax8_partial_bytes and nax8_b32 <= 1024));
             if (metal_use_nax8_gsk) {
                 if (nax8_can_unrot) fused_unrot[i] = true;
-                const use_nax8_128db = nax8_sk > 1 and fd0.r_total <= 8192 and fk.gemv_a8_nax8_gsk_128db != null;
+                const use_nax8_128db = ((nax8_sk > 1 and fd0.r_total <= 8192) or (nax8_sk == 1 and fd0.r_total >= 65536)) and fk.gemv_a8_nax8_gsk_128db != null;
                 const na = abi.Hix2FitqGemmA8Args{
                     .x_i8_va = op.x_i8_va,
                     .x_sc_va = op.x_sc_va,
