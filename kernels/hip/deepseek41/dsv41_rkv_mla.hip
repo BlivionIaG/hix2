@@ -1,5 +1,5 @@
 // DeepSeek-V4.1 Sparse MLA with HI2-KV Rotated Compressed KV Cache
-// (hi2-8b, hi2-6b, hi2-5b u5, hi2-4b, and hi4-kv Q8xK4 sdot4).
+// (hi2-8b, hi2-6b, hi2-5b u5, hi2-4b, and hi4-kv Q8xK4 via 2x dot8 on RDNA2 / sdot4 fallback).
 //
 // Strictly address_space(1) global pointers (zero flat_* ops), zero raw arch #ifdefs,
 // double-buffered 8-key LDS tile (<= 10 KiB LDS, 1 barrier/tile), zero scratch,
@@ -9,8 +9,9 @@
 //   1. 1 Wave32/head (8 heads/CTA) — 2x less HBM KV traffic, zero cross-wave dot barrier.
 //   2. Single-pass decode per key — decoded k stays in registers from Q.K through P.V.
 //   3. Double-buffered LDS + software-pipelined uint4 register prefetch — 1 barrier/8 keys.
-//   4. Vectorized uint16/uint32 LDS loads + v_dot2_f32_f16 (hi2-*) + v_dot4_i32_i8 (hi4-kv,
-//      optional sdot4 path for hi2-8b when SQNR >= 60 dB).
+//   4. Vectorized uint16/uint32 LDS loads + v_dot2_f32_f16 (hi2-*), plus for hi4-kv:
+//      exact Q8xK4 via 2x v_dot8_i32_i4 (has_dot8_i4: RDNA2 gfx1030/gfx1031, zero K unpack)
+//      and v_dot4_i32_i8 fallback (RDNA1 gfx101x / RDNA3 gfx1100; RDNA3/4 use wmma_i4 elsewhere).
 //   5. S4 sink_rows <= 4 hoisted into exact FP16 Phase 1 before the single FWHT-32 basis change.
 //   6. Q packed as half2 (8 VGPRs) -> <= 64 VGPRs (16w/simd on gfx1030/gfx1100).
 
@@ -232,14 +233,16 @@ void hix2_ds41_kv_quant_rkv(Hix2Ds41KvQuantRkvArgs a) {
 
 // 1-Wave32/head, 8-head/CTA double-buffered Split-K Sparse MLA reader for HI2-KV / HI4-KV.
 // UseSdot4 = false -> exact v_dot2_f32_f16 (hi2-8b/6b/5b/4b).
-// UseSdot4 = true  -> Q8 x K4/K8 v_dot4_i32_i8 with hi4_sa_sum midrise bias (hi4-kv, opt hi2-8b).
+// UseSdot4 = true  -> exact Q8 x K4 via 2x kir_dot8_i4 when has_dot8_i4 (RDNA2 gfx1030/gfx1031),
+//                     else v_dot4_i32_i8 fallback (gfx1011/gfx1100), both with hi4_sa_sum bias.
 // Grid: (ceil(n_heads / 8), m_tokens, split_k), Block: (256, 1, 1).
 template <uint32_t Bits, bool UseSdot4>
 __device__ __forceinline__ void rkv_sparse_mla_mqa8_impl(const Hix2Ds41SparseMlaRkvArgs& a) {
     constexpr uint32_t kMode = rkv_mode_for_bits<Bits>();
     constexpr uint32_t kRowU32 = rkv_lds_row_u32<Bits>();
+    constexpr bool kUseDot8Q8K4 = (UseSdot4 && Bits == 4u && hix2_kir::kTargetArch.has_dot8_i4);
     constexpr float kMidBias = (Bits == 8u) ? 0.0f : 0.5f;
-    constexpr float kU8Bias = kMidBias - 128.0f;
+    constexpr float kPVBias = kUseDot8Q8K4 ? (kMidBias - 8.0f) : (kMidBias - 128.0f);
 
     const uint32_t wave = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
@@ -442,8 +445,10 @@ __device__ __forceinline__ void rkv_sparse_mla_mqa8_impl(const Hix2Ds41SparseMla
             }
         }
 
-        // Optional Q8 quantization for sdot4 path (hi4-kv, and opt hi2-8b).
+        // Optional Q8 quantization for hi4-kv (2x kir_dot8_i4 on RDNA2, sdot4 fallback elsewhere).
         int32_t q_i8[4] = { 0, 0, 0, 0 };
+        uint32_t q_hi_u32[4] = { 0u, 0u, 0u, 0u };
+        uint32_t q_lo_u32[4] = { 0u, 0u, 0u, 0u };
         float q_sc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         float q_bias[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         float zp_acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -460,12 +465,51 @@ __device__ __forceinline__ void rkv_sparse_mla_mqa8_impl(const Hix2Ds41SparseMla
                         hix2_unpack_h2_word(qp[b].y, q2, q3);
                         float fsum_unused = 0.0f;
                         const float amax = __builtin_bit_cast(float, hix2_group8_absmax_and_sum(q0, q1, q2, q3, fsum_unused));
-                        q_sc[b] = amax * (1.0f / 127.0f) * a.scale;
-                        if constexpr (Bits != 8u) {
-                            q_bias[b] = kMidBias * ((q0 + q1) + (q2 + q3)) * a.scale;
+                        if constexpr (kUseDot8Q8K4) {
+                            // Exact split of signed q in [-120, 119] = 16*q_hi + q_lo with
+                            // q_lo in [-8, 7], q_hi in [-7, 7]; paired across lane^1 so even
+                            // lanes hold 8 packed nibbles matching raw LDS uint32_t K words.
+                            q_sc[b] = amax * (1.0f / 119.0f) * a.scale;
+                            const float inv = (amax > 0.0f) ? (119.0f / amax) : 0.0f;
+                            const int32_t qi0 = max(-120, min(119, static_cast<int32_t>(rintf(q0 * inv))));
+                            const int32_t qi1 = max(-120, min(119, static_cast<int32_t>(rintf(q1 * inv))));
+                            const int32_t qi2 = max(-120, min(119, static_cast<int32_t>(rintf(q2 * inv))));
+                            const int32_t qi3 = max(-120, min(119, static_cast<int32_t>(rintf(q3 * inv))));
+                            const int32_t lo0 = ((qi0 + 8) & 15) - 8;
+                            const int32_t lo1 = ((qi1 + 8) & 15) - 8;
+                            const int32_t lo2 = ((qi2 + 8) & 15) - 8;
+                            const int32_t lo3 = ((qi3 + 8) & 15) - 8;
+                            const int32_t hi0 = (qi0 - lo0) >> 4;
+                            const int32_t hi1 = (qi1 - lo1) >> 4;
+                            const int32_t hi2 = (qi2 - lo2) >> 4;
+                            const int32_t hi3 = (qi3 - lo3) >> 4;
+                            const uint32_t lo16 = (static_cast<uint32_t>(lo0) & 15u) |
+                                                  ((static_cast<uint32_t>(lo1) & 15u) << 4) |
+                                                  ((static_cast<uint32_t>(lo2) & 15u) << 8) |
+                                                  ((static_cast<uint32_t>(lo3) & 15u) << 12);
+                            const uint32_t hi16 = (static_cast<uint32_t>(hi0) & 15u) |
+                                                  ((static_cast<uint32_t>(hi1) & 15u) << 4) |
+                                                  ((static_cast<uint32_t>(hi2) & 15u) << 8) |
+                                                  ((static_cast<uint32_t>(hi3) & 15u) << 12);
+                            const uint32_t lo_peer = hix2_kir::shfl_xor_u32<1>(lo16);
+                            const uint32_t hi_peer = hix2_kir::shfl_xor_u32<1>(hi16);
+                            q_lo_u32[b] = lo16 | (lo_peer << 16);
+                            q_hi_u32[b] = hi16 | (hi_peer << 16);
+                            const float qb_self = kMidBias * ((q0 + q1) + (q2 + q3)) * a.scale;
+                            q_bias[b] = qb_self + hix2_kir::shfl_xor_f32<1>(qb_self);
+                        } else {
+                            q_sc[b] = amax * (1.0f / 127.0f) * a.scale;
+                            if constexpr (Bits != 8u) {
+                                q_bias[b] = kMidBias * ((q0 + q1) + (q2 + q3)) * a.scale;
+                            }
+                            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                            q_i8[b] = static_cast<int32_t>(hix2_pack_i8x4_from_f(q0, q1, q2, q3, inv));
                         }
-                        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-                        q_i8[b] = static_cast<int32_t>(hix2_pack_i8x4_from_f(q0, q1, q2, q3, inv));
+                    } else if constexpr (kUseDot8Q8K4) {
+                        // Keep shfl_xor lane pairing uniform even when b==3 spans c_grp.
+                        (void)hix2_kir::shfl_xor_u32<1>(0u);
+                        (void)hix2_kir::shfl_xor_u32<1>(0u);
+                        (void)hix2_kir::shfl_xor_f32<1>(0.0f);
                     }
                 }
             }
@@ -535,14 +579,24 @@ __device__ __forceinline__ void rkv_sparse_mla_mqa8_impl(const Hix2Ds41SparseMla
                         for (int b = 0; b < 4; ++b) {
                             const uint32_t g = static_cast<uint32_t>(b) * 4u + g_in_b;
                             if (g < c_grp) {
-                                uint32_t kw = 0u;
-                                float ksc = 0.0f;
-                                rkv_decode_x4_i8_lds<Bits>(rec, g, t, c_dim, kw, ksc);
-                                const int32_t gd = hix2_kir::kir_dot4_i8(q_i8[b], static_cast<int32_t>(kw), 0);
-                                if constexpr (Bits == 8u) {
-                                    d_acc = fmaf(ksc * q_sc[b], static_cast<float>(gd), d_acc);
+                                if constexpr (kUseDot8Q8K4) {
+                                    if ((t & 1u) == 0u) {
+                                        const uint32_t k_u32 = *reinterpret_cast<const uint32_t*>(rec + g * 16u + (t >> 1) * 4u);
+                                        const float ksc = hix2_h_bits2f(reinterpret_cast<const uint16_t*>(rec + (c_dim >> 1))[g]);
+                                        const int32_t gd = hix2_kir::kir_dot8_i4(q_hi_u32[b], k_u32, 0) * 16 +
+                                                           hix2_kir::kir_dot8_i4(q_lo_u32[b], k_u32, 0);
+                                        d_acc = fmaf(ksc, fmaf(q_sc[b], static_cast<float>(gd), q_bias[b]), d_acc);
+                                    }
                                 } else {
-                                    d_acc = fmaf(ksc, fmaf(q_sc[b], static_cast<float>(gd), q_bias[b]), d_acc);
+                                    uint32_t kw = 0u;
+                                    float ksc = 0.0f;
+                                    rkv_decode_x4_i8_lds<Bits>(rec, g, t, c_dim, kw, ksc);
+                                    const int32_t gd = hix2_kir::kir_dot4_i8(q_i8[b], static_cast<int32_t>(kw), 0);
+                                    if constexpr (Bits == 8u) {
+                                        d_acc = fmaf(ksc * q_sc[b], static_cast<float>(gd), d_acc);
+                                    } else {
+                                        d_acc = fmaf(ksc, fmaf(q_sc[b], static_cast<float>(gd), q_bias[b]), d_acc);
+                                    }
                                 }
                             } else {
                                 const uint32_t pe_d = (g - c_grp) * 32u + t * 4u;
@@ -573,16 +627,28 @@ __device__ __forceinline__ void rkv_sparse_mla_mqa8_impl(const Hix2Ds41SparseMla
                         for (int b = 0; b < 4; ++b) {
                             const uint32_t g = static_cast<uint32_t>(b) * 4u + g_in_b;
                             if (g < c_grp) {
-                                uint32_t kw = 0u;
-                                float ksc = 0.0f;
-                                rkv_decode_x4_i8_lds<Bits>(rec, g, t, c_dim, kw, ksc);
-                                const float p_sc = p * ksc;
-                                zp_acc[b] = fmaf(p_sc, kU8Bias, zp_acc[b]);
-                                const uint32_t kwu = kw ^ 0x80808080u;
-                                acc[b * 4 + 0] = fmaf(p_sc, static_cast<float>(kwu & 0xFFu), acc[b * 4 + 0]);
-                                acc[b * 4 + 1] = fmaf(p_sc, static_cast<float>((kwu >> 8) & 0xFFu), acc[b * 4 + 1]);
-                                acc[b * 4 + 2] = fmaf(p_sc, static_cast<float>((kwu >> 16) & 0xFFu), acc[b * 4 + 2]);
-                                acc[b * 4 + 3] = fmaf(p_sc, static_cast<float>(kwu >> 24), acc[b * 4 + 3]);
+                                if constexpr (kUseDot8Q8K4) {
+                                    const uint16_t pk = *reinterpret_cast<const uint16_t*>(rec + g * 16u + t * 2u);
+                                    const float ksc = hix2_h_bits2f(reinterpret_cast<const uint16_t*>(rec + (c_dim >> 1))[g]);
+                                    const float p_sc = p * ksc;
+                                    zp_acc[b] = fmaf(p_sc, kPVBias, zp_acc[b]);
+                                    const uint32_t ku = static_cast<uint32_t>(pk) ^ 0x8888u;
+                                    acc[b * 4 + 0] = fmaf(p_sc, static_cast<float>(ku & 15u), acc[b * 4 + 0]);
+                                    acc[b * 4 + 1] = fmaf(p_sc, static_cast<float>((ku >> 4) & 15u), acc[b * 4 + 1]);
+                                    acc[b * 4 + 2] = fmaf(p_sc, static_cast<float>((ku >> 8) & 15u), acc[b * 4 + 2]);
+                                    acc[b * 4 + 3] = fmaf(p_sc, static_cast<float>((ku >> 12) & 15u), acc[b * 4 + 3]);
+                                } else {
+                                    uint32_t kw = 0u;
+                                    float ksc = 0.0f;
+                                    rkv_decode_x4_i8_lds<Bits>(rec, g, t, c_dim, kw, ksc);
+                                    const float p_sc = p * ksc;
+                                    zp_acc[b] = fmaf(p_sc, kPVBias, zp_acc[b]);
+                                    const uint32_t kwu = kw ^ 0x80808080u;
+                                    acc[b * 4 + 0] = fmaf(p_sc, static_cast<float>(kwu & 0xFFu), acc[b * 4 + 0]);
+                                    acc[b * 4 + 1] = fmaf(p_sc, static_cast<float>((kwu >> 8) & 0xFFu), acc[b * 4 + 1]);
+                                    acc[b * 4 + 2] = fmaf(p_sc, static_cast<float>((kwu >> 16) & 0xFFu), acc[b * 4 + 2]);
+                                    acc[b * 4 + 3] = fmaf(p_sc, static_cast<float>(kwu >> 24), acc[b * 4 + 3]);
+                                }
                             } else {
                                 const uint32_t pe_d = (g - c_grp) * 32u + t * 4u;
                                 const uint2 kpe = (pe_d + 3u < a.rope_dim)
