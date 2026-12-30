@@ -10,6 +10,7 @@ const api = @import("../server/openai_anthropic.zig");
 const mm = @import("../server/multimodal_decode.zig");
 
 pub const MAX_COORD_SEQS: usize = 64;
+pub const MAX_PP_BATCH_DECODE: usize = 32;
 const STAGE_QUEUE_CAP: usize = 64;
 pub const MAX_PP_SPEC_DRAFT: usize = 7;
 
@@ -826,6 +827,7 @@ pub const PpCoordinator = struct {
     total_requests_completed: u64 = 0,
     total_requests_cancelled: u64 = 0,
     prefill_rr_cursor: usize = 0,
+    batch_decode_rr_cursor: usize = 0,
     worker_ctxs: [pp_plan.MAX_PP_WORLD]WorkerCtx = undefined,
     spec_verify_preds: [MAX_PP_SPEC_DRAFT + 1]u32 = @splat(0),
     spec_verify_tokens: [MAX_PP_SPEC_DRAFT + 1]u32 = @splat(0),
@@ -1531,7 +1533,11 @@ pub const PpCoordinator = struct {
                 }
             }
             var batch_n: usize = 0;
-            for (self.slots, 0..) |sl, idx| {
+            const b_n_slots = self.slots.len;
+            const b_rr_start = if (b_n_slots > 0) self.batch_decode_rr_cursor % b_n_slots else 0;
+            for (0..b_n_slots) |off| {
+                const idx = (b_rr_start + off) % b_n_slots;
+                const sl = self.slots[idx];
                 if (!sl.in_use or !sl.prefill_done or sl.decode_inflight or sl.canceled) continue;
                 self.batch_decode_items[batch_n] = .{
                     .req_id = sl.req_id,
@@ -1541,6 +1547,10 @@ pub const PpCoordinator = struct {
                     .sampling = sl.sampling,
                 };
                 batch_n += 1;
+                if (batch_n == MAX_PP_BATCH_DECODE) {
+                    self.batch_decode_rr_cursor = (idx + 1) % b_n_slots;
+                    break;
+                }
             }
             if (batch_n >= 2) {
                 const seq = self.allocPpSeq();
