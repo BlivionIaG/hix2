@@ -5074,7 +5074,7 @@ pub const Qwen4Engine = struct {
             sl.generated_count = 0;
             sl.history.clearRetainingCapacity();
         }
-        if (self.w.num_ple_layers > 0) {
+        if (self.w.num_ple_layers > 0 or shouldSyncPpMtp(self.mtp != null, sampling)) {
             if (sl.history.items.len > pos_start) {
                 sl.history.items.len = pos_start;
             }
@@ -5351,7 +5351,7 @@ pub const Qwen4Engine = struct {
         if (slot_idx >= self.slots.len) return error.InvalidSlot;
         const sl = &self.slots[slot_idx];
         const w: usize = @intCast(self.tp_world);
-        if (self.w.num_ple_layers > 0) {
+        if (self.w.num_ple_layers > 0 or self.mtp != null) {
             if (sl.history.items.len > pos_start) sl.history.items.len = pos_start;
             try sl.history.appendSlice(self.allocator, tokens);
         }
@@ -5485,7 +5485,7 @@ pub const Qwen4Engine = struct {
         }
         sl.processed_pos = pos_before + commit_n;
         sl.generated_count += commit_n;
-        if (self.w.num_ple_layers > 0 and sl.history.items.len > pos_before + commit_n) {
+        if (sl.history.items.len > pos_before + commit_n) {
             sl.history.items.len = pos_before + commit_n;
         }
         if (commit_n < ver_n) {
