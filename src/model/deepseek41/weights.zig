@@ -163,6 +163,8 @@ pub const LoadOptions = struct {
     moe_pool_slots: ?u32 = null,
     kv_reserve_bytes: usize = 16 * 1024 * 1024 * 1024,
     host_embed: bool = false,
+    shared_embed_va: u64 = 0,
+    shared_embed_is_bf16: bool = false,
     fitq2_stage_prefill: bool = false,
 };
 
@@ -2291,14 +2293,162 @@ fn resolveEffectiveModelConfig(
 /// WKV shard plus its gate, and the largest routed-expert page per layer (slot stride).
 const Fitq2HeatOrder = []const []const u32;
 
-fn loadFitq2HeatOrder(allocator: std.mem.Allocator, io: std.Io, num_layers: usize) !?std.json.Parsed(Fitq2HeatOrder) {
-    const path = util.env.getSlice("HIX2_DS41_FITQ2_EXPERT_ORDER") orelse return null;
-    const json = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2 * 1024 * 1024));
+const LoadedFitq2HeatOrder = struct {
+    allocator: std.mem.Allocator,
+    parsed: ?std.json.Parsed(Fitq2HeatOrder) = null,
+    owned_rows: [][]u32 = &.{},
+    owned_flat: []u32 = &.{},
+
+    fn layers(self: *const LoadedFitq2HeatOrder) Fitq2HeatOrder {
+        if (self.parsed) |p| return p.value;
+        return self.owned_rows;
+    }
+
+    fn deinit(self: LoadedFitq2HeatOrder) void {
+        if (self.parsed) |p| {
+            p.deinit();
+        } else {
+            if (self.owned_rows.len > 0) self.allocator.free(self.owned_rows);
+            if (self.owned_flat.len > 0) self.allocator.free(self.owned_flat);
+        }
+    }
+};
+
+const Fitq2ExpertKey = struct { layer: usize, expert: usize };
+
+fn parseFitq2ExpertGateUpKey(key: []const u8) ?Fitq2ExpertKey {
+    const pfx = "layers.";
+    const sfx = ".gate_up";
+    if (!std.mem.startsWith(u8, key, pfx) or !std.mem.endsWith(u8, key, sfx)) return null;
+    const mid = key[pfx.len .. key.len - sfx.len];
+    const sep = ".ffn.experts.";
+    const pos = std.mem.indexOf(u8, mid, sep) orelse return null;
+    const layer = std.fmt.parseInt(usize, mid[0..pos], 10) catch return null;
+    const expert = std.fmt.parseInt(usize, mid[pos + sep.len ..], 10) catch return null;
+    return .{ .layer = layer, .expert = expert };
+}
+
+fn parseFitq2StatsHeatOrder(
+    allocator: std.mem.Allocator,
+    json: []const u8,
+    num_layers: usize,
+    n_routed_experts: usize,
+) !?LoadedFitq2HeatOrder {
+    if (num_layers == 0 or n_routed_experts == 0) return null;
+    const total = try std.math.mul(usize, num_layers, n_routed_experts);
+    const counts = try allocator.alloc(u64, total);
+    defer allocator.free(counts);
+    const seen = try allocator.alloc(bool, total);
+    defer allocator.free(seen);
+    @memset(counts, 0);
+    @memset(seen, false);
+    var seen_count: usize = 0;
+
+    var scanner = std.json.Scanner.initCompleteInput(allocator, json);
+    defer scanner.deinit();
+    var depth: usize = 0;
+    var in_stats = false;
+    var stats_depth: usize = 0;
+    var cur_entry: ?Fitq2ExpertKey = null;
+    var cur_entry_depth: usize = 0;
+    var want_n = false;
+
+    while (true) {
+        const tok = scanner.next() catch return null;
+        switch (tok) {
+            .end_of_document => break,
+            .object_begin => depth += 1,
+            .object_end => {
+                if (in_stats and cur_entry != null and depth == cur_entry_depth) {
+                    cur_entry = null;
+                    want_n = false;
+                }
+                if (in_stats and depth == stats_depth) {
+                    in_stats = false;
+                }
+                if (depth > 0) depth -= 1;
+            },
+            .string, .allocated_string => |s| {
+                if (!in_stats and depth == 1 and std.mem.eql(u8, s, "stats")) {
+                    in_stats = true;
+                    stats_depth = 2;
+                } else if (in_stats and depth == stats_depth and cur_entry == null) {
+                    if (parseFitq2ExpertGateUpKey(s)) |e| {
+                        if (e.layer < num_layers and e.expert < n_routed_experts) {
+                            cur_entry = e;
+                            cur_entry_depth = stats_depth + 1;
+                        }
+                    }
+                } else if (in_stats and cur_entry != null and depth == cur_entry_depth) {
+                    want_n = std.mem.eql(u8, s, "n");
+                } else {
+                    want_n = false;
+                }
+            },
+            .number, .allocated_number => |num_s| {
+                if (want_n) {
+                    want_n = false;
+                    if (cur_entry) |e| {
+                        const idx = e.layer * n_routed_experts + e.expert;
+                        const val = std.fmt.parseInt(u64, num_s, 10) catch blk_f: {
+                            const f = std.fmt.parseFloat(f64, num_s) catch return null;
+                            if (!(f >= 0)) return null;
+                            break :blk_f @as(u64, @intFromFloat(f));
+                        };
+                        if (!seen[idx]) {
+                            seen[idx] = true;
+                            seen_count += 1;
+                        }
+                        counts[idx] = val;
+                    }
+                }
+            },
+            else => {
+                if (want_n) want_n = false;
+            },
+        }
+    }
+    if (seen_count != total) return null;
+
+    const flat = try allocator.alloc(u32, total);
+    errdefer allocator.free(flat);
+    const rows = try allocator.alloc([]u32, num_layers);
+    errdefer allocator.free(rows);
+    for (0..num_layers) |li| {
+        const row = flat[li * n_routed_experts ..][0..n_routed_experts];
+        const l_counts = counts[li * n_routed_experts ..][0..n_routed_experts];
+        for (row, 0..) |*slot, ei| slot.* = @intCast(ei);
+        std.mem.sort(u32, row, l_counts, struct {
+            fn gt(ctx: []const u64, a: u32, b: u32) bool {
+                if (ctx[a] != ctx[b]) return ctx[a] > ctx[b];
+                return a < b;
+            }
+        }.gt);
+        rows[li] = row;
+    }
+    return .{ .allocator = allocator, .owned_rows = rows, .owned_flat = flat };
+}
+
+fn loadFitq2HeatOrder(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_path: []const u8,
+    num_layers: usize,
+    n_routed_experts: usize,
+) !?LoadedFitq2HeatOrder {
+    if (util.env.getSlice("HIX2_DS41_FITQ2_EXPERT_ORDER")) |path| {
+        const json = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(2 * 1024 * 1024));
+        defer allocator.free(json);
+        const parsed = try std.json.parseFromSlice(Fitq2HeatOrder, allocator, json, .{});
+        errdefer parsed.deinit();
+        if (parsed.value.len != num_layers) return error.InvalidFitq2ExpertOrder;
+        return .{ .allocator = allocator, .parsed = parsed };
+    }
+    const stats_path = try std.fmt.allocPrint(allocator, "{s}/fitq_stats.json", .{model_path});
+    defer allocator.free(stats_path);
+    const json = std.Io.Dir.cwd().readFileAlloc(io, stats_path, allocator, .limited(32 * 1024 * 1024)) catch return null;
     defer allocator.free(json);
-    const parsed = try std.json.parseFromSlice(Fitq2HeatOrder, allocator, json, .{});
-    errdefer parsed.deinit();
-    if (parsed.value.len != num_layers) return error.InvalidFitq2ExpertOrder;
-    return parsed;
+    return try parseFitq2StatsHeatOrder(allocator, json, num_layers, n_routed_experts);
 }
 
 pub fn measureModelFootprintIo(
@@ -2339,7 +2489,7 @@ pub fn measureModelFootprintIo(
     errdefer if (compact_totals.len > 0) allocator.free(compact_totals);
     if (compact_totals.len > 0) @memset(compact_totals, 0);
     const heat_order = if (compact_enabled)
-        try loadFitq2HeatOrder(allocator, io, mc.num_hidden_layers)
+        try loadFitq2HeatOrder(allocator, io, model_path, mc.num_hidden_layers, mc.n_routed_experts)
     else
         null;
     defer if (heat_order) |order| order.deinit();
@@ -2361,7 +2511,7 @@ pub fn measureModelFootprintIo(
         var lp = try fitq2_experts.LayerPlan.resolve(allocator, fsrc, &mc, plan, l);
         defer lp.deinit();
         if (compact_enabled) {
-            if (heat_order) |order| try lp.stageByHeat(order.value[li]);
+            if (heat_order) |order| try lp.stageByHeat(order.layers()[li]);
             if (lp.experts.len != compact_totals.len) return error.InvalidFitq2ExpertPlacement;
             for (lp.experts, compact_totals) |expert, *total| {
                 total.* = try std.math.add(usize, total.*, try expert_pager.computeFitqExpertSlabBytes(expert.layout()));
@@ -2726,12 +2876,13 @@ pub fn loadFromPathEx(
         };
     }
 
-    var emb_tv = if (qmode == .fitq2) blk_fe: {
+    const use_shared_emb = opts.host_embed and opts.shared_embed_va != 0;
+    var emb_tv_opt: ?TensorView = if (use_shared_emb) null else if (qmode == .fitq2) blk_fe: {
         const vals = try fitq2_dense.embedF16Alloc(allocator, fitq2_load_src.?, &mc);
         defer allocator.free(vals);
         break :blk_fe try tensorViewFromF16(allocator, vals, mc.vocab_size, mc.hidden_size);
     } else try reqTensorView(allocator, src, "embed.weight");
-    defer emb_tv.deinit();
+    defer if (emb_tv_opt) |*et| et.deinit();
     // FITQ2 head is plain8: decode only this rank's vocabulary rows to F16 (the view starts at row 0).
     var head_tv_opt: ?TensorView = if (plan.head_vocab_local == 0) null else if (qmode == .fitq2) blk_fh: {
         const vals = try fitq2_dense.headF16RowsAlloc(allocator, fitq2_load_src.?, &mc, plan.head_vocab_offset, plan.head_vocab_local);
@@ -2746,7 +2897,7 @@ pub fn loadFromPathEx(
         (ht.bytes.len * plan.head_vocab_local) / @max(@as(usize, @intCast(ht.meta.shape[0])), 1)
     else
         0;
-    const glob_size = (if (opts.host_embed) 0 else emb_tv.bytes.len) +
+    const glob_size = (if (opts.host_embed) 0 else emb_tv_opt.?.bytes.len) +
         head_bytes +
         (if (norm_tv_opt) |nt| nt.bytes.len else 0) +
         64 * 1024;
@@ -2755,14 +2906,16 @@ pub fn loadFromPathEx(
 
     var embed_host_arena: ?VramArena = null;
     errdefer if (embed_host_arena) |*eha| eha.deinit(device);
-    const emb = if (opts.host_embed) blk_he: {
+    const emb: UploadedTensor = if (use_shared_emb)
+        .{ .va = opts.shared_embed_va, .is_bf16 = opts.shared_embed_is_bf16 }
+    else if (opts.host_embed) blk_he: {
         const he_kind: hal.MemKind = if (is_metal) .host_gpu_cached else .host_pinned;
-        var eha = try VramArena.init(device, dev_idx, emb_tv.bytes.len + 4096, he_kind);
+        var eha = try VramArena.init(device, dev_idx, emb_tv_opt.?.bytes.len + 4096, he_kind);
         errdefer eha.deinit(device);
-        const uploaded_emb = try uploadRawF16OrBf16(device, &eha, emb_tv);
+        const uploaded_emb = try uploadRawF16OrBf16(device, &eha, emb_tv_opt.?);
         embed_host_arena = eha;
         break :blk_he uploaded_emb;
-    } else try uploadRawF16OrBf16(device, &globals_arena, emb_tv);
+    } else try uploadRawF16OrBf16(device, &globals_arena, emb_tv_opt.?);
     const head: UploadedTensor = if (head_tv_opt) |ht|
         try uploadRawF16OrBf16Rows(device, &globals_arena, ht, if (qmode == .fitq2) 0 else plan.head_vocab_offset, plan.head_vocab_local)
     else
@@ -2833,7 +2986,7 @@ pub fn loadFromPathEx(
     };
     var fitq2_expert_vram: usize = 0;
     if (qmode == .fitq2) {
-        const heat_order = try loadFitq2HeatOrder(allocator, io, fitq2_expert_plans.len);
+        const heat_order = try loadFitq2HeatOrder(allocator, io, model_path, fitq2_expert_plans.len, mc.n_routed_experts);
         defer if (heat_order) |order| order.deinit();
         if (heat_order != null and tp_rank == 0) {
             try out_log.print("[dsv41-fitq2] preferring hot experts for static VRAM placement\n", .{});
@@ -2845,7 +2998,7 @@ pub fn loadFromPathEx(
         for (fitq2_expert_plans, page_bytes, 0..) |*layer, *bytes, li| {
             layer.* = try fitq2_experts.LayerPlan.resolve(allocator, fitq2_src_store, &mc, plan, @intCast(li));
             fitq2_layers_planned += 1;
-            if (heat_order) |order| try layer.stageByHeat(order.value[li]);
+            if (heat_order) |order| try layer.stageByHeat(order.layers()[li]);
             bytes.* = try layer.pageBytes();
             max_page_bytes = @max(max_page_bytes, bytes.*);
         }
@@ -3850,6 +4003,82 @@ pub fn loadFromPathEx(
         .mtp = mtp_opt,
         .expert_pager = pager_opt,
         .total_vram_bytes = total_vram,
+    };
+}
+
+pub const SharedHostEmbed = struct {
+    arena: VramArena,
+    va: u64,
+    is_bf16: bool,
+    bytes: usize,
+
+    pub fn deinit(self: *SharedHostEmbed, device: hal.DeviceHAL) void {
+        self.arena.deinit(device);
+    }
+};
+
+/// Loads `embed.weight` once into a single `.host_pinned` allocation on
+/// `dev_indices[0]` and grants read access to all devices in `dev_indices`.
+/// Returns `null` when multi-GPU sharing is unsupported so callers fall back
+/// cleanly to per-rank `host_embed` allocations.
+pub fn tryLoadSharedHostEmbed(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    dev_indices: []const u32,
+    model_path: []const u8,
+    mc_in: model_config.ModelConfig,
+) !?SharedHostEmbed {
+    if (dev_indices.len <= 1) return null;
+    if (device.gfxTarget(dev_indices[0]) == hal.METAL_GFX_TARGET) return null;
+    if (device.vtable.grantHostBufferAccess == null) return null;
+
+    const qmode = try QuantMode.fromModelConfig(&mc_in);
+    var dir_opt: ?SafetensorsDir = null;
+    defer if (dir_opt) |*d| d.deinit();
+    var pack_opt: ?hix2pack.Hix2PackStream = null;
+    defer if (pack_opt) |*p| p.deinit();
+
+    const src: TensorSource = if (std.mem.endsWith(u8, model_path, ".hix2pack")) blk: {
+        if (qmode == .hi2_v6 or qmode == .trellismx) return null;
+        pack_opt = try hix2pack.Hix2PackStream.open(allocator, model_path, false, false);
+        break :blk .{ .pack = &(pack_opt.?) };
+    } else blk: {
+        dir_opt = try SafetensorsDir.open(allocator, model_path);
+        break :blk .{ .dir = &(dir_opt.?) };
+    };
+    const mc = try resolveEffectiveModelConfig(src, mc_in);
+
+    var fitq2_opened: ?fitq_loader_common.OpenedFitq2Container = null;
+    defer if (fitq2_opened) |*o| o.c.close();
+    var fitq2_src_store: fitq_loader_common.Fitq2Source = undefined;
+    if (qmode == .fitq2) {
+        if (src != .dir) return null;
+        fitq2_opened = try fitq_loader_common.openFitq2ContainerAndConfig(allocator, io, model_path, .deepseek41, false);
+        const oc = &fitq2_opened.?;
+        fitq2_src_store = .{ .head = &oc.c.head, .c_opt = &oc.c, .dir_path = oc.dir_path };
+    }
+
+    var emb_tv = if (qmode == .fitq2) blk_fe: {
+        const vals = try fitq2_dense.embedF16Alloc(allocator, &fitq2_src_store, &mc);
+        defer allocator.free(vals);
+        break :blk_fe try tensorViewFromF16(allocator, vals, mc.vocab_size, mc.hidden_size);
+    } else try reqTensorView(allocator, src, "embed.weight");
+    defer emb_tv.deinit();
+    releaseSourceCache(src);
+
+    var eha = try VramArena.init(device, dev_indices[0], emb_tv.bytes.len + 4096, .host_pinned);
+    errdefer eha.deinit(device);
+    const uploaded_emb = try uploadRawF16OrBf16(device, &eha, emb_tv);
+    if (!device.grantHostBufferAccess(eha.buf, dev_indices)) {
+        eha.deinit(device);
+        return null;
+    }
+    return .{
+        .arena = eha,
+        .va = uploaded_emb.va,
+        .is_bf16 = uploaded_emb.is_bf16,
+        .bytes = emb_tv.bytes.len,
     };
 }
 
@@ -5181,4 +5410,31 @@ test "deepseek41 ModelFootprint.fitq2StageBytes accounts for compact residency p
     const large_c_stage = try large_fp.fitq2StageBytes(4);
     try t.expect(large_c_stage < large_u_stage);
     try t.expectEqual(large_u_stage - 2 * mib, large_c_stage);
+}
+
+test "parseFitq2StatsHeatOrder sorts experts descending by n with deterministic ties" {
+    const t = std.testing;
+    const json =
+        \\{
+        \\  "calib_doc_hashes": ["abc"],
+        \\  "stats": {
+        \\    "embed_tokens": {"shape": [10, 10]},
+        \\    "layers.0.ffn.experts.0.gate_up": {"n": 100, "err": 0.1},
+        \\    "layers.0.ffn.experts.0.down": {"n": 9999},
+        \\    "layers.0.ffn.experts.1.gate_up": {"n": 500},
+        \\    "layers.0.ffn.experts.2.gate_up": {"n": 500},
+        \\    "layers.0.ffn.experts.3.gate_up": {"n": 50},
+        \\    "layers.1.ffn.experts.0.gate_up": {"n": 10},
+        \\    "layers.1.ffn.experts.1.gate_up": {"n": 20},
+        \\    "layers.1.ffn.experts.2.gate_up": {"n": 30},
+        \\    "layers.1.ffn.experts.3.gate_up": {"n": 40}
+        \\  }
+        \\}
+    ;
+    const parsed = (try parseFitq2StatsHeatOrder(t.allocator, json, 2, 4)).?;
+    defer parsed.deinit();
+    try t.expectEqualSlices(u32, &.{ 1, 2, 0, 3 }, parsed.layers()[0]);
+    try t.expectEqualSlices(u32, &.{ 3, 2, 1, 0 }, parsed.layers()[1]);
+    // Incomplete stats return null instead of failing model load.
+    try t.expect((try parseFitq2StatsHeatOrder(t.allocator, json, 2, 5)) == null);
 }

@@ -527,6 +527,7 @@ pub const Qwen4Kernels = struct {
     mtp_dense_w8a16: hal.KernelDesc,
     mtp_dense_w8a16_prefill: hal.KernelDesc,
     mtp_moe_gate_up_w8a16: hal.KernelDesc,
+    mtp_moe_gate_up_w8a16_r2w4: ?hal.KernelDesc = null,
     mtp_moe_down_w8a16: hal.KernelDesc,
     mtp_q4_lm_argmax_part: hal.KernelDesc,
     mtp_q4_lm_argmax_part_h8k: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
@@ -824,6 +825,7 @@ fn loadQwen4KernelsMetal(
     k.mtp_dense_w8a16 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_dense_w8a16") catch std.mem.zeroes(hal.KernelDesc);
     k.mtp_dense_w8a16_prefill = device.getKernel(q4m_mod, "hix2_qwen4_mtp_dense_w8a16_prefill") catch std.mem.zeroes(hal.KernelDesc);
     k.mtp_moe_gate_up_w8a16 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_moe_gate_up_swiglu_w8a16") catch std.mem.zeroes(hal.KernelDesc);
+    k.mtp_moe_gate_up_w8a16_r2w4 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_moe_gate_up_swiglu_w8a16_r2w4") catch null;
     k.mtp_moe_down_w8a16 = device.getKernel(q4m_mod, "hix2_qwen4_mtp_moe_down_w8a16") catch std.mem.zeroes(hal.KernelDesc);
     k.mtp_q4_lm_argmax_part = device.getKernel(q4m_mod, "hix2_qwen4_mtp_q4_lm_argmax_part") catch std.mem.zeroes(hal.KernelDesc);
     k.mtp_q4_lm_argmax_part_h8k = device.getKernel(q4m_mod, "hix2_qwen4_mtp_q4_lm_argmax_part_h8k") catch std.mem.zeroes(hal.KernelDesc);
@@ -2582,7 +2584,8 @@ pub fn moeMaxCtas(pairs: u32, n_exp: u32, bm: u32) u32 {
 
 pub const qsa_max_splits: usize = 64;
 pub const v5_splitk_slots: usize = 3;
-pub const fitq2_unrot_ctr_bytes: usize = v5_splitk_slots * 4096 + 4096;
+// Slots 0..v5_splitk_slots-1 hold split-K/HC counters; trailing 8192 B holds disjoint grouped w2 unrot128 counters (up to M=8, pairs=64).
+pub const fitq2_unrot_ctr_bytes: usize = v5_splitk_slots * 4096 + 8192;
 
 pub const qsa_score_tile_rows: usize = 128;
 
