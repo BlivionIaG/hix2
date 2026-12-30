@@ -2414,6 +2414,48 @@ kernel void hix2_qwen4_gdn_rec_reg_batched_f32(
 }
 
 // -----------------------------------------------------------------------------
+// 3a. Single-token fused GDN recurrence + norm_gate + FWHT-128 + blk128 int8 quant
+//     Delegates to hix2_metal::kir_metal_gdn_rec_norm_fwht_i8_blk128_m1 (block=512).
+// -----------------------------------------------------------------------------
+struct Hix2Qwen4GdnRecNormFwhtM1Args {
+    uint64_t qkv_va;
+    uint64_t a_va;
+    uint64_t b_va;
+    uint64_t a_log_va;
+    uint64_t dt_bias_va;
+    uint64_t state_read_va;
+    uint64_t state_write_va;
+    uint64_t z_va;
+    uint64_t norm_w_va;
+    uint64_t fitq_sign_in_va;
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint64_t out_sum_va;
+    uint32_t num_k_heads;
+    uint32_t num_v_heads;
+    uint32_t output_gate_silu;
+    float eps;
+    float q_scale;
+    uint32_t pad[3];
+};
+
+kernel void hix2_qwen4_gdn_rec_norm_fwht_i8_blk128_m1(
+    constant Hix2Qwen4GdnRecNormFwhtM1Args& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_q[128];
+    threadgroup float s_k[128];
+    threadgroup float s_y[128];
+    threadgroup float s_red[8];
+    hix2_metal::kir_metal_gdn_rec_norm_fwht_i8_blk128_m1(
+        args.qkv_va, args.a_va, args.b_va, args.a_log_va, args.dt_bias_va,
+        args.state_read_va, args.state_write_va, args.z_va, args.norm_w_va,
+        args.fitq_sign_in_va, args.out_i8_va, args.out_sc_va, args.out_sum_va,
+        args.num_k_heads, args.num_v_heads, args.output_gate_silu,
+        args.eps, args.q_scale, bg, tid, s_q, s_k, s_y, s_red);
+}
+
+// -----------------------------------------------------------------------------
 // 3b. Metal 4 NAX Chunkwise WY GDN Prefill (BT=32, D=128)
 //     Reuses Hix2Qwen4GdnChunkPrepArgs / Hix2Qwen4GdnChunkScanArgs and
 //     carveGdnChunkScratch (zero new ABI structs, zero extra allocations).
