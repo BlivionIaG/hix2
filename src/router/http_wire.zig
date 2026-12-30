@@ -638,7 +638,40 @@ fn isConnectionOption(raw_headers: []const u8, name: []const u8) bool {
 /// hop-by-hop, Connection-nominated, and router-managed headers.
 pub fn writeForwardedRequestHeaders(w: *std.Io.Writer, raw_request: []const u8, skip_content_type: bool, skip_content_encoding: bool) !void {
     const head_end = findHeaderEnd(raw_request) orelse return;
-    var lines = std.mem.splitSequence(u8, raw_request[0 .. head_end - 4], "\r\n");
+    const header_block = raw_request[0 .. head_end - 4];
+
+    // Precompute Connection-nominated header tokens once so forwarding stays
+    // O(H) even when requests carry many small headers near MAX_HEADER_BYTES.
+    var conn_opts: [64][]const u8 = undefined;
+    var conn_opt_count: usize = 0;
+    var conn_overflow = false;
+    {
+        var scan = std.mem.splitSequence(u8, header_block, "\r\n");
+        _ = scan.next();
+        while (scan.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const hname = std.mem.trim(u8, line[0..colon], " \t");
+            if (!std.ascii.eqlIgnoreCase(hname, "connection")) continue;
+            var tokens = std.mem.splitScalar(u8, line[colon + 1 ..], ',');
+            while (tokens.next()) |tok| {
+                const trimmed = std.mem.trim(u8, tok, " \t");
+                if (trimmed.len == 0 or
+                    std.ascii.eqlIgnoreCase(trimmed, "close") or
+                    std.ascii.eqlIgnoreCase(trimmed, "keep-alive"))
+                {
+                    continue;
+                }
+                if (conn_opt_count < conn_opts.len) {
+                    conn_opts[conn_opt_count] = trimmed;
+                    conn_opt_count += 1;
+                } else {
+                    conn_overflow = true;
+                }
+            }
+        }
+    }
+
+    var lines = std.mem.splitSequence(u8, header_block, "\r\n");
     _ = lines.next();
     while (lines.next()) |line| {
         if (line.len == 0) continue;
@@ -660,11 +693,21 @@ pub fn writeForwardedRequestHeaders(w: *std.Io.Writer, raw_request: []const u8, 
             std.ascii.eqlIgnoreCase(name, "x-hix2-pd-session") or
             std.ascii.eqlIgnoreCase(name, "x-hix2-pd-prefill-worker") or
             (skip_content_type and std.ascii.eqlIgnoreCase(name, "content-type")) or
-            (skip_content_encoding and std.ascii.eqlIgnoreCase(name, "content-encoding")) or
-            isConnectionOption(raw_request, name))
+            (skip_content_encoding and std.ascii.eqlIgnoreCase(name, "content-encoding")))
         {
             continue;
         }
+        var nominated = false;
+        for (conn_opts[0..conn_opt_count]) |opt| {
+            if (std.ascii.eqlIgnoreCase(opt, name)) {
+                nominated = true;
+                break;
+            }
+        }
+        if (!nominated and conn_overflow) {
+            nominated = isConnectionOption(raw_request, name);
+        }
+        if (nominated) continue;
         try w.print("{s}: {s}\r\n", .{ name, val });
     }
 }
