@@ -272,6 +272,8 @@ pub const PromptHints = struct {
     prefix_hash: ?u64 = null,
     estimated_prompt_tokens: u64 = 1,
     max_output_tokens: u64 = DEFAULT_MAX_OUTPUT_TOKENS,
+    /// True only when the request explicitly specified a non-null completion limit.
+    max_output_tokens_explicit: bool = false,
     requires_vision: bool = false,
 };
 
@@ -486,6 +488,122 @@ const BudgetAllocator = struct {
 
 pub const MAX_HINT_PARSE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Streaming, low-allocation fallback extractor used when DOM parsing hits
+/// `BudgetAllocator`'s cap. Preserves top-level `stream`, `prompt_cache_key`,
+/// `max_output_tokens`/`max_tokens`/`max_completion_tokens`, and vision hints
+/// without building a full `std.json.Value` tree.
+fn extractHintsStreamingFallback(allocator: std.mem.Allocator, body: []const u8, hints: *PromptHints) void {
+    var budget = BudgetAllocator{ .child = allocator, .limit = 256 * 1024 };
+    const ba = budget.allocator();
+    var scanner = std.json.Scanner.initCompleteInput(ba, body);
+    defer scanner.deinit();
+
+    const first = scanner.next() catch return;
+    if (first != .object_begin) return;
+
+    var has_max_out = false;
+    var has_max_tok = false;
+    var max_out_val: ?u64 = null;
+    var max_tok_val: ?u64 = null;
+    var max_cmp_val: ?u64 = null;
+
+    while (true) {
+        const key_tok = scanner.nextAllocMax(ba, .alloc_if_needed, 256) catch |err| switch (err) {
+            error.ValueTooLong => {
+                // Skip oversized key (cannot match any short routing key) + its value.
+                scanner.skipValue() catch return;
+                continue;
+            },
+            else => return,
+        };
+        const key: []const u8 = switch (key_tok) {
+            .object_end => break,
+            .string => |s| s,
+            .allocated_string => |s| s,
+            else => return,
+        };
+        defer if (key_tok == .allocated_string) ba.free(key_tok.allocated_string);
+
+        if (std.mem.eql(u8, key, "stream")) {
+            const v = scanner.next() catch return;
+            if (v == .true) {
+                hints.stream = true;
+            } else if (v == .false) {
+                hints.stream = false;
+            } else if (v == .object_begin or v == .array_begin) {
+                scanner.skipValue() catch return;
+            }
+        } else if (std.mem.eql(u8, key, "prompt_cache_key")) {
+            const v = scanner.nextAllocMax(ba, .alloc_if_needed, 4096) catch |err| switch (err) {
+                error.ValueTooLong => {
+                    scanner.skipValue() catch return;
+                    continue;
+                },
+                else => return,
+            };
+            defer if (v == .allocated_string) ba.free(v.allocated_string);
+            switch (v) {
+                .string => |s| if (s.len > 0) {
+                    hints.prompt_cache_key_hash = std.hash.Wyhash.hash(0, s);
+                },
+                .allocated_string => |s| if (s.len > 0) {
+                    hints.prompt_cache_key_hash = std.hash.Wyhash.hash(0, s);
+                },
+                .object_begin, .array_begin => scanner.skipValue() catch return,
+                else => {},
+            }
+        } else if (std.mem.eql(u8, key, "max_output_tokens") or
+            std.mem.eql(u8, key, "max_tokens") or
+            std.mem.eql(u8, key, "max_completion_tokens"))
+        {
+            const v = scanner.next() catch return;
+            const parsed_num: ?u64 = switch (v) {
+                .number => |s| std.fmt.parseInt(u64, s, 10) catch null,
+                .object_begin, .array_begin => blk: {
+                    scanner.skipValue() catch return;
+                    break :blk null;
+                },
+                else => null,
+            };
+            if (parsed_num) |num| {
+                if (std.mem.eql(u8, key, "max_output_tokens")) {
+                    has_max_out = true;
+                    max_out_val = num;
+                } else if (std.mem.eql(u8, key, "max_tokens")) {
+                    has_max_tok = true;
+                    max_tok_val = num;
+                } else {
+                    max_cmp_val = num;
+                }
+            }
+        } else {
+            scanner.skipValue() catch return;
+        }
+    }
+
+    if (has_max_out) {
+        hints.max_output_tokens = max_out_val.?;
+        hints.max_output_tokens_explicit = true;
+    } else if (has_max_tok) {
+        hints.max_output_tokens = max_tok_val.?;
+        hints.max_output_tokens_explicit = true;
+    } else if (max_cmp_val) |mv| {
+        hints.max_output_tokens = mv;
+        hints.max_output_tokens_explicit = true;
+    }
+
+    // Conservatively detect vision/video payloads without DOM allocation.
+    if (std.mem.indexOf(u8, body, "\"image_url\"") != null or
+        std.mem.indexOf(u8, body, "\"input_image\"") != null or
+        std.mem.indexOf(u8, body, "\"image\"") != null or
+        std.mem.indexOf(u8, body, "\"video_url\"") != null or
+        std.mem.indexOf(u8, body, "\"input_video\"") != null or
+        std.mem.indexOf(u8, body, "\"video\"") != null)
+    {
+        hints.requires_vision = true;
+    }
+}
+
 /// Extracts routing hints from an OpenAI or Anthropic JSON request body.
 /// Uses the exact same `Wyhash(0, key)` hash as `openai_anthropic.zig:promptCacheKeyHash`.
 pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) PromptHints {
@@ -495,6 +613,7 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
     const parse_limit: usize = @min(@max(std.math.mul(usize, body.len, 4) catch MAX_HINT_PARSE_BYTES, 256 * 1024), MAX_HINT_PARSE_BYTES);
     var budget = BudgetAllocator{ .child = allocator, .limit = parse_limit };
     var parsed = std.json.parseFromSlice(std.json.Value, budget.allocator(), body, .{}) catch {
+        extractHintsStreamingFallback(allocator, body, &hints);
         hints.estimated_prompt_tokens = @max(@as(u64, 1), body.len / 4);
         return hints;
     };
@@ -529,11 +648,15 @@ pub fn extractPromptHints(allocator: std.mem.Allocator, body: []const u8) Prompt
     if (max_tok_val) |mv| {
         switch (mv) {
             .integer => |i| {
-                if (i >= 0) hints.max_output_tokens = @intCast(i);
+                if (i >= 0) {
+                    hints.max_output_tokens = @intCast(i);
+                    hints.max_output_tokens_explicit = true;
+                }
             },
             .number_string => |s| {
                 if (std.fmt.parseInt(u64, s, 10)) |v| {
                     hints.max_output_tokens = v;
+                    hints.max_output_tokens_explicit = true;
                 } else |_| {}
             },
             else => {},
@@ -627,21 +750,70 @@ pub fn parseHex16(hex: []const u8) ?[16]u8 {
     return out;
 }
 
-/// Removes top-level `"prompt_cache_key"` from a JSON object body when forwarding
-/// to a worker that has not advertised `accept_prompt_cache_key: true`.
-/// Uses `.parse_numbers = false` so unrelated high-precision decimals are preserved
-/// verbatim, and does not short-circuit on raw byte spelling (handles `\uXXXX` escapes).
+/// Removes top-level `"prompt_cache_key"` from a JSON object body using a
+/// bounded streaming `std.json.Scanner` (zero DOM amplification, preserves all
+/// unrelated numbers and whitespace verbatim, and handles `\uXXXX` escapes).
 /// Returns `null` when the key is absent or the body is not a JSON object.
 pub fn stripPromptCacheKeyAlloc(allocator: std.mem.Allocator, body: []const u8) !?[]u8 {
     if (body.len == 0) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{ .parse_numbers = false }) catch return null;
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    if (!parsed.value.object.swapRemove("prompt_cache_key")) return null;
+    var budget = BudgetAllocator{ .child = allocator, .limit = 256 * 1024 };
+    const ba = budget.allocator();
+    var scanner = std.json.Scanner.initCompleteInput(ba, body);
+    defer scanner.deinit();
+
+    const first_tok = scanner.next() catch return null;
+    if (first_tok != .object_begin) return null;
+
     var aw = std.Io.Writer.Allocating.init(allocator);
-    errdefer aw.deinit();
-    try std.json.Stringify.value(parsed.value, .{}, &aw.writer);
-    return try aw.toOwnedSlice();
+    var returned = false;
+    defer if (!returned) aw.deinit();
+    try aw.writer.writeByte('{');
+
+    var prev_end: usize = scanner.cursor;
+    var wrote_any = false;
+    var removed = false;
+
+    while (true) {
+        const key_start = std.mem.indexOfScalarPos(u8, body, prev_end, '"');
+        const key_tok = scanner.nextAllocMax(ba, .alloc_if_needed, 256) catch |err| switch (err) {
+            error.ValueTooLong => {
+                // Key is too long to decode to "prompt_cache_key"; keep verbatim.
+                const ks = key_start orelse return null;
+                scanner.skipValue() catch return null;
+                const val_end = scanner.cursor;
+                if (wrote_any) try aw.writer.writeByte(',');
+                wrote_any = true;
+                try aw.writer.writeAll(body[ks..val_end]);
+                prev_end = val_end;
+                continue;
+            },
+            else => return null,
+        };
+        defer if (key_tok == .allocated_string) ba.free(key_tok.allocated_string);
+        const key_str: []const u8 = switch (key_tok) {
+            .object_end => break,
+            .string => |s| s,
+            .allocated_string => |s| s,
+            else => return null,
+        };
+        const ks = key_start orelse return null;
+        scanner.skipValue() catch return null;
+        const val_end = scanner.cursor;
+        if (std.mem.eql(u8, key_str, "prompt_cache_key")) {
+            removed = true;
+        } else {
+            if (wrote_any) try aw.writer.writeByte(',');
+            wrote_any = true;
+            try aw.writer.writeAll(body[ks..val_end]);
+        }
+        prev_end = val_end;
+    }
+
+    if (!removed) return null;
+    try aw.writer.writeByte('}');
+    const out = try aw.toOwnedSlice();
+    returned = true;
+    return out;
 }
 
 /// Returns true only for loopback hostnames/addresses where plaintext HTTP
@@ -944,6 +1116,8 @@ test "extractPromptHints parses cache key, stream, vision, and token estimate" {
 
     const h3 = extractPromptHints(alloc, "{\"max_completion_tokens\":512}");
     try std.testing.expectEqual(@as(u64, 512), h3.max_output_tokens);
+    try std.testing.expect(h3.max_output_tokens_explicit);
+    try std.testing.expect(!h.max_output_tokens_explicit);
     const h4 = extractPromptHints(alloc, "{\"max_tokens\":256}");
     try std.testing.expectEqual(@as(u64, 256), h4.max_output_tokens);
     const h_null_fallback = extractPromptHints(alloc, "{\"max_completion_tokens\":null,\"max_tokens\":64}");
@@ -1062,4 +1236,19 @@ test "BudgetAllocator caps dense JSON parsing allocations" {
         std.json.parseFromSlice(std.json.Value, ba, big, .{}),
     );
     try std.testing.expectEqual(@as(usize, 0), budget.used);
+}
+
+test "extractHintsStreamingFallback preserves stream, max_tokens, and vision hints" {
+    const alloc = std.testing.allocator;
+    var hints = PromptHints{};
+    extractHintsStreamingFallback(
+        alloc,
+        "{\"stream\":true,\"max_tokens\":321,\"prompt_cache_key\":\"k1\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://a.example/x.png\"}}]}]}",
+        &hints,
+    );
+    try std.testing.expect(hints.stream);
+    try std.testing.expect(hints.max_output_tokens_explicit);
+    try std.testing.expectEqual(@as(u64, 321), hints.max_output_tokens);
+    try std.testing.expectEqual(std.hash.Wyhash.hash(0, "k1"), hints.prompt_cache_key_hash.?);
+    try std.testing.expect(hints.requires_vision);
 }

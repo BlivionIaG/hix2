@@ -1375,6 +1375,12 @@ pub const RouterServer = struct {
             setSocketReadTimeout(client, self.cfg.client_read_timeout_ms);
             setSocketWriteTimeout(client, self.cfg.client_read_timeout_ms);
 
+            active.ensureUnusedCapacity(self.allocator, 1) catch {
+                setSocketWriteTimeout(client, 1_000);
+                self.sendError(client, "503 Service Unavailable", "server_busy", "out of memory");
+                client.close(self.io);
+                continue;
+            };
             const cctx = self.allocator.create(ConnThreadCtx) catch {
                 client.close(self.io);
                 continue;
@@ -1385,11 +1391,7 @@ pub const RouterServer = struct {
                 client.close(self.io);
                 continue;
             };
-            active.append(self.allocator, .{ .ctx = cctx, .thr = thr }) catch {
-                thr.join();
-                cctx.stream.close(self.io);
-                self.allocator.destroy(cctx);
-            };
+            active.appendAssumeCapacity(.{ .ctx = cctx, .thr = thr });
         }
     }
 
@@ -1650,7 +1652,9 @@ pub const RouterServer = struct {
             .found_compat = found_compat,
             .req = .{
                 .prompt_tokens = hints.estimated_prompt_tokens,
-                .max_output_tokens = hints.max_output_tokens,
+                // Keep explicit limits strict; when omitted, do not reject smaller-context
+                // workers (e.g. 8192) on the implicit 16384 API default.
+                .max_output_tokens = if (hints.max_output_tokens_explicit) hints.max_output_tokens else 0,
                 .estimated_kv_bytes = 0,
                 .requires_vision = hints.requires_vision,
                 .prompt_cache_key_hash = hints.prompt_cache_key_hash,
