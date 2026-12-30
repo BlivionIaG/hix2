@@ -3583,7 +3583,13 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                 c_hi = hix2_wmma_i32_s8(a, b_hi, c_hi);
 #else
                 if constexpr (BM == 16u) {
-                    if (count <= 8u) {
+                    if (count <= 4u) {
+                        #pragma unroll
+                        for (int tm = 0; tm < 4; ++tm) {
+                            const uint4 xv = *reinterpret_cast<const uint4*>(&x_lds[st][tm][kt_loc * 4u]);
+                            acc[tm] += fitq_dot16_u4(q, xv);
+                        }
+                    } else if (count <= 8u) {
                         #pragma unroll
                         for (int tm = 0; tm < 8; ++tm) {
                             const uint4 xv = *reinterpret_cast<const uint4*>(&x_lds[st][tm][kt_loc * 4u]);
