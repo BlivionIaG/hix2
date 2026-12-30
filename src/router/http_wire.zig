@@ -604,9 +604,70 @@ fn extractHintsStreamingFallback(allocator: std.mem.Allocator, body: []const u8,
     }
 }
 
+fn countJsonArrayItemsRaw(body: []const u8, open_bracket_idx: usize) u64 {
+    if (open_bracket_idx >= body.len or body[open_bracket_idx] != '[') return 0;
+    var i = open_bracket_idx + 1;
+    var depth: usize = 1;
+    var count: u64 = 0;
+    var saw_value = false;
+    var in_str = false;
+    while (i < body.len) : (i += 1) {
+        const c = body[i];
+        if (in_str) {
+            if (c == '\\' and i + 1 < body.len) {
+                i += 1;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        switch (c) {
+            '"' => {
+                in_str = true;
+                if (depth == 1) saw_value = true;
+            },
+            '{', '[' => {
+                if (depth == 1) saw_value = true;
+                depth += 1;
+            },
+            '}' => {
+                if (depth > 1) depth -= 1;
+            },
+            ']' => {
+                if (depth == 1) {
+                    return if (saw_value) count +| 1 else 0;
+                }
+                depth -= 1;
+            },
+            ',' => {
+                if (depth == 1 and saw_value) {
+                    count +|= 1;
+                    saw_value = false;
+                }
+            },
+            ' ', '\t', '\r', '\n' => {},
+            else => {
+                if (depth == 1) saw_value = true;
+            },
+        }
+    }
+    return if (saw_value) count +| 1 else count;
+}
+
+fn findColonValueStart(body: []const u8, after_key: usize) ?usize {
+    var j = after_key;
+    while (j < body.len and (body[j] == ' ' or body[j] == '\t' or body[j] == '\r' or body[j] == '\n')) : (j += 1) {}
+    if (j >= body.len or body[j] != ':') return null;
+    j += 1;
+    while (j < body.len and (body[j] == ' ' or body[j] == '\t' or body[j] == '\r' or body[j] == '\n')) : (j += 1) {}
+    if (j >= body.len) return null;
+    return j;
+}
+
 fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, media_tokens: u64, non_media_bytes: usize } {
     var img_count: u64 = 0;
     var vid_count: u64 = 0;
+    var frame_count: u64 = 0;
     var aud_count: u64 = 0;
     var media_data_bytes: usize = 0;
     var i: usize = 0;
@@ -627,14 +688,9 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
             continue;
         }
         if (std.mem.startsWith(u8, rest, "\"data\"")) {
-            var j = i + 6;
-            while (j < body.len and (body[j] == ' ' or body[j] == '\t' or body[j] == '\r' or body[j] == '\n')) : (j += 1) {}
-            if (j < body.len and body[j] == ':') {
-                j += 1;
-                while (j < body.len and (body[j] == ' ' or body[j] == '\t' or body[j] == '\r' or body[j] == '\n')) : (j += 1) {}
-                if (j < body.len and body[j] == '"') {
-                    const start = j;
-                    j += 1;
+            if (findColonValueStart(body, i + 6)) |vs| {
+                if (body[vs] == '"') {
+                    var j = vs + 1;
                     while (j < body.len) : (j += 1) {
                         if (body[j] == '\\' and j + 1 < body.len) {
                             j += 1;
@@ -642,8 +698,17 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
                             break;
                         }
                     }
-                    media_data_bytes +|= (j -| start);
+                    media_data_bytes +|= (j -| vs);
                     i = j;
+                    continue;
+                }
+            }
+        }
+        if (std.mem.startsWith(u8, rest, "\"frames\"")) {
+            if (findColonValueStart(body, i + 8)) |vs| {
+                if (body[vs] == '[') {
+                    frame_count +|= countJsonArrayItemsRaw(body, vs);
+                    i += 7;
                     continue;
                 }
             }
@@ -667,6 +732,11 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
             img_count +|= 1;
             i += 6;
         } else if (std.mem.startsWith(u8, rest, "\"video\"")) {
+            if (findColonValueStart(body, i + 7)) |vs| {
+                if (body[vs] == '[') {
+                    frame_count +|= countJsonArrayItemsRaw(body, vs);
+                }
+            }
             vid_count +|= 1;
             i += 6;
         } else if (std.mem.startsWith(u8, rest, "\"audio\"")) {
@@ -674,11 +744,15 @@ fn countMediaAndTextTokensRaw(body: []const u8) struct { requires_vision: bool, 
             i += 6;
         }
     }
+    const vid_tokens = if (frame_count > 0)
+        @max(vid_count *| ESTIMATED_TOKENS_PER_VIDEO, frame_count *| ESTIMATED_TOKENS_PER_IMAGE)
+    else
+        vid_count *| ESTIMATED_TOKENS_PER_VIDEO;
     const media_tokens = img_count *| ESTIMATED_TOKENS_PER_IMAGE +|
-        vid_count *| ESTIMATED_TOKENS_PER_VIDEO +|
+        vid_tokens +|
         aud_count *| ESTIMATED_TOKENS_PER_AUDIO;
     return .{
-        .requires_vision = (img_count > 0 or vid_count > 0),
+        .requires_vision = (img_count > 0 or vid_count > 0 or frame_count > 0),
         .media_tokens = media_tokens,
         .non_media_bytes = body.len -| media_data_bytes,
     };
@@ -1363,6 +1437,12 @@ test "extractHintsStreamingFallback preserves stream, max_tokens, and vision hin
     try std.testing.expectEqual(ESTIMATED_TOKENS_PER_AUDIO, mixed.media_tokens);
     try std.testing.expect(mixed.non_media_bytes >= 4_000);
     try std.testing.expect(mixed.non_media_bytes < 5_000);
+
+    const raw_vframes = countMediaAndTextTokensRaw(
+        "{\"video_url\":{\"frames\":[\"data:image/png;base64,AA==\",\"data:image/png;base64,AA==\",\"data:image/png;base64,AA==\",\"data:image/png;base64,AA==\",\"data:image/png;base64,AA==\",\"data:image/png;base64,AA==\"]}}",
+    );
+    try std.testing.expect(raw_vframes.requires_vision);
+    try std.testing.expect(raw_vframes.media_tokens >= 6 * ESTIMATED_TOKENS_PER_IMAGE);
     try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "api-key") != null);
     try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "x-auth-token") != null);
     try std.testing.expect(std.mem.indexOf(u8, CORS_HEADERS, "x-access-token") != null);
