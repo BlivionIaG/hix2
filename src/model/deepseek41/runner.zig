@@ -2705,8 +2705,8 @@ pub const Runner = struct {
         }
         var prof_session: ?*prof_mod.ProfSession = null;
         errdefer if (prof_session) |ps| ps.deinit(true);
-        if (cli_prof_mode == .full and !is_metal and dev_indices[0] == 0 and device.vtable.setQueueKernelTrace != null) {
-            prof_session = prof_mod.ProfSession.init(allocator, device, ranks[0].q, .full) catch null;
+        if (cli_prof_mode == .full and !is_metal and device.vtable.setQueueKernelTrace != null) {
+            prof_session = prof_mod.ProfSession.initOnDevice(allocator, device, ranks[0].q, dev_indices[0], .full) catch null;
         }
         var mega_prof_buf: ?hal.GpuBuf = null;
         errdefer if (mega_prof_buf) |mb| device.freeMem(mb);
@@ -9162,7 +9162,10 @@ pub const Runner = struct {
                     if (fitq2_stage) try rk.w.fitq2_pager.?.waitPrefillColdStage(li, rk.q);
                     if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 8, &t_ph, use_gpu_ts, &ts_len);
                     try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rids_va, n_exp_arg, pairs, fitq2_stage, staged_banks[ri]);
-                    if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 9, &t_ph, use_gpu_ts, &ts_len);
+                    if (do_prof and ri == 0) {
+                        const fitq2_pcie_direct = (!fitq2_stage and lay.experts == .fitq2 and lay.experts.fitq2.cold_pages_va != 0);
+                        try profTick.tick(self, &p_acc, if (fitq2_pcie_direct) 10 else 9, &t_ph, use_gpu_ts, &ts_len);
+                    }
                     if (fitq2_stage) try rk.w.fitq2_pager.?.releasePrefillColdStage(li, rk.q);
                 }
             } else {
@@ -9489,10 +9492,17 @@ pub const Runner = struct {
                 const h2d_mb: f64 = @as(f64, @floatFromInt(d_bytes)) / (1024.0 * 1024.0);
                 const h2d_s: f64 = (p_acc[8] + p_acc[10]) / 1000.0;
                 const h2d_gbps: f64 = if (h2d_s > 1.0e-6) (@as(f64, @floatFromInt(d_bytes)) / 1.0e9) / h2d_s else 0.0;
-                std.debug.print(
-                    "[{s} m={d} pos={d} path=eager] engram_gpu={d:.2}ms qkv={d:.2}ms comp_idx={d:.2}ms mla={d:.2}ms wo={d:.2}ms ar1={d:.2}ms router={d:.2}ms ffn_sh={d:.2}ms moe_stage_h2d={d:.2}ms moe_res={d:.2}ms moe_cold={d:.2}ms moe_combine={d:.2}ms ar2={d:.2}ms lm={d:.2}ms | sum={d:.2}ms | moe_hits={d}/{d} ({d:.1}%) uniq_cold/L={d:.1} h2d={d:.1}MB ({d:.2}GB/s)\n",
-                    .{ tag, m_tokens, start_pos, p_acc[0], p_acc[1], p_acc[2], p_acc[3], p_acc[4], p_acc[5], p_acc[6], p_acc[7], p_acc[8], p_acc[9], p_acc[10], p_acc[11], p_acc[12], p_acc[13], sum_ms, d_hits, d_tot, hit_pct, uniq_cold_l, h2d_mb, h2d_gbps },
-                );
+                if (d_tot == 0 and p_acc[10] > 0.0) {
+                    std.debug.print(
+                        "[{s} m={d} pos={d} path=eager] engram_gpu={d:.2}ms qkv={d:.2}ms comp_idx={d:.2}ms mla={d:.2}ms wo={d:.2}ms ar1={d:.2}ms router={d:.2}ms ffn_sh={d:.2}ms moe_stage_h2d={d:.2}ms moe_res={d:.2}ms moe_cold={d:.2}ms moe_combine={d:.2}ms ar2={d:.2}ms lm={d:.2}ms | sum={d:.2}ms | moe=pcie_direct\n",
+                        .{ tag, m_tokens, start_pos, p_acc[0], p_acc[1], p_acc[2], p_acc[3], p_acc[4], p_acc[5], p_acc[6], p_acc[7], p_acc[8], p_acc[9], p_acc[10], p_acc[11], p_acc[12], p_acc[13], sum_ms },
+                    );
+                } else {
+                    std.debug.print(
+                        "[{s} m={d} pos={d} path=eager] engram_gpu={d:.2}ms qkv={d:.2}ms comp_idx={d:.2}ms mla={d:.2}ms wo={d:.2}ms ar1={d:.2}ms router={d:.2}ms ffn_sh={d:.2}ms moe_stage_h2d={d:.2}ms moe_res={d:.2}ms moe_cold={d:.2}ms moe_combine={d:.2}ms ar2={d:.2}ms lm={d:.2}ms | sum={d:.2}ms | moe_hits={d}/{d} ({d:.1}%) uniq_cold/L={d:.1} h2d={d:.1}MB ({d:.2}GB/s)\n",
+                        .{ tag, m_tokens, start_pos, p_acc[0], p_acc[1], p_acc[2], p_acc[3], p_acc[4], p_acc[5], p_acc[6], p_acc[7], p_acc[8], p_acc[9], p_acc[10], p_acc[11], p_acc[12], p_acc[13], sum_ms, d_hits, d_tot, hit_pct, uniq_cold_l, h2d_mb, h2d_gbps },
+                    );
+                }
             } else {
                 std.debug.print(
                     "[{s} m={d} pos={d} path=eager] engram_gpu={d:.2}ms qkv={d:.2}ms comp_idx={d:.2}ms mla={d:.2}ms wo={d:.2}ms ar1={d:.2}ms router={d:.2}ms ffn_sh={d:.2}ms moe_stage_h2d={d:.2}ms moe_res={d:.2}ms moe_cold={d:.2}ms moe_combine={d:.2}ms ar2={d:.2}ms lm={d:.2}ms | sum={d:.2}ms | moe=resident\n",
@@ -10341,7 +10351,7 @@ pub const Runner = struct {
                 self.syncAll() catch {};
                 for (self.ranks) |*rk| rk.w.fitq2_pager.?.drainPrefillColdStage(rk.q) catch {};
             };
-            const ktrace_active = (self.prof_session != null and tokens.len >= 16 or (self.prof_session != null and tokens.len == 1));
+            const ktrace_active = self.prof_session != null and (tokens.len >= 16 or tokens.len == 1);
             if (ktrace_active) self.prof_session.?.beginKernelTraceStep();
             errdefer if (ktrace_active) self.prof_session.?.endKernelTraceStep(0, false);
             try self.runForwardImpl(kv, tokens, start_pos, null, capture_dspark_taps, false, false, active_buf, async_ptr, true, null, fitq2_stage, steer_ctx, do_cap_resid);

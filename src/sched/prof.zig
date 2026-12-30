@@ -295,6 +295,7 @@ pub const ProfSession = struct {
     mode: ProfMode,
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
+    dev_idx: u32 = 0,
     ring: ProfRing = .{},
 
     // Clock calibration from AMDKFD_IOC_GET_CLOCK_COUNTERS
@@ -374,6 +375,16 @@ pub const ProfSession = struct {
         q: hal.QueueHandle,
         mode: ProfMode,
     ) !*ProfSession {
+        return initOnDevice(allocator, device, q, 0, mode);
+    }
+
+    pub fn initOnDevice(
+        allocator: std.mem.Allocator,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        dev_idx: u32,
+        mode: ProfMode,
+    ) !*ProfSession {
         const self = try allocator.create(ProfSession);
         errdefer allocator.destroy(self);
         self.* = .{
@@ -381,17 +392,18 @@ pub const ProfSession = struct {
             .mode = mode,
             .device = device,
             .q = q,
+            .dev_idx = dev_idx,
         };
 
         device.setQueueProfiling(q, true);
-        if (device.getClockCounters(0)) |ck| {
+        if (device.getClockCounters(dev_idx)) |ck| {
             self.clock_ok = true;
             self.gpu_clock0 = ck.gpu_clock;
             self.sys_clock0 = ck.system_clock;
             if (ck.system_freq > 0) self.sys_freq = ck.system_freq;
         } else |_| {}
 
-        if (device.openSmiEvents(0, KFD_SMI_EVENT_MASK_ALL_SELF)) |fd| {
+        if (device.openSmiEvents(dev_idx, KFD_SMI_EVENT_MASK_ALL_SELF)) |fd| {
             self.smi_fd = fd;
         } else |_| {}
 
@@ -400,11 +412,11 @@ pub const ProfSession = struct {
             const sigs = try allocator.alloc(hal.Signal, n_sigs);
             var inited: usize = 0;
             errdefer {
-                for (0..inited) |i| device.freeSignal(0, sigs[i]);
+                for (0..inited) |i| device.freeSignal(dev_idx, sigs[i]);
                 allocator.free(sigs);
             }
             for (0..n_sigs) |i| {
-                sigs[i] = try device.allocSignal(0);
+                sigs[i] = try device.allocSignal(dev_idx);
                 inited += 1;
             }
             self.phase_sigs = sigs;
@@ -413,11 +425,11 @@ pub const ProfSession = struct {
             const ksigs = try allocator.alloc(hal.Signal, MAX_KTRACE_SIGNALS);
             var kinited: usize = 0;
             errdefer {
-                for (0..kinited) |i| device.freeSignal(0, ksigs[i]);
+                for (0..kinited) |i| device.freeSignal(dev_idx, ksigs[i]);
                 allocator.free(ksigs);
             }
             for (0..MAX_KTRACE_SIGNALS) |i| {
-                ksigs[i] = try device.allocSignal(0);
+                ksigs[i] = try device.allocSignal(dev_idx);
                 kinited += 1;
             }
             errdefer allocator.free(ksigs);
@@ -438,10 +450,10 @@ pub const ProfSession = struct {
             self.smi_fd = -1;
         }
         if (gpu_idle and self.phase_sigs.len > 0) {
-            for (self.phase_sigs) |s| self.device.freeSignal(0, s);
+            for (self.phase_sigs) |s| self.device.freeSignal(self.dev_idx, s);
         }
         if (gpu_idle and self.ktrace_sigs.len > 0) {
-            for (self.ktrace_sigs) |s| self.device.freeSignal(0, s);
+            for (self.ktrace_sigs) |s| self.device.freeSignal(self.dev_idx, s);
         }
         if (self.phase_sigs.len > 0) self.allocator.free(self.phase_sigs);
         if (self.ktrace_sigs.len > 0) self.allocator.free(self.ktrace_sigs);
