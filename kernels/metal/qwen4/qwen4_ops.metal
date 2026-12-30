@@ -3977,27 +3977,10 @@ kernel void hix2_qwen4_qsa_idx_topk_select_f16(
         return;
     }
 
-    constexpr uint32_t kMsbBits = 10u;
-    constexpr uint32_t kLowBits = 31u - kMsbBits; // 21
-    constexpr uint32_t kLowMask = (1u << kLowBits) - 1u;
-    constexpr uint32_t kNumBkt = 1u << kMsbBits; // 1024
-    constexpr uint32_t kCandCap = 1024u;
-
-    threadgroup atomic_uint s_hist_at[kNumBkt];
-    threadgroup atomic_uint s_hist1_at[kNumBkt];
+    threadgroup atomic_uint s_hist_at[256];
     threadgroup uint32_t s_scan[256];
-    threadgroup uint32_t s_cand_idx[kCandCap];
-    threadgroup uint32_t s_cand_key[kCandCap];
-    threadgroup atomic_uint s_gt_cnt;
-    threadgroup atomic_uint s_cand_cnt;
-    threadgroup atomic_uint s_gt_c_cnt;
-    threadgroup atomic_uint s_eq_c_cnt;
-    threadgroup uint32_t s_bkt0;
-    threadgroup uint32_t s_gt0_tot;
-    threadgroup uint32_t s_cand0_tot;
     threadgroup uint32_t s_prefix_ok;
     threadgroup uint32_t s_thresh;
-    threadgroup uint32_t s_eq_tot;
 
     const uint32_t scratch_stride = n_vis_tot + 1u;
     const device uint32_t* scores_u32 = reinterpret_cast<const device uint32_t*>(args.scores_scratch_va) +
@@ -4006,149 +3989,6 @@ kernel void hix2_qwen4_qsa_idx_topk_select_f16(
     const uint32_t n_vec = aligned_u4 ? (n_vis >> 2) : 0u;
     const uint32_t tail_start = n_vec << 2;
     const device uint4* scores_u4 = reinterpret_cast<const device uint4*>(scores_u32);
-
-    // Fast 2-pass exact-FP32 MsbBits=10 path (3.36x faster at 250K, diffs=0).
-    if (max_sel > 0u && max_sel <= kCandCap) {
-        const uint32_t w_half = tid >> 7;
-        for (uint32_t i = tid; i < kNumBkt; i += 256u) {
-            atomic_store_explicit(&s_hist_at[i], 0u, memory_order_relaxed);
-            atomic_store_explicit(&s_hist1_at[i], 0u, memory_order_relaxed);
-        }
-        if (tid == 0u) {
-            atomic_store_explicit(&s_gt_cnt, 0u, memory_order_relaxed);
-            atomic_store_explicit(&s_cand_cnt, 0u, memory_order_relaxed);
-            atomic_store_explicit(&s_gt_c_cnt, 0u, memory_order_relaxed);
-            atomic_store_explicit(&s_eq_c_cnt, 0u, memory_order_relaxed);
-            s_bkt0 = 0u;
-            s_gt0_tot = 0u;
-            s_cand0_tot = 0u;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        threadgroup atomic_uint* h_p1 = (w_half == 0u) ? s_hist_at : s_hist1_at;
-        for (uint32_t vi = tid; vi < n_vec; vi += 256u) {
-            const uint4 kv = scores_u4[vi];
-            atomic_fetch_add_explicit(&h_p1[(kv.x >> kLowBits) & (kNumBkt - 1u)], 1u, memory_order_relaxed);
-            atomic_fetch_add_explicit(&h_p1[(kv.y >> kLowBits) & (kNumBkt - 1u)], 1u, memory_order_relaxed);
-            atomic_fetch_add_explicit(&h_p1[(kv.z >> kLowBits) & (kNumBkt - 1u)], 1u, memory_order_relaxed);
-            atomic_fetch_add_explicit(&h_p1[(kv.w >> kLowBits) & (kNumBkt - 1u)], 1u, memory_order_relaxed);
-        }
-        for (uint32_t i = tail_start + tid; i < n_vis; i += 256u) {
-            atomic_fetch_add_explicit(&h_p1[(scores_u32[i] >> kLowBits) & (kNumBkt - 1u)], 1u, memory_order_relaxed);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        uint32_t grp_sum = 0u;
-        uint32_t c_arr[4];
-        #pragma unroll
-        for (uint32_t k = 0u; k < 4u; ++k) {
-            const uint32_t b = (kNumBkt - 1u) - (tid * 4u + k);
-            const uint32_t c = atomic_load_explicit(&s_hist_at[b], memory_order_relaxed) +
-                               atomic_load_explicit(&s_hist1_at[b], memory_order_relaxed);
-            c_arr[k] = c;
-            grp_sum += c;
-        }
-        uint32_t tot_unused = 0u;
-        const uint32_t grp_exc = hix2_metal::kir_metal_block_exc_scan_u32<256>(grp_sum, tid, s_scan, &tot_unused);
-        if (grp_exc < max_sel && grp_exc + grp_sum >= max_sel) {
-            uint32_t cur = grp_exc;
-            #pragma unroll
-            for (uint32_t k = 0u; k < 4u; ++k) {
-                const uint32_t b = (kNumBkt - 1u) - (tid * 4u + k);
-                if (cur < max_sel && cur + c_arr[k] >= max_sel) {
-                    s_bkt0 = b;
-                    s_gt0_tot = cur;
-                    s_cand0_tot = c_arr[k];
-                    break;
-                }
-                cur += c_arr[k];
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const uint32_t bkt0 = s_bkt0;
-        const uint32_t gt0_tot = s_gt0_tot;
-        const uint32_t cand0_tot = s_cand0_tot;
-        if (cand0_tot <= kCandCap) {
-            const uint32_t rem_k = max_sel - gt0_tot;
-            for (uint32_t vi = tid; vi < n_vec; vi += 256u) {
-                const uint4 kv = scores_u4[vi];
-                const uint32_t bi = vi << 2;
-                const uint32_t vs[4] = { kv.x, kv.y, kv.z, kv.w };
-                #pragma unroll
-                for (uint32_t j = 0u; j < 4u; ++j) {
-                    const uint32_t hi = vs[j] >> kLowBits;
-                    if (hi > bkt0) {
-                        sel_blocks[atomic_fetch_add_explicit(&s_gt_cnt, 1u, memory_order_relaxed)] = bi + j;
-                    } else if (hi == bkt0) {
-                        const uint32_t cp = atomic_fetch_add_explicit(&s_cand_cnt, 1u, memory_order_relaxed);
-                        s_cand_idx[cp] = bi + j;
-                        s_cand_key[cp] = vs[j] & kLowMask;
-                    }
-                }
-            }
-            for (uint32_t i = tail_start + tid; i < n_vis; i += 256u) {
-                const uint32_t kv = scores_u32[i];
-                const uint32_t hi = kv >> kLowBits;
-                if (hi > bkt0) {
-                    sel_blocks[atomic_fetch_add_explicit(&s_gt_cnt, 1u, memory_order_relaxed)] = i;
-                } else if (hi == bkt0) {
-                    const uint32_t cp = atomic_fetch_add_explicit(&s_cand_cnt, 1u, memory_order_relaxed);
-                    s_cand_idx[cp] = i;
-                    s_cand_key[cp] = kv & kLowMask;
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            uint32_t prefix = 0u;
-            uint32_t rem = rem_k;
-            for (int shift = 20; shift >= 0; shift -= 4) {
-                if (tid < 32u) atomic_store_explicit(&s_hist_at[tid], 0u, memory_order_relaxed);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                for (uint32_t j = tid; j < cand0_tot; j += 256u) {
-                    const uint32_t ck = s_cand_key[j];
-                    if (shift == 20 || (ck >> (shift + 4)) == prefix) {
-                        atomic_fetch_add_explicit(&s_hist_at[(w_half << 4) | ((ck >> shift) & 15u)], 1u, memory_order_relaxed);
-                    }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (tid == 0u) {
-                    uint32_t cur = 0u, pick = 0u, pcnt = 0u;
-                    for (int b = 15; b >= 0; --b) {
-                        const uint32_t c = atomic_load_explicit(&s_hist_at[b], memory_order_relaxed) +
-                                           atomic_load_explicit(&s_hist_at[16u + b], memory_order_relaxed);
-                        if (cur + c >= rem) {
-                            pick = uint32_t(b);
-                            pcnt = c;
-                            rem -= cur;
-                            break;
-                        }
-                        cur += c;
-                    }
-                    s_thresh = pick;
-                    s_prefix_ok = rem;
-                    s_eq_tot = pcnt;
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                prefix = (prefix << 4) | s_thresh;
-                rem = s_prefix_ok;
-            }
-            const uint32_t low_t = prefix;
-            const uint32_t need_eq = rem;
-            const uint32_t eq_base = max_sel - need_eq;
-            for (uint32_t j = tid; j < cand0_tot; j += 256u) {
-                const uint32_t ck = s_cand_key[j];
-                if (ck > low_t) {
-                    sel_blocks[gt0_tot + atomic_fetch_add_explicit(&s_gt_c_cnt, 1u, memory_order_relaxed)] = s_cand_idx[j];
-                } else if (ck == low_t) {
-                    const uint32_t p = atomic_fetch_add_explicit(&s_eq_c_cnt, 1u, memory_order_relaxed);
-                    if (p < need_eq) sel_blocks[eq_base + p] = s_cand_idx[j];
-                }
-            }
-            if (tid == 0u) sel_counts[t] = max_sel;
-            return;
-        }
-    }
 
     if (tid == 0u) {
         s_prefix_ok = 0u;

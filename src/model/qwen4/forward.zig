@@ -7804,7 +7804,7 @@ pub fn submitLayerQsa(
                             .idx_scale = idx_scale_qsa,
                         };
                         const use_split_decode_idx = (i_d == 128 and i_h <= 8 and
-                            (!rk.k.is_metal or (pad_len_i <= 4 and len_i <= 4)) and
+                            (!rk.k.is_metal or (pad_len_i <= 8 and len_i <= 8)) and
                             rk.k.qsa_idx_topk_select.symbol_ptr != 0 and
                             (if (rk.k.is_metal) rk.k.qsa_idx_score_gemm.symbol_ptr != 0 else rk.k.qsa_idx_score_decode != null));
                         if (use_split_decode_idx) {
@@ -12107,7 +12107,7 @@ fn forwardBatchImpl(
             const use_sparse_i = qsaUseSparseForSeqLen(seq_len_total_i, eff_budget, mc.indexer_compress_ratio, util.env.getQsaSharedTopkEnabled());
             if (use_sparse_i) g_key.sparse_mask |= @as(u32, 1) << @intCast(bi);
             const span_i: u32 = if (use_sparse_i) @min(seq_len_total_i, eff_budget) else seq_len_total_i;
-            if (pad_len_i <= 4 and span_i >= 128 and split_tok_cursor_g + pad_len_i <= self.max_split_toks) {
+            if (pad_len_i <= (if (rk0_g.k.is_metal) @as(u32, 8) else @as(u32, 4)) and span_i >= 128 and split_tok_cursor_g + pad_len_i <= self.max_split_toks) {
                 g_key.split_cnts[bi] = @intCast(computeQsaNumSplits(self.device, @intCast(rk0_g.dev_idx), h_kv0_g, pad_len_i, span_i, batch_n_g));
                 split_tok_cursor_g += pad_len_i;
             }
