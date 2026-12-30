@@ -1533,7 +1533,7 @@ pub const MtpRuntime = struct {
                     if (n_vis_max > max_sel) {
                         const is_metal_decode = rk.k.is_metal and (tile_m <= 8 or i_h != 4);
                         const score_grid: [3]u32 = if (is_metal_decode)
-                            .{ (n_vis_max + 255) / 256, tile_m, 1 }
+                            .{ if (i_h == 4) @as(u32, 256) else (n_vis_max + 255) / 256, if (i_h == 4) @as(u32, 1) else tile_m, 1 }
                         else
                             .{ (n_vis_max + idx_bn - 1) / idx_bn, (tile_m + idx_bm - 1) / idx_bm, 1 };
                         const score_blk: u32 = if (rk.k.is_metal) 256 else prefill_threads;
@@ -1598,10 +1598,10 @@ pub const MtpRuntime = struct {
                 if (use_split_decode_idx) {
                     const score_k = if (rk.k.is_metal) rk.k.qsa_idx_score_gemm else rk.k.qsa_idx_score_decode.?;
                     const score_ctas: u32 = if (rk.k.is_metal)
-                        @max(@as(u32, 1), @as(u32, 256) / @max(topk_grid_len, 1))
+                        (if (i_h == 4) @as(u32, 256) else @max(@as(u32, 1), @as(u32, 256) / @max(topk_grid_len, 1)))
                     else
                         @max(@as(u32, 1), prefill_heuristics.cuCount(engine.device, @intCast(rk.dev_idx)) * 4);
-                    const score_grid_y: u32 = if (rk.k.is_metal) topk_grid_len else 1;
+                    const score_grid_y: u32 = if (rk.k.is_metal) (if (i_h == 4) @as(u32, 1) else topk_grid_len) else 1;
                     try engine.device.submitKernelEx(rk.q, score_k, .{ score_ctas, score_grid_y, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&tka), null, if (sd.use_pipe) q_pipe else prep_opts);
                     if (graph) |gc| {
                         try gc.recordPatch(patch_idx, @offsetOf(abi.Hix2Qwen4QsaIdxTopkArgs, "pos_start"), if (tail_sample_only) .last_pos_u32 else .pos_u32);
