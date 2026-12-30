@@ -623,6 +623,7 @@ const Slot = struct {
     draft_prng_state: u64 = 0x9e3779b97f4a7c15,
     last_used: u64 = 0,
     steer_cache_salt: u128 = 0,
+    mtp_window_valid_from: usize = 0,
     pending_ckpts: std.ArrayList(WindowCheckpoint) = .empty,
 };
 
@@ -1172,6 +1173,7 @@ pub const DeepSeek41Engine = struct {
                 sl.in_use = false;
                 sl.pending_first_tok = null;
                 sl.processed_pos = 0; // Invalidate prefix cache when cancelled mid-flight
+                sl.mtp_window_valid_from = 0;
                 self.clearSlotPendingCkpts(sl);
                 sl.ngram.reset();
                 if (sl.mtp_kv) |*mk| mk.reset();
@@ -1384,6 +1386,7 @@ pub const DeepSeek41Engine = struct {
             resetSlotMtpKv(sl);
             if (!use_snap and hit_slot == sl and hit_len > 0) {
                 sl.cached_prompt_tokens = hit_len;
+                sl.mtp_window_valid_from = hit_len;
                 sl.ngram.truncate(hit_len);
                 self.total_radix_hits += 1;
                 self.total_prefill_tokens_saved += hit_len;
@@ -1394,16 +1397,19 @@ pub const DeepSeek41Engine = struct {
                 if (snap_entry.restoreIntoSlot(self.allocator, self.device, &sl.kv, &sl.ngram, sm.ckpt_idx)) |restored_pos| {
                     sl.processed_pos = restored_pos;
                     sl.cached_prompt_tokens = restored_pos;
+                    sl.mtp_window_valid_from = restored_pos;
                     self.total_radix_hits += 1;
                     self.total_prefill_tokens_saved += restored_pos;
                 } else |_| {
                     sl.processed_pos = 0;
                     sl.cached_prompt_tokens = 0;
+                    sl.mtp_window_valid_from = 0;
                     sl.ngram.reset();
                 }
             } else {
                 sl.processed_pos = 0;
                 sl.cached_prompt_tokens = 0;
+                sl.mtp_window_valid_from = 0;
                 sl.ngram.reset();
             }
             sl.history.clearRetainingCapacity();
@@ -1503,10 +1509,16 @@ pub const DeepSeek41Engine = struct {
         return sl.in_use and sl.processed_pos >= sl.orig_prompt_len and sl.processed_pos < sl.history.items.len;
     }
 
+    fn slotMtpWindowReady(sl: *const Slot, mk: *const mtp_mod.MtpKvState) bool {
+        if (!mk.has_seeded) return false;
+        if (sl.mtp_window_valid_from == 0) return true;
+        return sl.processed_pos >= sl.mtp_window_valid_from +| mk.window_cap;
+    }
+
     fn slotWillMtpVerify(self: *const DeepSeek41Engine, sl: *const Slot, active_dec: u32) bool {
         const mr = if (self.mtp_rt) |*m| m else return false;
         const mk = if (sl.mtp_kv) |*m| m else return false;
-        if (!mk.has_seeded) return false;
+        if (!slotMtpWindowReady(sl, mk)) return false;
         const p_pos = sl.processed_pos;
         const rem_gen: usize = if (sl.sampling.max_tokens > 0)
             (sl.sampling.max_tokens -| sl.generated_count)
@@ -1539,7 +1551,7 @@ pub const DeepSeek41Engine = struct {
 
             if (self.mtp_rt) |*mr| {
                 if (sl.mtp_kv) |*mk| {
-                    if (mk.has_seeded) {
+                    if (slotMtpWindowReady(sl, mk)) {
                         const rem_gen: usize = if (sl.sampling.max_tokens > 0)
                             (sl.sampling.max_tokens -| sl.generated_count)
                         else
@@ -1697,8 +1709,8 @@ pub const DeepSeek41Engine = struct {
                         continue;
                     }
                     if (self.mtp_rt != null and self.cfg.mtp_steps == .auto) {
-                        if (sl2.mtp_kv) |mk2| {
-                            if (mk2.has_seeded) _ = sl2.spec_sched.stepSelectK(active_dec);
+                        if (sl2.mtp_kv) |*mk2| {
+                            if (slotMtpWindowReady(sl2, mk2)) _ = sl2.spec_sched.stepSelectK(active_dec);
                         }
                     }
                     batch_idxs[batch_len] = idx2;
@@ -1971,6 +1983,7 @@ pub const DeepSeek41Engine = struct {
             if (!sl.in_use) {
                 sl.processed_pos = 0;
                 sl.steer_cache_salt = 0;
+                sl.mtp_window_valid_from = 0;
                 self.clearSlotPendingCkpts(sl);
                 sl.ngram.reset();
                 resetSlotMtpKv(sl);
@@ -2790,10 +2803,11 @@ test "deepseek41 slotWillMtpVerify enables continuous batching when active_dec >
     mw_dummy.block_size = 5;
     mr_dummy.mw = &mw_dummy;
     eng.mtp_rt = mr_dummy;
-    eng.cfg = .{ .max_seq_len = 256, .mtp_steps = .auto };
+    eng.cfg = .{ .max_seq_len = 4096, .mtp_steps = .auto };
 
     var mk_dummy: mtp_mod.MtpKvState = undefined;
     mk_dummy.has_seeded = true;
+    mk_dummy.window_cap = 128;
     var sl = Slot{
         .slot_idx = 0,
         .kv = undefined,
@@ -2805,6 +2819,16 @@ test "deepseek41 slotWillMtpVerify enables continuous batching when active_dec >
         .sampling = .{ .max_tokens = 32 },
     };
     try std.testing.expect(eng.slotWillMtpVerify(&sl, 1));
+    // Prefix hit resetting MTP KV at pos=1000 must gate MTP verification until 128 fresh tokens are seeded.
+    sl.mtp_window_valid_from = 1000;
+    sl.processed_pos = 1050;
+    try std.testing.expect(!eng.slotWillMtpVerify(&sl, 1));
+    sl.processed_pos = 1127;
+    try std.testing.expect(!eng.slotWillMtpVerify(&sl, 1));
+    sl.processed_pos = 1128;
+    try std.testing.expect(eng.slotWillMtpVerify(&sl, 1));
+    sl.mtp_window_valid_from = 0;
+    sl.processed_pos = 10;
     try std.testing.expect(!eng.slotWillMtpVerify(&sl, 4));
     sl.spec_sched.ema_accept = 0.2;
     sl.spec_sched.cooldown_steps = 0;
