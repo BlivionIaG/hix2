@@ -246,6 +246,7 @@ pub const Qwen4Kernels = struct {
     moe_combine_hc_cn_down_fused: ?hal.KernelDesc = null,
     hc_up_copy_s: ?hal.KernelDesc = null,
     hc_up_copy_s_quant_a8: ?hal.KernelDesc = null,
+    hc_up_gate_mix_quant_a8_m: ?hal.KernelDesc = null,
     hc_down_silu_inj: hal.KernelDesc,
     hc_down_silu_inj_m: ?hal.KernelDesc = null,
     hc_up_gate_mix: hal.KernelDesc,
@@ -773,6 +774,7 @@ fn loadQwen4KernelsMetal(
     k.moe_combine_hc_cn_down_fused = device.getKernel(q4m_mod, "hix2_qwen4_moe_combine_hc_cn_down_silu_inj_f16") catch null;
     k.hc_up_copy_s = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_copy_s_f16") catch null;
     k.hc_up_copy_s_quant_a8 = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_copy_s_quant_a8_blk128_f16") catch null;
+    k.hc_up_gate_mix_quant_a8_m = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_quant_a8_blk128_m_f16") catch null;
     k.hc_down_silu_inj = device.getKernel(q4m_mod, "hix2_qwen4_hc_down_silu_inj_f16") catch std.mem.zeroes(hal.KernelDesc);
     k.hc_down_silu_inj_m = device.getKernel(q4m_mod, "hix2_qwen4_hc_down_silu_inj_m_f16") catch null;
     k.hc_up_gate_mix = device.getKernel(q4m_mod, "hix2_qwen4_hc_up_gate_mix_f16") catch std.mem.zeroes(hal.KernelDesc);
@@ -2580,6 +2582,7 @@ pub fn moeMaxCtas(pairs: u32, n_exp: u32, bm: u32) u32 {
 
 pub const qsa_max_splits: usize = 64;
 pub const v5_splitk_slots: usize = 3;
+pub const fitq2_unrot_ctr_bytes: usize = v5_splitk_slots * 4096 + 4096;
 
 pub const qsa_score_tile_rows: usize = 128;
 
@@ -2805,7 +2808,7 @@ pub fn computeScratchSizesTpForPle(
         if (is_ggml or is_fitq2) max_m * h_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, // aux_x_sum_0
         if (is_ggml or is_fitq2) max_m * h_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, // aux_x_sum_1
         if (is_ggml or is_fitq2) max_m * sh_sc_cols * 4 else if (is_fitq) max_m * 4 else 64, // sh_x_sum
-        v5_splitk_slots * 4096, // fitq2_unrot_ctr
+        fitq2_unrot_ctr_bytes, // fitq2_unrot_ctr
     };
 }
 

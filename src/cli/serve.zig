@@ -1354,10 +1354,15 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
         try out.flush();
         return error.InvalidArgs;
     }
-    if (c.mtp_model_spec != null or c.dflash2_model_spec != null or c.solospec_adapter_spec != null or c.mtp_steps_explicit or
+    if (c.dflash2_model_spec != null or c.solospec_adapter_spec != null or c.mtp_steps_explicit or
         c.solospec_lossy_topk > 0 or c.solospec_litetree != .auto or c.solospec_block != .auto)
     {
         try out.print("Error: external speculator model/steps flags are not supported with PP={d}; omit them or use PP=1\n", .{pp_w});
+        try out.flush();
+        return error.InvalidArgs;
+    }
+    if (c.mtp_model_spec != null and !want_pp_mtp) {
+        try out.print("Error: --mtp-model with PP={d} requires --speculator mtp\n", .{pp_w});
         try out.flush();
         return error.InvalidArgs;
     }
@@ -1587,6 +1592,7 @@ fn runQwen4PipelineServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !v
                 .enforce_zero_eager_decode = true,
                 .enable_megakernel = false,
                 .speculator_mode = if (want_pp_mtp and st.has_head) .mtp else .none,
+                .mtp_model_path = if (want_pp_mtp and st.has_head) c.mtp_model_spec else null,
                 .moe_topk_override = c.moe_topk,
                 .moe_token_alpha = c.moe_token_alpha,
                 .moe_adaptive_skip = c.moe_adaptive_skip,
@@ -2858,21 +2864,24 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     // at M=1 K=2048 and M=8 K=512/2048 due to per-32 dequant in P@V; keep i8 opt-in via HIX2_DSV41_KV_I8=1.
     const dsv41_kv_i8: bool = (dsv41_kv_ring == 0) and (c.topo.backend != .metal) and (util_mod.env.getDsv41KvI8Mode() == .on);
     const is_fitq2 = c.active_model_cfg.quant_format == .fitq and c.active_model_cfg.quant_version == 2;
+    const fitq2_has_bundled_dspark = is_fitq2 and c.topo.backend != .metal and c.mtp_model_spec == null and c.speculator_mode != .none and
+        ds41_mtp.MtpWeights.hasFitq2MtpInPath(c.allocator, c.io, pfp);
     const fitq2_dspark_path = if (is_fitq2) switch (c.speculator_mode) {
         .dspark => blk: {
-            const path = c.mtp_model_spec orelse {
-                try out.print("Error: deepseek41 FITQ2 DSpark needs --mtp-model <directory> with compatible MXFP4/MXFP8 draft weights\n", .{});
-                return error.InvalidArgs;
-            };
-            const draft = (try model_config.loadFromDir(c.allocator, c.io, path)) orelse {
-                try out.print("Error: deepseek41 DSpark companion directory needs a model config\n", .{});
-                return error.InvalidArgs;
-            };
-            ds41_mtp.validateCompanionConfig(&c.active_model_cfg, &draft) catch {
-                try out.print("Error: deepseek41 DSpark companion geometry does not match the FITQ2 target\n", .{});
-                return error.InvalidArgs;
-            };
-            break :blk path;
+            if (c.mtp_model_spec) |path| {
+                const draft = (try model_config.loadFromDir(c.allocator, c.io, path)) orelse {
+                    try out.print("Error: deepseek41 DSpark companion directory needs a model config\n", .{});
+                    return error.InvalidArgs;
+                };
+                ds41_mtp.validateCompanionConfig(&c.active_model_cfg, &draft) catch {
+                    try out.print("Error: deepseek41 DSpark companion geometry does not match the FITQ2 target\n", .{});
+                    return error.InvalidArgs;
+                };
+                break :blk path;
+            }
+            if (fitq2_has_bundled_dspark) break :blk null;
+            try out.print("Error: deepseek41 FITQ2 DSpark needs bundled FITQ2 mtp.* weights or --mtp-model <directory> with compatible MXFP4/MXFP8 draft weights\n", .{});
+            return error.InvalidArgs;
         },
         .none, .auto => blk: {
             if (c.mtp_model_spec != null) {
@@ -2882,7 +2891,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             break :blk null;
         },
         else => {
-            try out.print("Error: deepseek41 FITQ2 supports --speculator none or dspark with a compatible companion\n", .{});
+            try out.print("Error: deepseek41 FITQ2 supports --speculator none, auto, or dspark\n", .{});
             return error.InvalidArgs;
         },
     } else null;
@@ -2909,7 +2918,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         .allow_no_engram = c.allow_no_engram,
         .moe_offload_pct = c.moe_offload_pct,
         .tokenizer_path = c.tokenizer_path,
-        .speculator_mode = if (is_fitq2 and c.speculator_mode == .auto) .none else c.speculator_mode,
+        .speculator_mode = if (is_fitq2 and c.speculator_mode == .auto and !fitq2_has_bundled_dspark) .none else c.speculator_mode,
         .mtp_model_path = fitq2_dspark_path,
         .mtp_steps = c.mtp_steps,
         .served_model_name = c.served_model_name,
@@ -2951,7 +2960,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         const has_mtp_hint = (ecfg.speculator_mode != .none and c.active_model_cfg.mtp_num_hidden_layers > 0);
         const ds41_spec = arch_spec.specForGfxTarget(c.device.gfxTarget(c.gpu_ids[0]));
         const mtp_fp: ds41_mtp.MtpWeights.MtpFootprint = if (has_mtp_hint)
-            try ds41_mtp.MtpWeights.estimateDirectoryFootprintEx(c.allocator, fitq2_dspark_path orelse pfp, &c.active_model_cfg, dsv41_chunk, @intCast(c.tp_world))
+            try ds41_mtp.MtpWeights.estimateDirectoryFootprintWithIoEx(c.allocator, c.io, fitq2_dspark_path orelse pfp, &c.active_model_cfg, dsv41_chunk, @intCast(c.tp_world))
         else
             .{};
         const has_mtp_active = has_mtp_hint and (mtp_fp.weights_bytes > 0);
@@ -3368,7 +3377,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                         eng_ptr.w_ranks.len,
                         eng_ptr.w.layers.len,
                         if (eng_ptr.w.engram != null) "nvme_mxfp8" else "off",
-                        if (eng_ptr.mtp_rt != null) "dspark_mxfp" else "off",
+                        if (eng_ptr.mtp_rt) |*mr| (if (mr.mw.is_fitq2) "dspark_fitq2" else "dspark_mxfp") else "off",
                         if (eng_ptr.cfg.kv_resident_tokens > 0) "ring" else if (eng_ptr.cfg.kv_i8) "i8_g32" else "f16",
                         eng_ptr.cfg.max_seq_len,
                         eng_ptr.cfg.max_chunk,

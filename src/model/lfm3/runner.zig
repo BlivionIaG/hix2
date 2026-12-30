@@ -1493,6 +1493,7 @@ pub const Runner = struct {
         gemv,
         gemv_m4,
         gemv_m4_sk4,
+        gemv_m4_sk8,
         gemv_m8,
         gemm_bm16,
         gemm_bm32,
@@ -1507,6 +1508,17 @@ pub const Runner = struct {
         cu_count: u32,
         max_partial_elems: usize,
     ) u32 {
+        return chooseFitq2Bm16SplitKForArch(m_tokens, r_total, k_cols, cu_count, max_partial_elems, false);
+    }
+
+    pub fn chooseFitq2Bm16SplitKForArch(
+        m_tokens: u32,
+        r_total: u32,
+        k_cols: u32,
+        cu_count: u32,
+        max_partial_elems: usize,
+        allow_bm16_sk16: bool,
+    ) u32 {
         const blk_k: u32 = abi.HIX2_FITQ_A8_BLOCK_SIZE;
         const n_kb: u32 = k_cols / blk_k;
         if (n_kb < 4 or k_cols < 512) return 1;
@@ -1515,14 +1527,16 @@ pub const Runner = struct {
         const ctas: u32 = gx * gy;
         const eff_cu: u32 = if (cu_count > 0) cu_count else 72;
         if (ctas == 0 or ctas >= eff_cu) return 1;
-        const target_ctas: u32 = eff_cu * 2;
+        const target_ctas: u32 = if (allow_bm16_sk16 and m_tokens <= 4) eff_cu * 8 else eff_cu * 2;
+        const sk_cap: u32 = if (allow_bm16_sk16 and m_tokens <= 4) 16 else 8;
         var max_sk: u32 = 1;
-        while (max_sk * 2 <= 8 and ctas * max_sk * 2 <= target_ctas) {
+        while (max_sk * 2 <= sk_cap and ctas * max_sk * 2 <= target_ctas) {
             max_sk *= 2;
         }
         var sk: u32 = max_sk;
         while (sk > 1) : (sk /= 2) {
-            if (n_kb >= sk * 2 and @as(usize, sk) * @as(usize, m_tokens) * @as(usize, r_total) <= max_partial_elems) {
+            const min_kb: u32 = if (allow_bm16_sk16 and m_tokens <= 4) sk else sk * 2;
+            if (n_kb >= min_kb and @as(usize, sk) * @as(usize, m_tokens) * @as(usize, r_total) <= max_partial_elems) {
                 return sk;
             }
         }
@@ -1542,15 +1556,40 @@ pub const Runner = struct {
         has_bm64_bn128: bool,
         is_metal: bool,
     ) Fitq2DispatchRoute {
+        return selectFitq2DispatchRouteForArch(fm, m_tokens, cu_count, has_m4_m8, has_m4_sk4, has_bm64_bn128, is_metal, false);
+    }
+
+    pub fn selectFitq2DispatchRouteForArch(
+        fm: FitqMat,
+        m_tokens: u32,
+        cu_count: u32,
+        has_m4_m8: bool,
+        has_m4_sk4: bool,
+        has_bm64_bn128: bool,
+        is_metal: bool,
+        allow_bm16_sk16: bool,
+    ) Fitq2DispatchRoute {
         const fd = fm.desc;
         const g_r = (fd.r_total + 63) / 64;
-        if (!is_metal and m_tokens >= 2 and m_tokens <= 4 and has_m4_sk4 and fd.k_cols >= 512 and g_r >= 64) {
-            return .gemv_m4_sk4;
-        }
-        if (!is_metal and (m_tokens == 3 or m_tokens == 4) and
-            fd.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and g_r >= 32 and g_r < 64)
-        {
-            return .gemm_bm16;
+        if (allow_bm16_sk16) {
+            if (!is_metal and m_tokens >= 2 and m_tokens <= 4 and
+                fd.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and g_r >= 32 and g_r <= 64 and
+                (g_r < 64 or fd.code == abi.HIX2_FITQ_CODE_FQ5 or fd.code == abi.HIX2_FITQ_CODE_FQ5P5 or (fd.code == abi.HIX2_FITQ_CODE_FQ6 and m_tokens >= 3) or m_tokens == 4))
+            {
+                return .gemm_bm16;
+            }
+            if (!is_metal and m_tokens >= 2 and m_tokens <= 4 and has_m4_sk4 and fd.k_cols >= 512 and g_r >= 64) {
+                return .gemv_m4_sk4;
+            }
+        } else {
+            if (!is_metal and m_tokens >= 2 and m_tokens <= 4 and has_m4_sk4 and fd.k_cols >= 512 and g_r >= 64) {
+                return .gemv_m4_sk4;
+            }
+            if (!is_metal and (m_tokens == 3 or m_tokens == 4) and
+                fd.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and g_r >= 32 and g_r < 64)
+            {
+                return .gemm_bm16;
+            }
         }
         const use_v2_multi = has_m4_m8 and cu_count > 0 and m_tokens > 1 and m_tokens <= 8 and (g_r >= cu_count * 4);
         if (m_tokens <= 4 or use_v2_multi) {
@@ -1609,17 +1648,26 @@ pub const Runner = struct {
         const cu_count = prefill_heuristics.cuCount(self.device, dev_idx);
         const fk = self.k.fitq2.forCode(fd.code);
         const multi_fk = self.k.fitq2.forCodeM4Sk4(fd.code);
+        const sk8_fk = self.k.fitq2.forCodeM4Sk8(fd.code);
         const bn_fk = self.k.fitq2.forCodeBm64Bn128(fd.code);
-        const route = selectFitq2DispatchRouteEx(fm, m_tokens, cu_count, fk.has_m4_m8, multi_fk.has_m4_sk4, bn_fk.has_bm64_bn128, is_metal);
+        const is_rdna1 = !is_metal and arch.family == .rdna1;
+        const use_m4_sk8 = is_rdna1 and m_tokens >= 2 and m_tokens <= 4 and
+            sk8_fk.has_m4_sk8 and fd.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and
+            (fd.r_total % 32) == 0 and g_r >= 32 and g_r <= 64 and
+            !(fd.code == abi.HIX2_FITQ_CODE_FQ3P5 and g_r == 32 and m_tokens == 4);
+        const route: Fitq2DispatchRoute = if (use_m4_sk8)
+            .gemv_m4_sk8
+        else
+            selectFitq2DispatchRouteForArch(fm, m_tokens, cu_count, fk.has_m4_m8, multi_fk.has_m4_sk4, bn_fk.has_bm64_bn128, is_metal, is_rdna1);
         var fused_unrot = false;
 
         switch (route) {
-            .gemv_sk4, .gemv, .gemv_m4, .gemv_m4_sk4, .gemv_m8 => {
-                const use_v2_multi = (route == .gemv_m4 or route == .gemv_m4_sk4 or route == .gemv_m8);
-                const use_sk4 = (route == .gemv_sk4 or route == .gemv_m4_sk4);
+            .gemv_sk4, .gemv, .gemv_m4, .gemv_m4_sk4, .gemv_m4_sk8, .gemv_m8 => {
+                const use_v2_multi = (route == .gemv_m4 or route == .gemv_m4_sk4 or route == .gemv_m4_sk8 or route == .gemv_m8);
+                const use_sk4 = (route == .gemv_sk4 or route == .gemv_m4_sk4 or route == .gemv_m4_sk8);
                 const bpw_x16 = fitqBpwX16(true, fd.code);
                 const eff_tile_bm: u32 = if (route == .gemv_m8) 8 else 4;
-                const use_slc: u32 = if (route == .gemv_m4_sk4 or is_metal or arch.l3_infinity_cache_mb == 0)
+                const use_slc: u32 = if (route == .gemv_m4_sk8 or route == .gemv_m4_sk4 or is_metal or arch.l3_infinity_cache_mb == 0)
                     0
                 else if (arch_spec.useSlcForMatrix(arch, m_tokens, eff_tile_bm, fd.r_total, fd.k_cols, bpw_x16, m_tokens > 1))
                     1
@@ -1640,6 +1688,7 @@ pub const Runner = struct {
                     .use_slc = use_slc,
                 };
                 const dv_kern = switch (route) {
+                    .gemv_m4_sk8 => sk8_fk.gemv_a8_m4_cta_sk8,
                     .gemv_m4_sk4 => multi_fk.gemv_a8_m4_cta_sk4,
                     .gemv_m4 => fk.gemv_a8_m4,
                     .gemv_m8 => fk.gemv_a8_m8,
@@ -1647,8 +1696,9 @@ pub const Runner = struct {
                     .gemv => fk.gemv_a8,
                     else => unreachable,
                 };
+                const dv_gx: u32 = if (route == .gemv_m4_sk8) (fd.r_total + 31) / 32 else g_r;
                 const dv_gy: u32 = if (use_v2_multi) 1 else m_tokens;
-                try self.submit(dv_kern, .{ g_r, dv_gy, 1 }, .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 }, &dv);
+                try self.submit(dv_kern, .{ dv_gx, dv_gy, 1 }, .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 }, &dv);
             },
             .gemm_bm16, .gemm_bm32, .gemm_bm64, .gemm_bm64_bn128 => {
                 var did_twopass = false;
@@ -1801,7 +1851,7 @@ pub const Runner = struct {
                 }
                 if (!did_twopass) {
                 if (route == .gemm_bm16 and !is_metal) {
-                    const sk = chooseFitq2Bm16SplitK(m_tokens, fd.r_total, fd.k_cols, cu_count, gemm_partial_bytes / @sizeOf(f32));
+                    const sk = chooseFitq2Bm16SplitKForArch(m_tokens, fd.r_total, fd.k_cols, cu_count, gemm_partial_bytes / @sizeOf(f32), is_rdna1);
                     const can_fuse_unrot = !skip_unrot and fd.rot_out == 128 and (fd.r_total & 127) == 0 and (out_stride & 3) == 0;
                     const mm = abi.Hix2FitqGemmA8Args{
                         .x_i8_va = self.fitq2_x_i8,
@@ -3557,9 +3607,12 @@ test "Lfm3 FITQ 2.0 dispatch routing, sharing, dual-SwiGLU eligibility, and scra
     try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemm_bm64, Runner.selectFitq2DispatchRoute(fq2_w, 64, 36, true, false));
     const big_q = mkFitq2(4096, 2048, abi.HIX2_FITQ_CODE_FQ4, 128, 128, 0x100, 9);
     try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemv_m4_sk4, Runner.selectFitq2DispatchRouteEx(big_q, 4, 36, true, true, true, false));
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemm_bm16, Runner.selectFitq2DispatchRouteForArch(big_q, 4, 36, true, true, true, false, true));
     try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemm_bm16, Runner.selectFitq2DispatchRouteEx(q_proj, 4, 36, true, true, true, false));
     try std.testing.expectEqual(@as(u32, 4), Runner.chooseFitq2Bm16SplitK(4, 2048, 2048, 36, gemm_partial_bytes / @sizeOf(f32)));
     try std.testing.expectEqual(@as(u32, 8), Runner.chooseFitq2Bm16SplitK(4, 2048, 2048, 72, gemm_partial_bytes / @sizeOf(f32)));
+    try std.testing.expectEqual(@as(u32, 16), Runner.chooseFitq2Bm16SplitKForArch(4, 2048, 2048, 36, gemm_partial_bytes / @sizeOf(f32), true));
+    try std.testing.expectEqual(@as(u32, 16), Runner.chooseFitq2Bm16SplitKForArch(4, 2048, 2048, 72, gemm_partial_bytes / @sizeOf(f32), true));
     try std.testing.expectEqual(@as(u32, 1), Runner.chooseFitq2Bm16SplitK(4, 2048, 2048, 72, 4 * 2048));
     try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemm_bm16, Runner.selectFitq2DispatchRouteEx(big_q, 5, 36, true, true, true, false));
     try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemv_sk4, Runner.selectFitq2DispatchRouteEx(big_q, 4, 36, true, true, true, true));
