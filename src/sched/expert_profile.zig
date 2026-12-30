@@ -15,9 +15,24 @@ pub const FORMAT_TAG = "hix2-expert-profile/1";
 pub const DEFAULT_SIDECAR_FILENAME = "hix2-expert-profile.json";
 pub const MAX_PROFILE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Phase weights used when ranking resident MoE experts and dealing 2D-LPT EP ranks.
+/// Decode-heavy weighting reflects measured DeepSeek-V4.1 FITQ2 residency sensitivity
+/// (decode-only top-140 hit 84-97% vs unweighted combined 74-92% vs fitq_stats 53-69%);
+/// raw unweighted `counts.{prefill,decode,draft}` remain preserved verbatim on disk.
+pub const PhaseWeights = struct {
+    prefill: u64 = 1,
+    decode: u64 = 8,
+    draft: u64 = 4,
+};
+
+pub const DEFAULT_PHASE_WEIGHTS: PhaseWeights = .{};
+
 pub const HitRateEstimate = struct {
     before: f64,
     after: f64,
+    decode_before: f64 = 0.0,
+    decode_after: f64 = 0.0,
+    decode_activations: u64 = 0,
     total_activations: u64,
 };
 
@@ -121,9 +136,14 @@ pub fn estimateBeforeAfterHitRates(
     defer allocator.free(combined);
     const before = estimateResidentHitRate(combined, profile.num_layers, profile.n_routed_experts, resident_per_layer, baseline_order);
     const after = estimateResidentHitRate(combined, profile.num_layers, profile.n_routed_experts, resident_per_layer, profile.order());
+    const dec_before = estimateResidentHitRate(profile.decode_counts, profile.num_layers, profile.n_routed_experts, resident_per_layer, baseline_order);
+    const dec_after = estimateResidentHitRate(profile.decode_counts, profile.num_layers, profile.n_routed_experts, resident_per_layer, profile.order());
     return .{
         .before = before.hit_rate,
         .after = after.hit_rate,
+        .decode_before = dec_before.hit_rate,
+        .decode_after = dec_after.hit_rate,
+        .decode_activations = dec_after.total_activations,
         .total_activations = after.total_activations,
     };
 }
@@ -453,13 +473,37 @@ pub const ExpertProfile = struct {
         return out;
     }
 
-    /// Recomputes `order_rows[l]` descending by combined count (ties by expert ID ascending).
+    /// Weighted canonical activation scores for one layer (`prefill*wp + decode*wd + draft*wr`).
+    pub fn weightedLayerScores(self: *const ExpertProfile, layer: usize, weights: PhaseWeights, out: []u64) void {
+        const base = layer * self.n_routed_experts;
+        for (0..self.n_routed_experts) |ei| {
+            out[ei] = (self.prefill_counts[base + ei] *| weights.prefill) +|
+                (self.decode_counts[base + ei] *| weights.decode) +|
+                (self.draft_counts[base + ei] *| weights.draft);
+        }
+    }
+
+    /// Weighted canonical activation scores across all layers (`[num_layers * n_routed_experts]u64`).
+    pub fn weightedCountsAlloc(self: *const ExpertProfile, allocator: std.mem.Allocator, weights: PhaseWeights) ![]u64 {
+        const total = self.num_layers * self.n_routed_experts;
+        const out = try allocator.alloc(u64, total);
+        for (0..self.num_layers) |li| {
+            self.weightedLayerScores(li, weights, out[li * self.n_routed_experts ..][0..self.n_routed_experts]);
+        }
+        return out;
+    }
+
+    /// Recomputes `order_rows[l]` descending by decode-weighted score (ties by expert ID ascending).
     pub fn recomputeOrder(self: *ExpertProfile) !void {
+        return self.recomputeOrderWithWeights(DEFAULT_PHASE_WEIGHTS);
+    }
+
+    pub fn recomputeOrderWithWeights(self: *ExpertProfile, weights: PhaseWeights) !void {
         if (!self.has_counts) return;
         const tmp = try self.allocator.alloc(u64, self.n_routed_experts);
         defer self.allocator.free(tmp);
         for (0..self.num_layers) |li| {
-            self.combinedLayerCounts(li, tmp);
+            self.weightedLayerScores(li, weights, tmp);
             const row = self.order_rows[li];
             for (row, 0..) |*slot, ei| slot.* = @intCast(ei);
             std.mem.sort(u32, row, tmp, struct {
@@ -1003,6 +1047,21 @@ test "resolveSidecarPathWithFallback handles writable dir, XDG fallback, HOME fa
 
     const hr = try estimateBeforeAfterHitRates(t.allocator, &prof, null, 1);
     try t.expectEqual(@as(u64, 4), hr.total_activations);
+    try t.expectEqual(@as(u64, 4), hr.decode_activations);
     try t.expectApproxEqAbs(@as(f64, 0.0), hr.before, 1e-6);
     try t.expectApproxEqAbs(@as(f64, 0.75), hr.after, 1e-6);
+    try t.expectApproxEqAbs(@as(f64, 0.0), hr.decode_before, 1e-6);
+    try t.expectApproxEqAbs(@as(f64, 0.75), hr.decode_after, 1e-6);
+
+    // 5. Decode counts outweigh prefill counts (decode=8x, draft=4x, prefill=1x)
+    var wprof = try ExpertProfile.init(t.allocator, "deepseek41", 1, 4, 2);
+    defer wprof.deinit();
+    wprof.recordSliceMapped(.prefill, 0, &.{0}, null, 20); // score 20*1 = 20
+    wprof.recordSliceMapped(.decode, 0, &.{2}, null, 5); // score 5*8 = 40
+    wprof.recordSliceMapped(.draft, 0, &.{1}, null, 6); // score 6*4 = 24
+    try wprof.recomputeOrder();
+    try t.expectEqualSlices(u32, &.{ 2, 1, 0, 3 }, wprof.order()[0]);
+    const whr = try estimateBeforeAfterHitRates(t.allocator, &wprof, null, 1);
+    try t.expectApproxEqAbs(@as(f64, 0.0), whr.decode_before, 1e-6);
+    try t.expectApproxEqAbs(@as(f64, 1.0), whr.decode_after, 1e-6);
 }
