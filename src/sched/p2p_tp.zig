@@ -510,10 +510,19 @@ pub const TpGroup = struct {
         self.p2p_stage_kind = if (topo.backend == .kfd_aql) .device_uncached else .device_cached;
         try self.setupStage();
 
-        const use_prio_handoff = (prio_mode == true) or (prio_mode == null and self.host_mailbox);
-        self.prio_queue_handoff = use_prio_handoff;
-        if (use_prio_handoff and w > 1) {
-            try self.ensureHandoffRings();
+        if (prio_queue_handoff and w > 1) {
+            const h_ring = try allocator.alloc([HANDOFF_RING_LEN]hal.Signal, w);
+            errdefer allocator.free(h_ring);
+            const d_ring = try allocator.alloc([HANDOFF_RING_LEN]hal.Signal, w);
+            errdefer allocator.free(d_ring);
+            for (0..w) |r| {
+                for (0..HANDOFF_RING_LEN) |s| {
+                    h_ring[r][s] = try device.allocSignal(@intCast(r));
+                    d_ring[r][s] = try device.allocSignal(@intCast(r));
+                }
+            }
+            self.handoff_ring = h_ring;
+            self.done_ring = d_ring;
         }
 
         if (shouldRunAutotune(w, init_opts.autotune != null, p2p_mode, coded_mode, hier_mode, prio_mode, util.env.getTpAutotuneEnabled())) {
@@ -532,7 +541,7 @@ pub const TpGroup = struct {
                 self.has_asymmetric_shards,
                 @tagName(self.coded_mode),
                 @tagName(piecewise_mode),
-                self.prio_queue_handoff,
+                prio_queue_handoff,
             });
         }
         return self;
@@ -939,41 +948,6 @@ pub const TpGroup = struct {
         if (first_err) |err| return err;
     }
 
-    fn ensureHandoffRings(self: *TpGroup) !void {
-        if (self.handoff_ring != null and self.done_ring != null) return;
-        const w = self.world;
-        if (self.handoff_ring == null) {
-            const h_ring = try self.allocator.alloc([HANDOFF_RING_LEN]hal.Signal, w);
-            var n_done: usize = 0;
-            errdefer {
-                for (0..n_done) |r| {
-                    for (0..HANDOFF_RING_LEN) |s| self.device.freeSignal(@intCast(r), h_ring[r][s]);
-                }
-                self.allocator.free(h_ring);
-            }
-            for (0..w) |r| {
-                for (0..HANDOFF_RING_LEN) |s| h_ring[r][s] = try self.device.allocSignal(@intCast(r));
-                n_done = r + 1;
-            }
-            self.handoff_ring = h_ring;
-        }
-        if (self.done_ring == null) {
-            const d_ring = try self.allocator.alloc([HANDOFF_RING_LEN]hal.Signal, w);
-            var n_done: usize = 0;
-            errdefer {
-                for (0..n_done) |r| {
-                    for (0..HANDOFF_RING_LEN) |s| self.device.freeSignal(@intCast(r), d_ring[r][s]);
-                }
-                self.allocator.free(d_ring);
-            }
-            for (0..w) |r| {
-                for (0..HANDOFF_RING_LEN) |s| d_ring[r][s] = try self.device.allocSignal(@intCast(r));
-                n_done = r + 1;
-            }
-            self.done_ring = d_ring;
-        }
-    }
-
     fn dispatchCollectiveKernel(
         self: *TpGroup,
         r: usize,
@@ -995,8 +969,6 @@ pub const TpGroup = struct {
         const ext_sig: ?*hal.Signal = if (ext_sigs) |ss| &ss[r] else null;
         const sig: ?*hal.Signal = ext_sig orelse if (sync_host) &self.sigs[r] else null;
         const use_handoff = self.prio_queue_handoff and
-            self.handoff_ring != null and
-            self.done_ring != null and
             ext_queues != null and
             !self.device.isCapturingQueue(direct_q);
 
