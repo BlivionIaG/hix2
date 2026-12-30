@@ -1804,6 +1804,7 @@ test "Wave K3a Tier 1 ops validate and lower deterministically to HIP, standalon
         "hix2_kir::wave_sum_f32(",
         "2654435761u",
         "4286578688u", // 0xFF800000u
+        "0.088388",
     };
     for (expected_hip) |tok| {
         if (std.mem.indexOf(u8, hip, tok) == null) {

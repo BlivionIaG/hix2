@@ -20,6 +20,9 @@ pub const hix2_hash_mul: u32 = 2654435761;
 /// FP32 `-inf` bit pattern matching `hix2_grammar_mask_f32`.
 pub const f32_neg_inf_bits: u32 = 0xFF80_0000;
 
+/// Exact `1 / sqrt(128)` normalization factor matching `hix2_fwht.h:52`.
+pub const inv_sqrt128: f32 = 0.08838834764831845;
+
 /// Vectorized 16-byte (`uint4`) device copy with scalar `u32` tail.
 /// Matches `hix2_copy_bytes_u32` semantics (requires 16-byte aligned `src`/`dst`).
 /// Grid: (min(max(ceil(count_u32 / 4 / 256), 1), 1024), 1, 1), Block: (256, 1, 1).
@@ -254,11 +257,12 @@ pub fn buildFwht128SignF16(allocator: std.mem.Allocator) !ast.Kernel {
     const fw = try b.fwht128(s_tile, try b.constU32(0));
     const bar_out = try b.barrier();
 
-    // Write back 4 transformed FP16 elements per lane.
+    // Write back 4 normalized (`1 / sqrt(128)`) transformed FP16 elements per lane.
     const io = try b.addLoopIterVar("jo", .u32);
     const o_local = try b.bin(.add, try b.varRef(lane_off_d.var_id), try b.varRef(io));
     const o_col = try b.bin(.add, try b.varRef(base_col_d.var_id), o_local);
-    const st_y = try b.storeGlobal(p_y, o_col, try b.loadLds(s_tile, o_local), .cached);
+    const norm_val = try b.bin(.mul, try b.loadLds(s_tile, o_local), try b.constF32(inv_sqrt128));
+    const st_y = try b.storeGlobal(p_y, o_col, norm_val, .cached);
     const store_loop = try b.loop(io, try b.constU32(0), try b.constU32(4), try b.constU32(1), &.{st_y});
 
     const guard = try b.ifStmt(
