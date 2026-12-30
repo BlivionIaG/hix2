@@ -410,14 +410,7 @@ __device__ __forceinline__ void qwen4_fitq2_plain8_gemm_wave_m(
                         qw1[2] = wv.z ^ 0x80808080u; qw1[3] = wv.w ^ 0x80808080u;
                     }
                 }
-                constexpr bool kSpecLowVgpr =
-                (CodeId == HIX2_FITQ_CODE_FQ3P5) ||
-                (CodeId == HIX2_FITQ_CODE_FQ4) ||
-                (CodeId == HIX2_FITQ_CODE_FQ3) ||
-                (CodeId == HIX2_FITQ_CODE_FQ5P5);
-            constexpr uint32_t kBatch = (MaxM <= 6u)
-                ? (kSpecLowVgpr ? MaxM : (IdentityRows ? 2u : 4u))
-                : (IdentityRows ? 1u : 2u);
+                constexpr uint32_t kBatch = (MaxM <= 6u) ? (IdentityRows ? 2u : 4u) : (IdentityRows ? 1u : 2u);
                 #pragma unroll
                 for (uint32_t m0 = 0u; m0 < MaxM; m0 += kBatch) {
                     uint4 xv_b[kBatch];
