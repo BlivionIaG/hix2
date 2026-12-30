@@ -1593,6 +1593,7 @@ pub const MtpRuntime = struct {
                     .idx_scale = idx_scale_qsa,
                 };
                 const use_split_decode_idx = (i_d == 128 and i_h <= 8 and
+                    (!rk.k.is_metal or (topk_grid_len <= 8 and topk_len <= 8)) and
                     rk.k.qsa_idx_topk_select.symbol_ptr != 0 and
                     (if (rk.k.is_metal) rk.k.qsa_idx_score_gemm.symbol_ptr != 0 else rk.k.qsa_idx_score_decode != null));
                 if (use_split_decode_idx) {
