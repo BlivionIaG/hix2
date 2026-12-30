@@ -687,8 +687,11 @@ const HostPrefixCache = struct {
             snap.deinit(allocator);
             return;
         }
+        self.entries.append(allocator, snap) catch |err| {
+            snap.deinit(allocator);
+            return err;
+        };
         self.used_bytes += snap.total_bytes;
-        try self.entries.append(allocator, snap);
     }
 };
 
@@ -3665,4 +3668,25 @@ test "deepseek41 WindowCheckpoint.capture and captureFromSlot avoid double-free 
     fm = .{ .fail_at = 4 };
     try std.testing.expectError(error.Timeout, HostPrefixSnapshot.captureFromSlot(a, dev, &kv, &.{ 1, 2, 3, 4, 5, 6 }, &.{}, 0, null, 1, &pending));
     try std.testing.expectEqual(@as(usize, 1), pending.items.len);
+}
+
+test "deepseek41 HostPrefixCache.insert frees snapshot and preserves used_bytes on append OOM" {
+    const a = std.testing.allocator;
+    const snap: HostPrefixSnapshot = .{
+        .tokens = try a.dupe(u32, &.{ 1, 2, 3, 4 }),
+        .ngram_history = try a.dupe(i32, &.{ 5, 6 }),
+        .steer_cache_salt = 0,
+        .prompt_cache_key_hash = null,
+        .pos = 4,
+        .last_used = 1,
+        .total_bytes = 24,
+    };
+
+    var cache: HostPrefixCache = .{ .max_bytes = 4096, .min_tokens = 1 };
+    defer cache.deinit(a);
+
+    var fail_state = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, cache.insert(fail_state.allocator(), snap, null));
+    try std.testing.expectEqual(@as(usize, 0), cache.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 0), cache.used_bytes);
 }
