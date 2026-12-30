@@ -35,6 +35,16 @@ Every release must credit every human contributor in `## Contributors`:
 - **Back up existing release bodies** before bulk edits so changes remain reversible.
 - Verify balanced `<details>`/`</details>` tags, balanced code fences, valid Mermaid syntax, and exact asset/compare URLs after publishing.
 
+## Publishing Workflow (`release.yml` → Final Notes)
+
+`.github/workflows/release.yml` (`Publish GitHub Release`, `softprops/action-gh-release@v2` with `generate_release_notes: true`) currently emits a static Docker/tarball boilerplate plus GitHub's generated PR list on `refs/tags/v*` pushes. It does not yet consume or validate a release-specific notes file, so every automated release publish must be followed immediately by:
+
+1. Back up the auto-generated release body: `gh release view vX.Y.Z --json body -q .body > backup-vX.Y.Z.md`.
+2. Fill out the template below using the real `git log` / merged PRs / receipts and paste the generated PR list inside `<details><summary>Included PRs (N)</summary>…</details>`.
+3. Publish the final human-readable notes without touching tags or assets: `gh release edit vX.Y.Z --notes-file notes-vX.Y.Z.md`.
+
+*(Automating `release.yml` to consume and validate a prepared notes file before publishing is left as a separate CI follow-up so this guide stays docs-only.)*
+
 ## Template (`v0.6.9+`)
 
 ````markdown
