@@ -2042,7 +2042,7 @@ pub const Runner = struct {
 
     pub const ExpertProfileSampler = struct {
         pub const max_sample_tokens: u32 = 8;
-        pub const decode_stride: u64 = 8;
+        pub const default_decode_stride: u64 = 8;
         pub const flush_interval_samples: u32 = 64;
 
         allocator: std.mem.Allocator,
@@ -2054,6 +2054,8 @@ pub const Runner = struct {
         num_layers: u32,
         top_k: u32,
         layer_stride_elems: usize,
+        decode_stride: u64 = default_decode_stride,
+        sample_draft_phase: bool = false,
         step_counter: u64 = 0,
         samples_since_flush: u32 = 0,
         pending_valid: bool = false,
@@ -2070,9 +2072,10 @@ pub const Runner = struct {
             if (m_tokens >= 64) return .prefill;
             const n = self.step_counter;
             self.step_counter +%= 1;
-            if ((n % decode_stride) != 0) return null;
+            const stride = @max(@as(u64, 1), self.decode_stride);
+            if ((n % stride) != 0) return null;
             if (is_batch) return .mixed;
-            if (is_verify) return .decode;
+            if (is_verify) return if (self.sample_draft_phase) .draft else .decode;
             return .decode;
         }
     };

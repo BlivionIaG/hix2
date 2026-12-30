@@ -12,7 +12,121 @@
 const std = @import("std");
 
 pub const FORMAT_TAG = "hix2-expert-profile/1";
+pub const DEFAULT_SIDECAR_FILENAME = "hix2-expert-profile.json";
 pub const MAX_PROFILE_BYTES: usize = 64 * 1024 * 1024;
+
+pub const HitRateEstimate = struct {
+    before: f64,
+    after: f64,
+    total_activations: u64,
+};
+
+/// Sanitizes a checkpoint fingerprint into a safe filename stem (alnum, `-`, `_`).
+pub fn sanitizeFingerprint(allocator: std.mem.Allocator, fp: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    for (fp) |ch| {
+        if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_') {
+            try out.append(allocator, ch);
+        }
+        if (out.items.len >= 64) break;
+    }
+    if (out.items.len == 0) try out.appendSlice(allocator, "unknown");
+    return try out.toOwnedSlice(allocator);
+}
+
+/// Probes whether `dir_path` is writable by creating and deleting a temporary probe file.
+pub fn isDirWritable(io: std.Io, dir_path: []const u8) bool {
+    const cwd = std.Io.Dir.cwd();
+    var buf: [4096]u8 = undefined;
+    const probe = std.fmt.bufPrint(&buf, "{s}/.hix2-expert-profile-probe-{d}", .{
+        dir_path,
+        @as(u64, @truncate(@as(u96, @bitCast(std.Io.Clock.real.now(io).nanoseconds)))),
+    }) catch return false;
+    var f = cwd.createFile(io, probe, .{ .truncate = true }) catch return false;
+    f.close(io);
+    cwd.deleteFile(io, probe) catch {};
+    return true;
+}
+
+/// Resolves the default per-checkpoint sidecar path:
+/// `<model_dir>/hix2-expert-profile.json` if `model_dir` is writable, else
+/// `$XDG_CACHE_HOME/hix2/expert-profiles/<fingerprint>.json` (or `$HOME/.cache/...`).
+pub fn resolveSidecarPathWithFallback(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_dir: []const u8,
+    checkpoint_fingerprint: []const u8,
+    xdg_cache_home: ?[]const u8,
+    home_dir: ?[]const u8,
+) ![]u8 {
+    const trimmed_dir = std.mem.trimEnd(u8, model_dir, "/\\");
+    if (trimmed_dir.len > 0 and isDirWritable(io, trimmed_dir)) {
+        return try std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimmed_dir, DEFAULT_SIDECAR_FILENAME });
+    }
+    const safe_fp = try sanitizeFingerprint(allocator, checkpoint_fingerprint);
+    defer allocator.free(safe_fp);
+    if (xdg_cache_home) |xdg| {
+        const tx = std.mem.trimEnd(u8, xdg, "/\\");
+        if (tx.len > 0) {
+            return try std.fmt.allocPrint(allocator, "{s}/hix2/expert-profiles/{s}.json", .{ tx, safe_fp });
+        }
+    }
+    if (home_dir) |home| {
+        const th = std.mem.trimEnd(u8, home, "/\\");
+        if (th.len > 0) {
+            return try std.fmt.allocPrint(allocator, "{s}/.cache/hix2/expert-profiles/{s}.json", .{ th, safe_fp });
+        }
+    }
+    return error.NoWritableExpertProfileDir;
+}
+
+/// Estimates fraction of activations hitting the top `resident_per_layer` slots per layer
+/// under `order_opt` (or natural checkpoint order `0..resident_per_layer-1` when null).
+pub fn estimateResidentHitRate(
+    counts: []const u64,
+    num_layers: usize,
+    n_routed_experts: usize,
+    resident_per_layer: usize,
+    order_opt: ?[]const []const u32,
+) struct { hit_rate: f64, total_activations: u64 } {
+    const k = @min(resident_per_layer, n_routed_experts);
+    var total: u64 = 0;
+    var hits: u64 = 0;
+    for (0..num_layers) |li| {
+        const row = counts[li * n_routed_experts ..][0..n_routed_experts];
+        for (row) |v| total +|= v;
+        if (order_opt) |ord| {
+            if (li < ord.len) {
+                const limit = @min(k, ord[li].len);
+                for (ord[li][0..limit]) |eid| {
+                    if (eid < n_routed_experts) hits +|= row[eid];
+                }
+                continue;
+            }
+        }
+        for (0..k) |ei| hits +|= row[ei];
+    }
+    const rate: f64 = if (total > 0) @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(total)) else 0.0;
+    return .{ .hit_rate = rate, .total_activations = total };
+}
+
+pub fn estimateBeforeAfterHitRates(
+    allocator: std.mem.Allocator,
+    profile: *const ExpertProfile,
+    baseline_order: ?[]const []const u32,
+    resident_per_layer: usize,
+) !HitRateEstimate {
+    const combined = try profile.combinedCountsAlloc(allocator);
+    defer allocator.free(combined);
+    const before = estimateResidentHitRate(combined, profile.num_layers, profile.n_routed_experts, resident_per_layer, baseline_order);
+    const after = estimateResidentHitRate(combined, profile.num_layers, profile.n_routed_experts, resident_per_layer, profile.order());
+    return .{
+        .before = before.hit_rate,
+        .after = after.hit_rate,
+        .total_activations = after.total_activations,
+    };
+}
 
 pub const Phase = enum {
     prefill,
@@ -660,12 +774,20 @@ pub const ExpertProfile = struct {
         const tmp_path = try std.fmt.allocPrint(self.allocator, "{s}.tmp", .{path});
         defer self.allocator.free(tmp_path);
         const cwd = std.Io.Dir.cwd();
+        if (std.fs.path.dirname(path)) |parent| {
+            if (parent.len > 0) cwd.createDirPath(io, parent) catch {};
+        }
+        var renamed = false;
+        defer if (!renamed) {
+            cwd.deleteFile(io, tmp_path) catch {};
+        };
         var file = try cwd.createFile(io, tmp_path, .{ .truncate = true });
         errdefer file.close(io);
         try file.writeStreamingAll(io, aw.written());
         file.sync(io) catch {};
         file.close(io);
         try cwd.rename(tmp_path, cwd, path, io);
+        renamed = true;
     }
 };
 
@@ -831,4 +953,56 @@ test "ExpertProfile round-trip save, reload, merge, legacy order, and missing-fi
     defer p_wrong.deinit();
     p_wrong.recordPhaseTokens(.decode, 1);
     try t.expectError(error.ExpertProfileIdentityMismatch, p_wrong.saveAtomicMerge(io, esc_path));
+}
+
+test "resolveSidecarPathWithFallback handles writable dir, XDG fallback, HOME fallback, and sanitization" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base_dir = try tmp.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(base_dir);
+
+    // 1. Writable model dir -> <model_dir>/hix2-expert-profile.json
+    const w_path = try resolveSidecarPathWithFallback(t.allocator, io, base_dir, "abc123", "/xdg", "/home/u");
+    defer t.allocator.free(w_path);
+    const expect_w = try std.fmt.allocPrint(t.allocator, "{s}/{s}", .{ base_dir, DEFAULT_SIDECAR_FILENAME });
+    defer t.allocator.free(expect_w);
+    try t.expectEqualStrings(expect_w, w_path);
+
+    // 2. Non-writable / nonexistent model dir -> $XDG_CACHE_HOME/hix2/expert-profiles/<safe_fp>.json
+    const missing_dir = try std.fmt.allocPrint(t.allocator, "{s}/does-not-exist/ro", .{base_dir});
+    defer t.allocator.free(missing_dir);
+    const xdg_dir = try std.fmt.allocPrint(t.allocator, "{s}/xdg_cache", .{base_dir});
+    defer t.allocator.free(xdg_dir);
+    const x_path = try resolveSidecarPathWithFallback(t.allocator, io, missing_dir, "../bad/fp:0123_ab", xdg_dir, "/home/u");
+    defer t.allocator.free(x_path);
+    const expect_x = try std.fmt.allocPrint(t.allocator, "{s}/hix2/expert-profiles/badfp0123_ab.json", .{xdg_dir});
+    defer t.allocator.free(expect_x);
+    try t.expectEqualStrings(expect_x, x_path);
+
+    // 3. No XDG_CACHE_HOME -> $HOME/.cache/hix2/expert-profiles/<fp>.json
+    const h_path = try resolveSidecarPathWithFallback(t.allocator, io, missing_dir, "deadbeef", null, "/home/tester");
+    defer t.allocator.free(h_path);
+    try t.expectEqualStrings("/home/tester/.cache/hix2/expert-profiles/deadbeef.json", h_path);
+
+    // 4. saveAtomicMerge creates missing parent dirs automatically
+    var prof = try ExpertProfile.initForCheckpoint(t.allocator, .{
+        .model_id = "m",
+        .checkpoint_fingerprint = "deadbeef",
+        .arch = "deepseek41",
+        .quant_format = "fitq2",
+        .num_layers = 1,
+        .n_routed_experts = 4,
+    }, 2);
+    defer prof.deinit();
+    prof.recordSliceMapped(.decode, 0, &.{ 3, 3, 3, 2 }, null, 1);
+    try prof.recomputeOrder();
+    try prof.saveAtomicMerge(io, x_path);
+
+    const hr = try estimateBeforeAfterHitRates(t.allocator, &prof, null, 1);
+    try t.expectEqual(@as(u64, 4), hr.total_activations);
+    try t.expectApproxEqAbs(@as(f64, 0.0), hr.before, 1e-6);
+    try t.expectApproxEqAbs(@as(f64, 0.75), hr.after, 1e-6);
 }
