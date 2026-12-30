@@ -274,7 +274,13 @@ pub fn decodeStageTableBytes(experts: usize) usize {
 
 pub const DecodeStage = struct {
     pub const max_slots = 16;
+    pub const copy_list_words: usize = abi.HIX2_DS41_FITQ2_STAGE_PROFILE_WORDS;
     pub const max_pairs = abi.HIX2_DS41_FITQ2_STAGE_MAX_PAIRS;
+    comptime {
+        std.debug.assert(abi.HIX2_DS41_FITQ2_STAGE_PROFILE_BYTES_INDEX >= 1 + abi.HIX2_DS41_FITQ2_STAGE_MAX_SLOTS + abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS);
+        std.debug.assert(copy_list_words > abi.HIX2_DS41_FITQ2_STAGE_PROFILE_BYTES_INDEX);
+        std.debug.assert(copy_list_words >= 1 + max_slots + abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS);
+    }
     const opts: hal.DispatchOpts = .{ .flush_doorbell = false };
     const LoanCache = struct {
         prepare_kernel: hal.KernelDesc,
@@ -300,7 +306,7 @@ pub const DecodeStage = struct {
     pub fn scratchBytes(experts: usize, layers: usize) usize {
         const cache_bytes = if (hotLoanEnabled()) layers * tagStride(experts) * @sizeOf(u64) + 64 else 0;
         return 2 * experts * @sizeOf(abi.Hix2FitqDesc) +
-            (1 + max_slots + abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS) * @sizeOf(u32) + 3 * 64 + cache_bytes;
+            copy_list_words * @sizeOf(u32) + 3 * 64 + cache_bytes;
     }
 
     pub fn init(
@@ -332,7 +338,7 @@ pub const DecodeStage = struct {
             .copy_kernel = try device.getKernel(module, "hix2_ds41_fitq2_decode_stage_copy"),
             .gate_up_descs_va = (try arena.alloc(experts * @sizeOf(abi.Hix2FitqDesc), 64)).va,
             .down_descs_va = (try arena.alloc(experts * @sizeOf(abi.Hix2FitqDesc), 64)).va,
-            .copy_list_va = (try arena.alloc((1 + max_slots + abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS) * @sizeOf(u32), 64)).va,
+            .copy_list_va = (try arena.alloc(copy_list_words * @sizeOf(u32), 64)).va,
             .loan_cache = cache,
         };
     }
@@ -1131,8 +1137,10 @@ test "DecodeStage.tagStride keeps per-layer tags and frequency history disjoint"
         try t.expect(hist_end <= next_tags);
     }
     const min_cache_bytes = layers * stride * @sizeOf(u64) + 64;
+    try t.expect(DecodeStage.copy_list_words > abi.HIX2_DS41_FITQ2_STAGE_PROFILE_BYTES_INDEX);
+    try t.expect(DecodeStage.copy_list_words >= 1 + DecodeStage.max_slots + abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS);
     const desc_and_list = 2 * experts * @sizeOf(abi.Hix2FitqDesc) +
-        (1 + DecodeStage.max_slots + abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS) * @sizeOf(u32) + 3 * 64;
+        DecodeStage.copy_list_words * @sizeOf(u32) + 3 * 64;
     try t.expectEqual(desc_and_list + min_cache_bytes, DecodeStage.scratchBytes(experts, layers));
 }
 
