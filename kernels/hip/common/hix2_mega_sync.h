@@ -168,7 +168,10 @@ __device__ __forceinline__ void hix2_mega_barrier_sync(
                                 wall_timed_out = (now_lo - t0_lo) >= static_cast<uint32_t>(HIX2_MEGA_BARRIER_MAX_TICKS);
                             }
                         }
-                        if (__builtin_expect(wall_timed_out || spins >= HIX2_MEGA_BARRIER_MAX_SPINS, 0)) {
+                        const bool timed_out = (WallTimeout && !IsIdleSync)
+                            ? wall_timed_out
+                            : (spins >= HIX2_MEGA_BARRIER_MAX_SPINS);
+                        if (__builtin_expect(timed_out, 0)) {
                             const uint32_t cta = hix2_uniform_u32<false>(hix2_phase_u32(static_cast<uint32_t>(blockIdx.x)));
                             const bool allow_timeout = !IsIdleSync || (cta == 0u);
                             if (allow_timeout) {
@@ -315,7 +318,10 @@ __device__ __forceinline__ bool hix2_mega_barrier_sync_striped_slow(
                             }
                         }
                     }
-                    if (__builtin_expect(wall_timed_out || spins >= HIX2_MEGA_BARRIER_MAX_SPINS, 0)) {
+                    const bool timed_out = (WallTimeout && !is_idle_sync)
+                        ? wall_timed_out
+                        : (spins >= HIX2_MEGA_BARRIER_MAX_SPINS);
+                    if (__builtin_expect(timed_out, 0)) {
                         const bool allow_timeout = !is_idle_sync ||
                             (hix2_uniform_u32<false>(hix2_phase_u32(cta)) == 0u);
                         if (allow_timeout) {
