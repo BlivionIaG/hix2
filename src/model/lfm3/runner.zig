@@ -3413,9 +3413,11 @@ test "Lfm3 FITQ 2.0 dispatch routing, sharing, dual-SwiGLU eligibility, and scra
     try std.testing.expect(Runner.fitq2SupportsBm64Bn128(abi.HIX2_FITQ_CODE_V2_PLAIN8));
     try std.testing.expect(!Runner.fitq2SupportsBm64Bn128(abi.HIX2_FITQ_CODE_FQ1));
     try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemm_bm64, Runner.selectFitq2DispatchRoute(fq2_w, 64, 36, true, false));
-    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemv_m4_sk4, Runner.selectFitq2DispatchRouteEx(q_proj, 4, 36, true, true, true, false));
-    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemm_bm16, Runner.selectFitq2DispatchRouteEx(q_proj, 5, 36, true, true, true, false));
-    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemv_sk4, Runner.selectFitq2DispatchRouteEx(q_proj, 4, 36, true, true, true, true));
+    const big_q = mkFitq2(4096, 2048, abi.HIX2_FITQ_CODE_FQ4, 128, 128, 0x100, 9);
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemv_m4_sk4, Runner.selectFitq2DispatchRouteEx(big_q, 4, 36, true, true, true, false));
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemm_bm16, Runner.selectFitq2DispatchRouteEx(q_proj, 4, 36, true, true, true, false));
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemm_bm16, Runner.selectFitq2DispatchRouteEx(big_q, 5, 36, true, true, true, false));
+    try std.testing.expectEqual(Runner.Fitq2DispatchRoute.gemv_sk4, Runner.selectFitq2DispatchRouteEx(big_q, 4, 36, true, true, true, true));
 
     // Activation quant sharing and dual SwiGLU fusion eligibility.
     try std.testing.expect(Runner.canShareFitq2ActQuant(gate_proj, q_proj));
