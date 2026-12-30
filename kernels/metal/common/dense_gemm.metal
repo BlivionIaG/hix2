@@ -465,38 +465,9 @@ kernel void hix2_dense_gemm_smalln_f16(
 
     const uint32_t N = args.n_rows;
     const uint32_t K = args.k_cols;
-    const uint32_t K8 = K >> 3;
     device const uint4* x4 = reinterpret_cast<device const uint4*>(args.x_va + uint64_t(m) * K * 2ull);
     device const half* w_base = reinterpret_cast<device const half*>(args.w_va);
-    device const uint4* w0 = reinterpret_cast<device const uint4*>(w_base);
-    device const uint4* w1 = (N > 1u) ? reinterpret_cast<device const uint4*>(w_base + uint64_t(1u) * K) : w0;
-    device const uint4* w2 = (N > 2u) ? reinterpret_cast<device const uint4*>(w_base + uint64_t(2u) * K) : w0;
-    device const uint4* w3 = (N > 3u) ? reinterpret_cast<device const uint4*>(w_base + uint64_t(3u) * K) : w0;
-
-    float4 acc = float4(0.0f);
-    for (uint32_t k = lane; k < K8; k += 32u) {
-        const uint4 xv = x4[k];
-        const float4 xlf = float4(as_type<half4>(xv.xy));
-        const float4 xhf = float4(as_type<half4>(xv.zw));
-        const uint4 v0 = w0[k];
-        acc.x += dot(xlf, float4(as_type<half4>(v0.xy))) + dot(xhf, float4(as_type<half4>(v0.zw)));
-        if (N > 1u) {
-            const uint4 v1 = w1[k];
-            acc.y += dot(xlf, float4(as_type<half4>(v1.xy))) + dot(xhf, float4(as_type<half4>(v1.zw)));
-        }
-        if (N > 2u) {
-            const uint4 v2 = w2[k];
-            acc.z += dot(xlf, float4(as_type<half4>(v2.xy))) + dot(xhf, float4(as_type<half4>(v2.zw)));
-        }
-        if (N > 3u) {
-            const uint4 v3 = w3[k];
-            acc.w += dot(xlf, float4(as_type<half4>(v3.xy))) + dot(xhf, float4(as_type<half4>(v3.zw)));
-        }
-    }
-    acc.x = simd_sum(acc.x);
-    if (N > 1u) acc.y = simd_sum(acc.y);
-    if (N > 2u) acc.z = simd_sum(acc.z);
-    if (N > 3u) acc.w = simd_sum(acc.w);
+    const float4 acc = hix2_metal::kir_metal_smalln_f16_gemv_row(x4, w_base, N, K, lane);
     if (lane == 0u) {
         if (args.out_f32_va != 0ull) {
             device float* o32 = reinterpret_cast<device float*>(args.out_f32_va) + uint64_t(m) * N;
