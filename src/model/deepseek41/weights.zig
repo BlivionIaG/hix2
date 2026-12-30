@@ -625,7 +625,15 @@ pub fn planTpShardingEx(
     var moe_is_ep: bool = false;
     var n_experts_local: u32 = mc.n_routed_experts;
 
-    if (mc.quant_format.isHi2V6() and mc.hi2_blk_k == 0 and tp_world >= 4 and (inter % stride_align) == 0) {
+    if (mc.quant_format == .fitq and mc.quant_version == 2 and tp_world == 4 and
+        (inter % 256) == 0 and (mc.n_routed_experts % 2) == 0)
+    {
+        // Paired TP=4 (2x2 hybrid TPxEP): pairs share the same 192 half-width (1152-col)
+        // experts across independent PCIe links, halving cold-expert staging bytes and
+        // doubling effective PCIe bandwidth during decode.
+        moe_tp_world = 2;
+        moe_ep_world = 2;
+    } else if (mc.quant_format.isHi2V6() and mc.hi2_blk_k == 0 and tp_world >= 4 and (inter % stride_align) == 0) {
         const n_blocks = inter / stride_align;
         var cand_tp: u32 = @min(tp_world, @as(u32, 4));
         while (cand_tp > 1) : (cand_tp /= 2) {
@@ -4802,9 +4810,13 @@ test "deepseek41 FITQ2 TP4 keeps shared-expert slices on rotation boundaries" {
         try t.expectEqual(@as(u32, 0), (plan.shared_inter_start | plan.shared_inter_local) % 128);
         try t.expectEqual(@as(u32, 16), plan.n_heads_local);
         try t.expectEqual(@as(u32, 2), plan.o_groups_local);
-        try t.expectEqual(@as(u32, 4), plan.moe_ep_world);
-        try t.expectEqual(@as(u32, 96), plan.n_experts_local);
-        try t.expectEqual(mc.intermediate_size, plan.moe_inter_local);
+        try t.expectEqual(@as(u32, 2), plan.moe_tp_world);
+        try t.expectEqual(@as(u32, 2), plan.moe_ep_world);
+        try t.expectEqual(@as(u32, 192), plan.n_experts_local);
+        try t.expectEqual(@as(u32, 1152), plan.moe_inter_local);
+        try t.expectEqual(@as(u32, @intCast((rank % 2) * 1152)), plan.moe_inter_start);
+        try t.expectEqual(@as(u32, @intCast(rank / 2)), plan.moe_ep_rank);
+        try t.expectEqual(@as(u32, @intCast(rank % 2)), plan.moe_tp_rank);
         covered += width;
     }
     try t.expectEqual(mc.shared_expert_intermediate_size, covered);

@@ -1085,7 +1085,10 @@ pub const LayerPlan = struct {
         layer: u32,
         expert_perm: ?[]const u32,
     ) !LayerPlan {
-        if (tp.moe_tp_world != 1 or tp.moe_ep_world == 0 or tp.moe_ep_rank >= tp.moe_ep_world or
+        const half = tp.tp_world == 4 and tp.moe_tp_world == 2 and tp.moe_ep_world == 2 and tp.moe_tp_rank < 2 and
+            tp.moe_inter_local % 128 == 0 and tp.moe_inter_local * 2 == mc.intermediate_size and
+            tp.moe_inter_start == tp.moe_tp_rank * tp.moe_inter_local;
+        if ((!half and tp.moe_tp_world != 1) or tp.moe_ep_world == 0 or tp.moe_ep_rank >= tp.moe_ep_world or
             tp.n_experts_local == 0 or tp.n_experts_local * tp.moe_ep_world != mc.n_routed_experts)
         {
             return error.UnsupportedFitq2ExpertPlacement;
@@ -1101,8 +1104,16 @@ pub const LayerPlan = struct {
             const records = try weights.fitq2ExpertRecords(&src, mc, layer, global_id);
             expert.* = .{
                 .local_id = @intCast(local_id),
-                .gate_up = try fitq.ResolvedMatrixPlan.resolve(records.gate_up, .full, fitq.v2_codec_opts),
-                .down = try fitq.ResolvedMatrixPlan.resolve(records.down, .full, fitq.v2_codec_opts),
+                .gate_up = try fitq.ResolvedMatrixPlan.resolve(
+                    records.gate_up,
+                    if (half) .{ .split_half_row_shard = .{ .half_rows = mc.intermediate_size, .part_off = tp.moe_inter_start, .part_len = tp.moe_inter_local } } else .full,
+                    fitq.v2_codec_opts,
+                ),
+                .down = try fitq.ResolvedMatrixPlan.resolve(
+                    records.down,
+                    if (half) .{ .k_shard = .{ .k_lo = tp.moe_inter_start, .k_slice = tp.moe_inter_local } } else .full,
+                    fitq.v2_codec_opts,
+                ),
             };
             if (expert.gate_up.needs_reencode_plain8 or expert.down.needs_reencode_plain8 or
                 (expert.down.rot_in != 1 and expert.down.rot_in != 128) or
@@ -1246,7 +1257,15 @@ pub const LayerPlan = struct {
         if (p.rot_in <= 1) return &.{};
         const name = p.sign_in_name orelse return error.MissingFitqSignIn;
         const sign = try self.source.lookupMeta(name);
-        if (sign.kind != .signs or sign.signs_bits_bytes.len != p.signInLen()) return error.InvalidFitqSignIn;
+        if (sign.kind != .signs) return error.InvalidFitqSignIn;
+        const len = p.signInLen();
+        if (p.k_lo > 0 or p.k_out != p.k_full) {
+            if ((p.k_lo & 7) != 0) return error.InvalidFitqSignIn;
+            const off: usize = p.k_lo / 8;
+            if (off + len > sign.signs_bits_bytes.len) return error.InvalidFitqSignIn;
+            return sign.signs_bits_bytes[off..][0..len];
+        }
+        if (sign.signs_bits_bytes.len != len) return error.InvalidFitqSignIn;
         return sign.signs_bits_bytes;
     }
 
