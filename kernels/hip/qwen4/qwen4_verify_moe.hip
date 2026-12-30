@@ -884,6 +884,21 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                                             desc, code, blk, half, m_act, xrp, orp, s_meta.p_xi8_va, s_meta.p_xsc_va,
                                             s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff, false, lane, lds_xi, n_kt,
                                             sk_part, s_splits, part_acc, lds_rmap);
+                                    } else if (code == HIX2_FITQ_CODE_FQ3P5) {
+                                        qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ3P5, MaxM, false>(
+                                            desc, code, blk, half, m_act, xrp, orp, s_meta.p_xi8_va, s_meta.p_xsc_va,
+                                            s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff, false, lane, lds_xi, n_kt,
+                                            sk_part, s_splits, part_acc, lds_rmap);
+                                    } else if (code == HIX2_FITQ_CODE_FQ4) {
+                                        qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ4, MaxM, false>(
+                                            desc, code, blk, half, m_act, xrp, orp, s_meta.p_xi8_va, s_meta.p_xsc_va,
+                                            s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff, false, lane, lds_xi, n_kt,
+                                            sk_part, s_splits, part_acc, lds_rmap);
+                                    } else if (code == HIX2_FITQ_CODE_FQ3) {
+                                        qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ3, MaxM, false>(
+                                            desc, code, blk, half, m_act, xrp, orp, s_meta.p_xi8_va, s_meta.p_xsc_va,
+                                            s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff, false, lane, lds_xi, n_kt,
+                                            sk_part, s_splits, part_acc, lds_rmap);
                                     } else if (hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) {
                                         qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4LoId, MaxM, false>(
                                             desc, code, blk, half, m_act, xrp, orp, s_meta.p_xi8_va, s_meta.p_xsc_va,
@@ -932,6 +947,21 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                                     s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff, false, lane);
                             } else if (code == HIX2_FITQ_CODE_FQ6) {
                                 qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ6, MaxM, false>(
+                                    desc, code, blk, half, m_act, xrp, orp, s_meta.p_xi8_va, s_meta.p_xsc_va,
+                                    s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff, false, lane, lds_xi, n_kt,
+                                    0u, 1u, nullptr, lds_rmap);
+                            } else if (code == HIX2_FITQ_CODE_FQ3P5) {
+                                qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ3P5, MaxM, false>(
+                                    desc, code, blk, half, m_act, xrp, orp, s_meta.p_xi8_va, s_meta.p_xsc_va,
+                                    s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff, false, lane, lds_xi, n_kt,
+                                    0u, 1u, nullptr, lds_rmap);
+                            } else if (code == HIX2_FITQ_CODE_FQ4) {
+                                qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ4, MaxM, false>(
+                                    desc, code, blk, half, m_act, xrp, orp, s_meta.p_xi8_va, s_meta.p_xsc_va,
+                                    s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff, false, lane, lds_xi, n_kt,
+                                    0u, 1u, nullptr, lds_rmap);
+                            } else if (code == HIX2_FITQ_CODE_FQ3) {
+                                qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ3, MaxM, false>(
                                     desc, code, blk, half, m_act, xrp, orp, s_meta.p_xi8_va, s_meta.p_xsc_va,
                                     s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff, false, lane, lds_xi, n_kt,
                                     0u, 1u, nullptr, lds_rmap);

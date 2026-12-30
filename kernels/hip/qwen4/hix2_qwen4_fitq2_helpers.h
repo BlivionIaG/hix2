@@ -240,7 +240,7 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_accum_m(
                 hix2_kir::fitq2_decode_tile_row<CodeId, false, false>(
                     qdata_u32, tile_r, n_rt_16, kt_cur, k_cols, r, half_base, plan, q);
             }
-            constexpr uint32_t kBatch = (MaxM <= 6u) ? (IdentityRows ? 2u : 4u) : (IdentityRows ? 1u : 2u);
+            constexpr uint32_t kBatch = (MaxM <= 6u) ? MaxM : (IdentityRows ? 2u : 4u);
             #pragma unroll
             for (uint32_t m0 = 0u; m0 < MaxM; m0 += kBatch) {
                 uint4 xv[kBatch];
@@ -403,7 +403,7 @@ __device__ __forceinline__ void qwen4_fitq2_plain8_gemm_wave_m(
                         qw1[2] = wv.z ^ 0x80808080u; qw1[3] = wv.w ^ 0x80808080u;
                     }
                 }
-                constexpr uint32_t kBatch = (MaxM <= 6u) ? (IdentityRows ? 2u : 4u) : (IdentityRows ? 1u : 2u);
+                constexpr uint32_t kBatch = (MaxM <= 6u) ? MaxM : (IdentityRows ? 2u : 4u);
                 #pragma unroll
                 for (uint32_t m0 = 0u; m0 < MaxM; m0 += kBatch) {
                     uint4 xv_b[kBatch];
@@ -490,6 +490,9 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_wave_m_dispatch(
         } else if (code == HIX2_FITQ_CODE_FQ6) {
             qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ6, MaxM, IdentityRows>(
                 desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane);
+        } else if (code == HIX2_FITQ_CODE_FQ5P5) {
+            qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ5P5, MaxM, IdentityRows>(
+                desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane);
         } else if (hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) {
             qwen4_fitq2_gemm_wave_accum_m<hix2_kir::kFitq2V4LoId, MaxM, IdentityRows>(
                 desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane);
@@ -550,6 +553,10 @@ __device__ __forceinline__ void qwen4_fitq2_gemm_sk_slice_dispatch(
                 float* my_acc = (StaticSplits > 1u || s_shift > 0u) ? &tile_f32[wave][0][lane] : nullptr;
                 if (code == HIX2_FITQ_CODE_FQ6) {
                     qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ6, MaxM, IdentityRows, 32u>(
+                        desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
+                        nullptr, 0u, sk_part, s_splits, my_acc, nullptr);
+                } else if (code == HIX2_FITQ_CODE_FQ5P5) {
+                    qwen4_fitq2_gemm_wave_accum_m<HIX2_FITQ_CODE_FQ5P5, MaxM, IdentityRows, 32u>(
                         desc, code, blk, half, m_act, xrp, orp, xi8, xsc, ova, ostride, ooff, f32, lane,
                         nullptr, 0u, sk_part, s_splits, my_acc, nullptr);
                 } else if (hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) {
