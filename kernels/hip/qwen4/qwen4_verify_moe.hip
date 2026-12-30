@@ -1884,6 +1884,9 @@ __device__ __forceinline__ void moe_fitq2_gemm_128t_body(Hix2Qwen4VerifyMoeLayer
     constexpr uint32_t kLdsCapU4 = 512u; // 8,192 B (fits 4 rows x K=2048 or 4 rows x K=512)
     __shared__ uint4 lds_x[kLdsCapU4];
     __shared__ float lds_f[kMChunk * kSplits * 32u]; // 2,048 B
+    __shared__ uint32_t s_xr[kMaxM];
+    __shared__ uint32_t s_op[kMaxM];
+    __shared__ uint32_t s_m_act;
 
     G_CPTR(Hix2Qwen4VerifyState) st = reinterpret_cast<G_CPTR(Hix2Qwen4VerifyState)>(hix2_uniform_u64<true>(args.state_va));
     G_CPTR(Hix2Qwen4MegaLayerDesc) lay = reinterpret_cast<G_CPTR(Hix2Qwen4MegaLayerDesc)>(st->layers_va) + hix2_uniform_u32<true>(args.layer_idx);
@@ -1914,16 +1917,14 @@ __device__ __forceinline__ void moe_fitq2_gemm_128t_body(Hix2Qwen4VerifyMoeLayer
     const uint32_t lane = tid & 31u;
     const uint32_t r = lane & 15u;
     const uint32_t half_base = lane & 16u;
-    const bool pair_q = (lay->w13_needs_pair_quant != 0u);
-    const bool sh_up_matched = qquant_matches<true, true>(lay->moe_sh_gate_descs_va, lay->moe_sh_up_descs_va);
 
     for (uint32_t gh = static_cast<uint32_t>(blockIdx.x); gh < tot_halves; gh += static_cast<uint32_t>(gridDim.x)) {
         uint64_t desc_va = 0ull, xi8_va = 0ull, xsc_va = 0ull, out_va = 0ull, out_off = 0ull;
-        uint32_t out_stride = 0u, rt = 0u, half = 0u, m_act = 0u;
-        uint32_t xr_arr[kMaxM], op_arr[kMaxM];
+        uint32_t out_stride = 0u, rt = 0u, half = 0u;
 
         if (gh < sh_tot_h) {
             const bool is_up = is_m2 && (gh >= sh_pass_h);
+            const bool sh_up_matched = is_up ? qquant_matches<true, true>(lay->moe_sh_gate_descs_va, lay->moe_sh_up_descs_va) : true;
             const uint32_t lgh = is_up ? (gh - sh_pass_h) : gh;
             rt = lgh >> 1;
             half = lgh & 1u;
@@ -1933,9 +1934,8 @@ __device__ __forceinline__ void moe_fitq2_gemm_128t_body(Hix2Qwen4VerifyMoeLayer
             out_va = is_m2 ? st->sh_gu_va : st->sh_out_va;
             out_off = is_up ? static_cast<uint64_t>(sh_inter) : 0ull;
             out_stride = is_m2 ? (2u * sh_inter) : H;
-            m_act = m_tokens;
-            #pragma unroll
-            for (uint32_t m = 0u; m < kMaxM; ++m) { xr_arr[m] = m; op_arr[m] = m; }
+            if (tid < kMaxM) { s_xr[tid] = tid; s_op[tid] = tid; }
+            if (tid == 0u) s_m_act = m_tokens;
         } else {
             const uint32_t rgh = gh - sh_tot_h;
             half = rgh & 1u;
@@ -1943,16 +1943,21 @@ __device__ __forceinline__ void moe_fitq2_gemm_128t_body(Hix2Qwen4VerifyMoeLayer
             const uint32_t u = unit / r_n_rt;
             rt = unit - u * r_n_rt;
             const uint32_t eid = reinterpret_cast<G_CPTR(uint32_t)>(st->moe_uniq_eids_va)[u];
-            uint32_t m_rem = reinterpret_cast<G_CPTR(uint32_t)>(st->moe_uniq_masks_va)[u];
-            G_CPTR(uint16_t) up_p = reinterpret_cast<G_CPTR(uint16_t)>(st->moe_uniq_pairs_va) +
-                static_cast<uint64_t>(u) * HIX2_QWEN4_VERIFY_MAX_M;
-            while (m_rem != 0u && m_act < kMaxM) {
-                const uint32_t tk = static_cast<uint32_t>(__ffs(static_cast<int>(m_rem)) - 1);
-                m_rem &= (m_rem - 1u);
-                const uint32_t pid = static_cast<uint32_t>(up_p[tk]);
-                xr_arr[m_act] = (!is_m2 || pair_q) ? pid : tk;
-                op_arr[m_act] = pid;
-                ++m_act;
+            if (tid == 0u) {
+                const bool pair_q = (lay->w13_needs_pair_quant != 0u);
+                uint32_t m_rem = reinterpret_cast<G_CPTR(uint32_t)>(st->moe_uniq_masks_va)[u];
+                G_CPTR(uint16_t) up_p = reinterpret_cast<G_CPTR(uint16_t)>(st->moe_uniq_pairs_va) +
+                    static_cast<uint64_t>(u) * HIX2_QWEN4_VERIFY_MAX_M;
+                uint32_t cnt = 0u;
+                while (m_rem != 0u && cnt < kMaxM) {
+                    const uint32_t tk = static_cast<uint32_t>(__ffs(static_cast<int>(m_rem)) - 1);
+                    m_rem &= (m_rem - 1u);
+                    const uint32_t pid = static_cast<uint32_t>(up_p[tk]);
+                    s_xr[cnt] = (!is_m2 || pair_q) ? pid : tk;
+                    s_op[cnt] = pid;
+                    ++cnt;
+                }
+                s_m_act = cnt;
             }
             desc_va = qdesc_at<true, true>(is_m2 ? lay->moe_w13_descs_va : lay->moe_w2_descs_va, eid);
             xi8_va = st->x_i8_va;
@@ -1961,10 +1966,14 @@ __device__ __forceinline__ void moe_fitq2_gemm_128t_body(Hix2Qwen4VerifyMoeLayer
             out_off = 0ull;
             out_stride = is_m2 ? (2u * inter) : H;
         }
+        __syncthreads();
+        const uint32_t m_act = s_m_act;
         if (m_act == 0u) continue;
 
         G_CPTR(Hix2FitqDesc) d = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(desc_va);
         const uint32_t code = d->code;
+        if (!hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code)) continue; // Rare V4_HI/FQ6/PLAIN8 experts handled by moe_layer_k(skip_v4_lo=true).
+
         const uint32_t r_total = d->r_total;
         const uint32_t k_cols = d->k_cols;
         const uint32_t k_tiles = k_cols >> 4;
@@ -1973,34 +1982,29 @@ __device__ __forceinline__ void moe_fitq2_gemm_128t_body(Hix2Qwen4VerifyMoeLayer
         const uint32_t n_rt_16 = r_total >> 4;
         const uint32_t tile_r = rt * 4u + half * 2u + (lane >> 4);
         const uint32_t col = rt * 64u + half * 32u + lane;
-        const bool is_v4_lo = hix2_kir::fitq2_matches_code<hix2_kir::kFitq2V4LoId>(code);
-        if (!is_v4_lo) continue; // Rare V4_HI/FQ6/PLAIN8 experts handled by moe_layer_k(skip_v4_lo=true).
-
-        const float* x_sc = reinterpret_cast<G_CPTR(float)>(xsc_va);
-        const uint4* src_x4 = reinterpret_cast<G_CPTR(uint4)>(xi8_va);
-        const float* eff_sc = reinterpret_cast<G_CPTR(float)>(d->eff_scale_va);
-        uint16_t* out_p = reinterpret_cast<G_PTR(uint16_t)>(out_va);
-        const float unit_f = hix2_kir::fitq2_desc_unit<hix2_kir::kFitq2V4LoId>(d);
-        const hix2_kir::Fitq2V4Dyn dyn = hix2_kir::fitq2_make_v4_dyn<hix2_kir::kFitq2V4LoId>(code);
-        const hix2_kir::Fitq2LanePlan plan = hix2_kir::fitq2_make_lane_plan_v4(r, half_base, dyn);
-        G_CPTR(uint32_t) qdata_u32 = reinterpret_cast<G_CPTR(uint32_t)>(d->qdata_va);
-        const uint64_t w_stride = static_cast<uint64_t>(n_rt_16) * dyn.w();
 
         for (uint32_t m_off = 0u; m_off < m_act; m_off += kMChunk) {
             if (m_off > 0u) __syncthreads();
             const uint32_t c_cnt = ((m_act - m_off) < kMChunk) ? (m_act - m_off) : kMChunk;
             const bool use_lds = (k_tiles > 0u) && (c_cnt * k_tiles <= kLdsCapU4);
             if (use_lds) {
+                const uint4* src_x4 = reinterpret_cast<G_CPTR(uint4)>(xi8_va);
                 const uint32_t tot_x4 = c_cnt * k_tiles;
                 for (uint32_t i = tid; i < tot_x4; i += kSplits * 32u) {
                     const uint32_t lm = i / k_tiles;
                     const uint32_t kt = i - lm * k_tiles;
-                    lds_x[i] = src_x4[static_cast<uint64_t>(xr_arr[m_off + lm]) * k_tiles + kt];
+                    lds_x[i] = src_x4[static_cast<uint64_t>(s_xr[m_off + lm]) * k_tiles + kt];
                 }
                 __syncthreads();
             }
             float p_acc[kMChunk] = {};
             if (tile_r < n_rt_16) {
+                const float unit_f = hix2_kir::fitq2_desc_unit<hix2_kir::kFitq2V4LoId>(d);
+                const hix2_kir::Fitq2V4Dyn dyn = hix2_kir::fitq2_make_v4_dyn<hix2_kir::kFitq2V4LoId>(code);
+                const hix2_kir::Fitq2LanePlan plan = hix2_kir::fitq2_make_lane_plan_v4(r, half_base, dyn);
+                G_CPTR(uint32_t) qdata_u32 = reinterpret_cast<G_CPTR(uint32_t)>(d->qdata_va);
+                const uint64_t w_stride = static_cast<uint64_t>(n_rt_16) * dyn.w();
+                const float* x_sc = reinterpret_cast<G_CPTR(float)>(xsc_va);
                 if (use_lds) {
                     for (uint32_t kb = wave; kb < nk; kb += kSplits) {
                         const uint32_t begin = kb * 8u;
@@ -2025,7 +2029,7 @@ __device__ __forceinline__ void moe_fitq2_gemm_128t_body(Hix2Qwen4VerifyMoeLayer
                         #pragma unroll
                         for (uint32_t m = 0u; m < kMChunk; ++m) {
                             if (m < c_cnt) {
-                                const float* sc_row = x_sc + static_cast<uint64_t>(xr_arr[m_off + m]) * xsc_stride;
+                                const float* sc_row = x_sc + static_cast<uint64_t>(s_xr[m_off + m]) * xsc_stride;
                                 p_acc[m] += hix2_kir::fitq2_blk_contrib<hix2_kir::kFitq2V4LoId>(
                                     sum[m], unit_f, sc_row[kb],
                                     reinterpret_cast<const int32_t*>(sc_row + nk)[kb], dyn.kShiftC);
@@ -2033,6 +2037,7 @@ __device__ __forceinline__ void moe_fitq2_gemm_128t_body(Hix2Qwen4VerifyMoeLayer
                         }
                     }
                 } else {
+                    const uint4* src_x4 = reinterpret_cast<G_CPTR(uint4)>(xi8_va);
                     for (uint32_t kb = wave; kb < nk; kb += kSplits) {
                         const uint32_t begin = kb * 8u;
                         const uint32_t end = (begin + 8u < k_tiles) ? (begin + 8u) : k_tiles;
@@ -2049,14 +2054,14 @@ __device__ __forceinline__ void moe_fitq2_gemm_128t_body(Hix2Qwen4VerifyMoeLayer
                                     qdata_u32, tile_r, n_rt_16, kt, r, half_base, plan, dyn, 0u, q, cur);
                                 #pragma unroll
                                 for (uint32_t m = 0u; m < kMChunk; ++m) {
-                                    if (m < c_cnt) sum[m] += hix2_kir::fitq_dot16_u4(q, src_x4[static_cast<uint64_t>(xr_arr[m_off + m]) * k_tiles + kt]);
+                                    if (m < c_cnt) sum[m] += hix2_kir::fitq_dot16_u4(q, src_x4[static_cast<uint64_t>(s_xr[m_off + m]) * k_tiles + kt]);
                                 }
                             }
                         }
                         #pragma unroll
                         for (uint32_t m = 0u; m < kMChunk; ++m) {
                             if (m < c_cnt) {
-                                const float* sc_row = x_sc + static_cast<uint64_t>(xr_arr[m_off + m]) * xsc_stride;
+                                const float* sc_row = x_sc + static_cast<uint64_t>(s_xr[m_off + m]) * xsc_stride;
                                 p_acc[m] += hix2_kir::fitq2_blk_contrib<hix2_kir::kFitq2V4LoId>(
                                     sum[m], unit_f, sc_row[kb],
                                     reinterpret_cast<const int32_t*>(sc_row + nk)[kb], dyn.kShiftC);
@@ -2070,14 +2075,15 @@ __device__ __forceinline__ void moe_fitq2_gemm_128t_body(Hix2Qwen4VerifyMoeLayer
             for (uint32_t m = 0u; m < kMChunk; ++m) lds_f[(m * kSplits + wave) * 32u + lane] = p_acc[m];
             __syncthreads();
             if (wave == 0u && col < r_total) {
-                const float s_row = eff_sc[col];
+                const float s_row = reinterpret_cast<G_CPTR(float)>(d->eff_scale_va)[col];
+                uint16_t* out_p = reinterpret_cast<G_PTR(uint16_t)>(out_va);
                 #pragma unroll
                 for (uint32_t m = 0u; m < kMChunk; ++m) {
                     if (m < c_cnt) {
                         float tot = 0.0f;
                         #pragma unroll
                         for (uint32_t p = 0u; p < kSplits; ++p) tot += lds_f[(m * kSplits + p) * 32u + lane];
-                        out_p[static_cast<uint64_t>(op_arr[m_off + m]) * out_stride + out_off + col] = hix2_f2h_bits(tot * s_row);
+                        out_p[static_cast<uint64_t>(s_op[m_off + m]) * out_stride + out_off + col] = hix2_f2h_bits(tot * s_row);
                     }
                 }
             }
@@ -2087,12 +2093,12 @@ __device__ __forceinline__ void moe_fitq2_gemm_128t_body(Hix2Qwen4VerifyMoeLayer
     (void)sizeof(IS_TP);
 }
 
-extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(4, 12)))
+extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(4, 8)))
 void hix2_qwen4_verify_moe_gemm_128t_fitq2(Hix2Qwen4VerifyMoeLayerArgs args) {
     moe_fitq2_gemm_128t_body<false>(args);
 }
 
-extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(4, 12)))
+extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(4, 8)))
 void hix2_qwen4_verify_moe_gemm_128t_fitq2_tp(Hix2Qwen4VerifyMoeLayerArgs args) {
     moe_fitq2_gemm_128t_body<true>(args);
 }
