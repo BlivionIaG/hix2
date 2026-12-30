@@ -1031,6 +1031,11 @@ pub fn formatHostPortAlloc(allocator: std.mem.Allocator, host: []const u8, port:
     return try std.fmt.allocPrint(allocator, "{s}:{d}", .{ host, port });
 }
 
+/// Standard wildcard CORS headers matching `src/server/io_uring_http.zig`.
+/// Bearer/API-key headers are permitted across origins; ambient cookie-based
+/// cross-origin credentials are intentionally disallowed (never reflect an
+/// arbitrary `Origin` with `Access-Control-Allow-Credentials: true`).
+/// `hasCredentialHeader` separately guards `Cookie` on plaintext non-loopback workers.
 pub const CORS_HEADERS =
     "Access-Control-Allow-Origin: *\r\n" ++
     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ++

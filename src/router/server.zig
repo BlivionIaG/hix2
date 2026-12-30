@@ -1072,6 +1072,18 @@ pub const RouterServer = struct {
                             m.pd_ingest_owned = true;
                         } else |_| {}
                     }
+                } else {
+                    // Reset back to the configured worker host:port when a poll omits
+                    // `pd_ingest_addr` so stale overrides are never retained.
+                    if (http_wire.formatHostPortAlloc(self.allocator, m.spec.host, m.spec.port)) |default_ia| {
+                        if (std.mem.eql(u8, m.pd_ingest_addr, default_ia)) {
+                            self.allocator.free(default_ia);
+                        } else {
+                            if (m.pd_ingest_owned) self.allocator.free(m.pd_ingest_addr);
+                            m.pd_ingest_addr = default_ia;
+                            m.pd_ingest_owned = true;
+                        }
+                    } else |_| {}
                 }
                 break;
             }
@@ -2839,4 +2851,40 @@ test "relayRawResponse injects CORS headers when upstream omits Access-Control-A
     const got = rbuf[0..rlen];
     try std.testing.expect(std.mem.indexOf(u8, got, "Access-Control-Allow-Origin: *\r\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, got, "\r\n\r\n{}"));
+}
+
+test "pollAllWorkersOnce resets pd_ingest_addr to worker host:port when omitted" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const w = try MockWorker.init(alloc, io, .both, "reset-ingest");
+    defer w.stopAndDeinit();
+    try w.start();
+
+    const url = try std.fmt.allocPrint(alloc, "both=http://127.0.0.1:{d}", .{w.port});
+    defer alloc.free(url);
+    const specs = [_]http_wire.WorkerSpec{try http_wire.parseWorkerSpec(url)};
+
+    var srv = try RouterServer.init(alloc, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .workers = &specs,
+        .health_poll_interval_ms = 0,
+    });
+    defer srv.deinit();
+
+    // Simulate a previously advertised custom ingest override.
+    srv.mu.lockUncancelable(io);
+    if (srv.metas.items[0].pd_ingest_owned) alloc.free(srv.metas.items[0].pd_ingest_addr);
+    srv.metas.items[0].pd_ingest_addr = try alloc.dupe(u8, "10.9.9.9:19999");
+    srv.metas.items[0].pd_ingest_owned = true;
+    srv.mu.unlock(io);
+
+    // Switch MockWorker to minimal health (omits pd_ingest_addr) and poll.
+    w.minimal_health.store(true, .release);
+    srv.pollAllWorkersOnce();
+
+    const expected = try std.fmt.allocPrint(alloc, "127.0.0.1:{d}", .{w.port});
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, srv.metas.items[0].pd_ingest_addr);
 }
