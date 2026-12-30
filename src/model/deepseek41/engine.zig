@@ -1803,7 +1803,7 @@ pub const DeepSeek41Engine = struct {
         const mr = if (self.mtp_rt) |*m| m else return false;
         if (self.rn.is_metal or self.rn.ranks.len != 4 or mr.peers.len != 3) return false;
         if (self.rn.rcfg.enforce_zero_eager_decode) return false;
-        const row_budget: usize = @min(@as(usize, 24), @min(self.rn.verify_logits_cap, self.rn.rcfg.max_chunk));
+        const row_budget: usize = @min(@as(usize, 21), @min(self.rn.verify_logits_cap, self.rn.rcfg.max_chunk));
         if (row_budget < 4) return false;
 
         const JointSeg = struct {

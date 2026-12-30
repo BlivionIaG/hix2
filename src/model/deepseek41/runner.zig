@@ -5371,7 +5371,7 @@ pub const Runner = struct {
         switch (lay.experts) {
             .fitq2 => |static_bank| {
                 var bank = overlap_bank orelse if (fitq2_staged) static_bank.staged() else static_bank;
-                if (overlap_bank == null and m_tokens <= 16 and pairs <= fitq2_experts.DecodeStage.max_pairs) {
+                if (overlap_bank == null and m_tokens <= 21 and pairs <= fitq2_experts.DecodeStage.max_pairs) {
                     if (rk.fitq2_decode_stage) |stage| {
                         const pager = rk.w.fitq2_pager.?;
                         if (pager.idlePrefillBank()) |loan| {
@@ -9133,7 +9133,7 @@ pub const Runner = struct {
                     }
                     if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 6, &t_ph, use_gpu_ts, &ts_len);
 
-                    if (!fitq2_stage and parity_graph == null and m_tokens >= 2 and m_tokens <= 16 and
+                    if (!fitq2_stage and parity_graph == null and m_tokens >= 2 and m_tokens <= 21 and
                         pairs <= fitq2_experts.DecodeStage.max_pairs and lay.experts == .fitq2)
                     {
                         const bank = lay.experts.fitq2;
