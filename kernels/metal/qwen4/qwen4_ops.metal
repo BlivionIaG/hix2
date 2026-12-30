@@ -14,6 +14,7 @@
 #include "hix2_metal_common.h"
 #include "hix2_metal_epilogue.h"
 #include "hix2_metal_fwht.h"
+#include "hix2_metal_gdn.h"
 #include "hix2_metal_moe_sort.h"
 #include "hix2_metal_mtp_w8.h"
 #include "hix2_metal_nax.h"
@@ -1976,33 +1977,18 @@ kernel void hix2_qwen4_gdn_conv_silu_batch_f16(
     constant Hix2MetalGdnConvSiluBatchArgs& args [[buffer(0)]],
     uint3 bg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-    const uint b = bg.y;
-    const uint c = bg.x * 256u + tid;
-    if (b >= args.batch_count || c >= args.channels || args.kernel_size != 4u) return;
-    const uint C = args.channels;
-    device uint16_t* qkv = reinterpret_cast<device uint16_t*>(args.qkv_io_va) + uint64_t(args.tok_offs[b]) * C;
-    const device uint16_t* cw = reinterpret_cast<const device uint16_t*>(args.conv_w_va) + uint64_t(c) * 4u;
-    device uint16_t* st = reinterpret_cast<device uint16_t*>(args.conv_state_vas[b]) + uint64_t(c) * 3u;
-    const float w0 = hix2_h_bits2f(cw[0]);
-    const float w1 = hix2_h_bits2f(cw[1]);
-    const float w2 = hix2_h_bits2f(cw[2]);
-    const float w3 = hix2_h_bits2f(cw[3]);
-    uint16_t h0 = st[0], h1 = st[1], h2 = st[2];
-    const uint mt = args.m_tokens[b];
-    for (uint t = 0u; t < mt; ++t) {
-        const uint64_t idx = uint64_t(t) * C + c;
-        const uint16_t xb = qkv[idx];
-        const float y = w0 * hix2_h_bits2f(h0) + w1 * hix2_h_bits2f(h1) + w2 * hix2_h_bits2f(h2) + w3 * hix2_h_bits2f(xb);
-        h0 = h1;
-        h1 = h2;
-        h2 = xb;
-        qkv[idx] = hix2_f2h_bits(q4_silu(y));
+    uint64_t st_vas[4];
+    uint32_t toffs[4];
+    uint32_t mtoks[4];
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        st_vas[i] = args.conv_state_vas[i];
+        toffs[i] = args.tok_offs[i];
+        mtoks[i] = args.m_tokens[i];
     }
-    if (args.update_state != 0u) {
-        st[0] = h0;
-        st[1] = h1;
-        st[2] = h2;
-    }
+    hix2_metal::kir_metal_gdn_conv_silu_k4_batch(
+        args.qkv_io_va, args.conv_w_va, st_vas, toffs, mtoks,
+        args.batch_count, args.channels, args.kernel_size, args.update_state, bg, tid);
 }
 
 // 2D out-of-place causal depthwise conv1d (K=4) + SiLU for prefill (1,051 GB/s on M5U, 12.8x vs 1D).
@@ -2326,90 +2312,21 @@ kernel void hix2_qwen4_gdn_rec_reg_batched_f32(
     threadgroup float s_q[128];
     threadgroup float s_k[128];
     threadgroup float s_red[8];
-
-    const uint b = bg.z;
-    const uint hv = bg.x;
-    const uint j_blk = bg.y;
-    const uint n_jblk = grid_dim.y;
-    if (b >= args.batch_count || hv >= args.num_v_heads || args.head_dim != 128u || n_jblk == 0u) return;
-
-    const uint wave = tid >> 5;
-    const uint lane = tid & 31u;
-    const uint hk = hv / (args.num_v_heads / args.num_k_heads);
-    const uint k_off = args.num_k_heads * 128u;
-    const uint v_off = 2u * k_off;
-    const uint qkv_stride = v_off + args.num_v_heads * 128u;
-    const uint y_stride = args.num_v_heads * 128u;
-    const uint64_t toff = uint64_t(args.tok_offs[b]);
-    const uint m_tok = args.m_tokens[b];
-
-    const device uint16_t* qkv_base = reinterpret_cast<const device uint16_t*>(args.qkv_va) + toff * qkv_stride;
-    const device uint16_t* a_base = reinterpret_cast<const device uint16_t*>(args.a_va) + toff * args.num_v_heads;
-    const device uint16_t* b_base = reinterpret_cast<const device uint16_t*>(args.b_va) + toff * args.num_v_heads;
-    const device float* a_log_p = reinterpret_cast<const device float*>(args.a_log_va);
-    const device uint16_t* dt_bias_p = reinterpret_cast<const device uint16_t*>(args.dt_bias_va);
-    device float* state_base = reinterpret_cast<device float*>(args.state_io_vas[b]) + uint64_t(hv) * 128u * 128u;
-    device float* y_raw_base = reinterpret_cast<device float*>(args.y_raw_va) + toff * y_stride;
-
-    const float neg_exp_a_log = -exp(a_log_p[hv]);
-    const float dt_b = hix2_h_bits2f(dt_bias_p[hv]);
-
-    const uint total_waves = n_jblk * 4u;
-    const uint j_base = j_blk * 4u + wave;
-    float4 s_reg[4];
-    uint n_owned = 0u;
-    for (uint j = j_base; j < 128u && n_owned < 4u; j += total_waves) {
-        s_reg[n_owned++] = *(reinterpret_cast<device const float4*>(state_base + uint64_t(j) * 128u) + lane);
+    uint64_t st_vas[4];
+    uint32_t toffs[4];
+    uint32_t mtoks[4];
+    #pragma unroll
+    for (uint i = 0u; i < 4u; ++i) {
+        st_vas[i] = args.state_io_vas[i];
+        toffs[i] = args.tok_offs[i];
+        mtoks[i] = args.m_tokens[i];
     }
-
-    for (uint t = 0u; t < m_tok; ++t) {
-        const device uint16_t* qkv_row = qkv_base + uint64_t(t) * qkv_stride;
-        const float qf = hix2_h_bits2f(qkv_row[hk * 128u + tid]);
-        const float kf = hix2_h_bits2f(qkv_row[k_off + hk * 128u + tid]);
-        const float qw = simd_sum(qf * qf);
-        const float kw = simd_sum(kf * kf);
-        if (lane == 0u) {
-            s_red[wave] = qw;
-            s_red[4u + wave] = kw;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float inv_q = rsqrt((s_red[0] + s_red[1] + s_red[2] + s_red[3]) + args.eps) * args.q_scale;
-        const float inv_k = rsqrt((s_red[4] + s_red[5] + s_red[6] + s_red[7]) + args.eps);
-        s_q[tid] = qf * inv_q;
-        s_k[tid] = kf * inv_k;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const float av = hix2_h_bits2f(a_base[uint64_t(t) * args.num_v_heads + hv]);
-        const float bv = hix2_h_bits2f(b_base[uint64_t(t) * args.num_v_heads + hv]);
-        const float x_dt = av + dt_b;
-        const float sp = (x_dt > 20.0f) ? x_dt : log(1.0f + exp(x_dt));
-        const float decay = exp(neg_exp_a_log * sp);
-        const float beta = 1.0f / (1.0f + exp(-bv));
-
-        const float4 k4 = *reinterpret_cast<const threadgroup float4*>(&s_k[lane * 4u]);
-        const float4 q4 = *reinterpret_cast<const threadgroup float4*>(&s_q[lane * 4u]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const device uint16_t* v_row = qkv_row + v_off + hv * 128u;
-        device float* y_row = y_raw_base + uint64_t(t) * y_stride + hv * 128u;
-
-        for (uint r = 0u; r < n_owned; ++r) {
-            const uint j = j_base + r * total_waves;
-            float4 s4 = s_reg[r] * decay;
-            const float v_pred = simd_sum(dot(s4, k4));
-            const float delta = beta * (hix2_h_bits2f(v_row[j]) - v_pred);
-            s4 = fma(float4(delta), k4, s4);
-            s_reg[r] = s4;
-            const float yj = simd_sum(dot(s4, q4));
-            if (lane == 0u) y_row[j] = yj;
-        }
-    }
-
-    if (args.update_state != 0u) {
-        for (uint r = 0u; r < n_owned; ++r) {
-            const uint j = j_base + r * total_waves;
-            *(reinterpret_cast<device float4*>(state_base + uint64_t(j) * 128u) + lane) = s_reg[r];
-        }
-    }
+    hix2_metal::kir_metal_gdn_rec_reg_d128_batch(
+        args.qkv_va, args.a_va, args.b_va, args.a_log_va, args.dt_bias_va, args.y_raw_va,
+        st_vas, toffs, mtoks,
+        args.batch_count, args.num_k_heads, args.num_v_heads, args.head_dim,
+        args.update_state, args.eps, args.q_scale,
+        grid_dim, bg, tid, s_q, s_k, s_red);
 }
 
 // -----------------------------------------------------------------------------
