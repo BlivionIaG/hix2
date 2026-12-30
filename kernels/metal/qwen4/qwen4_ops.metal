@@ -1656,6 +1656,94 @@ kernel void hix2_qwen4_hc_up_gate_mix_copy_s_quant_a8_blk128_f16(
         args.hidden_size, args.hc_count, args.inv_hc, bg, tid, tg);
 }
 
+struct Hix2Qwen4HcUpGateMixQuantMArgs {
+    uint64_t hc_u_va;
+    uint64_t up_w_va;
+    uint64_t s_hat_va;
+    uint64_t out_va;
+    uint64_t sign_in_va;
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint64_t out_sum_va;
+    uint64_t ctr_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t hc_count;
+    float inv_hc;
+};
+
+// Multi-M fused HC up_gate_mix + FWHT128 int8 quant (M=2..8, HC=4, R=256, H multiple of 128).
+// Grid: (H/32, M, 1), Threadgroup: (128, 1, 1) — 4 TGs per (token, 128-col block), MOD=4 coherent
+// atomic_uint* handoff. Replaces hc_up_gate_mix_f16 + fitq2_quant_a8_blk128 (1.26x-1.65x on M5U).
+kernel void hix2_qwen4_hc_up_gate_mix_quant_a8_blk128_m_f16(
+    constant Hix2Qwen4HcUpGateMixQuantMArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint t = bg.y;
+    const uint H = args.hidden_size;
+    if (t >= args.m_tokens || bg.x * 32u >= H) return;
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint col_base = bg.x * 32u + wave * 8u;
+    const uint4 u4 = reinterpret_cast<const device uint4*>(args.hc_u_va + uint64_t(t) * 512ull)[lane];
+    const device uint4* w4_base = reinterpret_cast<const device uint4*>(args.up_w_va);
+    const device uint16_t* sh_row = reinterpret_cast<const device uint16_t*>(args.s_hat_va) + uint64_t(t) * 4u * H;
+    float out_f[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint c = 0u; c < 4u; ++c) {
+        const uint4 sv = *reinterpret_cast<const device uint4*>(sh_row + uint64_t(c) * H + col_base);
+        const half2 sh0 = as_type<half2>(sv.x), sh1 = as_type<half2>(sv.y);
+        const half2 sh2 = as_type<half2>(sv.z), sh3 = as_type<half2>(sv.w);
+        const float sh_f[8] = {
+            float(sh0.x), float(sh0.y), float(sh1.x), float(sh1.y),
+            float(sh2.x), float(sh2.y), float(sh3.x), float(sh3.y)
+        };
+        const uint64_t wb = uint64_t(c * H + col_base) * 32u + lane;
+        #pragma unroll
+        for (uint q = 0u; q < 8u; ++q) {
+            const float logit = simd_sum(hix2_dot_u4_f16(u4, w4_base[wb + uint64_t(q) * 32u], 0.0f));
+            out_f[q] = fma(1.0f / (1.0f + exp(-logit)), sh_f[q], out_f[q]);
+        }
+    }
+    const uint k_blk = H >> 7;
+    if (lane == 0u) {
+        device atomic_uint* o_u32 = reinterpret_cast<device atomic_uint*>(args.out_va) + ((uint64_t(t) * H + col_base) >> 1);
+        atomic_store_explicit(o_u32 + 0u, as_type<uint32_t>(half2(half(out_f[0] * args.inv_hc), half(out_f[1] * args.inv_hc))), memory_order_relaxed);
+        atomic_store_explicit(o_u32 + 1u, as_type<uint32_t>(half2(half(out_f[2] * args.inv_hc), half(out_f[3] * args.inv_hc))), memory_order_relaxed);
+        atomic_store_explicit(o_u32 + 2u, as_type<uint32_t>(half2(half(out_f[4] * args.inv_hc), half(out_f[5] * args.inv_hc))), memory_order_relaxed);
+        atomic_store_explicit(o_u32 + 3u, as_type<uint32_t>(half2(half(out_f[6] * args.inv_hc), half(out_f[7] * args.inv_hc))), memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    if (wave == 0u) {
+        const uint32_t kb = bg.x >> 2;
+        const uint32_t ctr_idx = t * k_blk + kb;
+        uint32_t is_last = 0u;
+        if (lane == 0u) {
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            const uint32_t old = atomic_fetch_add_explicit(
+                reinterpret_cast<device atomic_uint*>(args.ctr_va) + ctr_idx, 1u, memory_order_relaxed);
+            is_last = (((old + 1u) & 3u) == 0u) ? 1u : 0u;
+            if (is_last) {
+                atomic_store_explicit(reinterpret_cast<device atomic_uint*>(args.ctr_va) + ctr_idx, 0u, memory_order_relaxed);
+            }
+        }
+        if (simd_broadcast_first(is_last) != 0u) {
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            device atomic_uint* o_u32 = reinterpret_cast<device atomic_uint*>(args.out_va) + ((uint64_t(t) * H + kb * 128u + lane * 4u) >> 1);
+            const half2 h0 = as_type<half2>(atomic_load_explicit(o_u32 + 0u, memory_order_relaxed));
+            const half2 h1 = as_type<half2>(atomic_load_explicit(o_u32 + 1u, memory_order_relaxed));
+            float v[4] = { float(h0.x), float(h0.y), float(h1.x), float(h1.y) };
+            hix2_metal::kir_metal_fitq2_fwht128_quant_wave(
+                v,
+                (args.sign_in_va != 0ull) ? reinterpret_cast<device const uint32_t*>(args.sign_in_va) : nullptr,
+                reinterpret_cast<device uint32_t*>(args.out_i8_va) + uint64_t(t) * (H >> 2),
+                reinterpret_cast<device float*>(args.out_sc_va) + uint64_t(t) * k_blk,
+                reinterpret_cast<device int32_t*>(args.out_sum_va) + uint64_t(t) * k_blk,
+                kb,
+                lane);
+        }
+    }
+}
+
 // -----------------------------------------------------------------------------
 // 3. Per-Layer Embeddings (PLE)
 // -----------------------------------------------------------------------------
