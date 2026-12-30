@@ -1508,10 +1508,20 @@ kernel void hix2_v7_gemm_plain8_nax_32x64(
     uint3 tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
 #if HIX2_METAL_HAS_NAX
-    threadgroup int8_t tg_a[32 * 64];
-    threadgroup int8_t tg_b[64 * 64];
-    threadgroup int32_t tg_c[32 * 64]; // 8 KiB, total 14 KiB
-    hix2_v7_gemm_plain8_nax_impl<32, 64, 64, 4>(args, tg_id.x, tg_id.y, tid, tg_a, tg_b, tg_c);
+    // Union A+B (12 KiB at BK=128) with C (8 KiB): smaller than BK=64 (14 KiB) and half the barriers (1.26x on gdn_qkv, bit-exact).
+    threadgroup union {
+        struct {
+            int8_t A[32 * 128];
+            int8_t B[64 * 128];
+        } ab;
+        int32_t C[32 * 64];
+    } s_mem;
+    const uint32_t k_cols = reinterpret_cast<device const Hix2Hi2V7Desc*>(args.desc_va)->k_cols;
+    if ((k_cols & 127u) == 0u) {
+        hix2_v7_gemm_plain8_nax_impl<32, 64, 128, 4>(args, tg_id.x, tg_id.y, tid, s_mem.ab.A, s_mem.ab.B, s_mem.C);
+    } else {
+        hix2_v7_gemm_plain8_nax_impl<32, 64, 64, 4>(args, tg_id.x, tg_id.y, tid, s_mem.ab.A, s_mem.ab.B, s_mem.C);
+    }
 #else
     threadgroup int8_t tg_a[16 * 32];
     threadgroup int8_t tg_b[32 * 32];
