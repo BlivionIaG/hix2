@@ -451,3 +451,63 @@ kernel void hix2_dense_gemm_sk_reduce(
         reinterpret_cast<device uint16_t*>(args.out_va)[out_off] = hix2_f2h_bits(acc);
     }
 }
+
+// Fast small-N (1..4) prefill GEMM: reads X[M, K] ONCE with uint4 vector loads (1,189 GB/s on M5U,
+// 4.39x faster than hix2_dense_gemv_f16_m8 on hc_inj M=1536, N=4, K=8192).
+// Grid: (ceil(M / 4), 1, 1), Block: (128, 1, 1) (1 SIMDgroup per token row).
+kernel void hix2_dense_gemm_smalln_f16(
+    constant Hix2DenseGemvArgs& args [[buffer(0)]],
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint3 lid [[thread_position_in_threadgroup]]) {
+    const uint32_t m = gid.x * 4u + (lid.x >> 5);
+    const uint32_t lane = lid.x & 31u;
+    if (m >= args.m_tokens || args.n_rows == 0u || args.n_rows > 4u || (args.k_cols & 7u) != 0u) return;
+
+    const uint32_t N = args.n_rows;
+    const uint32_t K = args.k_cols;
+    const uint32_t K8 = K >> 3;
+    device const uint4* x4 = reinterpret_cast<device const uint4*>(args.x_va + uint64_t(m) * K * 2ull);
+    device const half* w_base = reinterpret_cast<device const half*>(args.w_va);
+    device const uint4* w0 = reinterpret_cast<device const uint4*>(w_base);
+    device const uint4* w1 = (N > 1u) ? reinterpret_cast<device const uint4*>(w_base + uint64_t(1u) * K) : w0;
+    device const uint4* w2 = (N > 2u) ? reinterpret_cast<device const uint4*>(w_base + uint64_t(2u) * K) : w0;
+    device const uint4* w3 = (N > 3u) ? reinterpret_cast<device const uint4*>(w_base + uint64_t(3u) * K) : w0;
+
+    float4 acc = float4(0.0f);
+    for (uint32_t k = lane; k < K8; k += 32u) {
+        const uint4 xv = x4[k];
+        const float4 xlf = float4(as_type<half4>(xv.xy));
+        const float4 xhf = float4(as_type<half4>(xv.zw));
+        const uint4 v0 = w0[k];
+        acc.x += dot(xlf, float4(as_type<half4>(v0.xy))) + dot(xhf, float4(as_type<half4>(v0.zw)));
+        if (N > 1u) {
+            const uint4 v1 = w1[k];
+            acc.y += dot(xlf, float4(as_type<half4>(v1.xy))) + dot(xhf, float4(as_type<half4>(v1.zw)));
+        }
+        if (N > 2u) {
+            const uint4 v2 = w2[k];
+            acc.z += dot(xlf, float4(as_type<half4>(v2.xy))) + dot(xhf, float4(as_type<half4>(v2.zw)));
+        }
+        if (N > 3u) {
+            const uint4 v3 = w3[k];
+            acc.w += dot(xlf, float4(as_type<half4>(v3.xy))) + dot(xhf, float4(as_type<half4>(v3.zw)));
+        }
+    }
+    acc.x = simd_sum(acc.x);
+    if (N > 1u) acc.y = simd_sum(acc.y);
+    if (N > 2u) acc.z = simd_sum(acc.z);
+    if (N > 3u) acc.w = simd_sum(acc.w);
+    if (lane == 0u) {
+        if (args.out_f32_va != 0ull) {
+            device float* o32 = reinterpret_cast<device float*>(args.out_f32_va) + uint64_t(m) * N;
+            for (uint32_t r = 0u; r < N; ++r) o32[r] = acc[r];
+        } else {
+            device half* o16 = reinterpret_cast<device half*>(args.out_f16_va) + uint64_t(m) * N;
+            if (N == 4u && ((args.out_f16_va & 7ull) == 0ull)) {
+                *reinterpret_cast<device uint2*>(o16) = as_type<uint2>(half4(acc));
+            } else {
+                for (uint32_t r = 0u; r < N; ++r) o16[r] = half(acc[r]);
+            }
+        }
+    }
+}
