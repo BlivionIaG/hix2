@@ -771,6 +771,47 @@ fn quantizeF32RowsSliceToMtpW8Buffers(
     }
 }
 
+fn quantizeExactPleShard(
+    dtype: fitq.ExactDType,
+    data: []const u8,
+    rows: usize,
+    head_dim: usize,
+    i8_dst: []u8,
+    sc_u16_dst: []u16,
+) bool {
+    const bsz = dtype.byteSize();
+    if (data.len < rows * head_dim * bsz) return false;
+    switch (dtype) {
+        .BF16, .F16, .F32 => {},
+        else => return false,
+    }
+    var row_f32: [512]f32 = undefined;
+    if (head_dim > row_f32.len) return false;
+    const row_buf = row_f32[0..head_dim];
+    for (0..rows) |r| {
+        const off = r * head_dim * bsz;
+        switch (dtype) {
+            .BF16 => for (0..head_dim) |c| {
+                row_buf[c] = fitq.bf16ToF32(std.mem.readInt(u16, data[off + c * 2 ..][0..2], .little));
+            },
+            .F16 => for (0..head_dim) |c| {
+                row_buf[c] = fitq.f16ToF32(std.mem.readInt(u16, data[off + c * 2 ..][0..2], .little));
+            },
+            .F32 => for (0..head_dim) |c| {
+                row_buf[c] = @bitCast(std.mem.readInt(u32, data[off + c * 4 ..][0..4], .little));
+            },
+            else => unreachable,
+        }
+        sc_u16_dst[r] = quantizeRowI8WithF16Scale(row_buf, i8_dst[r * head_dim ..][0..head_dim]);
+    }
+    return true;
+}
+
+fn pleWorkerCount(n_parts: usize) usize {
+    const cpu_n = std.Thread.getCpuCount() catch 4;
+    return @min(n_parts, @min(@max(cpu_n, 1), 16));
+}
+
 pub fn loadQwen4WeightsFromSource(
     comptime SourceT: type,
     allocator: std.mem.Allocator,
@@ -1898,6 +1939,8 @@ pub fn loadQwen4WeightsFromSource(
                             const sc_u16 = @as([*]u16, @ptrCast(@alignCast(sc_buf.ptr)))[0..rows];
                             if (smeta.direct_u8) |du| {
                                 fillU8AndF16ScaleFromDirect(du, rows, head_dim, i8_buf, sc_u16);
+                            } else if (smeta.exact_dtype != null and quantizeExactPleShard(smeta.exact_dtype.?, smeta.exact_data, rows, head_dim, i8_buf, sc_u16)) {
+                                // Quantized directly without temporary FP32 buffer.
                             } else {
                                 const f32_rows = try src.decodeToF32Alloc(allocator, sname);
                                 defer allocator.free(f32_rows);
@@ -1936,6 +1979,8 @@ pub fn loadQwen4WeightsFromSource(
                     }
                 };
                 if (tp_rank == 0) {
+                    const metas = try allocator.alloc(RecordMeta, n_parts);
+                    defer allocator.free(metas);
                     for (0..n_parts) |s| {
                         const sname = try std.fmt.bufPrint(&nbuf, "{s}{d}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ nm.layers, l, s });
                         const smeta = try src.lookupMeta(sname);
@@ -1947,15 +1992,7 @@ pub fn loadQwen4WeightsFromSource(
                         errdefer allocator.free(sc_buf);
 
                         const sc_u16 = @as([*]u16, @ptrCast(@alignCast(sc_buf.ptr)))[0..rows];
-                        if (smeta.direct_u8) |du| {
-                            fillU8AndF16ScaleFromDirect(du, rows, head_dim, i8_buf, sc_u16);
-                        } else {
-                            const f32_rows = try src.decodeToF32Alloc(allocator, sname);
-                            defer allocator.free(f32_rows);
-                            for (0..rows) |r| {
-                                sc_u16[r] = quantizeRowI8WithF16Scale(f32_rows[r * head_dim ..][0..head_dim], i8_buf[r * head_dim ..][0..head_dim]);
-                            }
-                        }
+                        metas[s] = smeta;
                         i8_allocs[s] = i8_buf;
                         sc_allocs[s] = sc_buf;
                         loaded_sh = s + 1;
@@ -1966,6 +2003,76 @@ pub fn loadQwen4WeightsFromSource(
                             .row_scale_f16 = sc_u16,
                         };
                     }
+                    const PleShardJob = struct {
+                        src: *const SourceT,
+                        layers_prefix: []const u8,
+                        layer_idx: usize,
+                        head_dim: usize,
+                        metas: []const RecordMeta,
+                        i8_allocs: []const []align(64) u8,
+                        sc_allocs: []const []align(64) u8,
+                        next_s: std.atomic.Value(usize) = .init(0),
+                        failed: std.atomic.Value(bool) = .init(false),
+                        err_slot: ?anyerror = null,
+
+                        fn fail(job: *@This(), err: anyerror) void {
+                            if (!job.failed.swap(true, .acq_rel)) job.err_slot = err;
+                        }
+
+                        fn run(job: *@This()) void {
+                            const talloc = std.heap.page_allocator;
+                            var nb: [256]u8 = undefined;
+                            while (!job.failed.load(.acquire)) {
+                                const s = job.next_s.fetchAdd(1, .monotonic);
+                                if (s >= job.metas.len) break;
+                                const smeta = job.metas[s];
+                                const rows: usize = smeta.shape[0];
+                                const i8_buf = job.i8_allocs[s];
+                                const sc_u16 = @as([*]u16, @ptrCast(@alignCast(job.sc_allocs[s].ptr)))[0..rows];
+                                if (smeta.direct_u8) |du| {
+                                    fillU8AndF16ScaleFromDirect(du, rows, job.head_dim, i8_buf, sc_u16);
+                                } else if (smeta.exact_dtype != null and quantizeExactPleShard(smeta.exact_dtype.?, smeta.exact_data, rows, job.head_dim, i8_buf, sc_u16)) {
+                                    // Direct zero-temp-alloc quantization done.
+                                } else {
+                                    const sname = std.fmt.bufPrint(&nb, "{s}{d}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ job.layers_prefix, job.layer_idx, s }) catch |err| {
+                                        job.fail(err);
+                                        return;
+                                    };
+                                    const f32_rows = job.src.decodeToF32Alloc(talloc, sname) catch |err| {
+                                        job.fail(err);
+                                        return;
+                                    };
+                                    defer talloc.free(f32_rows);
+                                    for (0..rows) |r| {
+                                        sc_u16[r] = quantizeRowI8WithF16Scale(f32_rows[r * job.head_dim ..][0..job.head_dim], i8_buf[r * job.head_dim ..][0..job.head_dim]);
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    var pjob = PleShardJob{
+                        .src = src,
+                        .layers_prefix = nm.layers,
+                        .layer_idx = l,
+                        .head_dim = head_dim,
+                        .metas = metas,
+                        .i8_allocs = i8_allocs,
+                        .sc_allocs = sc_allocs,
+                    };
+                    const nw = pleWorkerCount(n_parts);
+                    if (nw <= 1) {
+                        pjob.run();
+                    } else {
+                        var threads: [16]?std.Thread = @splat(null);
+                        for (0..nw - 1) |ti| {
+                            threads[ti] = std.Thread.spawn(.{}, PleShardJob.run, .{&pjob}) catch null;
+                        }
+                        pjob.run();
+                        for (threads[0 .. nw - 1]) |t_opt| {
+                            if (t_opt) |th| th.join();
+                        }
+                    }
+                    if (pjob.err_slot) |err| return err;
                 }
                 backing = .{ .ram = .{ .views = views, .i8_allocs = i8_allocs, .scale_allocs = sc_allocs } };
             }
@@ -2493,4 +2600,46 @@ test "fitq_common stage slicing partitions embed, layers, and head for PP=2" {
     const st1_mtp_host_emb = try estimateStageWeightsVramBytesExFromSource(MockSource, &src, &mc, st1, 1, true, false, true, opts);
     try std.testing.expect(st1_mtp_host_emb > st1_host_emb);
     try std.testing.expect(st1_mtp_dev_emb > st1_mtp_host_emb);
+}
+
+test "quantizeExactPleShard matches decodeExactDataToF32Alloc bit-for-bit" {
+    const a = std.testing.allocator;
+    const rows: usize = 5;
+    const dim: usize = 128;
+    const elems: usize = rows * dim;
+    inline for (.{ fitq.ExactDType.BF16, fitq.ExactDType.F16, fitq.ExactDType.F32 }) |dt| {
+        const bsz = dt.byteSize();
+        const raw = try a.alloc(u8, elems * bsz);
+        defer a.free(raw);
+        var state: u32 = 0x1357_9BDF;
+        for (0..elems) |i| {
+            const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(xorshift32(&state) % 2001)) - 1000)) * 0.003;
+            switch (dt) {
+                .BF16 => {
+                    const bits: u32 = @bitCast(v);
+                    std.mem.writeInt(u16, raw[i * 2 ..][0..2], @intCast(bits >> 16), .little);
+                },
+                .F16 => std.mem.writeInt(u16, raw[i * 2 ..][0..2], @bitCast(@as(f16, @floatCast(v))), .little),
+                .F32 => std.mem.writeInt(u32, raw[i * 4 ..][0..4], @bitCast(v), .little),
+                else => unreachable,
+            }
+        }
+        const f32_ref = try fitq.FitqFile.decodeExactDataToF32Alloc(a, dt, raw, elems);
+        defer a.free(f32_ref);
+        const ref_i8 = try a.alloc(u8, elems);
+        defer a.free(ref_i8);
+        const ref_sc = try a.alloc(u16, rows);
+        defer a.free(ref_sc);
+        for (0..rows) |r| {
+            ref_sc[r] = quantizeRowI8WithF16Scale(f32_ref[r * dim ..][0..dim], ref_i8[r * dim ..][0..dim]);
+        }
+
+        const got_i8 = try a.alloc(u8, elems);
+        defer a.free(got_i8);
+        const got_sc = try a.alloc(u16, rows);
+        defer a.free(got_sc);
+        try std.testing.expect(quantizeExactPleShard(dt, raw, rows, dim, got_i8, got_sc));
+        try std.testing.expectEqualSlices(u8, ref_i8, got_i8);
+        try std.testing.expectEqualSlices(u16, ref_sc, got_sc);
+    }
 }
