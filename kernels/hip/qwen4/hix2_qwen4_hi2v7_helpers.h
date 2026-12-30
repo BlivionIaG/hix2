@@ -466,11 +466,10 @@ __device__ __forceinline__ void qwen4_v7_plain8_aos_wmma_wave(
 #else
             const bool use_lds = AllowLds && (lds_x_buf != nullptr);
             if (use_lds) {
-                L_CPTR(uint4) lds_x = reinterpret_cast<L_CPTR(uint4)>(lds_x_buf);
                 const uint32_t lds_base_u4 = xr_safe * staged_kt;
                 #pragma unroll 1
                 for (uint32_t kt = sk_part; kt < n_kt; kt += sk_splits) {
-                    const uint4 xv_c = lds_x[lds_base_u4 + kt];
+                    const uint4 xv_c = lds_x_buf[lds_base_u4 + kt];
                     const hix2_kir::kir_u32x4 wv_c = hix2_kir::kir_load_u32x4_slc(W + w_off);
                     acc = hix2_kir::kir_wmma_i32_s8(
                         i32x4{static_cast<int>(xv_c.x), static_cast<int>(xv_c.y), static_cast<int>(xv_c.z), static_cast<int>(xv_c.w)},
