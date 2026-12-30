@@ -5165,7 +5165,7 @@ pub const Qwen4Engine = struct {
             if (it.slot_idx >= self.slots.len) return error.InvalidSlot;
             const sl = &self.slots[it.slot_idx];
             tok_bufs[bi] = .{it.token};
-            if (self.w.num_ple_layers > 0) {
+            if (self.w.num_ple_layers > 0 or (do_sample and shouldSyncPpMtp(self.mtp != null, it.sampling))) {
                 if (sl.history.items.len > it.pos_start) {
                     sl.history.items.len = it.pos_start;
                 }
@@ -5189,12 +5189,38 @@ pub const Qwen4Engine = struct {
                 .tokens = &tok_bufs[bi],
                 .pos_start = it.pos_start,
                 .do_sample = do_sample,
+                .is_decode = true,
                 .sampling = it.sampling,
             };
         }
         self.pp_seq = if (pp_seq == 0) 1 else pp_seq;
         const out_slice: []u32 = if (do_sample) out_tokens[0..items.len] else dummy_out[0..items.len];
         try forward.forwardBatch(self, batch_items[0..items.len], out_slice);
+        if (do_sample and self.mtp != null) {
+            const mt = &(self.mtp.?);
+            var sync_cands: [pp_coord.MAX_COORD_SEQS]types.StepCandidate = undefined;
+            var n_sync: usize = 0;
+            for (items, 0..) |it, bi| {
+                if (!shouldSyncPpMtp(true, it.sampling)) continue;
+                const sl = &self.slots[it.slot_idx];
+                try sl.history.append(self.allocator, out_slice[bi]);
+                self.batch_tok_offs[n_sync] = @intCast(bi);
+                sync_cands[n_sync] = .{
+                    .slot_idx = it.slot_idx,
+                    .req_id = sl.req_id,
+                    .pos_start = it.pos_start,
+                    .len = 1,
+                    .is_decode = true,
+                    .is_last = false,
+                    .do_sample = true,
+                    .sampling = it.sampling,
+                };
+                n_sync += 1;
+            }
+            if (n_sync > 0) {
+                try mt.syncBatchStep(self, sync_cands[0..n_sync]);
+            }
+        }
         for (items) |it| {
             const sl = &self.slots[it.slot_idx];
             sl.processed_pos = it.pos_start + 1;
@@ -5226,6 +5252,9 @@ pub const Qwen4Engine = struct {
         if (slot_idx >= self.slots.len or max_draft == 0 or out_drafts.len == 0) return 0;
         const sl = &self.slots[slot_idx];
         const ms = &mt.slots[slot_idx];
+        if (ms.last_req_id == sl.req_id and ms.cooldown_pending > 0 and ms.synced_pos + ms.cooldown_pending == pos_before) {
+            _ = try mt.flushSlotCooldown(self, sl);
+        }
         if (ms.last_req_id != sl.req_id or !ms.next_draft_valid or ms.synced_pos != pos_before) return 0;
         const prof_pp = (std.c.getenv("HIX2_MTP_PROF") != null);
         const t0 = if (prof_pp) util.nowNs() else 0;
