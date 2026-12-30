@@ -292,6 +292,7 @@ pub fn buildMoeRouterTopkSoftmax(allocator: std.mem.Allocator) !ast.Kernel {
     const p_scale = try b.addParam("route_scale", .scalar, .f32);
 
     const s_probs = try b.addLds("s_probs", .f32, 256);
+    const s_sel_wts = try b.addLds("s_sel_wts", .f32, 256);
 
     const tok_d = try b.declVar("tok", .u32, false, try b.blockId(.x));
     const lane_d = try b.declVar("lane", .u32, false, try b.laneId());
@@ -361,10 +362,10 @@ pub fn buildMoeRouterTopkSoftmax(allocator: std.mem.Allocator) !ast.Kernel {
     }
 
     const mask_sel = try b.storeLds(s_probs, try b.varRef(cand_e_d.var_id), try b.constF32(-1.0e30));
+    const st_sel_wt = try b.storeLds(s_sel_wts, try b.varRef(ik), try b.varRef(best_v_d.var_id));
     const out_slot = try b.bin(.add, try b.varRef(out_base_d.var_id), try b.varRef(ik));
     const st_id = try b.storeGlobal(p_out_ids, out_slot, try b.varRef(cand_e_d.var_id), .cached);
-    const st_wt = try b.storeGlobal(p_out_wts, out_slot, try b.varRef(best_v_d.var_id), .cached);
-    const if_lane0 = try b.ifStmt(try b.bin(.eq, try b.varRef(lane_d.var_id), try b.constU32(0)), &.{ mask_sel, st_id, st_wt }, &.{});
+    const if_lane0 = try b.ifStmt(try b.bin(.eq, try b.varRef(lane_d.var_id), try b.constU32(0)), &.{ mask_sel, st_sel_wt, st_id }, &.{});
     const add_sel = try b.assign(sel_sum_d.var_id, try b.bin(.add, try b.varRef(sel_sum_d.var_id), try b.varRef(best_v_d.var_id)));
     const bar_sel = try b.barrier();
 
@@ -384,7 +385,7 @@ pub fn buildMoeRouterTopkSoftmax(allocator: std.mem.Allocator) !ast.Kernel {
     );
     const iw = try b.addLoopIterVar("iw", .u32);
     const w_off = try b.bin(.add, try b.varRef(out_base_d.var_id), try b.varRef(iw));
-    const w_scaled = try b.bin(.mul, try b.loadGlobal(p_out_wts, w_off, .cached), try b.varRef(inv_sel_d.var_id));
+    const w_scaled = try b.bin(.mul, try b.loadLds(s_sel_wts, try b.varRef(iw)), try b.varRef(inv_sel_d.var_id));
     const st_ws = try b.storeGlobal(p_out_wts, w_off, w_scaled, .cached);
     const loop_scale = try b.loop(iw, try b.varRef(lane_d.var_id), try b.param(p_top_k), try b.constU32(block_threads), &.{st_ws});
 
