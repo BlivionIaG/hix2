@@ -170,7 +170,7 @@ curl -i http://127.0.0.1:8002/v1/systemone          # 204 No Content (also /alph
 
 1. `curl -sf http://127.0.0.1:8000/v1/models` returns `context_window: 262144`, `tools: true`, `reasoning: true` (`vision: true` on Qwen4 unless `--no-vision`; `vision: false` on Hy4.1).
 2. Single-turn chat (`"Reply OK"`) returns `OK` with no raw `<think>` / reasoning tag leaks.
-3. Multi-turn tool-call loop (`read` → `edit` → `bash`) completes cleanly with `finish_reason: "tool_calls"` and reports `usage.prompt_tokens_details.cached_tokens > 0` on turn 2 (Qwen4; `0` expected on Hy4.1).
+3. Multi-turn tool-call loop completes cleanly with `finish_reason: "tool_calls"` and reports `usage.prompt_tokens_details.cached_tokens > 0` on turn 2 (Qwen4; `0` expected on Hy4.1): for clients exposing `read`, `edit`, and `bash`, run `read` → `edit` → `bash`; for `bash`-only harnesses like FreeHand, run a multi-turn `bash` sequence.
 4. `c=4` concurrent Qwen4 requests complete without FIFO serialization; abort mid-stream increments `hix2_requests_cancelled_total`.
 5. For `hix2-hy41`: `temperature: 0` succeeds and `temperature: 0.2` returns `UnsupportedNonGreedySampling`; 2 concurrent requests serialize FIFO (`max_active_seqs = 1`).
 6. Context compaction triggers near `200000` tokens and `GET http://127.0.0.1:8001/v1/spotlight` returns `204`.

@@ -247,7 +247,7 @@ Runs a balanced built-in 5-domain prompt set (code, math/reasoning, structured J
 hix2 tune-experts --model /path/to/DeepSeek-V4.1 --gpus 0,1,2,3 [--corpus prompts.jsonl] [--out profile.json] [--max-tokens 64]
 ```
 
-Flags: `--model <dir>` (required), `--gpus <csv>`, `--corpus <txt|jsonl>`, `--out <path.json>`, `--max-tokens <N>` (default `64`), `--kv-cache <fp16|int8>`, `--host-embed` / `--no-host-embed`, `--host-vision` / `--no-host-vision`, `--ram-budget-mb <N>`, `--moe-offload-pct <0..100>`, `--gpu-mem-util <f>`, `--tokenizer <path>`.
+Flags: `--model <dir>` (required), `--gpus <csv>`, `--corpus <txt|jsonl>`, `--out <path.json>`, `--max-tokens <N>` (default `64`), `--kv-cache <fp16|int8>`, `--host-embed` / `--no-host-embed`, `--host-vision` / `--no-host-vision`, `--ram-budget-mb <N>`, `--moe-offload-pct <0..100>`, `--gpu-memory-utilization <f>`, `--tokenizer <path>`.
 
 ### `hix2 quality`
 

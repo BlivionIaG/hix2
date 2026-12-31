@@ -90,7 +90,7 @@ curl -s http://localhost:8000/v1/chat/completions -H "Content-Type: application/
   -d '{"model":"Qwen4-35B-A3B-hi2-v6-4bpw","max_tokens":64,"messages":[{"role":"user","content":"Hello hix2"}]}'
 ```
 
-Subcommands: `serve`, `router`, `pack`, `test`, `bench`, `quality`, `tune-experts`, `init-config`. See [docs/MANUAL.md](docs/MANUAL.md) and [docs/HARNESSES.md](docs/HARNESSES.md) for all flags, harness setup, and endpoints.
+Subcommands: `serve`, `router` (see `hix2 router --help` for `--worker` flags), `pack`, `test`, `bench`, `quality`, `tune-experts`, `init-config`. See [docs/MANUAL.md](docs/MANUAL.md) and [docs/HARNESSES.md](docs/HARNESSES.md) for all flags, harness setup, and endpoints.
 
 ## Headline Performance
 
