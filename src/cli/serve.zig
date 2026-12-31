@@ -2951,7 +2951,11 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const dsv41_kv_i8: bool = (dsv41_kv_ring == 0) and (!dsv41_kv_rkv) and (c.topo.backend != .metal) and (req_kv_mode == .int8_per32 or util_mod.env.getDsv41KvI8Mode() == .on);
     const dsv41_kv_mode: kv_conv_pager.KvCacheMode = if (dsv41_kv_rkv) req_kv_mode else if (dsv41_kv_i8) .int8_per32 else .fp16;
     const is_fitq2 = c.active_model_cfg.quant_format == .fitq and c.active_model_cfg.quant_version == 2;
-    const fitq2_has_bundled_dspark = is_fitq2 and c.topo.backend != .metal and c.mtp_model_spec == null and c.speculator_mode != .none and
+    const same_dspark_dir = if (c.mtp_model_spec) |mp|
+        std.mem.eql(u8, std.mem.trimEnd(u8, mp, "/"), std.mem.trimEnd(u8, pfp, "/"))
+    else
+        false;
+    const fitq2_has_bundled_dspark = is_fitq2 and c.topo.backend != .metal and (c.mtp_model_spec == null or same_dspark_dir) and c.speculator_mode != .none and
         ds41_mtp.MtpWeights.hasFitq2MtpInPath(c.allocator, c.io, pfp);
     if (util_mod.env.fitq2_preset.active != .off) {
         if (c.tp_world != 4 or c.gpu_ids.len != 4) return error.InvalidArgs;
@@ -2970,6 +2974,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const fitq2_dspark_path = if (is_fitq2) switch (c.speculator_mode) {
         .dspark => blk: {
             if (c.mtp_model_spec) |path| {
+                if (same_dspark_dir and fitq2_has_bundled_dspark) break :blk null;
                 const draft = (try model_config.loadFromDir(c.allocator, c.io, path)) orelse {
                     try out.print("Error: deepseek41 DSpark companion directory needs a model config\n", .{});
                     return error.InvalidArgs;
