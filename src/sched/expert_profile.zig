@@ -1123,14 +1123,15 @@ pub const TrailingPrefillHeat = struct {
 
     /// Decay existing counts right by `shift` bits (e.g. `shift=1` halves old chunks)
     /// before recording a new trailing chunk.
-    pub fn beginChunk(self: *TrailingPrefillHeat, decay_shift: u6) void {
+    pub fn beginChunk(self: *TrailingPrefillHeat, decay_shift: u8) void {
         if (decay_shift >= 64) {
             @memset(self.counts, 0);
             self.has_counts = false;
         } else if (decay_shift > 0) {
+            const sh: u6 = @intCast(decay_shift);
             var any = false;
             for (self.counts) |*c| {
-                c.* >>= decay_shift;
+                c.* >>= sh;
                 if (c.* != 0) any = true;
             }
             self.has_counts = any;
