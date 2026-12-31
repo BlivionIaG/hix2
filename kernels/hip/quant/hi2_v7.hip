@@ -2248,6 +2248,7 @@ __device__ __forceinline__ void v7_gemv_plain8_sk_run(Hix2Hi2V7MatmulArgs args) 
                     d1 = hix2_kir::kir_dot4_i8(wv_cur[2], x1.z, d1);
                     acc[mb + 0] = hix2_kir::kir_dot4_i8(wv_cur[3], x0.w, d0);
                     acc[mb + 1] = hix2_kir::kir_dot4_i8(wv_cur[3], x1.w, d1);
+                    if (mb + 2 < BM) __builtin_amdgcn_sched_barrier(0);
                 }
             } else {
                 const uint4 xv = x_u4[x_off[0] + kt];
