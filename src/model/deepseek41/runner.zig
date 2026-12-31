@@ -5245,7 +5245,7 @@ pub const Runner = struct {
             else
                 fitq2_projection.RowDispatch.unchanged;
             if (!dispatch.useWide(matmul) and (tokens <= 4 or multi != null or tile != null)) {
-                const byte_va = if (tile != null and self.ranks.len == 4 and self.fitq2_byte_cache) rk.fitq2_bytes.get(fm.desc_va) else null;
+                const byte_va = if (tokens >= 4 and tile != null and self.ranks.len == 4 and self.fitq2_byte_cache) rk.fitq2_bytes.get(fm.desc_va) else null;
                 const args = abi.Hix2FitqGemvA8Args{
                     .x_i8_va = scratch.activation.va,
                     .x_sc_va = scratch.scales.va,
