@@ -279,10 +279,15 @@ pub fn canUseGroupedMoeV7Metal(
     if (w13_mats.len == 0 or w13_mats.len != w2_mats.len or w13_mats.len > 512) return false;
     if ((hidden_size & 127) != 0 or (inter_size & 127) != 0) return false;
     for (w13_mats) |m| {
+        if (!hi2_v7_loader.isGpuDirectCodec(m.uniform_cid)) return false;
+        if ((m.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0 or m.col_off != 0) return false;
         if (m.rot_in > 128 or m.rot_out != 1 or m.blk_k != 0) return false;
     }
     for (w2_mats) |m| {
-        if (m.rot_in > 128 or m.rot_out != 128 or m.blk_k != 0) return false;
+        if (!hi2_v7_loader.isGpuDirectCodec(m.uniform_cid)) return false;
+        if ((m.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0 or m.col_off != 0) return false;
+        if (m.rot_in > 128 or m.rot_out != 128 or m.blk_k != 0 or m.k_out != 0) return false;
+        if ((m.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0 and m.post_unrot_scale_va == 0) return false;
     }
     return true;
 }
@@ -491,7 +496,9 @@ pub fn dispatchMoeExpertsV7GroupedMetal(
             .flags = abi.HIX2_HI2V7_USE_SLC_BIT,
             .pad0 = 0,
         };
-        try device.submitKernelEx(q, k.moe_gemv_pair_unrot128.?, .{ hidden_size / 128, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w2_gv), null, pipe_opts);
+        // hix2_qwen4_hi2v7_moe_gemv_pair_unrot128 requires block = 8 * sk * 32 (sk >= 1 => >= 256);
+        // block=512 (sk=2) covers all 8 rt_local tiles AND enables the Metal FP32-FMA fast path.
+        try device.submitKernelEx(q, k.moe_gemv_pair_unrot128.?, .{ hidden_size / 128, pairs, 1 }, .{ 512, 1, 1 }, 0, std.mem.asBytes(&w2_gv), null, pipe_opts);
     }
 }
 
