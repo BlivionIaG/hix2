@@ -4675,26 +4675,26 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_impl(
     if constexpr (kMaxPasses == 1u) {
         if (kv_mode == HIX2_KV_MODE_FP16) {
             hix2_qsa_prefill_bm16_rdna2_p1<IsSplit, true, 8u>(s_lds, s_lds.params);
-        } else {
-            const uint32_t gqa_p1 = num_q_heads / num_kv_heads;
-            if ((use_sparse & HIX2_QSA_ATTN_SPARSE_BIT) != 0u && gqa_p1 <= 4u) {
-                hix2_qsa_prefill_bm16_rdna2_p1<IsSplit, false, 4u>(s_lds, s_lds.params);
-                if (t0 + 4u < m_tokens) {
+        } else if ((use_sparse & HIX2_QSA_ATTN_SPARSE_BIT) != 0u && (num_q_heads / num_kv_heads) <= 4u) {
+            #pragma unroll 1
+            for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                const uint32_t t_sub = t0 + sub * 4u;
+                if (t_sub >= m_tokens) break;
+                if (sub > 0u) {
                     hix2_lds_barrier();
                     if (static_cast<uint32_t>(threadIdx.x) == 0u) {
-                        const uint32_t t1 = t0 + 4u;
-                        const uint32_t p_next = (is_bidir && seq_len_total > 0u) ? (seq_len_total - 1u) : (pos_start + t1);
+                        const uint32_t p_next = (is_bidir && seq_len_total > 0u) ? (seq_len_total - 1u) : (pos_start + t_sub);
                         const uint32_t nv_next_q = (p_next + 1u) / R;
                         const uint32_t nv_next = (nv_next_q < n_vis_tot) ? nv_next_q : n_vis_tot;
-                        s_lds.params.t0 = t1;
+                        s_lds.params.t0 = t_sub;
                         s_lds.sp_st = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, nv_next * R, 0ull };
                     }
                     hix2_lds_barrier();
-                    hix2_qsa_prefill_bm16_rdna2_p1<IsSplit, false, 4u>(s_lds, s_lds.params);
                 }
-            } else {
-                hix2_qsa_prefill_bm16_rdna2_p1<IsSplit, false, 8u>(s_lds, s_lds.params);
+                hix2_qsa_prefill_bm16_rdna2_p1<IsSplit, false, 4u>(s_lds, s_lds.params);
             }
+        } else {
+            hix2_qsa_prefill_bm16_rdna2_p1<IsSplit, false, 8u>(s_lds, s_lds.params);
         }
     } else {
         if (kv_mode == HIX2_KV_MODE_FP16) {
