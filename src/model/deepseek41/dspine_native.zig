@@ -39,17 +39,10 @@ const HfFixture = struct {
         return sl.va;
     }
 
-    fn uploadF32Name(self: HfFixture, hf_name: []const u8, n: usize, fold16: bool) !u64 {
+    fn uploadF32Name(self: HfFixture, hf_name: []const u8, n: usize) !u64 {
         const buf = try a.alloc(f32, n);
         defer a.free(buf);
         try self.hf.readF32(hf_name, buf);
-        if (fold16) {
-            for (buf) |*x| {
-                var acc: f32 = 0.0;
-                inline for (0..16) |_| acc += x.*;
-                x.* = acc / 16.0;
-            }
-        }
         return self.uploadBytes(std.mem.sliceAsBytes(buf));
     }
 
@@ -245,13 +238,8 @@ const HfFixture = struct {
         }
         var nbuf: [128]u8 = undefined;
         const hname = hfTensorName(name, &nbuf) orelse return error.UnknownDSpineTensor;
-        const fold16 = comptime std.mem.eql(u8, name, "read_res_scales") or
-            std.mem.eql(u8, name, "raw_inv_temp") or
-            std.mem.eql(u8, name, "write_scales") or
-            std.mem.eql(u8, name, "rec_gate_biases") or
-            std.mem.eql(u8, name, "tail_scales");
         if (size[1] == 2) return self.uploadF16Name(hname, size[0]);
-        return self.uploadF32Name(hname, size[0], fold16);
+        return self.uploadF32Name(hname, size[0]);
     }
 
     pub fn load(self: HfFixture, name: []const u8, n: usize, width: usize) !u64 {
@@ -263,15 +251,12 @@ const HfFixture = struct {
             }
             return self.uploadBytes(std.mem.sliceAsBytes(buf));
         }
-        if (std.mem.eql(u8, name, "hn")) return self.uploadF32Name("selected_prefix_bridge.tail_h_norm.weight", n, false);
-        if (std.mem.eql(u8, name, "en")) return self.uploadF32Name("selected_prefix_bridge.tail_embed_norm.weight", n, false);
+        if (std.mem.eql(u8, name, "hn")) return self.uploadF32Name("selected_prefix_bridge.tail_h_norm.weight", n);
+        if (std.mem.eql(u8, name, "en")) return self.uploadF32Name("selected_prefix_bridge.tail_embed_norm.weight", n);
         if (std.mem.eql(u8, name, "scale")) {
             var ts: [3]f32 = undefined;
             try self.hf.readF32("selected_prefix_bridge.fp32_controls.tail_scales", &ts);
-            var v = ts[1];
-            var acc: f32 = 0.0;
-            inline for (0..16) |_| acc += v;
-            v = acc / 16.0;
+            const v = ts[1];
             return self.uploadBytes(std.mem.asBytes(&v));
         }
         if (std.mem.eql(u8, name, "gate")) return self.uploadF16Name("selected_prefix_bridge.tail_gate_proj.weight", n);
@@ -343,7 +328,7 @@ pub const Native = struct {
     ) !*Native {
         var hf = try loader.HfBundle.open(a, io, draft_dir);
         defer hf.deinit();
-        var target = try loader.TargetTables.open(a, target_model_dir);
+        var target = try loader.TargetTables.open(a, io, target_model_dir);
         defer target.deinit();
         var core_ids: [loader.CORE_K]u32 = undefined;
         try hf.readCoreIds(&core_ids);
