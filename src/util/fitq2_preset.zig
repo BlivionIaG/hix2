@@ -232,7 +232,7 @@ test "fitq2_preset symmetric_pcie overrides ASYM_PAIRS and c1 enables joint veri
         hix2_fitq2_resident_first: bool = true,
         hix2_fitq2_narrow_index: bool = false,
         hix2_fitq2_gate_norm: bool = true,
-        hix2_fitq2_limit_gate: bool = true,
+        hix2_fitq2_limit_gate: bool = false,
         hix2_fitq2_pf_fences: bool = true,
         hix2_fitq2_rope_batch: bool = false,
         hix2_fitq2_align_group: bool = false,
