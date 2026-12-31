@@ -1515,11 +1515,11 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
         }
 
         // Reload W from w_base (L1 hit) and fuse W_sc + P amax reduction barrier.
-        uint2 w_pk[4];
+        uint2 w_pk[4] = { make_uint2(0u, 0u), make_uint2(0u, 0u), make_uint2(0u, 0u), make_uint2(0u, 0u) };
         #pragma unroll
         for (uint32_t p = 0u; p < 2u; ++p) {
-            w_pk[p] = aa[p] ? *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(ra[p]) * 128u + d4) : make_uint2(0u, 0u);
-            w_pk[2u + p] = ab[p] ? *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(rb[p]) * 128u + d4) : make_uint2(0u, 0u);
+            if (aa[p]) w_pk[p] = *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(ra[p]) * 128u + d4);
+            if (ab[p]) w_pk[2u + p] = *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(rb[p]) * 128u + d4);
         }
         hix2_kir::gdn_chunk_scale_u2_reduce(w_pk, s_red8, wave, lane);
         hix2_kir::gdn_chunk_pack_a32_reduce(s_p, s_red8 + 8u, tid, wave, lane);
@@ -1569,10 +1569,12 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
         }
 
         // Reload U_v from uv_base (L1 hit) -> s_b_t (reusing P in s_a_h2!)
+        ka[0] = f32x4{0.0f,0.0f,0.0f,0.0f}; ka[1] = f32x4{0.0f,0.0f,0.0f,0.0f};
+        kb[0] = f32x4{0.0f,0.0f,0.0f,0.0f}; kb[1] = f32x4{0.0f,0.0f,0.0f,0.0f};
         #pragma unroll
         for (uint32_t p = 0u; p < 2u; ++p) {
-            ka[p] = aa[p] ? *reinterpret_cast<G_CPTR(f32x4)>(uv_base + static_cast<uint64_t>(ra[p]) * 128u + d4) : f32x4{0.0f,0.0f,0.0f,0.0f};
-            kb[p] = ab[p] ? *reinterpret_cast<G_CPTR(f32x4)>(uv_base + static_cast<uint64_t>(rb[p]) * 128u + d4) : f32x4{0.0f,0.0f,0.0f,0.0f};
+            if (aa[p]) ka[p] = *reinterpret_cast<G_CPTR(f32x4)>(uv_base + static_cast<uint64_t>(ra[p]) * 128u + d4);
+            if (ab[p]) kb[p] = *reinterpret_cast<G_CPTR(f32x4)>(uv_base + static_cast<uint64_t>(rb[p]) * 128u + d4);
         }
         hix2_kir::gdn_chunk_scale_reg_reduce(ka, kb, s_red8, wave, lane);
         hix2_kir::kir_lds_barrier();
