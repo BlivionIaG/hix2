@@ -2936,29 +2936,28 @@ __device__ __forceinline__ void v7_lds_barrier() {
 }
 
 // Unified Wave32 SGPR-readlane plain8 dense GEMM (BN=64 -> 8x2, v=41; BN=128 -> 8x4, v=58, 16w/simd).
-template <uint32_t BM, uint32_t BN, bool SWIZZLE_M = false>
-__device__ __forceinline__ void v7_gemm_plain8_sdot4_bm_rl_run(Hix2Hi2V7MatmulArgs args) {
-    static_assert((BM == 32u || BM == 64u) && (BN == 64u || BN == 128u), "BM in {32,64}, BN in {64,128}");
-    constexpr uint32_t TM = BM / 8u;   // 4 for BM=32, 8 for BM=64
-    constexpr uint32_t TN = BN / 32u;  // 2 for BN=64, 4 for BN=128
-    constexpr uint32_t M_SHIFT = (BM == 64u) ? 6u : 5u;
+// On L3-less RDNA1 (2 MiB L2), grouping 2 M-tiles across N keeps both X and W L2-hot (+6..18%).
+template <uint32_t BN>
+__device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7MatmulArgs args) {
+    static_assert(BN == 64u || BN == 128u, "BN must be 64 or 128");
+    constexpr uint32_t TN = BN / 32u; // 2 for BN=64, 4 for BN=128
     constexpr uint32_t N_SHIFT = (BN == 128u) ? 7u : 6u;
     constexpr uint32_t TX_SHIFT = (BN == 128u) ? 2u : 1u;
 
     const uint32_t tid = threadIdx.x;
     uint32_t bx = blockIdx.x;
     uint32_t by = blockIdx.y;
-    if constexpr (SWIZZLE_M) {
+    if constexpr (hix2_kir::kTargetArch.l3_infinity_cache_mb == 0) {
         int tm = 0, tn = 0;
         const int ntm = static_cast<int>(gridDim.y);
         const int ntn = static_cast<int>(gridDim.x);
         const int lb = static_cast<int>(blockIdx.y) * ntn + static_cast<int>(blockIdx.x);
-        hix2_kir::kir_rasterize_tile<4>(lb, ntm, ntn, tm, tn);
+        hix2_kir::kir_rasterize_tile<2>(lb, ntm, ntn, tm, tn);
         by = static_cast<uint32_t>(tm);
         bx = static_cast<uint32_t>(tn);
     }
     const uint32_t n0 = bx << N_SHIFT;
-    const uint32_t m0 = by << M_SHIFT;
+    const uint32_t m0 = by << 6;
 
     G_CPTR(Hix2Hi2V7Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(args.desc_va);
     const uint32_t r_total = hix2_readfirst_u32(desc->r_total);
@@ -2982,9 +2981,9 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm_rl_run(Hix2Hi2V7MatmulAr
 
     __shared__ hix2_kir::KirTransposedU32Tile<16u, BN> sB[2];
 
-    int32_t acc[TM][TN];
+    int32_t acc[8][TN];
     #pragma unroll
-    for (uint32_t mi = 0u; mi < TM; ++mi) {
+    for (int mi = 0; mi < 8; ++mi) {
         #pragma unroll
         for (uint32_t ni = 0u; ni < TN; ++ni) acc[mi][ni] = 0;
     }
@@ -2997,7 +2996,7 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm_rl_run(Hix2Hi2V7MatmulAr
 
     const uint32_t wave = hix2_readfirst_u32(tid >> 5);
     const uint32_t lane = tid & 31u;
-    const uint32_t ty = wave * TM;
+    const uint32_t ty = wave << 3;
     const uint32_t tx = lane << TX_SHIFT;
     const uint32_t m_base_u = hix2_readfirst_u32(m0 + ty);
     const uint32_t x_row_u4_u = hix2_readfirst_u32(x_row_u4);
@@ -3054,16 +3053,16 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm_rl_run(Hix2Hi2V7MatmulAr
         for (uint32_t k4 = 0u; k4 < 4u; ++k4) {
             const uint32_t kt = kt0 + k4;
             const uint32_t kw0 = k4 << 2;
-            uint4 av[TM];
+            uint4 av[8];
             if (full_m && full_k) {
                 #pragma unroll
-                for (uint32_t mi = 0u; mi < TM; ++mi) av[mi] = sload_a_u4(mi, kt);
+                for (int mi = 0; mi < 8; ++mi) av[mi] = sload_a_u4(static_cast<uint32_t>(mi), kt);
             } else {
                 const bool k_ok = (kt < n_kt);
                 #pragma unroll
-                for (uint32_t mi = 0u; mi < TM; ++mi) {
-                    const uint32_t m = m_base_u + mi;
-                    av[mi] = (k_ok && m < args.m_tokens) ? sload_a_u4(mi, kt) : make_uint4(0u, 0u, 0u, 0u);
+                for (int mi = 0; mi < 8; ++mi) {
+                    const uint32_t m = m_base_u + static_cast<uint32_t>(mi);
+                    av[mi] = (k_ok && m < args.m_tokens) ? sload_a_u4(static_cast<uint32_t>(mi), kt) : make_uint4(0u, 0u, 0u, 0u);
                 }
             }
             if constexpr (BN == 64u) {
@@ -3073,7 +3072,7 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm_rl_run(Hix2Hi2V7MatmulAr
                     uint2 b_nxt = b_cur;
                     if (k + 1u < 4u) b_nxt = sB[st].load_vec2(kw0 + k + 1u, tx);
                     #pragma unroll
-                    for (uint32_t mi = 0u; mi < TM; ++mi) {
+                    for (int mi = 0; mi < 8; ++mi) {
                         const uint32_t av_r = (k == 0u) ? av[mi].x : ((k == 1u) ? av[mi].y : ((k == 2u) ? av[mi].z : av[mi].w));
                         acc[mi][0] = hix2_kir::kir_dot4_i8(b_cur.x, av_r, acc[mi][0]);
                         acc[mi][1] = hix2_kir::kir_dot4_i8(b_cur.y, av_r, acc[mi][1]);
@@ -3087,7 +3086,7 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm_rl_run(Hix2Hi2V7MatmulAr
                     uint4 b_nxt = b_cur;
                     if (k + 1u < 4u) b_nxt = sB[st].load_vec4(kw0 + k + 1u, tx);
                     #pragma unroll
-                    for (uint32_t mi = 0u; mi < TM; ++mi) {
+                    for (int mi = 0; mi < 8; ++mi) {
                         const uint32_t av_r = (k == 0u) ? av[mi].x : ((k == 1u) ? av[mi].y : ((k == 2u) ? av[mi].z : av[mi].w));
                         acc[mi][0] = hix2_kir::kir_dot4_i8(b_cur.x, av_r, acc[mi][0]);
                         acc[mi][1] = hix2_kir::kir_dot4_i8(b_cur.y, av_r, acc[mi][1]);
@@ -3100,7 +3099,7 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm_rl_run(Hix2Hi2V7MatmulAr
         }
     };
 
-    const bool full_tile = (n_kt != 0u) && ((n_kt & 3u) == 0u) && (m0 + BM <= args.m_tokens) && (n0 + BN <= r_total);
+    const bool full_tile = (n_kt != 0u) && ((n_kt & 3u) == 0u) && (m0 + 64u <= args.m_tokens) && (n0 + BN <= r_total);
     if (full_tile) {
         uint4 w0_p = make_uint4(0u, 0u, 0u, 0u);
         uint4 w1_p = make_uint4(0u, 0u, 0u, 0u);
@@ -3124,7 +3123,7 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm_rl_run(Hix2Hi2V7MatmulAr
         for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
             load_tail_tile_to_smem(0u, kt0);
             v7_lds_barrier();
-            compute_tile(0u, kt0, (m0 + BM <= args.m_tokens), (kt0 + 4u <= n_kt));
+            compute_tile(0u, kt0, (m0 + 64u <= args.m_tokens), (kt0 + 4u <= n_kt));
             v7_lds_barrier();
         }
     }
@@ -3165,8 +3164,8 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm_rl_run(Hix2Hi2V7MatmulAr
             }
         }
         #pragma unroll
-        for (uint32_t mi = 0u; mi < TM; ++mi) {
-            const uint32_t m = m0 + ty + mi;
+        for (int mi = 0; mi < 8; ++mi) {
+            const uint32_t m = m0 + ty + static_cast<uint32_t>(mi);
             if (m >= args.m_tokens) continue;
             const float xs = x_sc[m];
             const float xr0 = v7_load_x_raw_elem(args.x_raw_va, m, x_raw_stride, c0, x_raw_f32);
@@ -3187,8 +3186,8 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm_rl_run(Hix2Hi2V7MatmulAr
         }
     } else {
         #pragma unroll
-        for (uint32_t mi = 0u; mi < TM; ++mi) {
-            const uint32_t m = m0 + ty + mi;
+        for (int mi = 0; mi < 8; ++mi) {
+            const uint32_t m = m0 + ty + static_cast<uint32_t>(mi);
             if (m >= args.m_tokens) continue;
             const float xs = x_sc[m];
             #pragma unroll
@@ -3207,22 +3206,12 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm_rl_run(Hix2Hi2V7MatmulAr
 
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 16))) void hix2_v7_gemm_plain8_sdot4_bm64_bn64(
     Hix2Hi2V7MatmulArgs args) {
-    v7_gemm_plain8_sdot4_bm_rl_run<64u, 64u>(args);
+    v7_gemm_plain8_sdot4_bm64_rl_run<64u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 16))) void hix2_v7_gemm_plain8_sdot4_bm64_bn128(
     Hix2Hi2V7MatmulArgs args) {
-    v7_gemm_plain8_sdot4_bm_rl_run<64u, 128u>(args);
-}
-
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 16))) void hix2_v7_gemm_plain8_sdot4_bm32_bn128(
-    Hix2Hi2V7MatmulArgs args) {
-    v7_gemm_plain8_sdot4_bm_rl_run<32u, 128u>(args);
-}
-
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 16))) void hix2_v7_gemm_plain8_sdot4_bm64_bn128_swz(
-    Hix2Hi2V7MatmulArgs args) {
-    v7_gemm_plain8_sdot4_bm_rl_run<64u, 128u, true>(args);
+    v7_gemm_plain8_sdot4_bm64_rl_run<128u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 16))) void hix2_v7_gemm_p3tri_sdot4_bm64_bn64(
