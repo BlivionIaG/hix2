@@ -871,40 +871,63 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m_fallback(
             dispatch_dot(UseLdsFalse{}, x_offs, nullptr);
         }
 #else
-        uint32_t x_off = sk_part << 2;
-        const uint32_t x_step = sk_splits << 2;
         const bool use_lds = AllowLds && (lds_x_buf != nullptr);
-        const uint32_t* lds_u32 = reinterpret_cast<const uint32_t*>(lds_x_buf);
-        const uint32_t lds_k_u32 = staged_kt << 2;
-        if (use_lds) {
-            #pragma unroll 1
-            for (uint32_t kt = sk_part; kt < n_kt; kt += sk_splits) {
-                uint32_t q03 = 0u, q47 = 0u;
-                qwen4_v7_load_decode_pair(desc, codes, is_soa, cid, n_words, kt, rt, n_rt, lane, q03, q47);
-                #pragma unroll
-                for (uint32_t m = 0u; m < MaxM; ++m) {
-                    if (m >= m_act) break;
+        if (!is_soa && cid == HIX2_HI2V7_CID_PLAIN8) {
+            uint32_t x_offs[MaxM];
+            const uint32_t lds_k_u32 = staged_kt << 2;
+            #pragma unroll
+            for (uint32_t m = 0u; m < MaxM; ++m) {
+                if (m < m_act) {
                     const uint32_t xr = IdentityRows ? m : static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
-                    const uint2 xv = *reinterpret_cast<const uint2*>(lds_u32 + static_cast<size_t>(xr) * lds_k_u32 + x_off + (khalf << 1));
-                    acc[m] = hix2_kir::kir_dot4_i8(q03, xv.x, acc[m]);
-                    acc[m] = hix2_kir::kir_dot4_i8(q47, xv.y, acc[m]);
+                    x_offs[m] = xr * (use_lds ? lds_k_u32 : k_u32) + (khalf << 1);
+                } else {
+                    x_offs[m] = 0u;
                 }
-                x_off += x_step;
+            }
+            if (use_lds) {
+                qwen4_v7_dot_loop<HIX2_HI2V7_CID_PLAIN8, false, MaxM, IdentityRows, true>(
+                    desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act,
+                    x_u32_base, x_offs, acc, reinterpret_cast<const uint32_t*>(lds_x_buf));
+            } else {
+                qwen4_v7_dot_loop<HIX2_HI2V7_CID_PLAIN8, false, MaxM, IdentityRows, false>(
+                    desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act,
+                    x_u32_base, x_offs, acc, nullptr);
             }
         } else {
-            #pragma unroll 1
-            for (uint32_t kt = sk_part; kt < n_kt; kt += sk_splits) {
-                uint32_t q03 = 0u, q47 = 0u;
-                qwen4_v7_load_decode_pair(desc, codes, is_soa, cid, n_words, kt, rt, n_rt, lane, q03, q47);
-                #pragma unroll
-                for (uint32_t m = 0u; m < MaxM; ++m) {
-                    if (m >= m_act) break;
-                    const uint32_t xr = IdentityRows ? m : static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
-                    const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(x_u32_base + static_cast<size_t>(xr) * k_u32 + x_off + (khalf << 1));
-                    acc[m] = hix2_kir::kir_dot4_i8(q03, xv.x, acc[m]);
-                    acc[m] = hix2_kir::kir_dot4_i8(q47, xv.y, acc[m]);
+            uint32_t x_off = sk_part << 2;
+            const uint32_t x_step = sk_splits << 2;
+            const uint32_t* lds_u32 = reinterpret_cast<const uint32_t*>(lds_x_buf);
+            const uint32_t lds_k_u32 = staged_kt << 2;
+            if (use_lds) {
+                #pragma unroll 1
+                for (uint32_t kt = sk_part; kt < n_kt; kt += sk_splits) {
+                    uint32_t q03 = 0u, q47 = 0u;
+                    qwen4_v7_load_decode_pair(desc, codes, is_soa, cid, n_words, kt, rt, n_rt, lane, q03, q47);
+                    #pragma unroll
+                    for (uint32_t m = 0u; m < MaxM; ++m) {
+                        if (m >= m_act) break;
+                        const uint32_t xr = IdentityRows ? m : static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
+                        const uint2 xv = *reinterpret_cast<const uint2*>(lds_u32 + static_cast<size_t>(xr) * lds_k_u32 + x_off + (khalf << 1));
+                        acc[m] = hix2_kir::kir_dot4_i8(q03, xv.x, acc[m]);
+                        acc[m] = hix2_kir::kir_dot4_i8(q47, xv.y, acc[m]);
+                    }
+                    x_off += x_step;
                 }
-                x_off += x_step;
+            } else {
+                #pragma unroll 1
+                for (uint32_t kt = sk_part; kt < n_kt; kt += sk_splits) {
+                    uint32_t q03 = 0u, q47 = 0u;
+                    qwen4_v7_load_decode_pair(desc, codes, is_soa, cid, n_words, kt, rt, n_rt, lane, q03, q47);
+                    #pragma unroll
+                    for (uint32_t m = 0u; m < MaxM; ++m) {
+                        if (m >= m_act) break;
+                        const uint32_t xr = IdentityRows ? m : static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
+                        const uint2 xv = *reinterpret_cast<G_CPTR(uint2)>(x_u32_base + static_cast<size_t>(xr) * k_u32 + x_off + (khalf << 1));
+                        acc[m] = hix2_kir::kir_dot4_i8(q03, xv.x, acc[m]);
+                        acc[m] = hix2_kir::kir_dot4_i8(q47, xv.y, acc[m]);
+                    }
+                    x_off += x_step;
+                }
             }
         }
 #endif
