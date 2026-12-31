@@ -9,7 +9,6 @@
 //   - block_sum_f32<BlockThreads> / block_max_f32<BlockThreads> / block_argmax<BlockThreads>.
 
 #include "hix2_rdna.h"
-#include "hix2_kir_sched.h"
 #include "hix2_kir_swz.h"
 
 #include <stdint.h>
