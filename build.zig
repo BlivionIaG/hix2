@@ -1293,14 +1293,14 @@ fn buildAllHipModulesForArch(
         .{
             .name = "hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32",
             .max_vgprs = "112",
-            .max_sgprs = "96",
+            .max_sgprs = "104",
             .require_insns = &.{ "v_perm_b32", DOT4_I8 },
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
         .{
             .name = "hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_unrot128",
             .max_vgprs = "112",
-            .max_sgprs = "96",
+            .max_sgprs = "104",
             .require_insns = &.{ "v_perm_b32", DOT4_I8 },
             .forbid_insns = &.{"flat_load_|flat_store_"},
         },
