@@ -13,6 +13,7 @@ const emit_spirv = @import("emit_spirv.zig");
 const ops = @import("ops.zig");
 const tier1_ops = @import("tier1_ops.zig");
 const model_blocks = @import("model_blocks.zig");
+const vulkan_bundle = @import("vulkan_bundle.zig");
 
 fn containsAny(haystack: []const u8, needles: []const []const u8) ?[]const u8 {
     for (needles) |n| {
@@ -2233,4 +2234,81 @@ test "Wave K4b DeepSeek-V4.1 and Mistral-5 Tier 1 model blocks validate and lowe
     defer allocator.free(spv_mod);
     try std.testing.expect(spv_mod.len >= 20);
     try std.testing.expectEqual(@as(u32, 0x0723_0203), std.mem.readInt(u32, spv_mod[0..4], .little));
+}
+
+test "Wave K4c remaining Tier 1 blocks and full 43-kernel Vulkan bundle validate deterministically" {
+    const allocator = std.testing.allocator;
+
+    var rem = try model_blocks.buildAllRemainingTier1Blocks(allocator);
+    defer for (&rem) |*k| k.deinit(allocator);
+    for (&rem) |*k| try k.validate();
+
+    const hip = try emit_hip.emitModule(&rem, allocator);
+    defer allocator.free(hip);
+    const hip_sa = try emit_hip.emitStandaloneModule(&rem, allocator);
+    defer allocator.free(hip_sa);
+    const msl = try emit_metal.emitModule(&rem, allocator);
+    defer allocator.free(msl);
+
+    const forbidden = [_][]const u8{
+        "#ifdef",
+        "#ifndef",
+        "#if defined(",
+        "__gfx",
+        "HIX2_RDNA",
+        "flat_load_",
+        "flat_store_",
+        "v_movrel",
+    };
+    if (containsAny(hip, &forbidden)) |bad| {
+        std.debug.print("Forbidden token in emitted Wave K4c HIP: {s}\n", .{bad});
+        return error.TestUnexpectedResult;
+    }
+    if (containsAny(hip_sa, &forbidden)) |bad| {
+        std.debug.print("Forbidden token in emitted Wave K4c standalone HIP: {s}\n", .{bad});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, hip_sa, "#include \"hix2_kir_") == null);
+
+    const expected_names = [_][]const u8{
+        "lfm3_gated_conv_step_f16",
+        "glimmer_swa_qk_norm_f16",
+        "inkling2_norm_rope_f16",
+        "hy41_mla_scale_norm_f16",
+    };
+    for (expected_names) |name| {
+        try std.testing.expect(std.mem.indexOf(u8, hip, name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, msl, name) != null);
+    }
+
+    // Full 43-kernel registry, unique names, manifest JSON, and combined SPIR-V 1.6 bundle.
+    var all = try vulkan_bundle.buildAllTier1Kernels(allocator);
+    defer vulkan_bundle.deinitAllTier1Kernels(&all, allocator);
+    const manifest = vulkan_bundle.buildManifest(&all);
+    try std.testing.expectEqual(vulkan_bundle.total_tier1_kernels, manifest.len);
+    for (manifest, 0..) |e, i| {
+        try std.testing.expect(e.block_threads % ast.wave_size == 0);
+        try std.testing.expect(e.num_params == e.num_buffer_params + e.push_const_bytes / 4);
+        for (manifest[i + 1 ..]) |other| {
+            try std.testing.expect(!std.mem.eql(u8, e.name, other.name));
+        }
+    }
+    try std.testing.expect(vulkan_bundle.findManifestEntry(&manifest, "fitq2_dot4_gemm_f16") != null);
+    try std.testing.expect(vulkan_bundle.findManifestEntry(&manifest, "hy41_mla_scale_norm_f16") != null);
+    try std.testing.expect(vulkan_bundle.findManifestEntry(&manifest, "nonexistent_kernel") == null);
+
+    const json_a = try vulkan_bundle.emitManifestJson(&manifest, allocator);
+    defer allocator.free(json_a);
+    const json_b = try vulkan_bundle.emitManifestJson(&manifest, allocator);
+    defer allocator.free(json_b);
+    try std.testing.expectEqualStrings(json_a, json_b);
+    try std.testing.expect(std.mem.indexOf(u8, json_a, "\"kernel_count\":43") != null);
+
+    const spv_bundle_a = try vulkan_bundle.emitCombinedSpirvBundle(allocator);
+    defer allocator.free(spv_bundle_a);
+    const spv_bundle_b = try vulkan_bundle.emitCombinedSpirvBundle(allocator);
+    defer allocator.free(spv_bundle_b);
+    try std.testing.expectEqualSlices(u8, spv_bundle_a, spv_bundle_b);
+    try std.testing.expect(spv_bundle_a.len >= 20);
+    try std.testing.expectEqual(@as(u32, 0x0723_0203), std.mem.readInt(u32, spv_bundle_a[0..4], .little));
 }
