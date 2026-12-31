@@ -3419,7 +3419,7 @@ test "computeScratchSizesTp sizes MoE buffers for max(r, k_trained)" {
 
 test "qsaScoresScratchBytes preserves full capacity when qsa_ws is enabled" {
     const stride: usize = 2048; // multiple of 64 -> 256-byte aligned rows
-    try std.testing.expectEqual(@as(usize, 128 * stride * 4), qsaScoresScratchBytes(2048, stride, false));
+    try std.testing.expectEqual(@as(usize, qsa_u16_score_tile_rows * (stride + 72) * 2), qsaScoresScratchBytes(2048, stride, false));
     try std.testing.expectEqual(@as(usize, 2048 * stride * 4), qsaScoresScratchBytes(2048, stride, true));
     try std.testing.expectEqual(@as(usize, 64 * stride * 4), qsaScoresScratchBytes(64, stride, false));
     try std.testing.expectEqual(@as(usize, 64 * stride * 4), qsaScoresScratchBytes(64, stride, true));
@@ -3464,7 +3464,9 @@ test "qsaScoresScratchBytes preserves full capacity when qsa_ws is enabled" {
     const aligned_seq: usize = 8188;
     const aligned_diff = computeScratchVramBytesTp(&mc, aligned_seq, max_m, 4, 1, true) -
         computeScratchVramBytesTp(&mc, aligned_seq, max_m, 4, 1, false);
-    try std.testing.expectEqual((max_m - qsa_score_tile_rows) * stride * 4, aligned_diff);
+    const aligned_expected = std.mem.alignForward(usize, qsaScoresScratchBytes(max_m, stride, true), 256) -
+        std.mem.alignForward(usize, qsaScoresScratchBytes(max_m, stride, false), 256);
+    try std.testing.expectEqual(aligned_expected, aligned_diff);
 }
 
 test "computeScratchSizesTpForPle sizes ple_e from stage-local PLE layer count" {
