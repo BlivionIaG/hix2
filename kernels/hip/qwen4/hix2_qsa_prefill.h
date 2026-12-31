@@ -3853,7 +3853,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                     }
                 }
                 const float qs = qs_16 + hix2_qsa_dpp_row_xor_f32<1>(qs_16);
-                const float q_max = hix2_qsa_dpp_row_max_f32<1>(q_max_16);
+                const float q_max = fmaxf(q_max_16, hix2_qsa_dpp_row_xor_f32<1>(q_max_16));
                 q_sum_tmp[p] = qs;
                 q_sc_tmp[p] = q_max * (1.0f / 127.0f);
                 const float inv_q = (q_max > 0.0f) ? (127.0f * __builtin_amdgcn_rcpf(q_max)) : 0.0f;
@@ -4227,9 +4227,9 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                     sv[kb] = v;
                     mx = fmaxf(mx, v);
                 }
-                mx = hix2_qsa_dpp_row_max_f32<2>(mx);
-                mx = hix2_qsa_dpp_row_max_f32<4>(mx);
-                mx = hix2_qsa_dpp_row_max_f32<8>(mx);
+                mx = fmaxf(mx, hix2_qsa_dpp_row_xor_f32<2>(mx));
+                mx = fmaxf(mx, hix2_qsa_dpp_row_xor_f32<4>(mx));
+                mx = fmaxf(mx, hix2_qsa_dpp_row_xor_f32<8>(mx));
 
                 float o_scale_mine = 1.0f;
                 float pv[4] = {0.f, 0.f, 0.f, 0.f};
@@ -4470,7 +4470,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                         const float inv_p = 126.9999f * __builtin_amdgcn_rcpf(max_p);
                         #pragma unroll
                         for (uint32_t q = 0u; q < 8u; ++q) {
-                            uint32_t pq = hix2_qsa_pack_i8x4_f16x2(p_h2[q * 2u], p_h2[q * 2u + 1u], inv_p);
+                            uint32_t pq = br4_pack_i8x4(p_h2[q * 2u], p_h2[q * 2u + 1u], inv_p);
                             asm volatile("" : "+v"(pq));
                             p0_i8[q] = pq;
                         }
@@ -4617,7 +4617,6 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
 }
 #endif
 
-#if !defined(HIX2_RDNA3)
 template <uint32_t kWinBlks_ = 4096u>
 struct alignas(16) QsaPrefillBm16P1Br4Lds {
     static constexpr uint32_t kBR = 4u;
@@ -4677,7 +4676,26 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
     uint64_t sel_blocks_va,
     uint64_t sel_counts_va,
     uint64_t out_va) {
+    if constexpr (hix2_kir::kTargetArch.has_wmma_f16) {
+        (void)t0; (void)kh; (void)m_tokens; (void)pos_start; (void)seq_len_total;
+        (void)num_q_heads; (void)num_kv_heads; (void)block_size; (void)compress_ratio;
+        (void)max_sel_blocks; (void)use_sparse; (void)attn_scale;
+        (void)q_va; (void)gate_va; (void)kv_pool_va; (void)block_table_va;
+        (void)sel_blocks_va; (void)sel_counts_va; (void)out_va;
+        return;
+    } else {
     using LdsT = QsaPrefillBm16P1Br4Lds<kWinBlks_>;
+    auto br4_pack_i8x4 = [](uint32_t h01, uint32_t h23, float inv) __attribute__((always_inline)) -> uint32_t {
+        const v2h v01 = __builtin_bit_cast(v2h, h01);
+        const v2h v23 = __builtin_bit_cast(v2h, h23);
+        const uint32_t u0 = __float_as_uint(fmaf(static_cast<float>(v01[0]), inv, 12582912.0f));
+        const uint32_t u1 = __float_as_uint(fmaf(static_cast<float>(v01[1]), inv, 12582912.0f));
+        const uint32_t u2 = __float_as_uint(fmaf(static_cast<float>(v23[0]), inv, 12582912.0f));
+        const uint32_t u3 = __float_as_uint(fmaf(static_cast<float>(v23[1]), inv, 12582912.0f));
+        const uint32_t b01 = __builtin_amdgcn_perm(u1, u0, 0x0400u);
+        const uint32_t b23 = __builtin_amdgcn_perm(u3, u2, 0x0400u);
+        return __builtin_amdgcn_perm(b23, b01, 0x05040100u);
+    };
     constexpr uint32_t kD = LdsT::kD;
     constexpr uint32_t kThreads = LdsT::kThreads;
 
@@ -4754,7 +4772,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
                 }
             }
             const float qs = qs_16 + hix2_qsa_dpp_row_xor_f32<1>(qs_16);
-            const float q_max = hix2_qsa_dpp_row_max_f32<1>(q_max_16);
+            const float q_max = fmaxf(q_max_16, hix2_qsa_dpp_row_xor_f32<1>(q_max_16));
             q_sum_tmp[p] = qs;
             q_sc_tmp[p] = q_max * (1.0f / 127.0f);
             const float inv_q = (q_max > 0.0f) ? (127.0f * __builtin_amdgcn_rcpf(q_max)) : 0.0f;
@@ -4938,9 +4956,9 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
                     sv[kb] = v;
                     mx = fmaxf(mx, v);
                 }
-                mx = hix2_qsa_dpp_row_max_f32<2>(mx);
-                mx = hix2_qsa_dpp_row_max_f32<4>(mx);
-                mx = hix2_qsa_dpp_row_max_f32<8>(mx);
+                mx = fmaxf(mx, hix2_qsa_dpp_row_xor_f32<2>(mx));
+                mx = fmaxf(mx, hix2_qsa_dpp_row_xor_f32<4>(mx));
+                mx = fmaxf(mx, hix2_qsa_dpp_row_xor_f32<8>(mx));
 
                 float o_scale_mine = 1.0f;
                 float pv[4] = {0.f, 0.f, 0.f, 0.f};
@@ -5067,7 +5085,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
                         const float inv_p = 126.9999f * __builtin_amdgcn_rcpf(max_p);
                         #pragma unroll
                         for (uint32_t q = 0u; q < 8u; ++q) {
-                            uint32_t pq = hix2_qsa_pack_i8x4_f16x2(p_h2[q * 2u], p_h2[q * 2u + 1u], inv_p);
+                            uint32_t pq = br4_pack_i8x4(p_h2[q * 2u], p_h2[q * 2u + 1u], inv_p);
                             asm volatile("" : "+v"(pq));
                             p0_i8[q] = pq;
                         }
@@ -5192,8 +5210,8 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
             }
         }
     }
+    }
 }
-#endif
 
 template <bool IsSplit, uint32_t kMaxPasses = 2u>
 __device__ __forceinline__ void hix2_qsa_prefill_bm16_impl(
