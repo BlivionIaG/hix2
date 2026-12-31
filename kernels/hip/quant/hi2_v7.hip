@@ -3342,7 +3342,6 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                     }
                 }
             } else {
-                if (a_valid && a_r < ci_count) smem.gemm.sA.store_row_u4(a_r, a_kk, xv);
                 #pragma unroll 1
                 for (uint32_t ki = 0u; ki < 4u; ++ki) {
                     const uint32_t kt = kt0 + ki;
