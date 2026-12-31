@@ -2592,8 +2592,6 @@ pub const MegaModel = struct {
                         inter,
                     )) orelse return error.MissingEntry;
                 }
-                self.hi2_v7_w13[l] = list13;
-                self.hi2_v7_w2[l] = list2;
                 const tbl13 = try allocator.alloc(abi.Hix2Hi2V7MoeExpertEntry, n_exp);
                 defer allocator.free(tbl13);
                 const tbl2 = try allocator.alloc(abi.Hix2Hi2V7MoeExpertEntry, n_exp);
@@ -2612,8 +2610,12 @@ pub const MegaModel = struct {
                         .pad0 = 0,
                     };
                 }
-                self.hi2_v7_w13_tbl_va[l] = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(tbl13), 64)).va;
-                self.hi2_v7_w2_tbl_va[l] = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(tbl2), 64)).va;
+                const tbl13_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(tbl13), 64)).va;
+                const tbl2_va = (try self.arena.allocUpload(device, std.mem.sliceAsBytes(tbl2), 64)).va;
+                self.hi2_v7_w13[l] = list13;
+                self.hi2_v7_w2[l] = list2;
+                self.hi2_v7_w13_tbl_va[l] = tbl13_va;
+                self.hi2_v7_w2_tbl_va[l] = tbl2_va;
                 w1_descs_va = list13[0].desc_va;
                 w2_descs_va = list2[0].desc_va;
                 w3_descs_va = 0;

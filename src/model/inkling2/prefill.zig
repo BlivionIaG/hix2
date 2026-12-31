@@ -1162,15 +1162,36 @@ fn submitVisitPreD1(
         .qk_clip = cfg.qk_l2_clip_threshold,
         .rms_eps = cfg.rms_norm_eps,
     };
+    const is_metal = (m.device.gfxTarget(q.dev_idx) == hal.METAL_GFX_TARGET);
+    const stage_ring_wrap = is_metal and
+        PagerMod.isHi2Kv(kv_mode) and
+        ve.window > 0 and
+        cur_m_u32 > 1 and
+        (@as(u64, pos_u32) + @as(u64, cur_m_u32) > @as(u64, ve.window)) and
+        ws.split_o_s.size >= @as(usize, cur_m_u32) * @as(usize, nkv) * 272;
     if (PagerMod.isHi2Kv(kv_mode)) {
-        const kp_rkv = abi.Hix2Inkling2PrefillKvPrepRkvArgs{
-            .base = kp,
-            .side_slot_va = m.pager.rkvSideSlotVaForSeq(v, seq_idx),
-            .side_sink_rows = PagerMod.rkvSinkRowsForVisit(v),
-            .side_win_cap = PagerMod.RKV_WIN_CAP,
-        };
         const prep_k = k.rkv_prefill_kv_prep orelse return error.MissingHi2KvKernels;
-        try m.device.submitKernelEx(q, prep_k, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp_rkv), null, q_pipe);
+        if (stage_ring_wrap) {
+            // Stage chunk KV linearly into unused split_o_s so sliding-window history stays intact during attention.
+            var kp_stage = kp;
+            kp_stage.kv_pool_va = ws.split_o_s.va;
+            kp_stage.block_table_va = 0;
+            const kp_stage_rkv = abi.Hix2Inkling2PrefillKvPrepRkvArgs{
+                .base = kp_stage,
+                .side_slot_va = 0,
+                .side_sink_rows = 0,
+                .side_win_cap = 0,
+            };
+            try m.device.submitKernelEx(q, prep_k, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp_stage_rkv), null, q_pipe);
+        } else {
+            const kp_rkv = abi.Hix2Inkling2PrefillKvPrepRkvArgs{
+                .base = kp,
+                .side_slot_va = m.pager.rkvSideSlotVaForSeq(v, seq_idx),
+                .side_sink_rows = PagerMod.rkvSinkRowsForVisit(v),
+                .side_win_cap = PagerMod.RKV_WIN_CAP,
+            };
+            try m.device.submitKernelEx(q, prep_k, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp_rkv), null, q_pipe);
+        }
     } else {
         try m.device.submitKernelEx(q, k.kv_prep_paged, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp), null, q_pipe);
     }
@@ -1185,7 +1206,9 @@ fn submitVisitPreD1(
         .head_dim = D,
         .pad = 0,
     };
-    try m.device.submitKernelEx(q, k.kv_state_commit, .{ nkv, 1, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kvc), null, q_pipe);
+    if (!stage_ring_wrap) {
+        try m.device.submitKernelEx(q, k.kv_state_commit, .{ nkv, 1, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kvc), null, q_pipe);
+    }
 
     if (ws.spotlight) |hook| {
         try hook.onVisit(hook.ctx, q, .{
@@ -1217,7 +1240,7 @@ fn submitVisitPreD1(
                 .kv_pool_va = vis.kv_pool_va,
                 .block_table_va = vis.block_table_va,
                 .out_va = ws.attn_out_s.va,
-                .split_o_va = ws.split_o_s.va,
+                .split_o_va = if (ns_rkv > 1 or stage_ring_wrap) ws.split_o_s.va else 0,
                 .split_m_va = ws.split_m_s.va,
                 .split_l_va = ws.split_l_s.va,
                 .m_tokens = cur_m_u32,
@@ -1261,6 +1284,17 @@ fn submitVisitPreD1(
         } else {
             const rkv_k = k.rkv_prefill_attn[mode_idx] orelse return error.MissingHi2KvKernels;
             try m.device.submitKernelEx(q, rkv_k, .{ nkv, cur_m_u32, ns_rkv }, .{ 96, 1, 1 }, 0, std.mem.asBytes(&rkv_sp), null, q_pipe);
+        }
+        if (stage_ring_wrap) {
+            const prep_k = k.rkv_prefill_kv_prep orelse return error.MissingHi2KvKernels;
+            const kp_commit = abi.Hix2Inkling2PrefillKvPrepRkvArgs{
+                .base = kp,
+                .side_slot_va = m.pager.rkvSideSlotVaForSeq(v, seq_idx),
+                .side_sink_rows = PagerMod.rkvSinkRowsForVisit(v),
+                .side_win_cap = PagerMod.RKV_WIN_CAP,
+            };
+            try m.device.submitKernelEx(q, prep_k, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp_commit), null, q_pipe);
+            try m.device.submitKernelEx(q, k.kv_state_commit, .{ nkv, 1, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kvc), null, q_pipe);
         }
         if (ns_rkv > 1) {
             const cb_args = abi.Hix2PrefillAttnCombineArgs{
@@ -4234,6 +4268,7 @@ pub fn runRaggedStep48VisitTp(
                     null;
                 if (tiled_kp_opt) |tkp| {
                     var psp_pf = psp_rkv;
+                    if (ns_rkv <= 1) psp_pf.base.split_o_va = 0;
                     // Tiled prefill reads rotated quantized KV rows directly (S4+W32 FP16 side-slot is decode-only).
                     psp_pf.side_slot_va = 0;
                     psp_pf.side_sink_rows = 0;
@@ -4242,7 +4277,9 @@ pub fn runRaggedStep48VisitTp(
                     try m.device.submitKernelEx(queues[r], tkp, .{ q_tiles_rkv_p, nkv, ns_rkv }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&psp_pf), null, q_par);
                 } else {
                     const rattn_p = k.rkv_prefill_attn[mode_idx_p] orelse return error.MissingHi2KvKernels;
-                    try m.device.submitKernelEx(queues[r], rattn_p, .{ nkv, P_u32, ns_rkv }, .{ 96, 1, 1 }, 0, std.mem.asBytes(&psp_rkv), null, q_par);
+                    var psp_ut = psp_rkv;
+                    if (ns_rkv <= 1) psp_ut.base.split_o_va = 0;
+                    try m.device.submitKernelEx(queues[r], rattn_p, .{ nkv, P_u32, ns_rkv }, .{ 96, 1, 1 }, 0, std.mem.asBytes(&psp_ut), null, q_par);
                 }
             } else if (l3_cfg.num_splits == 1) {
                 const at_args = abi.Hix2PrefillAttnArgs{

@@ -236,7 +236,9 @@ static inline void ink_rkv_kv_prep_step(
     uint64_t side_kh_va,
     uint32_t side_sink_rows,
     uint32_t side_win_cap,
-    threadgroup float* lds_sq) {
+    threadgroup float* lds_sq,
+    uint32_t m_idx = 0u,
+    uint32_t end_pos = 0u) {
     const float val = ink2_sconv4_eval(x0, h1, h2, h3, pos, w_ptr, dyn_ptr, d_off, channels, ch, is_dynamic);
     float sq = simd_sum(val * val);
     if (lane == 0u) lds_sq[wave] = sq;
@@ -256,15 +258,22 @@ static inline void ink_rkv_kv_prep_step(
     const uint32_t rec_v = hix2_metal::rkv_record_bytes(v_mode, kInkRkvHeadDim);
     const uint32_t pair_bytes = rec_k + rec_v;
 
-    const uint32_t eff_pos = (window > 0u) ? (pos & (window - 1u)) : pos;
-    const uint32_t phys_blk = blk_tbl[eff_pos / block_size];
-    const uint32_t slot = eff_pos % block_size;
-    const uint64_t pair_slot = (uint64_t(phys_blk) * block_size + slot) * num_kv_heads + kv_h;
-    device uint8_t* rec = kv_pool + pair_slot * pair_bytes + ((side == 0u) ? 0u : rec_k);
-
-    const uint32_t side_mode = (side == 0u) ? k_mode : v_mode;
-    const float y = hix2_metal::rkv_fwht32_fwd(norm_val, lane, wave);
-    hix2_metal::rkv_encode_group32(y, lane, wave, kInkRkvHeadDim, side_mode, rec);
+    device uint8_t* rec = nullptr;
+    if (blk_tbl == nullptr) {
+        // Linear non-wrapping chunk staging so sliding-window history stays intact during attention.
+        rec = kv_pool + (uint64_t(m_idx) * num_kv_heads + kv_h) * pair_bytes + ((side == 0u) ? 0u : rec_k);
+    } else if (window == 0u || end_pos == 0u || (uint64_t(pos) + uint64_t(window)) >= uint64_t(end_pos)) {
+        const uint32_t eff_pos = (window > 0u) ? (pos & (window - 1u)) : pos;
+        const uint32_t phys_blk = blk_tbl[eff_pos / block_size];
+        const uint32_t slot = eff_pos % block_size;
+        const uint64_t pair_slot = (uint64_t(phys_blk) * block_size + slot) * num_kv_heads + kv_h;
+        rec = kv_pool + pair_slot * pair_bytes + ((side == 0u) ? 0u : rec_k);
+    }
+    if (rec != nullptr) {
+        const uint32_t side_mode = (side == 0u) ? k_mode : v_mode;
+        const float y = hix2_metal::rkv_fwht32_fwd(norm_val, lane, wave);
+        hix2_metal::rkv_encode_group32(y, lane, wave, kInkRkvHeadDim, side_mode, rec);
+    }
 }
 
 // 1. Batched Paged KV Prep (HI2-KV): grid=(nkv, m_batch), block=(128)
@@ -368,7 +377,7 @@ kernel void hix2_inkling2_prefill_kv_prep_rkv(
             x0, h1, h2, h3, seq_pos, w_ptr, dyn_ptr, d_off, blk_tbl,
             args.base.block_size, args.base.window, nkv, kvh, channels, ch, d,
             wave, lane, side, args.base.is_dynamic, args.base.kv_mode, args.base.qk_clip, args.base.rms_eps,
-            kv_pool, side_kh_va, args.side_sink_rows, args.side_win_cap, lds_sq);
+            kv_pool, side_kh_va, args.side_sink_rows, args.side_win_cap, lds_sq, m, end_pos);
     }
 }
 
@@ -390,7 +399,9 @@ static inline void ink_rkv_rel_attn_core(
     uint32_t split_idx, uint32_t max_splits, uint32_t num_splits_tot,
     float qk_clip, float rel_clip, float log_alpha, float log_n_floor,
     uint32_t tid,
-    threadgroup float* rel_lds) {
+    threadgroup float* rel_lds,
+    uint64_t stage_va = 0ull,
+    uint32_t stage_pos_start = 0u) {
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
     if (wave >= kInkRkvGqa) return;
@@ -494,6 +505,12 @@ static inline void ink_rkv_rel_attn_core(
                 if (window == 0u) qg = hix2_round_f16_f(qg * tau);
                 dot_qk = fma(qg, hix2_h_bits2f(side_k[s_off + g * 32u + lane]), dot_qk);
             }
+        } else if (stage_va != 0ull && p >= stage_pos_start) {
+            device const uint8_t* k_rec = reinterpret_cast<device const uint8_t*>(stage_va) +
+                (uint64_t(p - stage_pos_start) * num_kv_heads + kv_h) * pair_bytes;
+            for (uint32_t g = 0u; g < 4u; ++g) {
+                dot_qk = fma(q_rot[g], hix2_metal::rkv_decode_group32(lane, g, kInkRkvHeadDim, KMode, k_rec), dot_qk);
+            }
         } else {
             const uint32_t eff = (window > 0u) ? (p & win_mask) : p;
             const uint32_t blk = blk_tbl[eff / block_size];
@@ -523,6 +540,13 @@ static inline void ink_rkv_rel_attn_core(
             for (uint32_t g = 0u; g < 4u; ++g) {
                 o_rot[g] *= alpha;
                 o_raw[g] = fma(o_raw[g], alpha, pw * hix2_h_bits2f(side_v[s_off + g * 32u + lane]));
+            }
+        } else if (stage_va != 0ull && p >= stage_pos_start) {
+            device const uint8_t* v_rec = reinterpret_cast<device const uint8_t*>(stage_va) +
+                (uint64_t(p - stage_pos_start) * num_kv_heads + kv_h) * pair_bytes + k_bytes;
+            for (uint32_t g = 0u; g < 4u; ++g) {
+                o_raw[g] *= alpha;
+                o_rot[g] = fma(o_rot[g], alpha, pw * hix2_metal::rkv_decode_group32(lane, g, kInkRkvHeadDim, VMode, v_rec));
             }
         } else {
             const uint32_t eff = (window > 0u) ? (p & win_mask) : p;
@@ -668,6 +692,9 @@ static inline void ink_rkv_prefill_entry_rc(
     const uint64_t side_kh_va = (args.side_slot_va != 0ull)
         ? (args.side_slot_va + uint64_t(kv_h) * kh_stride)
         : 0ull;
+    const bool has_stage = (!ForceSplit) && (args.base.window > 0u) && (args.base.split_o_va != 0ull);
+    const uint64_t stage_va = has_stage ? args.base.split_o_va : 0ull;
+    const uint32_t stage_pos_start = has_stage ? args.base.seq_pos_start : 0u;
     ink_rkv_rel_attn_core<KMode, VMode, true>(
         args.base.q_raw_va, args.base.q_scale_va,
         args.base.rel_raw_va, args.base.rel_scale_va, args.base.rel_proj_t_va,
@@ -680,7 +707,7 @@ static inline void ink_rkv_prefill_entry_rc(
         args.base.window, args.base.rel_extent,
         sp, args.base.m_tokens, ns,
         args.base.qk_clip, args.base.rel_clip, args.base.log_alpha, args.base.log_n_floor,
-        tid, rel_lds);
+        tid, rel_lds, stage_va, stage_pos_start);
 }
 
 // Untiled prefill matches HIP grid=(nkv, m_tokens, ns) and honors runtime args.base.num_splits.

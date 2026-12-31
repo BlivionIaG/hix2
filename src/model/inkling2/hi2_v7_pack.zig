@@ -315,7 +315,6 @@ pub fn dispatchMoeExpertsV7GroupedMetal(
     first_opts: hal.DispatchOpts,
 ) !void {
     const n_exp: u32 = @intCast(w13_mats.len);
-    _ = w2_mats;
     const pairs: u32 = m_tokens * top_k;
     if (pairs == 0 or n_exp == 0) return;
     const pipe_opts = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
@@ -337,10 +336,19 @@ pub fn dispatchMoeExpertsV7GroupedMetal(
     };
     try device.submitKernelEx(q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13), null, first_opts);
 
-    const use_bm64: bool = pairs >= n_exp * 24 and k.moe_gemm_nax_w13_bm64 != null and k.moe_gemm_nax_w2_unrot128_bm64 != null;
+    const nax_codecs_ok: bool = blk: {
+        for (w13_mats) |m| {
+            if (m.uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID) break :blk false;
+        }
+        for (w2_mats) |m| {
+            if (m.uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID) break :blk false;
+        }
+        break :blk true;
+    };
+    const use_bm64: bool = nax_codecs_ok and pairs >= n_exp * 24 and k.moe_gemm_nax_w13_bm64 != null and k.moe_gemm_nax_w2_unrot128_bm64 != null;
     const tile_bm: u32 = if (use_bm64) 64 else 16;
     const max_tiles: u32 = (pairs + tile_bm - 1) / tile_bm + n_exp;
-    const use_nax_prefill: bool = pairs >= 64 and
+    const use_nax_prefill: bool = nax_codecs_ok and pairs >= 64 and
         sort_tiles_1cta_k != null and
         k.moe_gemm_nax_w13 != null and
         k.moe_gemm_nax_w2_unrot128 != null and
