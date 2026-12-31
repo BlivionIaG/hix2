@@ -3235,6 +3235,16 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_load_generic_ki(
     }
 }
 
+// LDS-only workgroup barrier without global L0 invalidate (__syncthreads emits
+// buffer_gl0_inv + s_waitcnt_vscnt on RDNA1/2, stalling every K-tile iteration).
+__device__ __forceinline__ void v7_bm32_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
 template <bool FusedUnrot128, bool P3TriOnly = false>
 __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGemmArgs args) {
     const uint32_t nb = blockIdx.x;
@@ -3313,7 +3323,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
         s_xrow[tid] = xrow;
         s_xsc[tid] = xs;
     }
-    __syncthreads();
+    v7_bm32_lds_barrier();
 
     int32_t acc[4][4];
     #pragma unroll
@@ -3485,7 +3495,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                 }
             }
 
-            __syncthreads();
+            v7_bm32_lds_barrier();
 
             if (active_m_wave != 0u) {
                 #pragma unroll 1
@@ -3514,7 +3524,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                 }
             }
 
-            __syncthreads();
+            v7_bm32_lds_barrier();
         }
     };
     struct Tag1 { enum { value = 1 }; };
@@ -3656,7 +3666,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                     }
                 }
             }
-            __syncthreads();
+            v7_bm32_lds_barrier();
             for (uint32_t rm = wave; rm < m_hi; rm += 8u) {
                 const uint32_t pid_u = s_pid[m_start + rm];
                 if (pid_u == 0xFFFFFFFFu) continue;
@@ -3675,7 +3685,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                     }
                 }
             }
-            if (half_m == 0u && ci_count > 16u) __syncthreads();
+            if (half_m == 0u && ci_count > 16u) v7_bm32_lds_barrier();
         }
     }
 }
