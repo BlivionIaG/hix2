@@ -9542,9 +9542,10 @@ pub fn submitLayerQsa(
                 if (bi < split_cnts.len) split_cnts[bi] = 0;
                 continue;
             }
-            if (!rk.k.is_metal and KvPagerMod.isHi2Kv(self.cfg.kv_mode) and len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
+            if (!rk.k.is_metal and KvPagerMod.isHi2Kv(self.cfg.kv_mode) and attn_res_va == 0 and len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
                 if (qsaRkvPrefillKernelPair(rk.k, self.cfg.kv_mode)) |rkv_pf_pair| {
-                    const tile_q_i: u32 = 4;
+                    const gqa_i: u32 = h_q / h_kv;
+                    const tile_q_i: u32 = if (gqa_i <= 4) 8 else (32 / gqa_i);
                     const gx_i: u32 = (len_i + tile_q_i - 1) / tile_q_i;
                     const min_blks_per_split: u32 = if (use_sparse_i != 0) 8 else 4;
                     const target_waves: u32 = if (span_i >= 512 and len_i <= self.max_split_toks) 2 else 1;
@@ -9564,8 +9565,6 @@ pub fn submitLayerQsa(
                         kv_bytes_per_key,
                         if (use_sparse_i == 0) qsa_arch.l3StripeBytes() else 0,
                     );
-                    const side_arr_pf = if (it.sl.slot_idx < rk.slots.len) rk.slots[it.sl.slot_idx].qsa_rkv_side_slot else &.{};
-                    const side_va_pf: u64 = if (side_arr_pf.len > lw.sub_idx) side_arr_pf[lw.sub_idx].va else 0;
                     const attn_scale_pf: f32 = @floatCast(1.0 / @sqrt(@as(f64, @floatFromInt(D))));
                     const use_split_pf = (n_splits_pf > 1 and len_i <= self.max_split_toks and bi < split_offs.len);
                     if (use_split_pf) {
@@ -9614,11 +9613,12 @@ pub fn submitLayerQsa(
                                 .attn_scale = attn_scale_pf,
                                 .kv_mode = @backingInt(self.cfg.kv_mode),
                                 .pad = 0,
-                                .kv_res_va = attn_res_va,
+                                .kv_res_va = 0,
                             },
-                            .side_slot_va = side_va_pf,
-                            .side_sink_rows = if (side_va_pf != 0) types.QSA_RKV_SINK_ROWS else 0,
-                            .side_win_cap = if (side_va_pf != 0) types.QSA_RKV_WIN_CAP else 0,
+                            // Tiled prefill reads rotated quantized KV rows directly (S4+W32 FP16 side-slot is decode-only).
+                            .side_slot_va = 0,
+                            .side_sink_rows = 0,
+                            .side_win_cap = 0,
                         };
                         try self.device.submitKernelEx(rk.q, rkv_pf_pair.split, .{ gx_i, h_kv, n_splits_pf }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qsa_split_rkv), null, if (first_attn) q_pipe else q_par);
                         first_attn = false;
@@ -9648,11 +9648,12 @@ pub fn submitLayerQsa(
                                 .use_sparse = use_sparse_eff_pf,
                                 .attn_scale = attn_scale_pf,
                                 .kv_mode = @backingInt(self.cfg.kv_mode),
-                                .kv_res_va = attn_res_va,
+                                .kv_res_va = 0,
                             },
-                            .side_slot_va = side_va_pf,
-                            .side_sink_rows = if (side_va_pf != 0) types.QSA_RKV_SINK_ROWS else 0,
-                            .side_win_cap = if (side_va_pf != 0) types.QSA_RKV_WIN_CAP else 0,
+                            // Tiled prefill reads rotated quantized KV rows directly (S4+W32 FP16 side-slot is decode-only).
+                            .side_slot_va = 0,
+                            .side_sink_rows = 0,
+                            .side_win_cap = 0,
                         };
                         try self.device.submitKernelEx(rk.q, rkv_pf_pair.attn, .{ gx_i, h_kv, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qaa_rkv), null, if (first_attn) q_pipe else q_par);
                         first_attn = false;
