@@ -1700,6 +1700,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8w_impl(Hix2P2pAllReduceArg
         q_out.y = hix2_pack_i8x4_from_f(v[4], v[5], v[6], v[7], inv);
     };
 
+    using v2u32 = uint32_t __attribute__((ext_vector_type(2)));
     // Phase 1: Reduce-scatter — push each peer's WHT-256 INT8 shard via sequential per-peer NT stores.
     const uint64_t p1_slot_off = (static_cast<uint64_t>(p1) * world + rank) * max_bytes;
     for (uint32_t step = 1u; step < world; ++step) {
