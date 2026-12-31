@@ -1016,7 +1016,9 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                     constexpr uint32_t kSkTokStride = static_cast<uint32_t>(kQwen4MegaWaves) * kSkWaveStride;
                     #pragma unroll 1
                     for (uint32_t it_k = 0u; it_k < n_iters; ++it_k) {
-                        const uint32_t unit = (it_k * sub_n_ctas + sub_cta) * tasks_per_cta + (wave >> s_shift);
+                        const uint32_t u_snc = s_meta.p_sub_n_ctas;
+                        const uint32_t u_tpc = static_cast<uint32_t>(kQwen4MegaWaves) >> s_shift;
+                        const uint32_t unit = (it_k * u_snc + s_meta.p_sub_cta) * u_tpc + (wave >> s_shift);
                         const bool active_u = (unit < tot_tasks);
                         const uint32_t sk_part = wave & (s_splits - 1u);
                         uint64_t d_va = s_meta.p_desc_va, xrp = 0ull, orp = 0ull;
@@ -1024,6 +1026,7 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                         if (active_u) {
                             const uint32_t u = is_grouped ? (unit / n_rt) : 0u;
                             blk = unit - u * n_rt;
+                            const uint32_t pf_u = s_meta.p_pass_flags;
                             if (is_grouped) {
                                 const uint32_t eid = s_meta.uniq_eids[u];
                                 d_va = qdesc_at<false, false, true>(s_meta.p_desc_va, eid);
@@ -1034,7 +1037,7 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                                     const uint32_t tk = static_cast<uint32_t>(__ffs(static_cast<int>(m_rem)) - 1);
                                     m_rem &= (m_rem - 1u);
                                     const uint32_t pid = static_cast<uint32_t>(s_meta.uniq_pairs[u * MaxM + tk]);
-                                    const uint32_t xr = moe_resolve_x_row(true, is_m2_f, pair_q_f, tk, pid);
+                                    const uint32_t xr = moe_resolve_x_row(true, (pf_u & 2u) != 0u, (pf_u & 4u) != 0u, tk, pid);
                                     xrk |= static_cast<uint64_t>(xr) << (cnt * kPackBits);
                                     ork |= static_cast<uint64_t>(pid) << (cnt * kPackBits);
                                     ++cnt;
@@ -1050,7 +1053,7 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                             G_CPTR(Hix2Hi2V7Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(d_va);
                             G_CPTR(Hix2Qwen4VerifyState) st_v7 = reinterpret_cast<G_CPTR(Hix2Qwen4VerifyState)>(s_meta.state_va);
                             const uint64_t v7_x_raw_va = (IS_M2 && desc->k_out != 0u) ? st_v7->blk_in_va : 0ull;
-                            const uint32_t v7_x_raw_div = (IS_M2 && is_grouped && pair_q_f) ? st_v7->top_k : 1u;
+                            const uint32_t v7_x_raw_div = (IS_M2 && (pf_u & 1u) != 0u && (pf_u & 4u) != 0u) ? st_v7->top_k : 1u;
                             qwen4_hi2v7_gemm_wave_m<MaxM, false>(
                                 desc, blk, m_act, xrp, orp,
                                 s_meta.p_xi8_va, s_meta.p_xsc_va,
@@ -1070,8 +1073,9 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                                     const bool has_out = (IS_M2 && desc->k_out != 0u);
                                     const bool scale_svh = qwen4_v7_is_outer_svh_post_unrot(desc);
                                     const uint32_t grp_base_w = wave & ~(s_splits - 1u);
+                                    const uint32_t pf_e = s_meta.p_pass_flags;
                                     G_CPTR(Hix2Qwen4VerifyState) st_v7 = reinterpret_cast<G_CPTR(Hix2Qwen4VerifyState)>(s_meta.state_va);
-                                    const uint32_t v7_x_raw_div = (IS_M2 && is_grouped && pair_q_f) ? st_v7->top_k : 1u;
+                                    const uint32_t v7_x_raw_div = (IS_M2 && (pf_e & 1u) != 0u && (pf_e & 4u) != 0u) ? st_v7->top_k : 1u;
                                     const uint32_t ep_k = desc->k_cols;
                                     #pragma unroll
                                     for (uint32_t m = 0u; m < MaxM; ++m) {
