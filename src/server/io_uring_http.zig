@@ -126,6 +126,25 @@ const mistral5_tools = @import("../model/mistral5/tools.zig");
 const tool_calls_mod = @import("tool_calls.zig");
 const reasoning = @import("reasoning.zig");
 const grammar_mask = @import("grammar_mask.zig");
+const pd_registry = @import("../pd/registry.zig");
+
+/// Optional control-plane hooks for PD disaggregation (`POST /v1/hix2/pd_prefill`
+/// on prefill workers and `X-Hix2-Pd-Session` import on decode workers).
+pub const PdControlHook = struct {
+    ctx: *anyopaque,
+    /// Executes prefill + direct P->D TCP push, returning an owned JSON response body
+    /// containing `"session_handle"` (and optional `"cached_tokens"` / `"tx_ms"`).
+    prefillExport: ?*const fn (
+        ctx: *anyopaque,
+        allocator: std.mem.Allocator,
+        request_body: []const u8,
+    ) anyerror![]u8 = null,
+    /// Imports a previously pushed P->D session handle on the decode worker.
+    decodeImport: ?*const fn (
+        ctx: *anyopaque,
+        session_handle: []const u8,
+    ) anyerror!void = null,
+};
 
 /// Optional backend logit-masking hook for `grammar_mask.DecodeConstraint`
 /// (`response_format` and constrained `tool_choice`). Note: `EngineBackend` does
@@ -172,6 +191,8 @@ pub const ServerConfig = struct {
     /// Optional real PD compatibility metadata advertised by `GET /health`.
     /// Unset fields are omitted rather than fabricated.
     pd_health_caps: api.PdHealthCapabilities = .{},
+    pd_role: pd_registry.WorkerRole = .both,
+    pd_control_hook: ?PdControlHook = null,
     log_requests: bool = !builtin.is_test,
 
     pub fn validate(self: ServerConfig) !ServerConfig {
@@ -443,6 +464,7 @@ pub const HttpParseResult = struct {
     body: []const u8 = "",
     content_type: []const u8 = "",
     content_encoding: spotlight_mod.ContentEncoding = .identity,
+    pd_session: []const u8 = "",
     total_consumed: usize = 0,
     expected_total_bytes: usize = 0,
     keep_alive: bool = true,
@@ -477,6 +499,7 @@ pub fn parseHttpRequestWithLimits(buf: []const u8, max_header_bytes: usize, max_
     var keep_alive = true;
     var content_type: []const u8 = "";
     var content_encoding: spotlight_mod.ContentEncoding = .identity;
+    var pd_session: []const u8 = "";
     var it = std.mem.splitSequence(u8, hdr[first_eol..], "\r\n");
     while (it.next()) |line| {
         if (line.len == 0) continue;
@@ -495,6 +518,8 @@ pub fn parseHttpRequestWithLimits(buf: []const u8, max_header_bytes: usize, max_
             content_type = std.mem.trim(u8, line["content-type:".len..], " \t");
         } else if (std.ascii.startsWithIgnoreCase(line, "content-encoding:")) {
             content_encoding = spotlight_mod.ContentEncoding.fromHeaderValue(line["content-encoding:".len..]);
+        } else if (std.ascii.startsWithIgnoreCase(line, "x-hix2-pd-session:")) {
+            pd_session = std.mem.trim(u8, line["x-hix2-pd-session:".len..], " \t");
         }
     }
 
@@ -514,6 +539,7 @@ pub fn parseHttpRequestWithLimits(buf: []const u8, max_header_bytes: usize, max_
         .body = buf[body_start..][0..content_len],
         .content_type = content_type,
         .content_encoding = content_encoding,
+        .pd_session = pd_session,
         .total_consumed = expected_total,
         .expected_total_bytes = expected_total,
         .keep_alive = keep_alive,
@@ -686,6 +712,8 @@ pub const IoUringHttpServer = struct {
     /// Stays `false` by default so unconsumed `prompt_cache_key` fails closed with HTTP 501.
     accept_prompt_cache_key: bool = false,
     pd_health_caps: api.PdHealthCapabilities = .{},
+    pd_role: pd_registry.WorkerRole = .both,
+    pd_control_hook: ?PdControlHook = null,
     log_requests: bool = !builtin.is_test,
 
     pub fn init(
@@ -870,6 +898,8 @@ pub const IoUringHttpServer = struct {
             .vocab_mask_hook = sc.vocab_mask_hook,
             .accept_prompt_cache_key = sc.accept_prompt_cache_key,
             .pd_health_caps = sc.pd_health_caps,
+            .pd_role = sc.pd_role,
+            .pd_control_hook = sc.pd_control_hook,
             .log_requests = sc.log_requests,
         };
     }
@@ -1016,6 +1046,7 @@ pub const IoUringHttpServer = struct {
             .spotlight, .spotlight_probe => "/v1/spotlight",
             .decisions, .decisions_probe => "/v1/decisions",
             .audio_generations => "/v1/audio/generations",
+            .pd_prefill => "/v1/hix2/pd_prefill",
             .health => "/health",
             .models => "/v1/models",
             .metrics => "/metrics",
@@ -1791,6 +1822,55 @@ pub const IoUringHttpServer = struct {
                     try self.armSend(idx);
                 }
             },
+            .pd_prefill => {
+                c.route = .pd_prefill;
+                if (self.pd_role == .decode) {
+                    const body = try api.formatApiErrorJson(self.allocator, "invalid_request_error", "pd_prefill unsupported on decode-only worker");
+                    defer self.allocator.free(body);
+                    const resp = try formatHttpJsonResponse(self.allocator, "405 Method Not Allowed", body, false);
+                    defer self.allocator.free(resp);
+                    try c.tx_pending.appendSlice(self.allocator, resp);
+                    c.close_after_send = true;
+                    try self.armSend(idx);
+                    return;
+                }
+                const hook = self.pd_control_hook orelse {
+                    const body = try api.formatApiErrorJson(self.allocator, "not_implemented_error", "pd_prefill control hook not configured");
+                    defer self.allocator.free(body);
+                    const resp = try formatHttpJsonResponse(self.allocator, "501 Not Implemented", body, false);
+                    defer self.allocator.free(resp);
+                    try c.tx_pending.appendSlice(self.allocator, resp);
+                    c.close_after_send = true;
+                    try self.armSend(idx);
+                    return;
+                };
+                const export_fn = hook.prefillExport orelse {
+                    const body = try api.formatApiErrorJson(self.allocator, "not_implemented_error", "pd_prefill export hook not configured");
+                    defer self.allocator.free(body);
+                    const resp = try formatHttpJsonResponse(self.allocator, "501 Not Implemented", body, false);
+                    defer self.allocator.free(resp);
+                    try c.tx_pending.appendSlice(self.allocator, resp);
+                    c.close_after_send = true;
+                    try self.armSend(idx);
+                    return;
+                };
+                const json_body = export_fn(hook.ctx, self.allocator, parsed.body) catch |err| {
+                    const body = try api.formatApiErrorJson(self.allocator, "server_error", @errorName(err));
+                    defer self.allocator.free(body);
+                    const resp = try formatHttpJsonResponse(self.allocator, "502 Bad Gateway", body, false);
+                    defer self.allocator.free(resp);
+                    try c.tx_pending.appendSlice(self.allocator, resp);
+                    c.close_after_send = true;
+                    try self.armSend(idx);
+                    return;
+                };
+                defer self.allocator.free(json_body);
+                const resp = try formatHttpJsonResponse(self.allocator, "200 OK", json_body, parsed.keep_alive);
+                defer self.allocator.free(resp);
+                try c.tx_pending.appendSlice(self.allocator, resp);
+                c.close_after_send = !parsed.keep_alive;
+                try self.armSend(idx);
+            },
             .not_found => {
                 const body = try api.formatApiErrorJson(self.allocator, "not_found_error", "unknown endpoint");
                 defer self.allocator.free(body);
@@ -1936,6 +2016,22 @@ pub const IoUringHttpServer = struct {
                 c.decode_constraint = .{ .allocator = self.allocator, .enabled = false };
                 if (req.hasDecodeConstraint()) {
                     return error.UnsupportedOperation;
+                }
+                if (parsed.pd_session.len > 0) {
+                    if (self.pd_role == .prefill) {
+                        return error.UnsupportedOperation;
+                    }
+                    if (self.pd_control_hook) |hook| {
+                        if (hook.decodeImport) |import_fn| {
+                            import_fn(hook.ctx, parsed.pd_session) catch {
+                                if (self.pd_role == .decode) return error.UnsupportedOperation;
+                            };
+                        } else if (self.pd_role == .decode) {
+                            return error.UnsupportedOperation;
+                        }
+                    } else if (self.pd_role == .decode) {
+                        return error.UnsupportedOperation;
+                    }
                 }
                 // Fail closed with HTTP 501 when cache_control is set, or when
                 // prompt_cache_key is set without an active consumer opted in via

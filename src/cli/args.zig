@@ -16,6 +16,8 @@ const ppl = @import("../model/lfm3/ppl.zig");
 const cli_quality = @import("quality.zig");
 const cli_init_config = @import("init_config.zig");
 
+const pd_registry = @import("../pd/registry.zig");
+
 pub const MAX_ROUTER_WORKERS: usize = 64;
 
 pub const Command = enum {
@@ -112,6 +114,7 @@ pub const CliConfig = struct {
     router_workers: [MAX_ROUTER_WORKERS][]const u8 = @splat(""),
     router_worker_count: usize = 0,
     router_pd_threshold_tokens: u64 = 32_768,
+    pd_role: pd_registry.WorkerRole = .both,
 
     // Media generation (music)
     music_model_dir: ?[]const u8 = null,
@@ -814,6 +817,18 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.serve_port = std.fmt.parseInt(u16, raw_port, 10) catch return error.InvalidArgs;
     } else if (std.mem.eql(u8, sp.flag, "--served-model-name")) {
         c.served_model_name_opt = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+    } else if (std.mem.eql(u8, sp.flag, "--pd-role")) {
+        const raw_role = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
+        if (std.mem.eql(u8, raw_role, "both")) {
+            c.pd_role = .both;
+        } else if (std.mem.eql(u8, raw_role, "prefill")) {
+            c.pd_role = .prefill;
+        } else if (std.mem.eql(u8, raw_role, "decode")) {
+            c.pd_role = .decode;
+        } else {
+            try out.print("Error: unknown --pd-role '{s}' (expected both, prefill, or decode)\n", .{raw_role});
+            return error.InvalidArgs;
+        }
     } else if (std.mem.eql(u8, sp.flag, "--max-seq-len")) {
         c.max_seq_len_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 128, std.math.maxInt(usize));
     } else if (std.mem.eql(u8, sp.flag, "--prefill-chunk")) {
@@ -1642,6 +1657,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --offline                         Use only cached HF snapshot (env: HF_HUB_OFFLINE=1)
             \\  --prune-safetensors               Delete *.safetensors after verified pack
             \\  --served-model-name <name>        Override model id in /v1/models
+            \\  --pd-role <both|prefill|decode>   PD disaggregation role (default: both)
             \\  --tokenizer <path>                Override tokenizer.json path
             \\
             \\Hardware & Server:
@@ -1990,6 +2006,20 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         const argv2 = [_][]const u8{ "router", "--worker", "bad=ftp://127.0.0.1:8001" };
         var it2 = SliceArgIter{ .items = &argv2 };
         try std.testing.expectError(error.InvalidArgs, applyArgs(&c2, &it2, &dw));
+    }
+
+    // serve --pd-role parsing
+    {
+        var c_pf = CliConfig{};
+        const argv_pf = [_][]const u8{ "serve", "--pd-role", "prefill" };
+        var it_pf = SliceArgIter{ .items = &argv_pf };
+        try applyArgs(&c_pf, &it_pf, &dw);
+        try std.testing.expectEqual(pd_registry.WorkerRole.prefill, c_pf.pd_role);
+
+        var c_bad = CliConfig{};
+        const argv_bad = [_][]const u8{ "serve", "--pd-role", "bogus" };
+        var it_bad = SliceArgIter{ .items = &argv_bad };
+        try std.testing.expectError(error.InvalidArgs, applyArgs(&c_bad, &it_bad, &dw));
     }
 
     // serve with positional model + minimal flags

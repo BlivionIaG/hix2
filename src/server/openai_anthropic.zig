@@ -41,6 +41,7 @@ pub const RouteKind = enum {
     decisions_probe,
     decisions,
     audio_generations,
+    pd_prefill,
     cors_preflight,
     not_found,
 };
@@ -431,6 +432,7 @@ pub fn matchRoute(method: []const u8, target: []const u8) RouteKind {
     if (std.mem.eql(u8, method, "GET") and isDecisionPath(path)) return .decisions_probe;
     if (std.mem.eql(u8, method, "POST") and isDecisionPath(path)) return .decisions;
     if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/audio/generations")) return .audio_generations;
+    if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/v1/hix2/pd_prefill")) return .pd_prefill;
     return .not_found;
 }
 
