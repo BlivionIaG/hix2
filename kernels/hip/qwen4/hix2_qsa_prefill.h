@@ -3918,17 +3918,16 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
         }
     }
 
-    while (true) {
-        uint32_t tile_n = 0u;
+    auto fetch_next_tile = [&]() __attribute__((always_inline)) -> uint32_t {
         if (!is_sp_p1) {
-            if (dense_tile >= dense_hi) break;
+            if (dense_tile >= dense_hi) return 0u;
             const uint32_t p_first = (is_bidir_p1 && pm.seq_len_total > 0u) ? (pm.seq_len_total - 1u) : (pm.pos_start + pm.t0);
             const uint32_t hi_all = (p_first + ntok < pm.seq_len_total) ? (p_first + ntok) : pm.seq_len_total;
             const uint16_t full_mask = static_cast<uint16_t>((1u << ntok) - 1u);
             const uint32_t n0 = dense_tile * kBC;
             const uint32_t rem = hi_all - n0;
-            tile_n = (rem < kBC) ? rem : kBC;
-            if (tid < tile_n) {
+            const uint32_t tn = (rem < kBC) ? rem : kBC;
+            if (tid < tn) {
                 const uint32_t kp = n0 + tid;
                 s_kp[tid] = hix2_qsa_resolve_rec_idx(pm, kp);
                 uint16_t m_kp = 0u;
@@ -3943,19 +3942,49 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                 s_km[tid] = m_kp;
             }
             ++dense_tile;
+            return tn;
+        }
+        return hix2_qsa_next_sparse_tile<
+            IsSplit,
+            kChunkBR,
+            LdsT::kBC,
+            LdsT::kThreads,
+            LdsT::kWinBlks,
+            LdsT::kStepBlks,
+            LdsT::kWaves,
+            true>(
+            pm, s_lds.sp_st, s_lds.s_blk_mask_u32, s_lds.s_comp_blk, s_kp, s_km,
+            s_lds.s_wave_scan, s_lds.s_tail_sel_u32, tid, chunk_br);
+    };
+
+    // Software-pipelined K prefetch across PV for INT8 (reuses dead v_pref regs; 0 extra LDS).
+    uint32_t tile_n = 0u;
+    uint4 k_my0_pref = make_uint4(0u, 0u, 0u, 0u);
+    uint4 k_my1_pref = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t k_meta_pref = 0u;
+    if constexpr (!is_fp16) {
+        tile_n = fetch_next_tile();
+        if (tile_n != 0u) {
             hix2_lds_barrier();
+            const uint32_t key0 = tid >> 3;
+            const uint32_t seg0 = tid & 7u;
+            if (key0 < tile_n) {
+                G_CPTR(uint8_t) kv_bytes = reinterpret_cast<G_CPTR(uint8_t)>(pm.kv_pool_va);
+                G_CPTR(uint8_t) k_rec = kv_bytes + static_cast<uint64_t>(s_kp[key0]) * 288ull;
+                G_CPTR(uint4) k4 = reinterpret_cast<G_CPTR(uint4)>(k_rec + seg0 * 32u);
+                k_my0_pref = k4[0];
+                k_my1_pref = k4[1];
+                k_meta_pref = *reinterpret_cast<G_CPTR(uint32_t)>(k_rec + 256u + seg0 * 4u);
+            }
+        }
+    }
+
+    while (true) {
+        if constexpr (is_fp16) {
+            tile_n = fetch_next_tile();
+            if (tile_n == 0u) break;
+            if (!is_sp_p1) hix2_lds_barrier();
         } else {
-            tile_n = hix2_qsa_next_sparse_tile<
-                IsSplit,
-                kChunkBR,
-                LdsT::kBC,
-                LdsT::kThreads,
-                LdsT::kWinBlks,
-                LdsT::kStepBlks,
-                LdsT::kWaves,
-                true>(
-                pm, s_lds.sp_st, s_lds.s_blk_mask_u32, s_lds.s_comp_blk, s_kp, s_km,
-                s_lds.s_wave_scan, s_lds.s_tail_sel_u32, tid, chunk_br);
             if (tile_n == 0u) break;
         }
 
@@ -4086,19 +4115,14 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             const uint32_t half16_q = kg_q & 1u;
             G_CPTR(uint8_t) kv_bytes = reinterpret_cast<G_CPTR(uint8_t)>(pm.kv_pool_va);
             if (key < tile_n) {
-                G_CPTR(uint8_t) k_rec = kv_bytes + static_cast<uint64_t>(s_kp[key]) * 288ull;
-                G_CPTR(uint4) k4 = reinterpret_cast<G_CPTR(uint4)>(k_rec + seg * 32u);
-                const uint4 km0 = k4[0];
-                const uint4 km1 = k4[1];
-                const uint32_t k_meta_w = *reinterpret_cast<G_CPTR(uint32_t)>(k_rec + 256u + seg * 4u);
-                G_CPTR(uint8_t) v_rec = k_rec + pool_recs * 288ull;
+                G_CPTR(uint8_t) v_rec = kv_bytes + (static_cast<uint64_t>(s_kp[key]) + pool_recs) * 288ull;
                 G_CPTR(uint4) v4 = reinterpret_cast<G_CPTR(uint4)>(v_rec + seg * 32u);
                 v_my0_pref = v4[0];
                 v_my1_pref = v4[1];
                 v_meta_pref = *reinterpret_cast<G_CPTR(uint32_t)>(v_rec + 256u + seg * 4u);
-                reinterpret_cast<uint4*>(&sKV.sK_i8[key * QsaPrefillBm16Lds::kKI8StrideU32 + seg * 8u])[0] = km0;
-                reinterpret_cast<uint4*>(&sKV.sK_i8[key * QsaPrefillBm16Lds::kKI8StrideU32 + seg * 8u])[1] = km1;
-                sKV.s_k_meta_i8[seg][key] = k_meta_w;
+                reinterpret_cast<uint4*>(&sKV.sK_i8[key * QsaPrefillBm16Lds::kKI8StrideU32 + seg * 8u])[0] = k_my0_pref;
+                reinterpret_cast<uint4*>(&sKV.sK_i8[key * QsaPrefillBm16Lds::kKI8StrideU32 + seg * 8u])[1] = k_my1_pref;
+                sKV.s_k_meta_i8[seg][key] = k_meta_pref;
             } else {
                 reinterpret_cast<uint4*>(&sKV.sK_i8[key * QsaPrefillBm16Lds::kKI8StrideU32 + seg * 8u])[0] = make_uint4(0u, 0u, 0u, 0u);
                 reinterpret_cast<uint4*>(&sKV.sK_i8[key * QsaPrefillBm16Lds::kKI8StrideU32 + seg * 8u])[1] = make_uint4(0u, 0u, 0u, 0u);
@@ -4382,7 +4406,22 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                 }
             }
             sKV.s_v_meta_i8[seg8][v_key] = v_meta_pref;
+            // Fetch tile i+1 indices now (s_kp/s_km dead after softmax; disjoint from sV_i8_t/sP_f32),
+            // barrier once for both V-transpose and s_kp/s_km, then prefetch K[i+1] overlapped with PV[i].
+            const uint32_t next_tile_n = fetch_next_tile();
             hix2_lds_barrier();
+            if (next_tile_n != 0u && v_key < next_tile_n) {
+                G_CPTR(uint8_t) kv_bytes = reinterpret_cast<G_CPTR(uint8_t)>(pm.kv_pool_va);
+                G_CPTR(uint8_t) k_rec_n = kv_bytes + static_cast<uint64_t>(s_kp[v_key]) * 288ull;
+                G_CPTR(uint4) k4_n = reinterpret_cast<G_CPTR(uint4)>(k_rec_n + seg8 * 32u);
+                k_my0_pref = k4_n[0];
+                k_my1_pref = k4_n[1];
+                k_meta_pref = *reinterpret_cast<G_CPTR(uint32_t)>(k_rec_n + 256u + seg8 * 4u);
+            } else {
+                k_my0_pref = make_uint4(0u, 0u, 0u, 0u);
+                k_my1_pref = make_uint4(0u, 0u, 0u, 0u);
+                k_meta_pref = 0u;
+            }
 
             uint32_t t_pq = tid;
             asm("" : "+v"(t_pq));
@@ -4537,6 +4576,8 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                     }
                 }
             }
+            if (next_tile_n != 0u) hix2_lds_barrier();
+            tile_n = next_tile_n;
         }
     }
 
