@@ -3417,19 +3417,22 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                     const uint32_t kw0 = k4 << 2;
                     const uint4 av4 = smem.gemm.sA.load_row_u4(a_m_lane, kw0);
                     const uint32_t aw[4] = {av4.x, av4.y, av4.z, av4.w};
+                    uint4 bc_cur = smem.gemm.sB.load_vec4(kw0, tx);
                     #pragma unroll
                     for (uint32_t k = 0u; k < 4u; ++k) {
-                        const uint4 bc = smem.gemm.sB.load_vec4(kw0 + k, tx);
+                        uint4 bc_nxt{};
+                        if (k < 3u) bc_nxt = smem.gemm.sB.load_vec4(kw0 + k + 1u, tx);
                         const uint32_t a_w = aw[k];
                         #pragma unroll
                         for (int mi = 0; mi < 4; ++mi) {
                             const uint32_t av_r = hix2_kir::kir_readlane_u32(a_w, mi);
-                            acc[mi][0] = hix2_kir::kir_dot4_i8(bc.x, av_r, acc[mi][0]);
-                            acc[mi][1] = hix2_kir::kir_dot4_i8(bc.y, av_r, acc[mi][1]);
-                            acc[mi][2] = hix2_kir::kir_dot4_i8(bc.z, av_r, acc[mi][2]);
-                            acc[mi][3] = hix2_kir::kir_dot4_i8(bc.w, av_r, acc[mi][3]);
+                            acc[mi][0] = hix2_kir::kir_dot4_i8(bc_cur.x, av_r, acc[mi][0]);
+                            acc[mi][1] = hix2_kir::kir_dot4_i8(bc_cur.y, av_r, acc[mi][1]);
+                            acc[mi][2] = hix2_kir::kir_dot4_i8(bc_cur.z, av_r, acc[mi][2]);
+                            acc[mi][3] = hix2_kir::kir_dot4_i8(bc_cur.w, av_r, acc[mi][3]);
                         }
                         hix2_kir::kir_sched_barrier<0>();
+                        bc_cur = bc_nxt;
                     }
                 }
             }
