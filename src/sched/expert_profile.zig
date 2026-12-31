@@ -499,11 +499,32 @@ pub const ExpertProfile = struct {
     }
 
     pub fn recomputeOrderWithWeights(self: *ExpertProfile, weights: PhaseWeights) !void {
-        if (!self.has_counts) return;
+        return self.recomputeOrderWithTrailingHeat(weights, null, 0);
+    }
+
+    /// Recomputes `order_rows[l]` descending by `weightedLayerScores + trailing_weight * trailing`
+    /// while leaving persisted raw `counts.{prefill,decode,draft}` untouched.
+    pub fn recomputeOrderWithTrailingHeat(
+        self: *ExpertProfile,
+        weights: PhaseWeights,
+        trailing: ?*const TrailingPrefillHeat,
+        trailing_weight: u64,
+    ) !void {
+        const has_trailing = if (trailing) |tr| (tr.has_counts and trailing_weight > 0) else false;
+        if (!self.has_counts and !has_trailing) return;
+        if (trailing) |tr| {
+            if (tr.num_layers != self.num_layers or tr.n_routed_experts != self.n_routed_experts) {
+                return error.ExpertProfileShapeMismatch;
+            }
+        }
         const tmp = try self.allocator.alloc(u64, self.n_routed_experts);
         defer self.allocator.free(tmp);
         for (0..self.num_layers) |li| {
             self.weightedLayerScores(li, weights, tmp);
+            if (has_trailing) {
+                const tr_row = trailing.?.layerSliceConst(li);
+                for (tmp, tr_row) |*dst, tc| dst.* +|= tc *| trailing_weight;
+            }
             const row = self.order_rows[li];
             for (row, 0..) |*slot, ei| slot.* = @intCast(ei);
             std.mem.sort(u32, row, tmp, struct {
@@ -1064,4 +1085,108 @@ test "resolveSidecarPathWithFallback handles writable dir, XDG fallback, HOME fa
     const whr = try estimateBeforeAfterHitRates(t.allocator, &wprof, null, 1);
     try t.expectApproxEqAbs(@as(f64, 0.0), whr.decode_before, 1e-6);
     try t.expectApproxEqAbs(@as(f64, 1.0), whr.decode_after, 1e-6);
+}
+
+/// Rolling recency heat accumulator tracking only the trailing chunk(s) of long prefills
+/// so expert residency tracks the prompt tail (which predicts upcoming decode far better
+/// than early prompt chunks) without perturbing persisted raw `ExpertProfile` counts.
+pub const TrailingPrefillHeat = struct {
+    allocator: std.mem.Allocator,
+    num_layers: usize,
+    n_routed_experts: usize,
+    counts: []u64,
+    has_counts: bool = false,
+    chunks_recorded: u64 = 0,
+
+    pub fn init(allocator: std.mem.Allocator, num_layers: usize, n_routed_experts: usize) !TrailingPrefillHeat {
+        const total = std.math.mul(usize, num_layers, n_routed_experts) catch return error.OutOfMemory;
+        const counts = try allocator.alloc(u64, total);
+        @memset(counts, 0);
+        return .{
+            .allocator = allocator,
+            .num_layers = num_layers,
+            .n_routed_experts = n_routed_experts,
+            .counts = counts,
+        };
+    }
+
+    pub fn deinit(self: *TrailingPrefillHeat) void {
+        self.allocator.free(self.counts);
+        self.* = undefined;
+    }
+
+    pub fn reset(self: *TrailingPrefillHeat) void {
+        @memset(self.counts, 0);
+        self.has_counts = false;
+        self.chunks_recorded = 0;
+    }
+
+    /// Decay existing counts right by `shift` bits (e.g. `shift=1` halves old chunks)
+    /// before recording a new trailing chunk.
+    pub fn beginChunk(self: *TrailingPrefillHeat, decay_shift: u6) void {
+        if (decay_shift >= 64) {
+            @memset(self.counts, 0);
+            self.has_counts = false;
+        } else if (decay_shift > 0) {
+            var any = false;
+            for (self.counts) |*c| {
+                c.* >>= decay_shift;
+                if (c.* != 0) any = true;
+            }
+            self.has_counts = any;
+        }
+        self.chunks_recorded +|= 1;
+    }
+
+    pub fn layerSliceConst(self: *const TrailingPrefillHeat, layer: usize) []const u64 {
+        return self.counts[layer * self.n_routed_experts ..][0..self.n_routed_experts];
+    }
+
+    pub fn recordSliceMapped(
+        self: *TrailingPrefillHeat,
+        layer: usize,
+        expert_ids: []const u32,
+        perm: ?[]const u32,
+        weight: u64,
+    ) void {
+        if (layer >= self.num_layers or weight == 0) return;
+        const dst = self.counts[layer * self.n_routed_experts ..][0..self.n_routed_experts];
+        for (expert_ids) |raw_id| {
+            if (raw_id >= self.n_routed_experts) continue;
+            const canon_id: usize = if (perm) |p|
+                (if (raw_id < p.len and p[raw_id] < self.n_routed_experts) p[raw_id] else continue)
+            else
+                raw_id;
+            dst[canon_id] +|= weight;
+            self.has_counts = true;
+        }
+    }
+};
+
+test "TrailingPrefillHeat promotes tail-chunk experts without altering raw counts" {
+    const t = std.testing;
+    var prof = try ExpertProfile.init(t.allocator, "deepseek41", 1, 8, 2);
+    defer prof.deinit();
+    prof.recordSliceMapped(.prefill, 0, &.{0}, null, 100); // early prompt chunk
+
+    var trail = try TrailingPrefillHeat.init(t.allocator, 1, 8);
+    defer trail.deinit();
+    trail.beginChunk(64); // early chunk discarded as new chunk arrives
+    trail.recordSliceMapped(0, &.{0}, null, 50);
+    trail.beginChunk(1); // decay old chunk by 2x
+    // Map local ID 1 -> canonical ID 7 via perm.
+    const perm = [_]u32{ 3, 7, 2, 0, 4, 5, 6, 1 };
+    trail.recordSliceMapped(0, &.{1}, &perm, 40);
+
+    try prof.recomputeOrder();
+    try t.expectEqual(@as(u32, 0), prof.order()[0][0]);
+
+    try prof.recomputeOrderWithTrailingHeat(DEFAULT_PHASE_WEIGHTS, &trail, 4);
+    // Expert 7: 0 + 40*4 = 160 vs Expert 0: 100 + 25*4 = 200 -> boost 8 promotes 7 above 0!
+    try prof.recomputeOrderWithTrailingHeat(DEFAULT_PHASE_WEIGHTS, &trail, 8);
+    try t.expectEqual(@as(u32, 7), prof.order()[0][0]);
+    try t.expectEqual(@as(u32, 0), prof.order()[0][1]);
+    // Raw persisted prefill_counts remain strictly untouched.
+    try t.expectEqual(@as(u64, 100), prof.layerCountsSlice(.prefill, 0)[0]);
+    try t.expectEqual(@as(u64, 0), prof.layerCountsSlice(.prefill, 0)[7]);
 }
