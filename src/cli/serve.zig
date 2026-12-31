@@ -2548,8 +2548,10 @@ fn resolveFitq2AutoPrefillSpan(
     min_pool: u64,
 ) !u32 {
     const mib: u64 = 1024 * 1024;
-    // Keep meaningful VRAM residency alongside span scratch (e.g. >= 12 GiB pool when available).
-    const pref_pool_floor: u64 = @max(min_pool, @min(@as(u64, 12 * 1024) * mib, budget / 2));
+    // Keep meaningful VRAM residency alongside span scratch (12 GiB default; 10 GiB when the
+    // V620 TP4 preset already reserves ~8 GiB in its adaptive staging bank).
+    const cap_gib: u64 = if (util_mod.env.fitq2_preset.active != .off) 10 else 12;
+    const pref_pool_floor: u64 = @max(min_pool, @min(cap_gib * 1024 * mib, budget / 2));
     for ([_]u32{ 8, 4, 2 }) |cand| {
         const span_b: u64 = ds41_runner.Runner.estimateSpanScratchBytes(mc, max_chunk, cand);
         const floor = fixed_floor_no_span +| span_b;
