@@ -4484,6 +4484,9 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/pd/protocol.zig"),
             .target = target,
             .optimize = optimize,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     pd_protocol_tests.use_llvm = true;
@@ -4493,6 +4496,9 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/pd/registry.zig"),
             .target = target,
             .optimize = optimize,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     pd_registry_tests.use_llvm = true;
@@ -4502,6 +4508,9 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/router_test_entry.zig"),
             .target = target,
             .optimize = optimize,
+            .imports = &.{
+                .{ .name = "util", .module = util_mod },
+            },
         }),
     });
     router_tests.use_llvm = true;
