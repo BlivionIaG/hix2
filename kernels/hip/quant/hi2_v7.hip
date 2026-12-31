@@ -3153,8 +3153,12 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_load_generic_ki(
     }
 }
 
-template <bool FusedUnrot128, bool P3TriOnly = false>
+template <bool FusedUnrot128, bool P3TriOnly = false, uint32_t TileBm = 32u>
 __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGemmArgs args) {
+    static_assert(TileBm == 32u || TileBm == 64u, "TileBm must be 32 or 64");
+    constexpr uint32_t kNumWaves = TileBm / 4u;
+    constexpr uint32_t kKtPerWave = (TileBm == 64u) ? 2u : 4u;
+    constexpr uint32_t kHalves = TileBm / 16u;
     const uint32_t nb = blockIdx.x;
     const uint32_t mb = blockIdx.y;
     const uint32_t n_ctas = hix2_readfirst_u32(*reinterpret_cast<G_CPTR(uint32_t)>(args.num_ctas_va));
@@ -3202,21 +3206,21 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
 
     union SmemBuf {
         struct {
-            hix2_kir::KirRowMajorU32Tile<32u, 16u, 4u> sA;
+            hix2_kir::KirRowMajorU32Tile<TileBm, 16u, 4u> sA;
             hix2_kir::KirTransposedU32Tile<16u, 128u> sB;
         } gemm;
         alignas(16) float s_unrot[FusedUnrot128 ? 16 : 1][FusedUnrot128 ? 128 : 1];
     };
     __shared__ SmemBuf smem;
-    __shared__ uint32_t s_pid[32];
-    __shared__ uint32_t s_xrow[32];
-    __shared__ float s_xsc[32];
+    __shared__ uint32_t s_pid[TileBm];
+    __shared__ uint32_t s_xrow[TileBm];
+    __shared__ float s_xsc[TileBm];
 
     const uint32_t tid = threadIdx.x;
-    const uint32_t wave = tid >> 5;
+    const uint32_t wave = (TileBm == 64u) ? hix2_readfirst_u32(tid >> 5) : (tid >> 5);
     const uint32_t lane = tid & 31u;
 
-    if (tid < 32u) {
+    if (tid < TileBm) {
         uint32_t pid_u = 0xFFFFFFFFu;
         uint32_t xrow = 0xFFFFFFFFu;
         float xs = 0.0f;
@@ -3243,8 +3247,10 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
 
     const uint32_t ty = wave << 2;
     const uint32_t tx = lane << 2;
-    const uint32_t b_rt = (n0 >> 4) + wave;
-    const uint32_t b_row = (wave << 4) + (lane >> 1);
+    const uint32_t b_w = wave & 7u;
+    const uint32_t b_kt_base = (TileBm == 64u) ? ((wave >> 3) * 2u) : 0u;
+    const uint32_t b_rt = (n0 >> 4) + b_w;
+    const uint32_t b_row = (b_w << 4) + (lane >> 1);
     const uint32_t b_kh = lane & 1u;
 
     const bool fast_p3 = (cid == 17u || cid == 18u || cid == 38u) && (n_words <= 32u);
@@ -3256,7 +3262,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
         constexpr int kMode = decltype(mode_tag)::value;
         // kMode: 0=p3sum(n_words<=32), 1=tri(5,6,9,n_words<=32), 2=tri10(10), 3=generic
         for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
-            if (tid < 128u) {
+            if (tid < (TileBm * 4u)) {
                 const uint32_t a_r = tid >> 2;
                 if (a_r < ci_count) {
                     const uint32_t a_kt = tid & 3u;
@@ -3273,13 +3279,13 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
 
             const bool rt_ok = (b_rt < n_rt);
             if constexpr (kMode == 0 || kMode == 1) {
-                if constexpr (FusedUnrot128) {
+                if constexpr (FusedUnrot128 || TileBm == 64u) {
                     #pragma unroll
-                    for (uint32_t kb = 0u; kb < 4u; kb += 2u) {
+                    for (uint32_t kb = 0u; kb < kKtPerWave; kb += 2u) {
                         uint32_t wc[2];
                         #pragma unroll
                         for (uint32_t j = 0u; j < 2u; ++j) {
-                            const uint32_t kt = kt0 + kb + j;
+                            const uint32_t kt = kt0 + b_kt_base + kb + j;
                             wc[j] = (rt_ok && kt < n_kt)
                                 ? v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt, b_rt, n_rt, lane)
                                 : 0u;
@@ -3287,11 +3293,11 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                         #pragma unroll
                         for (uint32_t j = 0u; j < 2u; ++j) {
                             uint32_t q03 = 0u, q47 = 0u;
-                            if (rt_ok && (kt0 + kb + j) < n_kt) {
+                            if (rt_ok && (kt0 + b_kt_base + kb + j) < n_kt) {
                                 if constexpr (kMode == 0) v7_decode_v6_p3sum_from_w(cid, lane, wc[j], q03, q47);
                                 else v7_decode_v6_tri_from_w(cid, lane, wc[j], 0u, q03, q47);
                             }
-                            const uint32_t kk = ((kb + j) << 2) + (b_kh << 1);
+                            const uint32_t kk = ((b_kt_base + kb + j) << 2) + (b_kh << 1);
                             smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
                         }
                     }
@@ -3316,13 +3322,27 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                     }
                 }
             } else if constexpr (kMode == 2) {
-                if constexpr (FusedUnrot128) {
+                if constexpr (TileBm == 64u) {
+                    // Load one kt tile per iteration on 512t bm64 to stay <=64 VGPRs / 0B scratch on gfx1030 at 16w/simd.
                     #pragma unroll
-                    for (uint32_t kb = 0u; kb < 4u; kb += 2u) {
+                    for (uint32_t j = 0u; j < kKtPerWave; ++j) {
+                        const uint32_t kt = kt0 + b_kt_base + j;
+                        uint32_t q03 = 0u, q47 = 0u;
+                        if (rt_ok && kt < n_kt) {
+                            uint32_t w_lo = 0u, w_hi = 0u;
+                            v7_load_tile_words_var(codes, view, is_soa, use_slc, n_words, kt, b_rt, n_rt, lane, w_lo, w_hi);
+                            hix2_v6_decode_cid10_pre_w(lane, w_lo, w_hi, q03, q47);
+                        }
+                        const uint32_t kk = ((b_kt_base + j) << 2) + (b_kh << 1);
+                        smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
+                    }
+                } else if constexpr (FusedUnrot128) {
+                    #pragma unroll
+                    for (uint32_t kb = 0u; kb < kKtPerWave; kb += 2u) {
                         uint32_t w_lo[2], w_hi[2];
                         #pragma unroll
                         for (uint32_t j = 0u; j < 2u; ++j) {
-                            const uint32_t kt = kt0 + kb + j;
+                            const uint32_t kt = kt0 + b_kt_base + kb + j;
                             if (rt_ok && kt < n_kt) {
                                 v7_load_tile_words_var(codes, view, is_soa, use_slc, n_words, kt, b_rt, n_rt, lane, w_lo[j], w_hi[j]);
                             } else {
@@ -3333,10 +3353,10 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                         #pragma unroll
                         for (uint32_t j = 0u; j < 2u; ++j) {
                             uint32_t q03 = 0u, q47 = 0u;
-                            if (rt_ok && (kt0 + kb + j) < n_kt) {
+                            if (rt_ok && (kt0 + b_kt_base + kb + j) < n_kt) {
                                 hix2_v6_decode_cid10_pre_w(lane, w_lo[j], w_hi[j], q03, q47);
                             }
-                            const uint32_t kk = ((kb + j) << 2) + (b_kh << 1);
+                            const uint32_t kk = ((b_kt_base + kb + j) << 2) + (b_kh << 1);
                             smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
                         }
                     }
@@ -3364,8 +3384,8 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                 }
             } else {
                 #pragma unroll 1
-                for (uint32_t ki = 0u; ki < 4u; ++ki) {
-                    const uint32_t kt = kt0 + ki;
+                for (uint32_t ki = 0u; ki < kKtPerWave; ++ki) {
+                    const uint32_t kt = kt0 + b_kt_base + ki;
                     uint32_t q03 = 0u, q47 = 0u;
                     if (rt_ok && kt < n_kt) {
                         if constexpr (P3TriOnly) {
@@ -3377,7 +3397,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                                 desc, codes, view, is_soa, aligned_aos, use_slc, cid, n_words, kt, b_rt, n_rt, lane, q03, q47);
                         }
                     }
-                    const uint32_t kk = (ki << 2) + (b_kh << 1);
+                    const uint32_t kk = ((b_kt_base + ki) << 2) + (b_kh << 1);
                     smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
                 }
             }
@@ -3523,7 +3543,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
             mults[q] = mult;
         }
         #pragma unroll 1
-        for (uint32_t half_m = 0u; half_m < 2u; ++half_m) {
+        for (uint32_t half_m = 0u; half_m < kHalves; ++half_m) {
             const uint32_t m_start = half_m * 16u;
             if (m_start >= ci_count) break;
             const uint32_t m_hi = ((ci_count - m_start) < 16u) ? (ci_count - m_start) : 16u;
@@ -3542,7 +3562,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                 }
             }
             __syncthreads();
-            for (uint32_t rm = wave; rm < m_hi; rm += 8u) {
+            for (uint32_t rm = wave; rm < m_hi; rm += kNumWaves) {
                 const uint32_t pid_u = s_pid[m_start + rm];
                 if (pid_u == 0xFFFFFFFFu) continue;
                 float f[4] = {
@@ -3560,7 +3580,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                     }
                 }
             }
-            if (half_m == 0u && ci_count > 16u) __syncthreads();
+            if ((half_m + 1u) < kHalves && ci_count > (half_m + 1u) * 16u) __syncthreads();
         }
     }
 }
@@ -3590,6 +3610,18 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(kV7Bm32P3triMinWaves, 16))) void hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_unrot128_p3tri(
     Hix2Qwen4Hi2V7MoeGemmArgs args) {
     v7_moe_sorted_sdot4_bm32_run<true, true>(args);
+}
+
+static constexpr int kV7Bm64P3triMinWaves = hix2_kir::kTargetArch.has_wmma_i8 ? 8 : 16;
+
+extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(kV7Bm64P3triMinWaves, 16))) void hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm64_p3tri(
+    Hix2Qwen4Hi2V7MoeGemmArgs args) {
+    v7_moe_sorted_sdot4_bm32_run<false, true, 64u>(args);
+}
+
+extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(kV7Bm64P3triMinWaves, 16))) void hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm64_unrot128_p3tri(
+    Hix2Qwen4Hi2V7MoeGemmArgs args) {
+    v7_moe_sorted_sdot4_bm32_run<true, true, 64u>(args);
 }
 
 // ---------------------------------------------------------------------------
