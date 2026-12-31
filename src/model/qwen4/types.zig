@@ -2683,11 +2683,13 @@ pub const fitq2_af32_acc_slot_bytes: usize = 8 * 8192 * 4;
 pub const fitq2_unrot_ctr_bytes: usize = fitq2_af32_acc_offset + v5_splitk_slots * fitq2_af32_acc_slot_bytes;
 
 pub const qsa_score_tile_rows: usize = 128;
+pub const qsa_u16_score_tile_rows: usize = 256;
 
 pub fn qsaScoresScratchBytes(max_m: usize, qsa_score_stride: usize, qsa_ws_enabled: bool) usize {
     // qsa_ws (runQsaLayerWorkingSet) still scores the full item length without 128-row tiling.
     const rows: usize = if (qsa_ws_enabled) max_m else @min(max_m, qsa_score_tile_rows);
-    return rows * qsa_score_stride * 4;
+    const u16_rows: usize = if (qsa_ws_enabled) max_m else @min(max_m, qsa_u16_score_tile_rows);
+    return @max(rows * qsa_score_stride * 4, u16_rows * (qsa_score_stride + 72) * 2);
 }
 
 pub const QsaScoreDispatch = struct {
