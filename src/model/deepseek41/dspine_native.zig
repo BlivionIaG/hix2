@@ -601,6 +601,10 @@ pub const Native = struct {
     }
 
     pub fn draft(self: *Native, pos: usize, token: u32, global: [4]u64) ![7]u32 {
+        return self.draftRkv(pos, token, global, @splat(0), 0, 1024, 0);
+    }
+
+    pub fn draftRkv(self: *Native, pos: usize, token: u32, global: [4]u64, sink: [4]u64, kv_mode: u32, row_bytes: u32, sink_rows: u32) ![7]u32 {
         if (pos < self.prompt or token >= V or
             (if (self.last == 0) pos < self.window_base + window_rows else pos <= self.last or pos > self.last + 8)) return error.InvalidD7;
         var count = pos - self.window_base;
@@ -609,7 +613,13 @@ pub const Native = struct {
             count = pos - self.window_base;
         }
         for (self.filled[count - window_rows .. count]) |m| if (m != 2047) return error.IncompleteD7Window;
-        for (&self.banks, global) |*bank, ptr| bank.source = ptr;
+        for (&self.banks, global, sink) |*bank, ptr, sptr| {
+            bank.source = ptr;
+            bank.sink = sptr;
+            bank.kv_mode = kv_mode;
+            bank.row_bytes = row_bytes;
+            bank.sink_rows = sink_rows;
+        }
         const dev = self.dev;
         const now = @import("util").common.nowNs;
         const started = now();

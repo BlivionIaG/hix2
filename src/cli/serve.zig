@@ -3015,10 +3015,8 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 try out.print("Error: --speculator dspine2 uses 100% lossless full-depth prefill; remove --approx-prefill\n", .{});
                 return error.InvalidArgs;
             }
-            // Milestone 1 exact-parity target is fp16; hi2-8b (lb12, exact FP16 k_pe) is the
-            // planned Milestone 2 compressed KV pairing once fp16 parity is verified.
-            if (dsv41_kv_ring != 0 or dsv41_kv_i8 or dsv41_kv_mode != .fp16) {
-                try out.print("Error: --speculator dspine2 Milestone 1 requires --kv-cache fp16 (hi2-8b pairing planned for Milestone 2)\n", .{});
+            if (dsv41_kv_ring != 0 or dsv41_kv_i8 or (dsv41_kv_mode != .fp16 and dsv41_kv_mode != .hi2_8b)) {
+                try out.print("Error: --speculator dspine2 supports --kv-cache fp16 or hi2-8b\n", .{});
                 return error.InvalidArgs;
             }
             const dir = dspine2_model_spec orelse {

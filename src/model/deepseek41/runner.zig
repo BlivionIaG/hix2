@@ -4643,20 +4643,32 @@ pub const Runner = struct {
     }
 
     pub fn d7Draft(self: *Runner, kv: *KvState, pos: usize, anchor: u32) ![7]u32 {
-        // Milestone 1 exact-parity path uses fp16 global KV. Milestone 2 (hi2-8b, exact FP16 k_pe)
-        // will plug a compressed-row dequant step into globals[] here.
-        if (kv.kv_mode != .fp16 or kv.kv_ring_active or self.ranks.len != 4) return error.InvalidD7;
+        // Supports lossless fp16 and near-lossless hi2-8b (lb12, exact FP16 k_pe + S4 sink rows).
+        if ((kv.kv_mode != .fp16 and kv.kv_mode != .hi2_8b) or kv.kv_ring_active or self.ranks.len != 4) return error.InvalidD7;
         var globals: [4]u64 = undefined;
+        var sinks: [4]u64 = @splat(0);
+        const rb: u32 = kv.ranks[0].main_kv_row_bytes;
+        const is_rkv = kv.kv_mode == .hi2_8b;
         for (self.ranks, 0..) |*rk, i| {
             const lay = &rk.w.layers[20];
             if (lay.compress_ratio != 1) return error.InvalidD7;
+            const slot = lay.kv_source_slot.?;
             const buf = kv.ranks[i].arena.buf;
-            const ptr = kv.ranks[i].main_kv_vas[lay.kv_source_slot.?];
-            if (ptr < buf.va or ptr - buf.va + pos * 1024 > buf.size) return error.InvalidD7;
+            const ptr = kv.ranks[i].main_kv_vas[slot];
+            if (ptr < buf.va or ptr - buf.va + pos * @as(usize, rb) > buf.size) return error.InvalidD7;
             globals[i] = ptr;
+            if (is_rkv) sinks[i] = kv.ranks[i].main_kv_sink_vas[slot];
         }
         try self.syncAll();
-        return self.d7_native.?.draft(pos, anchor, globals);
+        return self.d7_native.?.draftRkv(
+            pos,
+            anchor,
+            globals,
+            sinks,
+            if (is_rkv) @backingInt(kv.kv_mode) else 0,
+            rb,
+            if (is_rkv) @intCast(RKV_SINK_ROWS) else 0,
+        );
     }
 
     /// Lend the history rows of an idle context to the adaptive expert cache.
