@@ -1,6 +1,6 @@
 # Contributing to `hix2`
 
-> **Hard rule:** Every code or kernel change must be validated on target hardware before (`base`) and after (`head`) on the same machine, same GPUs (`--backend kfd`), and same setup. Something you did not run is not a pass.
+> **Hard rule:** Every code or kernel change must be validated on target hardware before (`base`) and after (`head`) on the same machine, same GPUs, same backend, and same setup (Linux AMD: `--backend kfd`; Windows: Vulkan; macOS: Metal; CPU: native SIMD). Something you did not run is not a pass.
 
 Browse the Collaborator Roadmap Index ([`BlivionIaG/hix2#813`](https://github.com/BlivionIaG/hix2/issues/813)) to pick up open work, and comment on the issue before starting so contributors avoid overlapping edits. See [AGENTS.md](AGENTS.md) for operational rules, [BENCHMARKING.md](BENCHMARKING.md) for the serving benchmark standard, [docs/MANUAL.md](docs/MANUAL.md) for CLI syntax, and [docs/README.md](docs/README.md) for the full docs index.
 
@@ -41,7 +41,7 @@ flowchart LR
 2. **Triage the roofline first** (HBM bandwidth vs VALU/`sdot4` vs LDS vs PCIe/barrier stalls), then pass the **3-arch offline ISA audit**.
 3. **Open a Draft PR (`gh pr create --draft`) before any GPU work** (microbenches or qualification), so collaborators see touched files.
 4. **Pass `<10 s` standalone microbench + FP64/FP32 oracle** before reloading full models; drop and honestly record non-wins so nobody repeats them.
-5. **Post Stage A screening + Stage B `262K` receipts**, preserve `Co-authored-by:` trailers, and mark Ready (`gh pr ready`) once all gates pass.
+5. **Post the required receipt for your change class** (see [Required Checks by Change Class](#required-checks-by-change-class): Stage A screening + Stage B `262K` receipts for kernel/runtime/perf/speculator changes; explicit docs-only note + host checks for docs/tools/CI-only changes, exempt from `262K`), preserve `Co-authored-by:` trailers, and mark Ready (`gh pr ready`) once all gates pass.
 
 ### PR Style, Deduplication & Anti-Drift
 
@@ -109,7 +109,7 @@ ldd ./zig-out/bin/hix2-smoke   # no libamdhip64 / libhsa-runtime64 / librocblas 
 
 ### 5. Speed Receipt, Zero Leakage & ABBA Rule
 
-Full rules live in [BENCHMARKING.md](BENCHMARKING.md). Every serving/eval run must pass **`--no-expert-profile-save`** and use a **strictly disjoint calibration corpus (`5GRAM_OVERLAP == 0`)** for any `--expert-profile` or auto-tuner artifact.
+Full rules live in [BENCHMARKING.md](BENCHMARKING.md). Every serving/eval run must pass **`--no-expert-profile-save`** (and never `--expert-profile-save <path>`) and use a **strictly disjoint calibration corpus (`5GRAM_OVERLAP == 0`)** for any `--expert-profile` or auto-tuner artifact.
 
 Run ABBA comparisons (`python3 tools/pr_receipt.py --mode abba --gpu <N> --base-bin <base> --head-bin <head>`) as 4 fresh executions in **`base, head, head, base`** order:
 

@@ -43,7 +43,7 @@
 ## 2. Measurement Validity & Zero Train/Test Leakage Rules
 
 1. **Zero train/test leakage (mandatory):**
-   - Pass **`--no-expert-profile-save`** on **ALL** benchmark and evaluation runs so eval traffic never mutates `<model_dir>/hix2-expert-profile.json` or any cached sidecar.
+   - Pass **`--no-expert-profile-save`** on **ALL** benchmark and evaluation runs. This flag disables only automatic sidecar load and save — do **not** also pass **`--expert-profile-save <path>`**, because an explicit path still records and writes routing counts.
    - Any `--expert-profile` or auto-tuner input (e.g., `hix2 tune-experts`) MUST be built from a **strictly disjoint calibration corpus (`5GRAM_OVERLAP == 0`)** against all evaluation prompts. Label in-sample vs out-of-sample explicitly whenever reproducing a legacy sidecar comparison.
 2. **Loopback client only (`127.0.0.1`).** Never introduce LAN/WAN hops into TTFT/ITL measurements.
 3. **Clean production flags.** Ensure `env -u HIX2_MTP_PROF` (never measure headline decode with `HIX2_MTP_PROF=1`, which disables `split_verify`).
@@ -72,5 +72,5 @@ Split multi-feature optimization waves into two explicit stages so iteration sta
 ### Stage B — Abort-Fast Consolidated Qualification (Mandatory Merge Gate)
 - **One Wave PR, one revertible commit per feature:** Consolidate passing Stage A winners into a single PR (opened as a **Draft PR** before GPU work starts).
 - **Abort-fast execution order:** Run `math512` → `64K` needle **first**; abort immediately on any regression or needle miss instead of burning time on `128K–262K`.
-- **Single full qualification run:** Complete Section 1 + Section 2 with **`--no-expert-profile-save`**: cold `64K`/`128K`/`200K`/`262K+` prefill + needle checks, sustained `c=1` (`math512`/`code512` + `16K`/`64K`) decode (plus `--speculator none` when comparing across engines), `c=4` + mixed prefill/decode ITL guards, `ABBA` repeats, `kfd_evicted_ms_delta == 0`, `zero_rocm_maps == true`, and a **60s `[PROF-KERNELS]` + `[MTP-PROF]` tail** while weights stay warm in page cache.
+- **Single full qualification run:** Complete Section 1 + Section 2 with **`--no-expert-profile-save`**: cold `64K`/`128K`/`200K`/`262K+` prefill + needle checks, sustained `c=1` (`math512`/`code512` + `16K`/`64K`) decode (plus `--speculator none` when comparing across engines), `c=4` + mixed prefill/decode ITL guards, `ABBA` repeats, `kfd_evicted_ms_delta == 0`, `zero_rocm_maps == true`, and a **60s `[PROF-KERNELS]` tail** (plus **`[MTP-PROF]` when MTP is active**, otherwise `N/A` for `--speculator none`) while weights stay warm in page cache.
 - **Per-feature accountability:** Post both a concise **Stage A per-feature table** (commit SHA, delta, keep/revert disposition) and the **Stage B consolidated `262K` receipt** on the PR.
