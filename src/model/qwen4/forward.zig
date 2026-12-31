@@ -9631,7 +9631,7 @@ pub fn submitLayerQsa(
                 if (bi < split_cnts.len) split_cnts[bi] = 0;
                 continue;
             }
-            if (!rk.k.is_metal and KvPagerMod.isHi2Kv(self.cfg.kv_mode) and attn_res_va == 0 and len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
+            if (KvPagerMod.isHi2Kv(self.cfg.kv_mode) and attn_res_va == 0 and len_i > 8 and graph_cap == null and h_kv > 0 and (h_q % h_kv) == 0 and (h_q / h_kv) <= 8 and D == 256) {
                 if (qsaRkvPrefillKernelPair(rk.k, self.cfg.kv_mode)) |rkv_pf_pair| {
                     const gqa_i: u32 = h_q / h_kv;
                     const tile_q_i: u32 = if (gqa_i <= 4) 8 else (32 / gqa_i);
