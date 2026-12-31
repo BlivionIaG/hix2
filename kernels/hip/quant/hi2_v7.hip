@@ -3364,27 +3364,23 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                     }
                 }
             } else if constexpr (kMode == 23) {
-                if (full_kt) {
+                #pragma unroll
+                for (uint32_t kb = 0u; kb < 4u; kb += 2u) {
+                    uint32_t q0[2], q1[2];
                     #pragma unroll
-                    for (uint32_t kb = 0u; kb < 4u; kb += 2u) {
-                        uint32_t q0[2], q1[2];
-                        #pragma unroll
-                        for (uint32_t j = 0u; j < 2u; ++j) {
-                            v7_load_plain8_pair(codes, view, is_soa, use_slc, kt0 + kb + j, b_rt, n_rt, lane, q0[j], q1[j]);
-                        }
-                        #pragma unroll
-                        for (uint32_t j = 0u; j < 2u; ++j) {
-                            smem.gemm.sB.store_col_pair(((kb + j) << 2) + (b_kh << 1), b_row, q0[j], q1[j]);
+                    for (uint32_t j = 0u; j < 2u; ++j) {
+                        const uint32_t kt = kt0 + kb + j;
+                        if (rt_ok && kt < n_kt) {
+                            v7_load_plain8_pair(codes, view, is_soa, use_slc, kt, b_rt, n_rt, lane, q0[j], q1[j]);
+                        } else {
+                            q0[j] = 0u;
+                            q1[j] = 0u;
                         }
                     }
-                } else {
                     #pragma unroll
-                    for (uint32_t j = 0u; j < 4u; ++j) {
-                        uint32_t q03 = 0u, q47 = 0u;
-                        if (rt_ok && (kt0 + j) < n_kt) {
-                            v7_load_plain8_pair(codes, view, is_soa, use_slc, kt0 + j, b_rt, n_rt, lane, q03, q47);
-                        }
-                        smem.gemm.sB.store_col_pair((j << 2) + (b_kh << 1), b_row, q03, q47);
+                    for (uint32_t j = 0u; j < 2u; ++j) {
+                        const uint32_t kk = ((kb + j) << 2) + (b_kh << 1);
+                        smem.gemm.sB.store_col_pair(kk, b_row, q0[j], q1[j]);
                     }
                 }
             } else {
