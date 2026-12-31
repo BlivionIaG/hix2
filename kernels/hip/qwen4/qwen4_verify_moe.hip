@@ -1006,72 +1006,69 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                     const uint32_t g_wave = sub_cta * static_cast<uint32_t>(kQwen4MegaWaves) + wave;
                     constexpr uint32_t kPackBits = (MaxM > 6u) ? 8u : 10u;
                     constexpr uint64_t kPackMask = (1ull << kPackBits) - 1ull;
-                    const uint32_t s_shift = (n_kb >= 8u && tot_tasks <= sub_n_ctas * 6u) ? 2u
-                        : ((n_kb >= 4u && tot_tasks <= sub_n_ctas * 16u) ? 1u : 0u);
+                    const uint32_t s_shift = (n_kb >= 8u && tot_tasks <= sub_n_ctas * 40u) ? 2u
+                        : ((n_kb >= 4u && tot_tasks <= sub_n_ctas * 40u) ? 1u : 0u);
                     const uint32_t s_splits = 1u << s_shift;
                     G_CPTR(Hix2Qwen4VerifyState) st_v7 = reinterpret_cast<G_CPTR(Hix2Qwen4VerifyState)>(hix2_uniform_u64<true>(s_meta.state_va));
-                    auto resolve_v7_unit = [&](uint32_t unit, uint64_t& d_va, uint32_t& blk, uint32_t& m_act, uint64_t& xrp, uint64_t& orp) __attribute__((always_inline)) {
-                        const uint32_t u = is_grouped ? (unit / n_rt) : 0u;
-                        blk = unit - u * n_rt;
-                        if (is_grouped) {
-                            const uint32_t eid = s_meta.uniq_eids[u];
-                            d_va = qdesc_at<false, false, true>(s_meta.p_desc_va, eid);
-                            uint32_t m_rem = s_meta.uniq_masks[u];
-                            uint32_t cnt = 0u;
-                            uint64_t xrk = 0ull, ork = 0ull;
-                            while (m_rem != 0u && cnt < MaxM) {
-                                const uint32_t tk = static_cast<uint32_t>(__ffs(static_cast<int>(m_rem)) - 1);
-                                m_rem &= (m_rem - 1u);
-                                const uint32_t pid = static_cast<uint32_t>(s_meta.uniq_pairs[u * MaxM + tk]);
-                                const uint32_t xr = moe_resolve_x_row(true, is_m2_f, pair_q_f, tk, pid);
-                                xrk |= static_cast<uint64_t>(xr) << (cnt * kPackBits);
-                                ork |= static_cast<uint64_t>(pid) << (cnt * kPackBits);
-                                ++cnt;
+                    const uint32_t v7_x_raw_div = (IS_M2 && is_grouped && pair_q_f) ? hix2_uniform_u32<false>(st_v7->top_k) : 1u;
+                    constexpr uint32_t kSkBatch = (MaxM <= 6u) ? 6u : 4u;
+                    float* smem_sk = &s_moe.gemv.fitq2_sk[0];
+                    const uint32_t tasks_per_cta = static_cast<uint32_t>(kQwen4MegaWaves) >> s_shift;
+                    const uint32_t sk_part = wave & (s_splits - 1u);
+                    const uint32_t wave_grp = wave >> s_shift;
+                    const uint32_t cta_stride = sub_n_ctas * tasks_per_cta;
+                    const uint32_t n_iters = (tot_tasks + cta_stride - 1u) / cta_stride;
+                    const uint32_t grp_base = (wave & ~(s_splits - 1u)) * 32u;
+                    const uint32_t row_in = lane >> 1;
+                    const uint32_t my_sk_off = wave * 32u + row_in;
+                    const bool write_sk = ((lane & 1u) == 0u);
+                    #pragma unroll 1
+                    for (uint32_t it_k = 0u; it_k < n_iters; ++it_k) {
+                        const uint32_t unit = (it_k * sub_n_ctas + sub_cta) * tasks_per_cta + wave_grp;
+                        const bool active_u = (unit < tot_tasks);
+                        uint64_t d_va = s_meta.p_desc_va, xrp = 0ull, orp = 0ull;
+                        uint32_t blk = 0u, m_act = 0u;
+                        float part_acc[MaxM];
+                        #pragma unroll
+                        for (uint32_t m = 0u; m < MaxM; ++m) part_acc[m] = 0.0f;
+                        if (active_u) {
+                            const uint32_t u = is_grouped ? (unit / n_rt) : 0u;
+                            blk = unit - u * n_rt;
+                            if (is_grouped) {
+                                const uint32_t eid = s_meta.uniq_eids[u];
+                                d_va = qdesc_at<false, false, true>(s_meta.p_desc_va, eid);
+                                uint32_t m_rem = s_meta.uniq_masks[u];
+                                uint32_t cnt = 0u;
+                                uint64_t xrk = 0ull, ork = 0ull;
+                                while (m_rem != 0u && cnt < MaxM) {
+                                    const uint32_t tk = static_cast<uint32_t>(__ffs(static_cast<int>(m_rem)) - 1);
+                                    m_rem &= (m_rem - 1u);
+                                    const uint32_t pid = static_cast<uint32_t>(s_meta.uniq_pairs[u * MaxM + tk]);
+                                    const uint32_t xr = moe_resolve_x_row(true, is_m2_f, pair_q_f, tk, pid);
+                                    xrk |= static_cast<uint64_t>(xr) << (cnt * kPackBits);
+                                    ork |= static_cast<uint64_t>(pid) << (cnt * kPackBits);
+                                    ++cnt;
+                                }
+                                m_act = cnt; xrp = xrk; orp = ork;
+                            } else {
+                                uint64_t seq_p = 0ull;
+                                for (uint32_t t = 0u; t < m_tokens && t < MaxM; ++t) {
+                                    seq_p |= static_cast<uint64_t>(t) << (t * kPackBits);
+                                }
+                                m_act = m_tokens; xrp = seq_p; orp = seq_p;
                             }
-                            m_act = cnt; xrp = xrk; orp = ork;
-                        } else {
-                            d_va = s_meta.p_desc_va;
-                            uint64_t seq_p = 0ull;
-                            for (uint32_t t = 0u; t < m_tokens && t < MaxM; ++t) {
-                                seq_p |= static_cast<uint64_t>(t) << (t * kPackBits);
-                            }
-                            m_act = m_tokens; xrp = seq_p; orp = seq_p;
+                            G_CPTR(Hix2Hi2V7Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(d_va);
+                            const uint64_t v7_x_raw_va = (IS_M2 && desc->k_out != 0u) ? st_v7->blk_in_va : 0ull;
+                            qwen4_hi2v7_gemm_wave_m<MaxM, false>(
+                                desc, blk, m_act, xrp, orp,
+                                s_meta.p_xi8_va, s_meta.p_xsc_va,
+                                s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff,
+                                false, lane, sk_part, s_splits,
+                                (s_splits > 1u) ? part_acc : nullptr,
+                                v7_x_raw_va, v7_x_raw_div,
+                                lds_xi, n_kt, lds_rmap, 1u);
                         }
-                    };
-                    if (s_splits > 1u) {
-                        constexpr uint32_t kSkBatch = (MaxM <= 6u) ? 6u : 4u;
-                        float* smem_sk = &s_moe.gemv.fitq2_sk[0];
-                        const uint32_t tasks_per_cta = static_cast<uint32_t>(kQwen4MegaWaves) >> s_shift;
-                        const uint32_t sk_part = wave & (s_splits - 1u);
-                        const uint32_t wave_grp = wave >> s_shift;
-                        const uint32_t cta_stride = sub_n_ctas * tasks_per_cta;
-                        const uint32_t n_iters = (tot_tasks + cta_stride - 1u) / cta_stride;
-                        const uint32_t grp_base = (wave & ~(s_splits - 1u)) * 32u;
-                        const uint32_t row_in = lane >> 1;
-                        const uint32_t my_sk_off = wave * 32u + row_in;
-                        const bool write_sk = ((lane & 1u) == 0u);
-                        const uint32_t v7_x_raw_div = (IS_M2 && is_grouped && pair_q_f) ? hix2_uniform_u32<false>(st_v7->top_k) : 1u;
-                        #pragma unroll 1
-                        for (uint32_t it_k = 0u; it_k < n_iters; ++it_k) {
-                            const uint32_t unit = (it_k * sub_n_ctas + sub_cta) * tasks_per_cta + wave_grp;
-                            const bool active_u = (unit < tot_tasks);
-                            uint64_t d_va = s_meta.p_desc_va, xrp = 0ull, orp = 0ull;
-                            uint32_t blk = 0u, m_act = 0u;
-                            float part_acc[MaxM];
-                            #pragma unroll
-                            for (uint32_t m = 0u; m < MaxM; ++m) part_acc[m] = 0.0f;
-                            if (active_u) {
-                                resolve_v7_unit(unit, d_va, blk, m_act, xrp, orp);
-                                G_CPTR(Hix2Hi2V7Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(d_va);
-                                const uint64_t v7_x_raw_va = (IS_M2 && desc->k_out != 0u) ? st_v7->blk_in_va : 0ull;
-                                qwen4_hi2v7_gemm_wave_m<MaxM, false>(
-                                    desc, blk, m_act, xrp, orp,
-                                    s_meta.p_xi8_va, s_meta.p_xsc_va,
-                                    s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff,
-                                    false, lane, sk_part, s_splits,
-                                    part_acc, v7_x_raw_va, v7_x_raw_div,
-                                    lds_xi, n_kt, lds_rmap, 1u);
-                            }
+                        if (s_splits > 1u) {
                             #pragma unroll
                             for (uint32_t m0 = 0u; m0 < MaxM; m0 += kSkBatch) {
                                 if (active_u && write_sk) {
@@ -1114,23 +1111,8 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                                 __syncthreads();
                             }
                         }
-                    } else {
-                        const uint32_t v7_x_raw_div = (IS_M2 && is_grouped && pair_q_f) ? hix2_uniform_u32<false>(st_v7->top_k) : 1u;
-                        #pragma unroll 1
-                        for (uint32_t unit = g_wave; unit < tot_tasks; unit += total_waves) {
-                            uint64_t d_va = s_meta.p_desc_va, xrp = 0ull, orp = 0ull;
-                            uint32_t blk = 0u, m_act = 0u;
-                            resolve_v7_unit(unit, d_va, blk, m_act, xrp, orp);
-                            G_CPTR(Hix2Hi2V7Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(d_va);
-                            const uint64_t v7_x_raw_va = (IS_M2 && desc->k_out != 0u) ? st_v7->blk_in_va : 0ull;
-                            qwen4_hi2v7_gemm_wave_m<MaxM, false>(
-                                desc, blk, m_act, xrp, orp,
-                                s_meta.p_xi8_va, s_meta.p_xsc_va,
-                                s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff,
-                                false, lane, 0u, 1u, nullptr, v7_x_raw_va, v7_x_raw_div,
-                                lds_xi, n_kt, lds_rmap);
-                        }
                     }
+                    (void)total_waves; (void)g_wave;
                 }
 #endif
             } else {
