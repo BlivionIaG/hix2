@@ -1000,7 +1000,7 @@ void hix2_qwen4_qsa_attn_prefill_bm16_p1_f16(Hix2Qwen4QsaAttnArgs args) {
 }
 
 extern "C" __global__ __launch_bounds__(128, 4)
-void hix2_qwen4_qsa_attn_prefill_bm16_p1_br4_128t_f16(Hix2Qwen4QsaAttnArgs args) {
+void hix2_qwen4_qsa_attn_prefill_bm16_p1_br4_128t_orig_unused(Hix2Qwen4QsaAttnArgs args) {
     if constexpr (hix2_kir::kTargetArch.has_wmma_f16) {
         (void)args;
         return;
@@ -1022,22 +1022,21 @@ void hix2_qwen4_qsa_attn_prefill_bm16_p1_br4_128t_f16(Hix2Qwen4QsaAttnArgs args)
     }
 }
 
-// 1-wave/token (32t), 0 B LDS, 0 s_barrier, 0 union waste sparse int8_per32 QSA prefill for gqa==4, R==4, D==256.
-// Processes 1 compressed block (4 contiguous keys) per iteration in exact lane layout (no V transpose, exact FP32 P).
-extern "C" __global__ __launch_bounds__(32, 8)
-void hix2_qwen4_qsa_attn_prefill_bm16_p1_br1_32t_f16(Hix2Qwen4QsaAttnArgs args) {
+extern "C" __global__ __launch_bounds__(128, 4)
+void hix2_qwen4_qsa_attn_prefill_bm16_p1_br4_128t_f16(Hix2Qwen4QsaAttnArgs args) {
     if constexpr (hix2_kir::kTargetArch.has_wmma_f16) {
         (void)args;
         return;
     } else {
-        const uint32_t t = static_cast<uint32_t>(blockIdx.x);
+        const uint32_t w = static_cast<uint32_t>(threadIdx.x) >> 5;
+        const uint32_t t = static_cast<uint32_t>(blockIdx.x) * 4u + w;
         const uint32_t kh = static_cast<uint32_t>(blockIdx.y);
         if (t >= args.m_tokens || kh >= args.num_kv_heads || args.head_dim != 256u ||
             args.num_kv_heads == 0u || args.num_q_heads != args.num_kv_heads * 4u ||
             args.kv_mode != HIX2_KV_MODE_INT8_PER32 || args.compress_ratio != 4u ||
             (args.use_sparse & HIX2_QSA_ATTN_SPARSE_BIT) == 0u || args.kv_res_va != 0ull) return;
 
-        const uint32_t lane = static_cast<uint32_t>(threadIdx.x); // 0..31
+        const uint32_t lane = static_cast<uint32_t>(threadIdx.x) & 31u; // 0..31
         const uint32_t seg = lane & 7u;     // 0..7 (32-dim quantization group)
         const uint32_t sub = lane >> 3;     // 0..3 (8 dims inside 32-dim group)
         const uint32_t d_off = seg * 32u + sub * 8u;
