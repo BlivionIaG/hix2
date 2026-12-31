@@ -7675,7 +7675,7 @@ pub const Runner = struct {
             const slot_pos = ref.start_pos;
             const slot_kv = ref.kv;
             const rkv = &slot_kv.ranks[ri];
-            if (rkv.kv_stream != null or rkv.main_kv_is_i8 != i8_main or slot_m > slot_kv.window_cap) return false;
+            if (rkv.kv_stream != null or rkv.main_kv_is_rkv or rkv.main_kv_is_i8 != i8_main or slot_m > slot_kv.window_cap) return false;
             const eff_split_k = selectMlaSplitK(rk.live_cus, n_heads_loc, slot_m, idx_topk, rk.mla_max_split_k);
             const offset = (range.take(capacity, slot_m, eff_split_k) orelse return false) * n_heads_loc;
             const slot_q_va = rk.q_va + si * n_heads_loc * head_dim * 2;
