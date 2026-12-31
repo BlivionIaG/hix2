@@ -2997,6 +2997,10 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             }
         }
     }
+    if (c.speculator_mode == .dspine2 and !is_fitq2) {
+        try out.print("Error: --speculator dspine2 requires deepseek41 FITQ2 TP=4 on KFD\n", .{});
+        return error.InvalidArgs;
+    }
     const dspine2_model_spec: ?[]const u8 = if (is_fitq2 and c.speculator_mode == .dspine2)
         (c.draft_model_spec orelse c.mtp_model_spec orelse c.dflash2_model_spec)
     else
