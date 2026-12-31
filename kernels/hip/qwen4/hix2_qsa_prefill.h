@@ -4604,8 +4604,8 @@ struct alignas(16) QsaPrefillBm16P1Br4Lds {
     static constexpr uint32_t kRows = kBR * kG;
     static constexpr uint32_t kWaves = kBR;
     static constexpr uint32_t kThreads = kBR * 32u;
-    static constexpr uint32_t kStepBlks = 256u;
-    static constexpr uint32_t kCompCap = 264u;
+    static constexpr uint32_t kStepBlks = (kBR <= 2u) ? 128u : 256u;
+    static constexpr uint32_t kCompCap = kStepBlks + 8u;
     static constexpr uint32_t kKI8StrideU32 = 68u;
     static constexpr uint32_t kSStride = 40u;
     struct {
