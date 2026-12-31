@@ -4593,17 +4593,17 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
 }
 #endif
 
-template <uint32_t kWinBlks_ = 4096u>
+template <uint32_t kWinBlks_ = 4096u, uint32_t kBR_ = 4u>
 struct alignas(16) QsaPrefillBm16P1Br4Lds {
-    static constexpr uint32_t kBR = 4u;
+    static constexpr uint32_t kBR = kBR_;
     static constexpr uint32_t kBC = 32u;
     static constexpr uint32_t kD = 256u;
     static constexpr uint32_t kWinBlks = kWinBlks_;
-    static constexpr uint32_t kBlkMaskWords = kWinBlks / 8u; // 4 bits/blk for kBR==4
+    static constexpr uint32_t kBlkMaskWords = kWinBlks / 8u; // 4 bits/blk for kBR<=4
     static constexpr uint32_t kG = 4u;
-    static constexpr uint32_t kRows = 16u;
-    static constexpr uint32_t kWaves = 4u;
-    static constexpr uint32_t kThreads = 128u;
+    static constexpr uint32_t kRows = kBR * kG;
+    static constexpr uint32_t kWaves = kBR;
+    static constexpr uint32_t kThreads = kBR * 32u;
     static constexpr uint32_t kStepBlks = 256u;
     static constexpr uint32_t kCompCap = 264u;
     static constexpr uint32_t kKI8StrideU32 = 68u;
@@ -4631,7 +4631,7 @@ struct alignas(16) QsaPrefillBm16P1Br4Lds {
     QsaPrefillSparseState sp_st;                        // 48 B
 };
 
-template <uint32_t kWinBlks_ = 4096u>
+template <uint32_t kWinBlks_ = 4096u, uint32_t kBR_ = 4u>
 __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
     uint32_t t0,
     uint32_t kh,
@@ -4660,7 +4660,9 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
         (void)sel_blocks_va; (void)sel_counts_va; (void)out_va;
         return;
     } else {
-    using LdsT = QsaPrefillBm16P1Br4Lds<kWinBlks_>;
+    using LdsT = QsaPrefillBm16P1Br4Lds<kWinBlks_, kBR_>;
+    constexpr uint32_t kLoadPasses = LdsT::kBC / (LdsT::kThreads >> 3);
+    constexpr uint32_t kLoadStride = LdsT::kThreads >> 3;
     auto br4_pack_i8x4 = [](uint32_t h01, uint32_t h23, float inv) __attribute__((always_inline)) -> uint32_t {
         const v2h v01 = __builtin_bit_cast(v2h, h01);
         const v2h v23 = __builtin_bit_cast(v2h, h23);
@@ -4677,7 +4679,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t gqa = num_q_heads / num_kv_heads;
-    const uint32_t ntok = (m_tokens - t0 < 4u) ? (m_tokens - t0) : 4u;
+    const uint32_t ntok = (m_tokens - t0 < LdsT::kBR) ? (m_tokens - t0) : LdsT::kBR;
     const uint32_t active_rows = ntok * gqa;
     const uint64_t pool_recs = static_cast<uint64_t>(num_kv_heads) * block_size;
     const float attn_scale_l2 = attn_scale * HIX2_LOG2E;
@@ -4800,17 +4802,17 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
         const uint32_t tile_n = hix2_qsa_next_sparse_tile<
             false, LdsT::kBR, LdsT::kBC, LdsT::kThreads, LdsT::kWinBlks, LdsT::kStepBlks, LdsT::kWaves, true>(
             pm, s_lds.sp_st, s_lds.s_blk_mask_u32, s_lds.s_comp_blk, s_kp, s_km,
-            s_lds.s_wave_scan, s_lds.s_tail_sel_u32, tid, 4u);
+            s_lds.s_wave_scan, s_lds.s_tail_sel_u32, tid, LdsT::kBR);
         if (tile_n == 0u) break;
 
-        // Load K (32 keys across 128 threads = 2 keys/thread-pass)
+        // Load K (32 keys across kThreads in kLoadPasses)
         uint32_t t_ld = tid;
         asm("" : "+v"(t_ld));
         const uint32_t seg = t_ld & 7u;
         const uint32_t k0 = t_ld >> 3;
         #pragma unroll
-        for (uint32_t li = 0u; li < 2u; ++li) {
-            const uint32_t key = k0 + li * 16u;
+        for (uint32_t li = 0u; li < kLoadPasses; ++li) {
+            const uint32_t key = k0 + li * kLoadStride;
             if (key < tile_n) {
                 G_CPTR(uint8_t) k_rec = kv_bytes + static_cast<uint64_t>(s_kp[key]) * 288ull;
                 G_CPTR(uint4) k4 = reinterpret_cast<G_CPTR(uint4)>(k_rec + seg * 32u);
@@ -4897,16 +4899,16 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
         }
 
         // Prefetch V after QK^T (sK is now dead!), overlapped with Softmax!
-        uint4 v0_p[2], v1_p[2];
-        uint32_t vm_p[2];
+        uint4 v0_p[kLoadPasses], v1_p[kLoadPasses];
+        uint32_t vm_p[kLoadPasses];
         {
             uint32_t t_v0 = tid;
             asm("" : "+v"(t_v0));
             const uint32_t seg0 = t_v0 & 7u;
             const uint32_t k0_v = t_v0 >> 3;
             #pragma unroll
-            for (uint32_t li = 0u; li < 2u; ++li) {
-                const uint32_t key = k0_v + li * 16u;
+            for (uint32_t li = 0u; li < kLoadPasses; ++li) {
+                const uint32_t key = k0_v + li * kLoadStride;
                 if (key < tile_n) {
                     G_CPTR(uint8_t) v_rec = kv_bytes + (static_cast<uint64_t>(s_kp[key]) + pool_recs) * 288ull;
                     G_CPTR(uint4) v4 = reinterpret_cast<G_CPTR(uint4)>(v_rec + seg0 * 32u);
@@ -4994,7 +4996,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
             auto xpose_v_half = [&](uint32_t li, uint4 v0, uint4 v1, uint32_t vm) __attribute__((always_inline)) {
                 uint32_t t_xv = tid;
                 asm("" : "+v"(t_xv));
-                const uint32_t t_pv = t_xv + li * 128u;
+                const uint32_t t_pv = t_xv + li * kThreads;
                 const uint32_t q_grp = t_pv >> 5;
                 const uint32_t sub_k = (t_pv >> 3) & 3u;
                 const uint32_t seg8 = t_pv & 7u;
@@ -5017,8 +5019,10 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
                 }
                 sKV.s_v_meta_i8[seg8][v_key] = vm;
             };
-            xpose_v_half(0u, v0_p[0], v1_p[0], vm_p[0]);
-            xpose_v_half(1u, v0_p[1], v1_p[1], vm_p[1]);
+            #pragma unroll
+            for (uint32_t li = 0u; li < kLoadPasses; ++li) {
+                xpose_v_half(li, v0_p[li], v1_p[li], vm_p[li]);
+            }
         }
         hix2_lds_barrier();
 
