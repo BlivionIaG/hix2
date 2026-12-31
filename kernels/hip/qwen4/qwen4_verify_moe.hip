@@ -977,7 +977,6 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                     G_CPTR(Hix2Hi2V7Desc) desc0 = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(hix2_uniform_u64<true>(s_meta.p_desc_va));
                     const uint32_t k_cols = hix2_uniform_u32<false>(desc0->k_cols);
                     const uint32_t n_kt = k_cols >> 4;
-                    const uint32_t n_kb = (k_cols + 127u) >> 7;
                     const uint32_t n_rt = (hix2_uniform_u32<false>(desc0->r_total) + 15u) >> 4;
                     const uint32_t tot_tasks = n_u * n_rt;
                     const uint32_t ep_cnt_u = hix2_uniform_u32<false>(s_meta.ep_cnt);
@@ -1006,8 +1005,7 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                     const uint32_t g_wave = sub_cta * static_cast<uint32_t>(kQwen4MegaWaves) + wave;
                     constexpr uint32_t kPackBits = (MaxM > 6u) ? 8u : 10u;
                     constexpr uint64_t kPackMask = (1ull << kPackBits) - 1ull;
-                    const uint32_t s_shift = (n_kb >= 8u && tot_tasks <= sub_n_ctas * 40u) ? 2u
-                        : ((n_kb >= 4u && tot_tasks <= sub_n_ctas * 40u) ? 1u : 0u);
+                    const uint32_t s_shift = 0u;
                     const uint32_t s_splits = 1u << s_shift;
                     const uint32_t tasks_per_cta = static_cast<uint32_t>(kQwen4MegaWaves) >> s_shift;
                     const uint32_t cta_stride = sub_n_ctas * tasks_per_cta;
