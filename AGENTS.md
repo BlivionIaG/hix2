@@ -12,7 +12,7 @@ Operational rules for contributors and coding agents modifying, building, and qu
 2. **Primary Quantization Targets:**
    - Target **`HI2 v7`** and **`FITQ 2.0`** first across all supported models and backends while preserving backward compatibility with legacy formats (`HI2 v4.1`/`v5`/`v6`, `MXFP4`/`MXFP8`, `BF16`/`FP16`).
 3. **Strict Platform Boundaries (Zero ROCm / Zero Vulkan on Linux AMD):**
-   - **Linux AMD:** Strictly `/dev/kfd` + AQL + SDMA + offline `.hsaco` — zero ROCm runtime libs and zero Vulkan. Native `ldd ./zig-out/bin/hix2-smoke` must link only `linux-vdso.so.1`, `libc.so.6`, and `/lib64/ld-linux-x86-64.so.2`; static `x86_64-linux-musl` builds must report `statically linked`; runtime `/proc/self/maps` must report `zero_rocm_maps=true`. `--backend hip` (`HipThin`) is kept strictly for profiler (`rocprofv3`/`rocprof`) and debugger (`rocgdb`) use and is disabled in static `musl`/distroless builds.
+   - **Linux AMD:** Strictly `/dev/kfd` + AQL + SDMA + offline `.hsaco` — zero ROCm runtime libs and zero Vulkan. Native `ldd ./zig-out/bin/hix2-smoke` must link only `linux-vdso.so.1`, `libc.so.6`, and `/lib64/ld-linux-x86-64.so.2`; static `x86_64-linux-musl` builds must report `statically linked`; runtime `/proc/self/maps` must report `zero_rocm_maps=true`. `--backend hip` (`HipThin`) is kept strictly for profiler (`rocprofv3`/`rocprof`), debugger (`rocgdb`), and cross-backend-oracle-parity use and is disabled in static `musl`/distroless builds.
    - **Windows:** Native `vulkan-1.dll` + SPIR-V 1.6 emitted by `hix2-kir`.
    - **macOS:** Native Metal 4 / SIMD32.
    - **CPU:** Native SIMD (`AVX-512` / `AVX2` / `NEON`).
@@ -87,7 +87,7 @@ Restore native glibc binaries (`zig build -Doptimize=ReleaseFast`) if continuing
 
 - **Roadmap & claiming work:** Check the Collaborator Roadmap Index ([`BlivionIaG/hix2#813`](https://github.com/BlivionIaG/hix2/issues/813)) and comment on an issue before starting so collaborators avoid colliding on the same files.
 - **Wave PRs + Draft PR before GPU work:** Consolidate related features into one Wave PR with **one self-contained, revertible commit per feature**. Push and open a **Draft PR** (`gh pr create --draft`) before starting GPU qualification so everyone has visibility into touched files.
-- **Silicon-first 3-stage funnel** (details in [`BENCHMARKING.md` §3](./BENCHMARKING.md#3-fast-iteration-screening-vs-final-qualification-gate)):
+- **Silicon-first 3-stage funnel** (details in [`BENCHMARKING.md` §3](./BENCHMARKING.md#3-silicon-first-funnel-stage-a-screening-vs-stage-b-qualification)):
   1. **Gate 0 — Offline 3-arch ISA & reloc audit (~10–30 s):** `gfx1011`/`gfx1030`/`gfx1100` (`wave=32`, `0v/0s` spills, `0B` scratch, `flat_*=0`, `0` `.rela.dyn`, VGPR/occupancy cliff check).
   2. **Gate 1+2 — `<10 s` standalone microbench + oracle gate (~2–3 min total):** Validate against FP64/FP32 CPU oracle (`diffs=0` or proven tolerance) and hot-swap `--hsaco-dir` before reloading full models. Drop and honestly document non-wins so nobody repeats them.
   3. **Gate 3 — One abort-fast Stage B receipt:** `math512` → `64K` needle first (abort immediately on regression or miss), then full `64K–262K+` + decode + `c=4`/mixed + 60s `[PROF-KERNELS]`/`[MTP-PROF]` tail, with `--no-expert-profile-save`, `kfd_evicted_ms_delta == 0`, and `zero_rocm_maps == true`.

@@ -6,7 +6,7 @@ Browse the Collaborator Roadmap Index ([`BlivionIaG/hix2#813`](https://github.co
 
 ## Engine Philosophy & Platform Boundaries
 
-- **Quality first, zero silent regressions:** Preserve FP32 accumulation, deterministic fixed-order TP reductions (left-to-right flat; ascending island-tree `rank_diff_bytes == 0` hierarchical), exact `HI2`/`FITQ` alignment and codebooks, and the `>= 100K` (`131,072` `128K`) minimum context contract (`262K+` target).
+- **Quality first, zero silent regressions:** Preserve FP32 accumulation, deterministic fixed-order TP reductions (left-to-right flat; ascending island-tree `rank_diff_bytes == 0` hierarchical), exact `HI2`/`FITQ` alignment and codebooks, and the `128K` (`131,072`) minimum supported model-context contract (`200K` acceptable / `262K+` target production serving tier).
 - **Primary quantization targets:** Optimize **`HI2 v7`** and **`FITQ 2.0`** first across all models and backends while keeping legacy format compatibility (`HI2 v4.1`/`v5`/`v6`, `MXFP4`/`MXFP8`, `BF16`/`FP16`).
 - **Strict platform boundaries:**
   - **Linux AMD:** Strictly zero-ROCm and zero-Vulkan — `/dev/kfd` + AQL + SDMA + offline `.hsaco` (`zero_rocm_maps=true`; native `ldd` links only `libc.so.6` / `linux-vdso.so.1` / `ld-linux-x86-64.so.2`, no `libvulkan`). `--backend hip` (`HipThin`) is profiler/debugger/cross-backend-oracle-parity only — not a production target and excluded from static `musl`/distroless builds.
