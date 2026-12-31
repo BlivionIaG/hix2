@@ -18,6 +18,8 @@ constant constexpr uint32_t kInk2TileBC = 64u;
 constant constexpr float kInk2AttnScale128 = 0.08838834764831845f;
 constant constexpr float kInk2Log2e = 1.4426950408889634f;
 constant constexpr float kInk2Ln2 = 0.6931471805599453f;
+constant constexpr float kInk2NegInf = -1.0e30f;
+constant constexpr float kInk2LiveThresh = -1.0e29f;
 
 struct Hix2PrefillKvPrepArgs {
     uint64_t k_raw_va;
@@ -248,7 +250,7 @@ static inline void ink2_prefill_attn_impl(
             const uint32_t tq = tid / G;
             const uint32_t g = tid - tq * G;
             const uint64_t ml_idx = (uint64_t(split) * args.m_tokens + (i0 + tq)) * nh + (kvh * G + g);
-            reinterpret_cast<device float*>(args.split_m_va)[ml_idx] = -INFINITY;
+            reinterpret_cast<device float*>(args.split_m_va)[ml_idx] = kInk2NegInf;
             reinterpret_cast<device float*>(args.split_l_va)[ml_idx] = 0.0f;
         }
         return;
@@ -320,7 +322,7 @@ static inline void ink2_prefill_attn_impl(
     float l_run[kRowsPerWave];
     float o_acc[kRowsPerWave][4];
     for (uint32_t ri = 0u; ri < kRowsPerWave; ++ri) {
-        m_run[ri] = -INFINITY;
+        m_run[ri] = kInk2NegInf;
         l_run[ri] = 0.0f;
         o_acc[ri][0] = o_acc[ri][1] = o_acc[ri][2] = o_acc[ri][3] = 0.0f;
     }
@@ -370,7 +372,7 @@ static inline void ink2_prefill_attn_impl(
             const uint32_t tq = row / G;
             const int pq = int(args.seq_pos_start + i0 + tq);
             const bool vis = (lane < tile_len) && (int(kp_lane) <= pq) && (win == 0u || int(kp_lane) > pq - int(win));
-            float sl = -INFINITY;
+            float sl = kInk2NegInf;
             if (vis) {
                 float dot_qk = 0.0f;
                 threadgroup const half4* q4 = reinterpret_cast<threadgroup const half4*>(sQ + row * 128u);
@@ -396,7 +398,7 @@ static inline void ink2_prefill_attn_impl(
                 sl = (dot_qk * kInk2AttnScale128 + rb) * kInk2Log2e;
             }
             const float m_new = fmax(m_run[ri], simd_max(sl));
-            const bool live = (m_new != -INFINITY);
+            const bool live = (m_new > kInk2LiveThresh);
             const float alpha = live ? exp2(m_run[ri] - m_new) : 1.0f;
             const float pw = live ? exp2(sl - m_new) : 0.0f;
             l_run[ri] = fma(l_run[ri], alpha, simd_sum(pw));
@@ -462,16 +464,16 @@ static inline void ink2_prefill_attn_impl(
         if (IsSplit) {
             const uint64_t ml_idx = uint64_t(split) * tok_stride + uint64_t(tg) * nh + hq;
             if (lane == 0u) {
-                reinterpret_cast<device float*>(args.split_m_va)[ml_idx] = (m_run[ri] == -INFINITY) ? -INFINITY : (m_run[ri] * kInk2Ln2);
+                reinterpret_cast<device float*>(args.split_m_va)[ml_idx] = (m_run[ri] <= kInk2LiveThresh) ? kInk2NegInf : (m_run[ri] * kInk2Ln2);
                 reinterpret_cast<device float*>(args.split_l_va)[ml_idx] = l_run[ri];
             }
             device float4* dst = reinterpret_cast<device float4*>(reinterpret_cast<device float*>(args.split_o_va) + ml_idx * kInk2HeadDim);
             dst[lane] = float4(o_acc[ri][0], o_acc[ri][1], o_acc[ri][2], o_acc[ri][3]);
         } else {
             const float sink = sinks[uint64_t(tg) * nh + hq];
-            const float m = (m_run[ri] == -INFINITY) ? -INFINITY : (m_run[ri] * kInk2Ln2);
+            const float m = (m_run[ri] <= kInk2LiveThresh) ? kInk2NegInf : (m_run[ri] * kInk2Ln2);
             const float mg = fmax(m, sink);
-            const float w = (m == -INFINITY) ? 0.0f : exp(m - mg);
+            const float w = (m <= kInk2LiveThresh) ? 0.0f : exp(m - mg);
             const float f = w / (l_run[ri] * w + exp(sink - mg));
             const uint64_t goff = (uint64_t(tg) * nh + hq) * kInk2HeadDim + lane * 4u;
             const uint64_t ooff = uint64_t(tg) * args.out_stride + hq * kInk2HeadDim + lane * 4u;
@@ -561,7 +563,7 @@ kernel void hix2_prefill_attn_l3_combine(
 
     const uint64_t tok_stride = uint64_t(args.m_tokens) * args.num_heads;
     const uint64_t q_slot = uint64_t(tg) * args.num_heads + hq;
-    float my_m = -INFINITY, my_l = 0.0f;
+    float my_m = kInk2NegInf, my_l = 0.0f;
     if (lane < ns) {
         const uint64_t ml_idx = uint64_t(lane) * tok_stride + q_slot;
         my_m = split_m[ml_idx];
@@ -572,14 +574,14 @@ kernel void hix2_prefill_attn_l3_combine(
     for (uint32_t s = 0u; s < ns; ++s) {
         const float ms = simd_shuffle(my_m, ushort(s));
         const float ls = simd_shuffle(my_l, ushort(s));
-        if (ls > 0.0f && ms > -INFINITY) m_tot = fmax(m_tot, ms);
+        if (ls > 0.0f && ms > kInk2LiveThresh) m_tot = fmax(m_tot, ms);
     }
     float l_tot = exp(sink - m_tot);
     float4 o(0.0f);
     for (uint32_t s = 0u; s < ns; ++s) {
         const float ms = simd_shuffle(my_m, ushort(s));
         const float ls = simd_shuffle(my_l, ushort(s));
-        if (ls <= 0.0f || ms == -INFINITY) continue;
+        if (ls <= 0.0f || ms <= kInk2LiveThresh) continue;
         const float w = exp2((ms - m_tot) * kInk2Log2e);
         l_tot += ls * w;
         const uint64_t ml_idx = uint64_t(s) * tok_stride + q_slot;

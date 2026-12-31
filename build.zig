@@ -3625,6 +3625,7 @@ fn buildMetalModule(
         "kernels/metal/common/hix2_metal_rkv_gqa.h",
         "kernels/metal/common/hix2_metal_tiles.h",
         "kernels/metal/common/hix2_metal_u24_k0.h",
+        "kernels/metal/inkling2/hix2_inkling2_metal.h",
         "kernels/metal/quant/hix2_metal_hi2_v6.h",
         "kernels/metal/qwen4/qwen4_hi2v7_moe_abi_metal.h",
     };

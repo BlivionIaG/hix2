@@ -8,13 +8,10 @@
 // - hix2_decode_l3_mq{4,8}_{fp16,i8}
 // - hix2_batched_sconv_res / _attn_f32 / _f32
 // - hix2_batched_moe_group / hix2_batched_moe_fwht_scale / hix2_batched_moe_accum_sconv_res
-// - hix2_batched_hi2_moe (stub for legacy v4.1; HI2 v7 checkpoints use hi2_v7.metal)
 
 #include "hix2_inkling2_metal.h"
 #include "hix2_metal_fwht.h"
 
-constant constexpr uint32_t kInk2DecSeedCol = 0x5EED1234u;
-constant constexpr uint32_t kInk2DecHashMul = 2654435761u;
 constant constexpr uint32_t kInk2DecSkipEid = 0xFFFFFFFFu;
 constant constexpr uint32_t kInk2DecDRel = 16u;
 constant constexpr float kInk2DecLog2e = 1.4426950408889634f;
@@ -215,7 +212,16 @@ static inline void ink2_rel_attn_split_wave(
     const float q_ss = simd_sum(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
     const float q_f = fmin(1.0f, qk_clip / (sqrt(q_ss) + 1.0e-6f));
     const float tau = (window == 0u) ? (1.0f + log_alpha * log(fmax(float(pos + 1u) / log_n_floor, 1.0f))) : 1.0f;
-    q0 *= q_f * tau; q1 *= q_f * tau; q2 *= q_f * tau; q3 *= q_f * tau;
+    q0 = hix2_round_f16_f(q0 * q_f);
+    q1 = hix2_round_f16_f(q1 * q_f);
+    q2 = hix2_round_f16_f(q2 * q_f);
+    q3 = hix2_round_f16_f(q3 * q_f);
+    if (window == 0u) {
+        q0 = hix2_round_f16_f(q0 * tau);
+        q1 = hix2_round_f16_f(q1 * tau);
+        q2 = hix2_round_f16_f(q2 * tau);
+        q3 = hix2_round_f16_f(q3 * tau);
+    }
 
     float r_val = 0.0f;
     if (lane < d_rel) {
@@ -224,7 +230,11 @@ static inline void ink2_rel_attn_split_wave(
     }
     const float r_ss = simd_sum(r_val * r_val);
     const float r_f = fmin(1.0f, rel_clip / (sqrt(r_ss) + 1.0e-6f));
-    if (lane < d_rel) rel_lds[lane] = r_val * r_f * tau;
+    if (lane < d_rel) {
+        float rn = hix2_round_f16_f(r_val * r_f);
+        if (window == 0u) rn = hix2_round_f16_f(rn * tau);
+        rel_lds[lane] = rn;
+    }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     float m_max = -INFINITY;
@@ -620,7 +630,7 @@ kernel void hix2_batched_moe_fwht_scale(
                     const float u = hix2_h_bits2f(x_ptr[base + args.k_len + c_loc]);
                     float fv = hix2_round_f16_f((tanh(g / args.gate_cap) * args.gate_cap) * ink2_sigmoid_f32(g) * (tanh(u / args.up_cap) * args.up_cap));
                     if (inv_cs != nullptr) fv *= hix2_h_bits2f(inv_cs[c]);
-                    const uint32_t sbit = ((kInk2DecSeedCol ^ (args.col_off + c)) * kInk2DecHashMul) & 0x80000000u;
+                    const uint32_t sbit = ((HIX2_SEED_COL ^ (args.col_off + c)) * HIX2_HASH_MUL) & 0x80000000u;
                     v[j] = as_type<float>(as_type<uint32_t>(fv) ^ sbit);
                 } else {
                     v[j] = 0.0f;
@@ -628,7 +638,7 @@ kernel void hix2_batched_moe_fwht_scale(
             } else if (c < args.k_len) {
                 float fv = hix2_h_bits2f(x_ptr[uint64_t(src_tok) * args.k_len + c]);
                 if (inv_cs != nullptr) fv *= hix2_h_bits2f(inv_cs[c]);
-                const uint32_t sbit = ((kInk2DecSeedCol ^ c) * kInk2DecHashMul) & 0x80000000u;
+                const uint32_t sbit = ((HIX2_SEED_COL ^ c) * HIX2_HASH_MUL) & 0x80000000u;
                 v[j] = as_type<float>(as_type<uint32_t>(fv) ^ sbit);
             } else {
                 v[j] = 0.0f;
@@ -640,13 +650,7 @@ kernel void hix2_batched_moe_fwht_scale(
     }
 }
 
-// 8. Legacy HI2 v4.1 grouped MoE placeholder (HI2 v7 checkpoints use hi2_v7.metal).
-kernel void hix2_batched_hi2_moe(
-    constant Hix2BatchedHi2MoeArgs& args [[buffer(0)]]) {
-    (void)args;
-}
-
-// 9. Batched MoE Weighted Sum + post_mlp SConv + state commit + residual
+// 8. Batched MoE Weighted Sum + post_mlp SConv + state commit + residual
 kernel void hix2_batched_moe_accum_sconv_res(
     constant Hix2BatchedMoeAccumSconvResArgs& args [[buffer(0)]],
     uint3 tg_id [[threadgroup_position_in_grid]],
