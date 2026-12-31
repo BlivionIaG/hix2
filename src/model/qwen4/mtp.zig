@@ -1475,7 +1475,8 @@ pub const MtpRuntime = struct {
                 const idx_bm: u32 = if (idx_rdna2) 128 else 32;
                 const idx_bn: u32 = if (idx_rdna2) 128 else 64;
                 const prefill_threads: u32 = if (hal.isRdna2GfxTarget(engine.device.gfxTarget(@intCast(rk.dev_idx)))) 256 else 128;
-                const u16_tile_cap: u32 = @intCast(types.qsa_u16_score_tile_rows);
+                // Metal qsa_idx_score_gemm_f16 writes uint32_t (4 B); keep 128-row cap there.
+                const u16_tile_cap: u32 = @intCast(if (rk.k.is_metal) types.qsa_score_tile_rows else types.qsa_u16_score_tile_rows);
                 var q_off: u32 = 0;
                 while (q_off < topk_len) : (q_off += u16_tile_cap) {
                     const tile_m: u32 = @min(u16_tile_cap, topk_len - q_off);
