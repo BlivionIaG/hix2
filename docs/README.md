@@ -32,7 +32,7 @@ Hardware scope: **AMD RDNA1 (`gfx1011`)**, **RDNA2 (`gfx1030`)**, **RDNA3 (`gfx1
 | Document | Purpose |
 | --- | --- |
 | [specs/kir.md](specs/kir.md) | HIX2-KIR Micro-IR, solver invariants, `dense_gemm` LOC/ISA results, migration map, `KernelBundle` pilot, and Lean 4 / static verifier overview |
-| [specs/hi2-kv-multimode.md](specs/hi2-kv-multimode.md) | `HI2-KV` multimode rotated KV cache (`hi2-8b/6b/5b/4b`, `hi4-kv`, `S4+W32`; active on DeepSeek-V4.1 MLA) |
+| [specs/hi2-kv-multimode.md](specs/hi2-kv-multimode.md) | `HI2-KV` multimode rotated KV cache (`hi2-8b/6b/5b/4b`, `hi4-kv`, `S4+W32` across all 6 families: `DeepSeek-V4.1`, `Qwen4`, `Mistral-5`, `Inkling-2`, `Muse-Glimmer-1.5`, `LFM3-Omni-2B` via `#662`–`#685`) |
 | [KIR_GLP_V3_V4_SPEC.md](KIR_GLP_V3_V4_SPEC.md) | GLP v1–v4 normative contract + §7 shipped GLP v5 (`set`/`basis`) and native Activation-Space Programming (ASP) *(path pinned by `formal/lean/Hix2Formal/GlpVerifyProof.lean`)* |
 | [kir_formal_verification.md](kir_formal_verification.md) | AMDGCN Wave32 formal verification & CompileIQ schedule-search blueprint *(path pinned by `formal/lean/Hix2Formal/Wave32Model.lean`)* |
 
