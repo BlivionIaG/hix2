@@ -10,6 +10,7 @@ const numa_pool = @import("../../hal/numa_pool.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const fitq2_projection = @import("fitq2_projection.zig");
 const pager_mod = @import("../../mem/expert_pager.zig");
+const cache_aware_router = @import("../../mem/cache_aware_router.zig");
 const moe_prefetch_policy = @import("../../mem/moe_prefetch_policy.zig");
 const weights = @import("weights.zig");
 
@@ -2985,4 +2986,93 @@ test "ColdHostSlab allocates via numa_pool with graceful fallback and clean dein
     // Idempotent teardown.
     s.deinit();
     try t.expectEqual(@as(usize, 0), s.slab.mapped_len);
+}
+
+/// Shared KV occupancy threshold (`85%`) from `#525`'s `cache_aware_router`
+/// above which dynamic FITQ2 expert promotions freeze to keep `ev_delta == 0`.
+pub const KV_FREEZE_OCCUPANCY_PCT: u64 = @intCast(cache_aware_router.CACHELESS_KV_PCT_THRESHOLD);
+
+/// Returns true when dynamic FITQ2 LoanCache / KvLoan promotion should freeze
+/// due to any KFD eviction delta (`kfd_evicted_ms_delta != 0`) or KV occupancy
+/// reaching `>= 85%` of `usable_vram_bytes` (exact `u128` comparison via
+/// `cache_aware_router.shouldEnableCachelessMode`).
+pub inline fn shouldFreezeDynamicPromotion(
+    kv_used_bytes: u64,
+    usable_vram_bytes: u64,
+    kfd_evicted_ms_delta: u64,
+) bool {
+    if (kfd_evicted_ms_delta != 0) return true;
+    return cache_aware_router.shouldEnableCachelessMode(kv_used_bytes, usable_vram_bytes);
+}
+
+/// Applies the KV-pressure / eviction-delta promotion freeze to
+/// `DecodeStageOverlap.Options`. Returns `opts` unchanged when healthy; when
+/// frozen, clears `adaptive_loan`, `frequency`, and `kv_pages` (keeping the
+/// `frequency => adaptive_loan` invariant intact) and raises `min_uses` to
+/// `maxInt(u8)` so no dynamic slot churn occurs under reclaim pressure.
+pub inline fn gateDecodeStageOptions(
+    opts: DecodeStageOverlap.Options,
+    kv_used_bytes: u64,
+    usable_vram_bytes: u64,
+    kfd_evicted_ms_delta: u64,
+) DecodeStageOverlap.Options {
+    if (!shouldFreezeDynamicPromotion(kv_used_bytes, usable_vram_bytes, kfd_evicted_ms_delta)) {
+        return opts;
+    }
+    var gated = opts;
+    gated.adaptive_loan = false;
+    gated.frequency = false;
+    gated.kv_pages = null;
+    gated.min_uses = std.math.maxInt(u8);
+    return gated;
+}
+
+test "shouldFreezeDynamicPromotion and gateDecodeStageOptions protect ev_delta == 0" {
+    const t = std.testing;
+    try t.expectEqual(@as(u64, 85), KV_FREEZE_OCCUPANCY_PCT);
+    try t.expect(!shouldFreezeDynamicPromotion(84, 100, 0));
+    try t.expect(shouldFreezeDynamicPromotion(85, 100, 0));
+    try t.expect(shouldFreezeDynamicPromotion(100, 100, 0));
+    try t.expect(shouldFreezeDynamicPromotion(0, 0, 0));
+    try t.expect(shouldFreezeDynamicPromotion(10, 100, 1));
+    // Large u64 boundary without overflow.
+    const big = std.math.maxInt(u64) / 2;
+    try t.expect(!shouldFreezeDynamicPromotion(big - (big / 5), big, 0));
+    try t.expect(shouldFreezeDynamicPromotion(big, big, 0));
+
+    const dummy_kv: DecodeStage.KvPages = .{
+        .va = @splat(0x1000),
+        .generation = @splat(1),
+        .pages = 4,
+    };
+    const base_opts: DecodeStageOverlap.Options = .{
+        .min_uses = 2,
+        .copy_blocks = 8,
+        .mask_copy = true,
+        .gate_first = true,
+        .adaptive_loan = true,
+        .frequency = true,
+        .kv_pages = dummy_kv,
+    };
+
+    // Healthy: exact identity.
+    const ok_opts = gateDecodeStageOptions(base_opts, 84, 100, 0);
+    try t.expectEqual(base_opts.min_uses, ok_opts.min_uses);
+    try t.expect(ok_opts.adaptive_loan and ok_opts.frequency and ok_opts.kv_pages != null);
+
+    // KV pressure >= 85%: freeze cleanly while keeping unrelated flags and invariants.
+    const kv_frozen = gateDecodeStageOptions(base_opts, 85, 100, 0);
+    try t.expect(!kv_frozen.adaptive_loan);
+    try t.expect(!kv_frozen.frequency);
+    try t.expect(kv_frozen.kv_pages == null);
+    try t.expectEqual(@as(u8, std.math.maxInt(u8)), kv_frozen.min_uses);
+    try t.expectEqual(@as(u8, 8), kv_frozen.copy_blocks);
+    try t.expect(kv_frozen.mask_copy and kv_frozen.gate_first);
+
+    // Any non-zero eviction delta freezes immediately even at low KV occupancy.
+    const ev_frozen = gateDecodeStageOptions(base_opts, 10, 100, 3);
+    try t.expect(!ev_frozen.adaptive_loan);
+    try t.expect(!ev_frozen.frequency);
+    try t.expect(ev_frozen.kv_pages == null);
+    try t.expectEqual(@as(u8, std.math.maxInt(u8)), ev_frozen.min_uses);
 }
