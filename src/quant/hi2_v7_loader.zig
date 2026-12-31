@@ -968,6 +968,7 @@ pub fn launchStripAndFwhtQuantI8WithColOffAndStride(
     opts: hal.DispatchOpts,
 ) !void {
     if (m_tokens == 0) return;
+    if (x_raw_f32) return error.UnsupportedHi2V7XRawF32;
     var fwht_src = x_raw_va;
     if (mat.k_out > 0) {
         if (x_raw_stride != 0 and x_raw_stride != mat.cols) return error.UnsupportedHi2V7Stride;

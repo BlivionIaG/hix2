@@ -1636,6 +1636,7 @@ pub const MegaModel = struct {
         const hi2_v7_scratch_bytes: usize = if (is_v7)
             std.mem.alignForward(usize, @max(@as(usize, cfg.hidden_size), inter_glob), 64) +
                 64 +
+                std.mem.alignForward(usize, @max(@as(usize, cfg.hidden_size), inter_glob) * @sizeOf(u16), 64) +
                 std.mem.alignForward(usize, @max(2 * inter_glob, @as(usize, cfg.hidden_size)) * @sizeOf(f32), 64) +
                 256
         else
