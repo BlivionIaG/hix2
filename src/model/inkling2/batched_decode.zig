@@ -80,7 +80,7 @@ pub const BatchedDecodeKernels = struct {
     final_norm_tap: hal.KernelDesc,
     copy_f32: hal.KernelDesc,
     moe_router_topk8_prefill: hal.KernelDesc,
-    decode_megakernel: hal.KernelDesc,
+    decode_megakernel: ?hal.KernelDesc = null,
     sample_logits: ?hal.KernelDesc = null,
     sconv_res_attn_f32: ?hal.KernelDesc = null,
     sconv_res_f32: ?hal.KernelDesc = null,

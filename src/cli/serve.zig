@@ -5829,8 +5829,8 @@ pub const Inkling2ServeOpts = struct {
     moe_prefill_act: continuous_batch.MoePrefillAct = .int8,
     p3_k: prefill.Phase3Kernels,
     bk_s: batched_decode.BatchedDecodeKernels,
-    vk_s: vision.VisionKernels,
-    dk_s: dspark.DsparkKernels,
+    vk_s: ?vision.VisionKernels = null,
+    dk_s: ?dspark.DsparkKernels = null,
 };
 
 pub const Inkling2PackSizing = struct {

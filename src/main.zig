@@ -1218,37 +1218,43 @@ pub fn main(init: std.process.Init) !void {
                 const need_vis_and_engine = cli.run_bench_sched or cli.run_test_graphs or cli.run_bench_16k1k or
                     cli.run_test_kv_offload or need_inkling2_serve or cli.run_test_real_inkling2;
                 if (need_vis_and_engine) {
-                    const vk_s = try vision.loadVisionKernelsForDev(allocator, io, device, hsaco_dir, 0);
-                    p3_k.vis_inject = vk_s.inject_embeds;
-                    const dk_s = try cli_suites.loadDsparkKernels(io, allocator, device, hsaco_dir);
+                    const is_metal = (device.gfxTarget(0) == hal.METAL_GFX_TARGET);
+                    const vk_s: ?vision.VisionKernels = if (is_metal) null else try vision.loadVisionKernelsForDev(allocator, io, device, hsaco_dir, 0);
+                    if (vk_s) |vk| p3_k.vis_inject = vk.inject_embeds;
+                    const dk_s: ?dspark.DsparkKernels = if (is_metal) null else try cli_suites.loadDsparkKernels(io, allocator, device, hsaco_dir);
 
                     if (cli.run_test_kv_offload) {
                         try kv_offload_test.runTestKvOffload(allocator, io, device, q, &sig, hsaco_dir, p3_k, bk_s, mem_kind, out);
                     }
                     if (cli.run_bench_sched) {
+                        const vk_req = vk_s orelse return error.MissingKernelModule;
                         if (cli.tp_world > 1) {
-                            try continuous_batch_bench.runSchedulerBenchSuiteTp(allocator, io, device, q, hsaco_dir, topo, gpu_list, p3_k, bk_s, vk_s, mem_kind, out);
+                            try continuous_batch_bench.runSchedulerBenchSuiteTp(allocator, io, device, q, hsaco_dir, topo, gpu_list, p3_k, bk_s, vk_req, mem_kind, out);
                         } else {
-                            try continuous_batch_bench.runSchedulerBenchSuite(allocator, device, q, p3_k, bk_s, vk_s, mem_kind, out);
+                            try continuous_batch_bench.runSchedulerBenchSuite(allocator, device, q, p3_k, bk_s, vk_req, mem_kind, out);
                         }
                     }
                     if (cli.run_test_graphs) {
-                        try cli_graphs_bench.runGraphsTestSuite(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, gpu_list, p3_k, bk_s, vk_s, out);
+                        const vk_req = vk_s orelse return error.MissingKernelModule;
+                        try cli_graphs_bench.runGraphsTestSuite(allocator, io, device, q, &sig, hsaco_dir, topo, mem_kind, gpu_list, p3_k, bk_s, vk_req, out);
                     }
                     if (cli.run_bench_16k1k) {
-                        try cli_graphs_bench.runBench16k1kSuite(allocator, io, device, q, &sig, hsaco_dir, mem_kind, p3_k, bk_s, vk_s, out);
+                        const vk_req = vk_s orelse return error.MissingKernelModule;
+                        try cli_graphs_bench.runBench16k1kSuite(allocator, io, device, q, &sig, hsaco_dir, mem_kind, p3_k, bk_s, vk_req, out);
                     }
                     if (cli.run_test_real_inkling2) {
                         const pfp = pack_file_path orelse {
                             try out.print("Error: 'hix2 test real-inkling2' requires --model <dir|repo|pack>\n", .{});
                             return error.InvalidArgs;
                         };
-                        try cli_suites.runRealInkling2Suite(allocator, io, device, q, &sig, mem_kind, pfp, cli.ref_path, null, tokenizer_path, p3_k, bk_s, vk_s, dk_s, out);
+                        const vk_req = vk_s orelse return error.MissingKernelModule;
+                        const dk_req = dk_s orelse return error.MissingKernelModule;
+                        try cli_suites.runRealInkling2Suite(allocator, io, device, q, &sig, mem_kind, pfp, cli.ref_path, null, tokenizer_path, p3_k, bk_s, vk_req, dk_req, out);
                     }
                     if (need_inkling2_serve) {
                         try cli_serve.runInkling2ServeOrLoopback(.{
                             .common = makeCommonServeOpts(allocator, io, device, q, hsaco_dir, topo, mem_kind, pack_file_path, tokenizer_path, served_model_name, active_model_cfg, default_eos_id, gpu_list, cli),
-                            .kv_cache_mode = cli.kv_cache_mode_opt orelse .int8_per32,
+                            .kv_cache_mode = cli.kv_cache_mode_opt orelse if (is_metal) .fp16 else .int8_per32,
                             .moe_prefill_act = cli.moe_prefill_act orelse .int8,
                             .p3_k = p3_k,
                             .bk_s = bk_s,
