@@ -541,7 +541,7 @@ pub fn validateRunnerConfigEx(
     allow_no_engram: bool,
     backend_kind: hal.BackendKind,
 ) !void {
-    const is_native_fitq2 = mc.quant_format == .fitq and mc.quant_version == 2 and backend_kind == .kfd_aql;
+    const is_native_fitq2 = mc.quant_format == .fitq and mc.quant_version == 2 and (backend_kind == .kfd_aql or backend_kind == .metal);
     if (!is_native_fitq2 and !mc.quant_format.isHi2V6() and !mc.quant_format.isMxfp() and !mc.quant_format.isTrellisMx()) {
         return error.UnsupportedQuantMethod;
     }
@@ -710,7 +710,7 @@ pub const KvState = struct {
         const backup_bytes = @as(usize, mc.num_hidden_layers) * max_v * kv_dim * 2 +
             n_owners * max_v * kv_dim * 2 * 2 + 1024;
         const use_ring = (rcfg.kv_resident_tokens > 0) and (backend_kind != .metal) and (backend_kind != .cpu);
-        const use_rkv = (!use_ring) and (backend_kind != .metal) and isMlaRkvSupported(rcfg.kv_mode, @intCast(kv_dim), mc.qk_rope_head_dim);
+        const use_rkv = (!use_ring) and (backend_kind != .cpu) and isMlaRkvSupported(rcfg.kv_mode, @intCast(kv_dim), mc.qk_rope_head_dim);
         const use_kv_i8 = (!use_ring) and (!use_rkv) and rcfg.kv_i8 and (backend_kind != .metal) and ((kv_dim & 31) == 0);
         const main_rb: usize = kvMainRowBytesForMode(@intCast(kv_dim), mc.qk_rope_head_dim, if (use_rkv) rcfg.kv_mode else .fp16, use_kv_i8);
         var comp_bytes: usize = 0;
@@ -801,7 +801,7 @@ pub const KvState = struct {
         const max_v: usize = mtp_mod.MAX_DRAFT_BLOCK + 1;
         const n_owners: usize = @min(@as(usize, @max(mc.kv_source_layer_ids_len, 1)), 16);
         const use_ring = (rcfg.kv_resident_tokens > 0) and !is_mtl and !is_cpu;
-        const use_rkv = (!use_ring) and !is_mtl and isMlaRkvSupported(rcfg.kv_mode, @intCast(kv_dim), mc.qk_rope_head_dim);
+        const use_rkv = (!use_ring) and !is_cpu and isMlaRkvSupported(rcfg.kv_mode, @intCast(kv_dim), mc.qk_rope_head_dim);
         const use_kv_i8 = (!use_ring) and (!use_rkv) and rcfg.kv_i8 and !is_mtl and ((kv_dim & 31) == 0);
         const eff_kv_mode: kv_pager.KvCacheMode = if (use_rkv) rcfg.kv_mode else if (use_kv_i8) .int8_per32 else .fp16;
         const main_rb: u32 = kvMainRowBytesForMode(@intCast(kv_dim), mc.qk_rope_head_dim, if (use_rkv) rcfg.kv_mode else .fp16, use_kv_i8);
@@ -1472,6 +1472,21 @@ pub const Ds41Kernels = struct {
         }
 
         if (is_metal) {
+            try kernel_bundle.loadOptionalInto(&out, device, mla_mod, .{
+                .sparse_mla_splitk_reduce = "hix2_ds41_sparse_mla_splitk_reduce",
+                .kv_quant_rkv = "hix2_ds41_kv_quant_rkv",
+                .kv_quant_fp8_e4m3 = "hix2_ds41_kv_quant_fp8_e4m3",
+                .kv_quant_fp8_e5m2 = "hix2_ds41_kv_quant_fp8_e5m2",
+                .sparse_mla_rkv_8b = "hix2_ds41_sparse_mla_rkv_8b",
+                .sparse_mla_rkv_8b_gen = "hix2_ds41_sparse_mla_rkv_8b_gen",
+                .sparse_mla_rkv_8b_pf_sdot4 = "hix2_ds41_sparse_mla_rkv_8b_pf_sdot4",
+                .sparse_mla_rkv_6b = "hix2_ds41_sparse_mla_rkv_6b",
+                .sparse_mla_rkv_5b = "hix2_ds41_sparse_mla_rkv_5b",
+                .sparse_mla_rkv_4b = "hix2_ds41_sparse_mla_rkv_4b",
+                .sparse_mla_rkv_hi4 = "hix2_ds41_sparse_mla_rkv_hi4",
+                .sparse_mla_rkv_fp8_e4m3 = "hix2_ds41_sparse_mla_rkv_fp8_e4m3",
+                .sparse_mla_rkv_fp8_e5m2 = "hix2_ds41_sparse_mla_rkv_fp8_e5m2",
+            }, .allow_missing);
             out.metal = try test_ops.MetalKernels.load(allocator, io, device, hsaco_dir);
             if (qmode == .trellismx) {
                 const tm_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_trellismx.hsaco");
@@ -3030,9 +3045,7 @@ pub const Runner = struct {
                     if (el.wkv == .fitq2) engram_fitq_k = @max(engram_fitq_k, el.wkv.fitq2.desc.k_cols);
                 }
             }
-            if (needs_fitq2_experts and is_metal) return error.UnsupportedFitq2DeepSeekBackend;
             const dense_fitq_k: u32 = denseFitq2MaxK(w_r);
-            if (dense_fitq_k > 0 and is_metal) return error.UnsupportedFitq2DeepSeekBackend;
             const fitq2_kernels: ?fitq_loader_common.Fitq2Kernels = if (needs_fitq2_experts or engram_fitq_k > 0 or dense_fitq_k > 0)
                 try fitq_loader_common.Fitq2Kernels.load(allocator, io, device, dev_i, hsaco_dir)
             else
@@ -11613,7 +11626,7 @@ pub const Runner = struct {
                 const rk = &self.ranks[0];
                 const lay = &rk.w.layers[li];
                 switch (lay.experts) {
-                    .fitq2 => return error.UnsupportedFitq2DeepSeekBackend,
+                    .fitq2 => |bank| try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rk.eids_va, bank.n_experts_local, pairs, false, null),
                     .trellismx => |tb| {
                         const inter_loc = tb.w1_rows_local;
                         const max_act_u = @min(pairs, ne);
