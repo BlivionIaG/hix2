@@ -268,10 +268,19 @@ __device__ __forceinline__ uint4 hi2_load_u4_slc(G_CPTR(uint4) __restrict__ p) {
 // 2. Shared Optional SwiGLU + INT8 Quantization (FWHT helpers in hix2_fwht.h)
 // ---------------------------------------------------------------------------
 
+__device__ __forceinline__ float kir_fwht_fast_sigmoid(float g) {
+#if defined(HIX2_RDNA)
+    const float e = hw_exp2_f32(-g * kLog2e);
+    return __builtin_amdgcn_rcpf(1.0f + e);
+#else
+    return 1.0f / (1.0f + expf(-g));
+#endif
+}
+
 template <uint32_t SwMode>
 __device__ __forceinline__ float kir_fwht_eval_swiglu(
     float g, float u, float gate_cap, float up_cap) {
-    const float sig = 1.0f / (1.0f + expf(-g));
+    const float sig = kir_fwht_fast_sigmoid(g);
     if constexpr (SwMode == HIX2_ACT_SWIGLU_SOFTCAPPED) {
         return hix2_round_f16_f((tanhf(g / gate_cap) * gate_cap) * sig *
                                 (tanhf(u / up_cap) * up_cap));
@@ -332,7 +341,7 @@ __device__ __forceinline__ void kir_fwht_decode_elems(
     }
     #pragma unroll
     for (int i = 0; i < N; ++i) {
-        a[i] *= hix2_rademacher_sign(seed, col_off + base_c + static_cast<uint32_t>(i));
+        a[i] = hix2_xor_sign(a[i], hix2_pw_sbit(seed, col_off + base_c + static_cast<uint32_t>(i)));
     }
 }
 
@@ -564,7 +573,7 @@ struct LegacyFwhtQuantSmem {
 template <uint32_t SwMode>
 __device__ __forceinline__ void kir_v5_fwht_quant_rot128_fast(
     uint64_t x_va,
-    G_CPTR(uint16_t) ics,
+    G_CPTR(uint16_t) __restrict__ ics,
     uint32_t xrow,
     uint32_t pid,
     uint32_t wave,
@@ -575,8 +584,8 @@ __device__ __forceinline__ void kir_v5_fwht_quant_rot128_fast(
     uint32_t seed,
     float gate_cap,
     float up_cap,
-    G_PTR(int8_t) row_out,
-    G_PTR(float) sc_out,
+    G_PTR(int8_t) __restrict__ row_out,
+    G_PTR(float) __restrict__ sc_out,
     LegacyFwhtQuantSmem& smem) {
     const bool has_ics = (ics != nullptr);
     const uint32_t half_w = lane >> 4;
@@ -587,19 +596,23 @@ __device__ __forceinline__ void kir_v5_fwht_quant_rot128_fast(
     float regs[4][4];
     float am = 0.0f;
 
-    auto run_pair = [&](uint32_t tile_base, uint32_t reg_base) {
-        const uint32_t bc = (tile_base + wave * 2u + half_w) * 128u + lane16 * 8u;
-        uint4 gv, uv = make_uint4(0u, 0u, 0u, 0u), iv = make_uint4(0u, 0u, 0u, 0u);
+    auto load_pair_raw = [&](uint32_t tile_base, uint4& gv, uint4& uv, uint4& iv, uint32_t& bc) {
+        bc = (tile_base + wave * 2u + half_w) * 128u + lane16 * 8u;
+        uv = make_uint4(0u, 0u, 0u, 0u);
+        iv = make_uint4(0u, 0u, 0u, 0u);
         if constexpr (SwMode == HIX2_ACT_SWIGLU_NONE) {
-            G_CPTR(uint16_t) xp = reinterpret_cast<G_CPTR(uint16_t)>(x_va) + static_cast<uint64_t>(xrow) * k_cols;
+            G_CPTR(uint16_t) __restrict__ xp = reinterpret_cast<G_CPTR(uint16_t)>(x_va) + static_cast<uint64_t>(xrow) * k_cols;
             gv = *reinterpret_cast<G_CPTR(uint4)>(xp + bc);
         } else {
-            G_CPTR(uint16_t) gp = reinterpret_cast<G_CPTR(uint16_t)>(x_va) + static_cast<uint64_t>(xrow) * (2u * k_cols);
-            G_CPTR(uint16_t) up = gp + k_cols;
+            G_CPTR(uint16_t) __restrict__ gp = reinterpret_cast<G_CPTR(uint16_t)>(x_va) + static_cast<uint64_t>(xrow) * (2u * k_cols);
+            G_CPTR(uint16_t) __restrict__ up = gp + k_cols;
             gv = *reinterpret_cast<G_CPTR(uint4)>(gp + bc);
             uv = *reinterpret_cast<G_CPTR(uint4)>(up + bc);
         }
         if (has_ics) iv = *reinterpret_cast<G_CPTR(uint4)>(ics + bc);
+    };
+
+    auto finish_pair = [&](uint32_t reg_base, uint4 gv, uint4 uv, uint4 iv, uint32_t bc) {
         float a[8];
         kir_fwht_decode_elems<8, SwMode>(gv, uv, has_ics, iv, bc, col_off, seed, gate_cap, up_cap, a);
         hix2_fwht128_dualtile_regs(a, lane);
@@ -611,8 +624,19 @@ __device__ __forceinline__ void kir_v5_fwht_quant_rot128_fast(
         }
     };
 
-    if (n_pairs >= 1u) run_pair(0u, 0u);
-    if (n_pairs == 2u) run_pair(16u, 2u);
+    if (n_pairs == 2u) {
+        uint4 gv0, uv0, iv0, gv1, uv1, iv1;
+        uint32_t bc0, bc1;
+        load_pair_raw(0u, gv0, uv0, iv0, bc0);
+        load_pair_raw(16u, gv1, uv1, iv1, bc1);
+        finish_pair(0u, gv0, uv0, iv0, bc0);
+        finish_pair(2u, gv1, uv1, iv1, bc1);
+    } else if (n_pairs == 1u) {
+        uint4 gv0, uv0, iv0;
+        uint32_t bc0;
+        load_pair_raw(0u, gv0, uv0, iv0, bc0);
+        finish_pair(0u, gv0, uv0, iv0, bc0);
+    }
 
     const uint32_t reg_rem_start = (n_pairs == 1u) ? 16u : 0u;
     const uint32_t reg_slot_off = (n_pairs == 1u) ? 2u : 0u;
