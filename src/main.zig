@@ -227,6 +227,7 @@ fn makeCommonServeOpts(
         .max_active_seqs = cli.max_active_seqs,
         .ram_budget_mb = cli.ram_budget_mb,
         .moe_offload_pct = cli.moe_offload_pct,
+        .moe_offload_pct_explicit = cli.moe_offload_pct_explicit,
         .kv_resident_tokens = cli.kv_resident_tokens,
         .kv_host_tokens = cli.kv_host_tokens,
         .host_embed_opt = cli.host_embed_opt,
