@@ -1618,7 +1618,7 @@ void hix2_p2p_allreduce_f16(Hix2P2pAllReduceArgs args) {
 }
 
 // 2-Phase per-32-elem Symmetric INT8 RS+AG P2P AllReduce (FP16) — zero WHT,
-// zero sqrtf, 1 shfl_xor<1>, 4.35 KB LDS, 100% 16B-aligned v4u32 NT bursts
+// zero sqrtf, 1 shfl_xor<1>, 8.7 KB LDS, 100% 16B-aligned v4u32 NT bursts
 // (zero 2-byte P2P writes), ~1.0625 bpe (~3.55 MB TX vs 6.69 MB FP16 RS+AG).
 // Slot layout per shard (sg groups of 32 elems, sg_pad = align8(sg)):
 //   codes:  uint8_t[sg * 32]   at 0
@@ -1626,8 +1626,8 @@ void hix2_p2p_allreduce_f16(Hix2P2pAllReduceArgs args) {
 //   tail:   uint16_t[<=31]     at align16(sg * 32) + sg_pad * 2
 __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs args) {
     struct alignas(16) I8Smem {
-        uint4 c4[256]; // 128 groups * 32 B
-        uint4 sc4[16]; // 128 groups * 2 B
+        uint4 c4[512]; // 256 groups * 32 B = 8,192 B
+        uint4 sc4[32]; // 256 groups * 2 B  =   512 B
     };
     __shared__ I8Smem s_i8;
     __shared__ uint32_t s_seq;
@@ -1683,7 +1683,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
         return gbase + ((s < grem) ? 1u : 0u);
     };
 
-    const uint32_t g_align = 16u;
+    const uint32_t g_align = 8u;
     const uint32_t gpb = (((sg + n_blocks - 1u) / n_blocks) + (g_align - 1u)) & ~(g_align - 1u);
     const uint32_t gA = (b * gpb < sg) ? (b * gpb) : sg;
     const uint32_t gB = (gA + gpb < sg) ? (gA + gpb) : sg;
@@ -1719,7 +1719,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
         dst_c4[1] = o1;
     };
 
-    // Phase 1: Reduce-scatter — 100% 16B-aligned v4u32 NT bursts (codes direct, scales batched via 256 B LDS).
+    // Phase 1: Reduce-scatter — push all codes for a 256-group tile uninterrupted, then 1 contiguous scale burst.
     const uint64_t p1_slot_off = (static_cast<uint64_t>(p1) * world + rank) * max_bytes;
     for (uint32_t step = 1u; step < world; ++step) {
         const uint32_t owner = p2p_push_peer_idx(rank, world, step);
@@ -1730,10 +1730,10 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
         G_PTR(v4u32) dst_c4 = reinterpret_cast<G_PTR(v4u32)>(dst);
         G_PTR(v4u32) dst_sc4 = reinterpret_cast<G_PTR(v4u32)>(dst + sc_off_b);
         G_CPTR(uint4) src_c4 = reinterpret_cast<G_CPTR(uint4)>(in_p + static_cast<uint64_t>(g_off(owner)) * 32ull);
-        for (uint32_t g0 = gA; g0 < gE; g0 += 128u) {
-            const uint32_t cnt = (gE - g0 < 128u) ? (gE - g0) : 128u;
-            if (pair < cnt) {
-                const uint32_t g = g0 + pair;
+        for (uint32_t g0 = gA; g0 < gE; g0 += 256u) {
+            const uint32_t cnt = (gE - g0 < 256u) ? (gE - g0) : 256u;
+            for (uint32_t lp = pair; lp < cnt; lp += 128u) {
+                const uint32_t g = g0 + lp;
                 const uint64_t base_u4 = (static_cast<uint64_t>(g) * 2u + sub) * 2u;
                 const uint4 r0 = src_c4[base_u4 + 0u];
                 const uint4 r1 = src_c4[base_u4 + 1u];
@@ -1750,7 +1750,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
                 uint16_t sc_h;
                 quant16(v, q, sc_h);
                 __builtin_nontemporal_store(v4u32{q.x, q.y, q.z, q.w}, dst_c4 + static_cast<uint64_t>(g) * 2u + sub);
-                if (sub == 0u) s_sc[pair] = sc_h;
+                if (sub == 0u) s_sc[lp] = sc_h;
             }
             __syncthreads();
             const uint32_t n_sc4 = (cnt + 7u) >> 3;
@@ -1758,7 +1758,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
                 const uint4 sv = s_i8.sc4[t];
                 __builtin_nontemporal_store(v4u32{sv.x, sv.y, sv.z, sv.w}, dst_sc4 + (g0 >> 3) + t);
             }
-            if (g0 + 128u < gE) __syncthreads();
+            if (g0 + 256u < gE) __syncthreads();
         }
     }
     if (tail_elems > 0u && b == 0u && rank != 0u && t < tail_elems) {
@@ -1774,8 +1774,8 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
         return;
     }
 
-    // Phase 2: Reduce peers' per-32 INT8 shards, write my_out, stage reduced packet in 4.35 KB LDS,
-    // and push sequentially per peer via 100% 16B-aligned v4u32 NT bursts (zero global round-trip!).
+    // Phase 2: Reduce peers' per-32 INT8 shards, write my_out, stage 256-group tile in 8.7 KB LDS,
+    // and push sequentially per peer via 100% 16B-aligned v4u32 NT bursts.
     const uint32_t seq2 = seq1 + 1u;
     const uint32_t p2 = seq2 & 1u;
     const uint32_t my_glen = g_len(rank);
@@ -1786,10 +1786,10 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
                               static_cast<uint64_t>(p1) * world * max_bytes;
     const uint64_t p2_slot_off = (static_cast<uint64_t>(p2) * world + rank) * max_bytes;
 
-    for (uint32_t g0 = gA; g0 < gM; g0 += 128u) {
-        const uint32_t cnt = (gM - g0 < 128u) ? (gM - g0) : 128u;
-        if (pair < cnt) {
-            const uint32_t g = g0 + pair;
+    for (uint32_t g0 = gA; g0 < gM; g0 += 256u) {
+        const uint32_t cnt = (gM - g0 < 256u) ? (gM - g0) : 256u;
+        for (uint32_t lp = pair; lp < cnt; lp += 128u) {
+            const uint32_t g = g0 + lp;
             const uint64_t base_u4 = (static_cast<uint64_t>(g) * 2u + sub) * 2u;
             const uint4 r0 = my_in_c4[base_u4 + 0u];
             const uint4 r1 = my_in_c4[base_u4 + 1u];
@@ -1820,8 +1820,8 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
             uint4 q2;
             uint16_t sc2_h;
             quant16(acc, q2, sc2_h);
-            s_i8.c4[pair * 2u + sub] = q2;
-            if (sub == 0u) s_sc[pair] = sc2_h;
+            s_i8.c4[lp * 2u + sub] = q2;
+            if (sub == 0u) s_sc[lp] = sc2_h;
             store16_f16(my_out_c4 + base_u4, acc);
         }
         __syncthreads();
@@ -1832,16 +1832,16 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
             G_PTR(uint8_t) dj = reinterpret_cast<G_PTR(uint8_t)>(ps->peer_stage_va[j]) + p2_slot_off;
             G_PTR(v4u32) dj_c4 = reinterpret_cast<G_PTR(v4u32)>(dj);
             G_PTR(v4u32) dj_sc4 = reinterpret_cast<G_PTR(v4u32)>(dj + sc_off_b);
-            if (t < n_c4) {
-                const uint4 cv = s_i8.c4[t];
-                __builtin_nontemporal_store(v4u32{cv.x, cv.y, cv.z, cv.w}, dj_c4 + static_cast<uint64_t>(g0) * 2u + t);
+            for (uint32_t idx = t; idx < n_c4; idx += kP2pThreads) {
+                const uint4 cv = s_i8.c4[idx];
+                __builtin_nontemporal_store(v4u32{cv.x, cv.y, cv.z, cv.w}, dj_c4 + static_cast<uint64_t>(g0) * 2u + idx);
             }
             if (t < n_sc4) {
                 const uint4 sv = s_i8.sc4[t];
                 __builtin_nontemporal_store(v4u32{sv.x, sv.y, sv.z, sv.w}, dj_sc4 + (g0 >> 3) + t);
             }
         }
-        if (g0 + 128u < gM) __syncthreads();
+        if (g0 + 256u < gM) __syncthreads();
     }
     if (tail_elems > 0u && b == 0u && rank == 0u && t < tail_elems) {
         const uint64_t teb = static_cast<uint64_t>(n_groups) * 32ull;
