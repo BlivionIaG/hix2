@@ -3148,14 +3148,83 @@ pub const DeepSeek41Engine = struct {
             verify_toks[0] = anchor_tok;
             @memcpy(verify_toks[1 .. 1 + eff_k], ids[0..eff_k]);
             const m_ver = eff_k + 1;
-            try self.rn.forwardVerifyStep(
-                &sl.kv,
-                verify_toks[0..m_ver],
-                @intCast(p_pos),
-                &sl.ngram,
-                null,
-                verify_argmax[0..m_ver],
-            );
+            {
+                const min_uses = self.rn.fitq2_stage_min_uses;
+                const adaptive = self.rn.fitq2_adaptive_loan;
+                const host_reduce = self.rn.fitq2_host_reduce;
+                const tile_verify = self.rn.fitq2_tile_verify;
+                const grid24 = self.rn.fitq2_grid24;
+                const plain8 = self.rn.fitq2_plain8;
+                const reuse8 = self.rn.fitq2_reuse8;
+                const row_select = self.rn.fitq2_row_select;
+                const byte_cache = self.rn.fitq2_byte_cache;
+                const mask_copy = self.rn.fitq2_mask_copy;
+                const pair_issue = self.rn.fitq2_pair_issue;
+                const copy_blocks = self.rn.fitq2_copy_blocks;
+                const gate_first = self.rn.fitq2_gate_first;
+                const resident_first = self.rn.fitq2_resident_first;
+                const frequency = self.rn.fitq2_frequency;
+                const compact_groups = self.rn.fitq2_compact_groups;
+                const expert48 = self.rn.fitq2_expert48;
+                const defer_engram = self.rn.fitq2_defer_engram;
+                const prior_narrow = self.rn.fitq2_narrow_index;
+                const prior_gate_norm = self.rn.fitq2_gate_norm;
+                const prior_limit_gate = self.rn.fitq2_limit_gate;
+                defer self.rn.fitq2_stage_min_uses = min_uses;
+                defer self.rn.fitq2_adaptive_loan = adaptive;
+                defer self.rn.fitq2_host_reduce = host_reduce;
+                defer self.rn.fitq2_tile_verify = tile_verify;
+                defer self.rn.fitq2_grid24 = grid24;
+                defer self.rn.fitq2_plain8 = plain8;
+                defer self.rn.fitq2_reuse8 = reuse8;
+                defer self.rn.fitq2_row_select = row_select;
+                defer self.rn.fitq2_byte_cache = byte_cache;
+                defer self.rn.fitq2_mask_copy = mask_copy;
+                defer self.rn.fitq2_pair_issue = pair_issue;
+                defer self.rn.fitq2_copy_blocks = copy_blocks;
+                defer self.rn.fitq2_gate_first = gate_first;
+                defer self.rn.fitq2_resident_first = resident_first;
+                defer self.rn.fitq2_frequency = frequency;
+                defer self.rn.fitq2_compact_groups = compact_groups;
+                defer self.rn.fitq2_expert48 = expert48;
+                defer self.rn.fitq2_defer_engram = defer_engram;
+                defer self.rn.fitq2_narrow_index = prior_narrow;
+                defer self.rn.fitq2_gate_norm = prior_gate_norm;
+                defer self.rn.fitq2_limit_gate = prior_limit_gate;
+                if (self.w.quant_mode == .fitq2 and self.rn.ranks.len == 4 and !self.rn.is_metal and
+                    self.rn.device.gfxTarget(self.rn.ranks[0].dev_idx) == hal.parseGfxTarget("gfx1030"))
+                {
+                    self.rn.fitq2_stage_min_uses = sl.sampling.hix2_fitq2_stage_min_uses orelse 1;
+                    self.rn.fitq2_adaptive_loan = true;
+                    self.rn.fitq2_host_reduce = true;
+                    self.rn.fitq2_tile_verify = true;
+                    self.rn.fitq2_grid24 = true;
+                    self.rn.fitq2_plain8 = true;
+                    self.rn.fitq2_reuse8 = false;
+                    self.rn.fitq2_row_select = false;
+                    self.rn.fitq2_byte_cache = false;
+                    self.rn.fitq2_mask_copy = sl.sampling.hix2_fitq2_mask_copy;
+                    self.rn.fitq2_pair_issue = true;
+                    self.rn.fitq2_copy_blocks = @max(sl.sampling.hix2_fitq2_copy_blocks, 4);
+                    self.rn.fitq2_gate_first = true;
+                    self.rn.fitq2_resident_first = false;
+                    self.rn.fitq2_frequency = false;
+                    self.rn.fitq2_compact_groups = true;
+                    self.rn.fitq2_expert48 = true;
+                    self.rn.fitq2_defer_engram = sl.sampling.hix2_fitq2_defer_engram;
+                    self.rn.fitq2_narrow_index = true;
+                    self.rn.fitq2_gate_norm = sl.sampling.hix2_fitq2_gate_norm;
+                    self.rn.fitq2_limit_gate = sl.sampling.hix2_fitq2_limit_gate;
+                }
+                try self.rn.forwardVerifyStep(
+                    &sl.kv,
+                    verify_toks[0..m_ver],
+                    @intCast(p_pos),
+                    &sl.ngram,
+                    null,
+                    verify_argmax[0..m_ver],
+                );
+            }
             const t_d2 = std.Io.Timestamp.now(self.rn.io, .awake);
 
             const vr = spec.driver.verifyGreedyPreds(ids[0..eff_k], verify_argmax[0..m_ver]);

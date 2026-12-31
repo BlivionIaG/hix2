@@ -3094,7 +3094,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         if (tp_policy.samePcieSwitch(&sw_ids, &rp_ids)) {
             util_mod.env.fitq2_preset.symmetric_pcie = true;
             if (!c.prefill_chunk_explicit and dsv41_chunk == 4096) dsv41_chunk = 2048;
-            if (!c.moe_offload_pct_explicit) {
+            if (!c.moe_offload_pct_explicit and c.speculator_mode != .dspine2) {
                 eff_moe_offload_pct = defaultSymmetricPresetOffloadPct(dsv41_kv_mode);
                 try out.print("[hix2-serve] symmetric 4-GPU PCIe switch detected: auto-selected ASYM_PAIRS=0 (1152/1152) moe_offload_pct={d} chunk={d}\n", .{ eff_moe_offload_pct.?, dsv41_chunk });
             } else {
