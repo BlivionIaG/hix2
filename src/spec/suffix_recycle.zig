@@ -1791,7 +1791,8 @@ test "suffix_recycle stripLineNumberPrefixesAlloc strips monotonic editor prefix
     defer sam.deinit();
     const prompt = [_]u32{
         996, 101, 102, 998, 997, 10, 20, 999,
-        996, 101, 103, 998, 997, 30, 40, 50, 999,
+        996, 101, 103, 998, 997, 30, 40, 50,
+        999,
     };
     const n_stripped = sam.observeSliceLineStripped(&prompt, filter);
     try std.testing.expectEqual(@as(usize, 10), n_stripped);
