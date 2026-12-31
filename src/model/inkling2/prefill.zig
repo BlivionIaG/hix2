@@ -272,7 +272,7 @@ pub fn loadPhase3KernelsForDev(
         .softcap_argmax_final = try device.getKernel(common_mod, "hix2_softcap_argmax_final_f32"),
         .moe_group = try device.getKernel(bdec_mod, "hix2_batched_moe_group"),
         .moe_fwht_scale = try device.getKernel(bdec_mod, "hix2_batched_moe_fwht_scale"),
-        .hi2_moe = try device.getKernel(bdec_mod, "hix2_batched_hi2_moe"),
+        .hi2_moe = if (is_metal) null else try device.getKernel(bdec_mod, "hix2_batched_hi2_moe"),
         .batched_dense_multi = try device.getKernel(common_mod, "hix2_batched_dense_multi"),
         .batched_softcap_argmax = try device.getKernel(common_mod, "hix2_batched_softcap_argmax"),
         .fitq2 = fitq2_k,

@@ -963,11 +963,12 @@ pub fn main(init: std.process.Init) !void {
     const need_inkling2_p3 = cli.run_test_prefill or cli.test_spec or cli.run_concurrency or
         cli.run_bench_decode_l3 or cli.run_bench_sched or cli.run_test_graphs or
         cli.run_bench_16k1k or cli.run_test_kv_offload or need_inkling2_serve or cli.run_test_real_inkling2;
-    const need_p1b_or_later = cli.run_test_layer0 or cli.run_test_decode or cli.run_contract or need_inkling2_p3;
+    const need_p1b_only = cli.run_test_layer0 or cli.run_test_decode or cli.run_contract;
+    const need_p1b_or_later = need_p1b_only or need_inkling2_p3;
 
     if (run_smoke or need_p1b_or_later) {
         const is_metal = cli.backend_kind == .metal;
-        if (!is_metal or need_p1b_or_later) {
+        if (!is_metal or need_p1b_only) {
             const fwht_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "fwht128_dpp.hsaco");
             const fwht_k = try device.getKernel(fwht_mod, "hix2_fwht128_f16");
             const fwht_scale_k = try device.getKernel(fwht_mod, "hix2_fwht128_scale_f16");
@@ -1115,7 +1116,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    if (need_p1b_or_later) {
+    if (need_p1b_only or (cli.backend_kind != .metal and need_p1b_or_later)) {
         const common_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "common_ops.hsaco");
         const glue_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_glue.hsaco");
         const attn_mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "inkling2_attn.hsaco");
@@ -1174,8 +1175,9 @@ pub fn main(init: std.process.Init) !void {
                 try decode_test.runContractSuite(allocator, io, device, q, &sig, p2_k, mem_kind, out);
             }
         }
+    }
 
-        if (need_inkling2_p3) {
+    if (need_inkling2_p3) {
             var p3_k = try prefill.loadPhase3KernelsForDev(allocator, io, device, hsaco_dir, 0, false);
 
             if (cli.run_test_prefill) {
@@ -1265,8 +1267,6 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
         }
-    }
-
     if (cli.run_test_real_qwen4) {
         const pfp = pack_file_path orelse {
             try out.print("Error: 'hix2 test real-qwen4' requires --model <dir|repo|pack>\n", .{});
