@@ -2056,7 +2056,7 @@ __device__ __forceinline__ void qwen4_hc_up_gate_mix_i8_run(
     if (tm >= gm || tn >= gn) return;
 
     if (gm > 1 && gn > 1) {
-        constexpr int kRastM = 8;
+        constexpr int kRastM = (hix2_kir::kTargetArch.l3_infinity_cache_mb == 0) ? 2 : 8;
         const int lin = tm * gn + tn;
         const int per_grp = kRastM * gn;
         const int grp = lin / per_grp;
@@ -2555,7 +2555,7 @@ __device__ __forceinline__ void qwen4_hc_up_gate_mix_64x128_i8_wmma_run(
     if (tm >= gm || tn >= gn) return;
 
     if (gm > 1 && gn > 1) {
-        constexpr int kRastM = 8;
+        constexpr int kRastM = (hix2_kir::kTargetArch.l3_infinity_cache_mb == 0) ? 2 : 8;
         const int lin = tm * gn + tn;
         const int per_grp = kRastM * gn;
         const int grp = lin / per_grp;
@@ -2981,7 +2981,7 @@ __device__ __forceinline__ void qwen4_hc_down_silu_inj_i8_run(
     if (IS_SPLITK && kz >= split_k) return;
 
     if (gm > 1 && gn > 1) {
-        constexpr int kRastM = 8;
+        constexpr int kRastM = (hix2_kir::kTargetArch.l3_infinity_cache_mb == 0) ? 2 : 8;
         const int lin = tm * gn + tn;
         const int per_grp = kRastM * gn;
         const int grp = lin / per_grp;
@@ -3424,7 +3424,7 @@ __device__ __forceinline__ void qwen4_hc_down_splitk_64x128_i8_wmma_run(
     if (kz >= split_k) return;
 
     if (gm > 1 && gn > 1) {
-        constexpr int kRastM = 8;
+        constexpr int kRastM = (hix2_kir::kTargetArch.l3_infinity_cache_mb == 0) ? 2 : 8;
         const int lin = tm * gn + tn;
         const int per_grp = kRastM * gn;
         const int grp = lin / per_grp;
