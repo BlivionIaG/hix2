@@ -2165,8 +2165,13 @@ pub const Qwen4Engine = struct {
             }
 
             const primary_m8 = (self.dflash2 != null);
-            const dual_m8 = (!primary_m8) and (is_v6 or is_fitq2 or is_hi2v7) and (self.cfg.max_chunk >= abi.HIX2_QWEN4_VERIFY_MAX_M) and
+            const dual_m8 = (!primary_m8) and (is_v6 or is_fitq2 or is_hi2v7) and !is_rdna1_fitq2_tp and (self.cfg.max_chunk >= abi.HIX2_QWEN4_VERIFY_MAX_M) and
                 if (self.mtp) |*mt| (mt.max_draft_cap > 5) else false;
+            if (is_rdna1_fitq2_tp and !primary_m8) {
+                if (self.mtp) |*mt| {
+                    if (mt.max_draft_cap > 5) mt.max_draft_cap = 5;
+                }
+            }
             const req_verify_m: usize = if (primary_m8) abi.HIX2_QWEN4_VERIFY_MAX_M else 6;
             const has_verify_spec = (self.mtp != null) or (self.dflash2 != null);
             const split_env_disabled = (std.c.getenv("HIX2_QWEN4_VERIFY_NO_SPLIT_MOE") != null) or
