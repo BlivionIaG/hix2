@@ -2925,6 +2925,16 @@ __device__ __forceinline__ void v7_gemm_sdot4_bm64_bn64_run(Hix2Hi2V7MatmulArgs 
     }
 }
 
+// Workgroup LDS-only barrier without global/L0 cache invalidation (__syncthreads emits
+// buffer_gl0_inv + s_waitcnt_vscnt on RDNA1/2, stalling the plain8 K-loop every 64 K).
+__device__ __forceinline__ void v7_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
 // Unified Wave32 SGPR-readlane plain8 dense GEMM (BN=64 -> 8x2, v=41; BN=128 -> 8x4, v=58, 16w/simd).
 template <uint32_t BN>
 __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7MatmulArgs args) {
@@ -3083,7 +3093,7 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7Matmul
         uint4 w1_p = make_uint4(0u, 0u, 0u, 0u);
         issue_full_tile(0u, w0_p, w1_p);
         store_tile_smem(0u, w0_p, w1_p);
-        __syncthreads();
+        v7_lds_barrier();
         uint32_t st = 0u;
         for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
             const bool has_next = (kt0 + 4u < n_kt);
@@ -3094,15 +3104,15 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7Matmul
             if (has_next) {
                 st ^= 1u;
                 store_tile_smem(st, w0_p, w1_p);
-                __syncthreads();
+                v7_lds_barrier();
             }
         }
     } else {
         for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
             load_tail_tile_to_smem(0u, kt0);
-            __syncthreads();
+            v7_lds_barrier();
             compute_tile(0u, kt0, (m0 + 64u <= args.m_tokens), (kt0 + 4u <= n_kt));
-            __syncthreads();
+            v7_lds_barrier();
         }
     }
 
