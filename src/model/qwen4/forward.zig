@@ -8579,7 +8579,8 @@ pub fn submitLayerGdn(
                 else
                     (if (gdn_nt_state) rk.k.gdn_chunk_scan_16_nt else rk.k.gdn_chunk_scan_16);
                 const scan_y: u32 = if (cu_count > 0 and (h_v * 12) % cu_count == 0 and (h_v * 8) % cu_count != 0) 12 else 8;
-                try self.device.submitKernelEx(rk.q, scan_k, .{ h_v, scan_y, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&csa), null, if (scan_first) q_pipe else q_par);
+                const scan_blk: u32 = if (bt == 32) 256 else 128;
+                try self.device.submitKernelEx(rk.q, scan_k, .{ h_v, scan_y, 1 }, .{ scan_blk, 1, 1 }, 0, std.mem.asBytes(&csa), null, if (scan_first) q_pipe else q_par);
                 scan_first = false;
                 scan_chunk_off += n_chunks;
             }
