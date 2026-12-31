@@ -505,7 +505,6 @@ static inline void nax_fa_32x32_d128_loop(
     const uint32_t chunk_br = 32u / gqa;
     const uint32_t first_pos = start_pos + t0;
     const bool all_win_ok = (window == 0u) && (active_rows == chunk_br * gqa) && ((32u % gqa) == 0u);
-    const uint32_t interior_end = (all_win_ok && (first_pos + 1u >= 32u)) ? (first_pos + 1u - 32u) : 0u;
 
     constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
         32, 32, 128, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
@@ -547,7 +546,7 @@ static inline void nax_fa_32x32_d128_loop(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (all_win_ok && (k0 + 32u <= c1) && (k0 <= interior_end) && (t0 + chunk_br <= m_tokens)) {
+        if (all_win_ok && (k0 + 32u <= c1) && (first_pos >= 31u) && (k0 <= first_pos - 31u) && (t0 + chunk_br <= m_tokens)) {
             float sv[ROWS_PER_WAVE], mnew[ROWS_PER_WAVE], al[ROWS_PER_WAVE];
             #pragma unroll
             for (uint32_t g = 0u; g < ROWS_PER_WAVE; ++g) {
