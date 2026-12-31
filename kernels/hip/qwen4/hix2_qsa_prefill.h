@@ -4828,8 +4828,10 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
         if (tile_n == 0u) break;
 
         // Load K (32 keys across 128 threads = 2 keys/thread-pass)
-        const uint32_t seg = tid & 7u;
-        const uint32_t k0 = tid >> 3;
+        uint32_t t_ld = tid;
+        asm("" : "+v"(t_ld));
+        const uint32_t seg = t_ld & 7u;
+        const uint32_t k0 = t_ld >> 3;
         #pragma unroll
         for (uint32_t li = 0u; li < 2u; ++li) {
             const uint32_t key = k0 + li * 16u;
@@ -4852,8 +4854,10 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
 
         // QK^T (ALL 128 threads active for gqa=4, br=4!)
         float sv0 = 0.f, sv1 = 0.f, sv2 = 0.f, sv3 = 0.f;
-        const uint32_t slot_q = tid >> 4;
-        const uint32_t kg_q = tid & 15u;
+        uint32_t t_qk = tid;
+        asm("" : "+v"(t_qk));
+        const uint32_t slot_q = t_qk >> 4;
+        const uint32_t kg_q = t_qk & 15u;
         const uint32_t grp_q = kg_q >> 1;
         const uint32_t half16_q = kg_q & 1u;
         if (slot_q * 2u < active_rows) {
@@ -4920,32 +4924,40 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
         uint4 v0_p0 = make_uint4(0u, 0u, 0u, 0u), v1_p0 = make_uint4(0u, 0u, 0u, 0u);
         uint32_t vm_p0 = 0u;
         {
-            const uint32_t key = k0;
+            uint32_t t_v0 = tid;
+            asm("" : "+v"(t_v0));
+            const uint32_t seg0 = t_v0 & 7u;
+            const uint32_t key = t_v0 >> 3;
             if (key < tile_n) {
                 G_CPTR(uint8_t) v_rec = kv_bytes + (static_cast<uint64_t>(s_kp[key]) + pool_recs) * 288ull;
-                G_CPTR(uint4) v4 = reinterpret_cast<G_CPTR(uint4)>(v_rec + seg * 32u);
+                G_CPTR(uint4) v4 = reinterpret_cast<G_CPTR(uint4)>(v_rec + seg0 * 32u);
                 v0_p0 = v4[0];
                 v1_p0 = v4[1];
-                vm_p0 = *reinterpret_cast<G_CPTR(uint32_t)>(v_rec + 256u + seg * 4u);
+                vm_p0 = *reinterpret_cast<G_CPTR(uint32_t)>(v_rec + 256u + seg0 * 4u);
             }
         }
 
         // Softmax (ALL 128 threads active for gqa=4, br=4!)
         {
-            const uint32_t rr_s = slot_q * 2u + half16_q;
-            if (slot_q * 2u < active_rows) {
+            uint32_t t_sm = tid;
+            asm("" : "+v"(t_sm));
+            const uint32_t slot_s = t_sm >> 4;
+            const uint32_t grp_s = (t_sm & 15u) >> 1;
+            const uint32_t h16_s = t_sm & 1u;
+            const uint32_t rr_s = slot_s * 2u + h16_s;
+            if (slot_s * 2u < active_rows) {
                 const bool active_s = (rr_s < active_rows);
-                const uint32_t tq_mine = (half16_q == 0u)
+                const uint32_t tq_mine = (h16_s == 0u)
                     ? ((tqg_packed >> 3) & 127u)
                     : ((tqg_packed >> 13) & 127u);
                 const float raw_arr[4] = {sv0, sv1, sv2, sv3};
                 const uint32_t km_arr[4] = {
-                    s_km[grp_q], s_km[8u + grp_q], s_km[16u + grp_q], s_km[24u + grp_q]};
+                    s_km[grp_s], s_km[8u + grp_s], s_km[16u + grp_s], s_km[24u + grp_s]};
                 float sv[4];
                 float mx = -INFINITY;
                 #pragma unroll
                 for (uint32_t kb = 0u; kb < 4u; ++kb) {
-                    const uint32_t k_idx = kb * 8u + grp_q;
+                    const uint32_t k_idx = kb * 8u + grp_s;
                     const bool vis = active_s && (k_idx < tile_n) && (((km_arr[kb] >> tq_mine) & 1u) != 0u);
                     const float v = vis ? raw_arr[kb] : -INFINITY;
                     sv[kb] = v;
@@ -4976,8 +4988,8 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
                     l_mine = l_old * o_scale_mine + ls;
                 }
                 const float o_scale_other = hix2_qsa_dpp_row_xor_f32<1>(o_scale_mine);
-                const float o_scale0 = (half16_q == 0u) ? o_scale_mine : o_scale_other;
-                const float o_scale1 = (half16_q == 0u) ? o_scale_other : o_scale_mine;
+                const float o_scale0 = (h16_s == 0u) ? o_scale_mine : o_scale_other;
+                const float o_scale1 = (h16_s == 0u) ? o_scale_other : o_scale_mine;
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     o_acc[0][i] *= o_scale0;
@@ -4986,7 +4998,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
                 if (active_s) {
                     #pragma unroll
                     for (uint32_t kb = 0u; kb < 4u; ++kb) {
-                        sKV.sP_f32[rr_s][kb * 8u + grp_q] = pv[kb];
+                        sKV.sP_f32[rr_s][kb * 8u + grp_s] = pv[kb];
                     }
                 }
             }
@@ -4996,7 +5008,9 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
         // Transpose V (half 0 prefetched, half 1 loaded after barrier -> drops 9 VGPRs, stays <= 116v!)
         {
             auto xpose_v_half = [&](uint32_t li, uint4 v0, uint4 v1, uint32_t vm) __attribute__((always_inline)) {
-                const uint32_t t_pv = tid + li * 128u;
+                uint32_t t_xv = tid;
+                asm("" : "+v"(t_xv));
+                const uint32_t t_pv = t_xv + li * 128u;
                 const uint32_t q_grp = t_pv >> 5;
                 const uint32_t sub_k = (t_pv >> 3) & 3u;
                 const uint32_t seg8 = t_pv & 7u;
@@ -5022,13 +5036,16 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
             xpose_v_half(0u, v0_p0, v1_p0, vm_p0);
             uint4 v0_p1 = make_uint4(0u, 0u, 0u, 0u), v1_p1 = make_uint4(0u, 0u, 0u, 0u);
             uint32_t vm_p1 = 0u;
-            const uint32_t key1 = k0 + 16u;
+            uint32_t t_v1 = tid;
+            asm("" : "+v"(t_v1));
+            const uint32_t seg1 = t_v1 & 7u;
+            const uint32_t key1 = (t_v1 >> 3) + 16u;
             if (key1 < tile_n) {
                 G_CPTR(uint8_t) v_rec = kv_bytes + (static_cast<uint64_t>(s_kp[key1]) + pool_recs) * 288ull;
-                G_CPTR(uint4) v4 = reinterpret_cast<G_CPTR(uint4)>(v_rec + seg * 32u);
+                G_CPTR(uint4) v4 = reinterpret_cast<G_CPTR(uint4)>(v_rec + seg1 * 32u);
                 v0_p1 = v4[0];
                 v1_p1 = v4[1];
-                vm_p1 = *reinterpret_cast<G_CPTR(uint32_t)>(v_rec + 256u + seg * 4u);
+                vm_p1 = *reinterpret_cast<G_CPTR(uint32_t)>(v_rec + 256u + seg1 * 4u);
             }
             xpose_v_half(1u, v0_p1, v1_p1, vm_p1);
         }
@@ -5036,20 +5053,25 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
 
         // P quant + PV (ALL 128 threads active!)
         {
-            const uint32_t rr_p = slot_q * 2u + half16_q;
-            if (slot_q * 2u < active_rows) {
+            uint32_t t_pp = tid;
+            asm("" : "+v"(t_pp));
+            const uint32_t slot_p = t_pp >> 4;
+            const uint32_t grp_p = (t_pp & 15u) >> 1;
+            const uint32_t h16_p = t_pp & 1u;
+            const uint32_t rr_p = slot_p * 2u + h16_p;
+            if (slot_p * 2u < active_rows) {
                 float zp_mine = 0.0f;
                 float p_dn_mine = 0.0f;
                 uint32_t p0_i8[8];
                 if (rr_p < active_rows) {
                     float zp_a = 0.0f, zp_b = 0.0f, max_p = 0.0f;
                     uint32_t p_h2[16];
-                    #pragma unroll 1
+                    #pragma unroll
                     for (uint32_t qp = 0u; qp < 4u; ++qp) {
                         const uint32_t q0 = qp * 2u;
                         const uint32_t q1 = q0 + 1u;
                         const float4 pv4_0 = *reinterpret_cast<const float4*>(&sKV.sP_f32[rr_p][q0 * 4u]);
-                        const uint4 mv4_0 = *reinterpret_cast<const uint4*>(&sKV.s_v_meta_i8[grp_q][q0 * 4u]);
+                        const uint4 mv4_0 = *reinterpret_cast<const uint4*>(&sKV.s_v_meta_i8[grp_p][q0 * 4u]);
                         float sc0, zp0, sc1, zp1, sc2, zp2, sc3, zp3;
                         hix2_unpack_h2_word(mv4_0.x, sc0, zp0);
                         hix2_unpack_h2_word(mv4_0.y, sc1, zp1);
@@ -5066,10 +5088,9 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
                         uint32_t w23_0 = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(ps2_0, ps3_0));
                         asm volatile("" : "+v"(w01_0), "+v"(w23_0), "+v"(max_p), "+v"(zp_a));
                         p_h2[q0 * 2u] = w01_0; p_h2[q0 * 2u + 1u] = w23_0;
-                        __builtin_amdgcn_sched_barrier(0);
 
                         const float4 pv4_1 = *reinterpret_cast<const float4*>(&sKV.sP_f32[rr_p][q1 * 4u]);
-                        const uint4 mv4_1 = *reinterpret_cast<const uint4*>(&sKV.s_v_meta_i8[grp_q][q1 * 4u]);
+                        const uint4 mv4_1 = *reinterpret_cast<const uint4*>(&sKV.s_v_meta_i8[grp_p][q1 * 4u]);
                         hix2_unpack_h2_word(mv4_1.x, sc0, zp0);
                         hix2_unpack_h2_word(mv4_1.y, sc1, zp1);
                         hix2_unpack_h2_word(mv4_1.z, sc2, zp2);
@@ -5085,7 +5106,6 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
                         uint32_t w23_1 = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(ps2_1, ps3_1));
                         asm volatile("" : "+v"(w01_1), "+v"(w23_1), "+v"(max_p), "+v"(zp_b));
                         p_h2[q1 * 2u] = w01_1; p_h2[q1 * 2u + 1u] = w23_1;
-                        __builtin_amdgcn_sched_barrier(0);
                     }
                     zp_mine = zp_a + zp_b;
                     if (max_p > 1.0e-30f) {
@@ -5106,8 +5126,8 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
                     for (uint32_t q = 0u; q < 8u; ++q) p0_i8[q] = 0u;
                 }
                 const float zp_other = hix2_qsa_dpp_row_xor_f32<1>(zp_mine);
-                const float zp0 = (half16_q == 0u) ? zp_mine : zp_other;
-                const float zp1 = (half16_q == 0u) ? zp_other : zp_mine;
+                const float zp0 = (h16_p == 0u) ? zp_mine : zp_other;
+                const float zp1 = (h16_p == 0u) ? zp_other : zp_mine;
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     o_acc[0][i][0] += zp0; o_acc[0][i][1] += zp0;
@@ -5116,30 +5136,30 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
                     o_acc[1][i][2] += zp1; o_acc[1][i][3] += zp1;
                 }
                 const float p_dn_other = hix2_qsa_dpp_row_xor_f32<1>(p_dn_mine);
-                const float p0_dn = (half16_q == 0u) ? p_dn_mine : p_dn_other;
-                const float p1_dn = (half16_q == 0u) ? p_dn_other : p_dn_mine;
+                const float p0_dn = (h16_p == 0u) ? p_dn_mine : p_dn_other;
+                const float p1_dn = (h16_p == 0u) ? p_dn_other : p_dn_mine;
                 uint32_t p1_i8[8];
                 #pragma unroll
                 for (uint32_t q = 0u; q < 4u; ++q) {
                     const uint32_t ma = p0_i8[q], mb = p0_i8[q + 4u];
                     const uint32_t oa = hix2_qsa_dpp_row_xor_u32<1>(ma);
                     const uint32_t ob = hix2_qsa_dpp_row_xor_u32<1>(mb);
-                    p0_i8[q]      = (half16_q == 0u) ? ma : ob;
-                    p0_i8[q + 4u] = (half16_q == 0u) ? mb : oa;
-                    p1_i8[q]      = (half16_q == 0u) ? oa : mb;
-                    p1_i8[q + 4u] = (half16_q == 0u) ? ob : ma;
+                    p0_i8[q]      = (h16_p == 0u) ? ma : ob;
+                    p0_i8[q + 4u] = (h16_p == 0u) ? mb : oa;
+                    p1_i8[q]      = (h16_p == 0u) ? oa : mb;
+                    p1_i8[q + 4u] = (h16_p == 0u) ? ob : ma;
                 }
                 if (p0_dn > 0.0f || p1_dn > 0.0f) {
-                    const uint32_t q_off = (grp_q & 4u) ^ (half16_q << 2);
-                    const uint32_t d_base = half16_q * 16u;
-                    uint4 v0 = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_base][grp_q][q_off]);
-                    uint4 v1 = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_base][grp_q][4u ^ q_off]);
+                    const uint32_t q_off = (grp_p & 4u) ^ (h16_p << 2);
+                    const uint32_t d_base = h16_p * 16u;
+                    uint4 v0 = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_base][grp_p][q_off]);
+                    uint4 v1 = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_base][grp_p][4u ^ q_off]);
                     #pragma unroll
                     for (uint32_t d_i = 0u; d_i < 16u; ++d_i) {
                         uint4 v0_next = v0, v1_next = v1;
                         if (d_i + 1u < 16u) {
-                            v0_next = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_base + d_i + 1u][grp_q][q_off]);
-                            v1_next = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_base + d_i + 1u][grp_q][4u ^ q_off]);
+                            v0_next = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_base + d_i + 1u][grp_p][q_off]);
+                            v1_next = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_base + d_i + 1u][grp_p][4u ^ q_off]);
                         }
                         int32_t idot0 = hix2_kir::kir_dot4_i8(static_cast<uint32_t>(p0_i8[0]), static_cast<uint32_t>(v0.x), 0);
                         int32_t idot1 = hix2_kir::kir_dot4_i8(static_cast<uint32_t>(p1_i8[0]), static_cast<uint32_t>(v0.x), 0);
@@ -5171,8 +5191,10 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
 
     // Epilogue
     {
-        const uint32_t slot_e = tid >> 4;
-        const uint32_t kg_e = tid & 15u;
+        uint32_t t_ep = tid;
+        asm("" : "+v"(t_ep));
+        const uint32_t slot_e = t_ep >> 4;
+        const uint32_t kg_e = t_ep & 15u;
         const uint32_t half16_e = kg_e & 1u;
         if (slot_e * 2u < active_rows) {
             const float m_other = hix2_qsa_dpp_row_xor_f32<1>(m_mine);
