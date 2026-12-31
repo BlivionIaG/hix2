@@ -534,6 +534,66 @@ pub const KvLoan = struct {
             std.debug.assert(cursor == out.used);
             return out;
         }
+
+        /// Allocate up to `max_pages` per layer greedily by marginal cold-expert
+        /// hit-per-byte (`cold_weights[layer][next_page] / strides[layer]`, exact u128
+        /// cross-multiplication). Falls back to uniform round-robin `init` when all
+        /// cold weights are zero. Strictly enforces `used <= bytes` and 256B alignment.
+        pub fn initWeighted(
+            strides: *const [40]u32,
+            bytes: u64,
+            cold_weights: *const [40][max_pages]u64,
+        ) Plan {
+            for (strides) |stride| if (stride == 0 or stride % 256 != 0) return .{};
+            var any_nonzero = false;
+            for (cold_weights) |row| {
+                for (row) |w| {
+                    if (w > 0) {
+                        any_nonzero = true;
+                        break;
+                    }
+                }
+                if (any_nonzero) break;
+            }
+            if (!any_nonzero) return init(strides, bytes);
+
+            var out: Plan = .{};
+            while (true) {
+                const avail = bytes - out.used;
+                var best_l: ?usize = null;
+                var best_gain: u64 = 0;
+                var best_stride: u32 = 0;
+                for (strides, 0..) |stride, li| {
+                    const p = out.pages[li];
+                    if (p >= max_pages or stride > avail) continue;
+                    const gain = cold_weights[li][p];
+                    const better = if (best_l == null)
+                        true
+                    else blk: {
+                        const lhs: u128 = @as(u128, gain) * @as(u128, best_stride);
+                        const rhs: u128 = @as(u128, best_gain) * @as(u128, stride);
+                        break :blk if (lhs != rhs) lhs > rhs else stride < best_stride;
+                    };
+                    if (better) {
+                        best_l = li;
+                        best_gain = gain;
+                        best_stride = stride;
+                    }
+                }
+                const li = best_l orelse break;
+                out.pages[li] += 1;
+                out.used += best_stride;
+                out.total += 1;
+            }
+
+            var cursor: u64 = 0;
+            for (strides, out.pages, &out.offsets) |stride, n, *offset| {
+                offset.* = cursor;
+                cursor += @as(u64, stride) * n;
+            }
+            std.debug.assert(cursor == out.used and out.used <= bytes);
+            return out;
+        }
     };
 
     /// Contexts lent for the current turn. The generation only grows, so an
@@ -577,6 +637,30 @@ test "KV loan per-rank plan bounds and offsets" {
     for ([_][]const u8{ "4", "0000000000000000000000000000000000000000", "5555555555555555555555555555555555555555", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "2222222222222222222222222222222222222222" }) |bad| {
         try std.testing.expect(KvLoan.Plan.custom(&strides, 20480, bad) == null);
     }
+
+    // Weighted allocation prioritizes hot cold-expert layers inside the exact budget.
+    var cold_w: [40][KvLoan.max_pages]u64 = @splat(@splat(1));
+    for (0..10) |li| cold_w[li] = .{ 1000, 900, 800, 700 };
+    const wp = KvLoan.Plan.initWeighted(&strides, 20480, &cold_w);
+    const up = KvLoan.Plan.init(&strides, 20480);
+    try std.testing.expectEqual(@as(u64, 20480), wp.used);
+    var w_hits: u64 = 0;
+    var u_hits: u64 = 0;
+    var cursor: u64 = 0;
+    for (wp.pages, up.pages, wp.offsets, strides, cold_w) |wn, un, off, stride, row| {
+        try std.testing.expect(wn <= KvLoan.max_pages and off % 256 == 0 and off == cursor);
+        cursor += @as(u64, wn) * stride;
+        for (0..wn) |k| w_hits += row[k];
+        for (0..un) |k| u_hits += row[k];
+    }
+    try std.testing.expect(cursor == wp.used and w_hits > u_hits);
+    try std.testing.expectEqual(@as(u8, KvLoan.max_pages), wp.pages[0]);
+
+    // All-zero weights fall back cleanly to uniform round-robin `init`.
+    const zero_w: [40][KvLoan.max_pages]u64 = @splat(@splat(0));
+    const zp = KvLoan.Plan.initWeighted(&strides, 20480, &zero_w);
+    try std.testing.expectEqualSlices(u8, &up.pages, &zp.pages);
+    try std.testing.expectEqual(up.used, zp.used);
 }
 
 test "deepseek41 FITQ2 KV loan pages stay inside one context and never overlap" {

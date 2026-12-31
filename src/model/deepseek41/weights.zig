@@ -1268,6 +1268,9 @@ pub const DeepSeek41Weights = struct {
     fitq2_copy_queue: ?hal.QueueHandle = null,
     fitq2_vram_slots_per_layer: u32 = 0,
     fitq2_expert_perms: [][]u32 = &.{},
+    /// Weighted counts for the first `KvLoan.max_pages` cold experts per layer (in local order)
+    /// used for profile-weighted `KvLoan.Plan.initWeighted` when no env override is set.
+    fitq2_kv_cold_weights: ?[40][fitq2_experts.KvLoan.max_pages]u64 = null,
     mtp: ?mtp_mod.MtpWeights = null,
     expert_pager: ?*expert_pager.Ds41MoePager = null,
     total_vram_bytes: u64,
@@ -3418,6 +3421,7 @@ pub fn loadFromPathEx(
     errdefer if (fitq2_copy_queue) |queue| device.destroyQueue(queue);
     var fitq2_pager: ?*expert_pager.MoeExpertPager = null;
     var fitq2_vram_slots_per_layer: u32 = 0;
+    var fitq2_kv_cold_weights: ?[40][fitq2_experts.KvLoan.max_pages]u64 = null;
     errdefer if (fitq2_pager) |pager| {
         pager.deinit();
         allocator.destroy(pager);
@@ -3551,6 +3555,19 @@ pub fn loadFromPathEx(
             }
         }
         const placement = if (compact) |packed_layout| packed_layout.placement else fixed_placement;
+        if (fitq2_expert_plans.len == 40 and fitq2_local_counts.len == 40 * plan.n_experts_local) {
+            var cw: [40][fitq2_experts.KvLoan.max_pages]u64 = @splat(@splat(0));
+            for (0..40) |li| {
+                const first_cold: usize = if (compact) |packed_layout| packed_layout.prefix[li].len + 1 else placement.vram_slots;
+                for (0..fitq2_experts.KvLoan.max_pages) |p| {
+                    const slot = first_cold + p;
+                    if (slot < plan.n_experts_local) {
+                        cw[li][p] = fitq2_local_counts[li * plan.n_experts_local + slot];
+                    }
+                }
+            }
+            fitq2_kv_cold_weights = cw;
+        }
         fitq2_vram_slots_per_layer = placement.vram_slots;
         fitq2_expert_vram = placement.vram_bytes;
         fitq2_copy_queue = try device.createQueue(dev_idx, .normal);
@@ -4571,6 +4588,7 @@ pub fn loadFromPathEx(
         .fitq2_pager = fitq2_pager,
         .fitq2_copy_queue = fitq2_copy_queue,
         .fitq2_vram_slots_per_layer = fitq2_vram_slots_per_layer,
+        .fitq2_kv_cold_weights = fitq2_kv_cold_weights,
         .fitq2_expert_perms = blk_perms: {
             if (fitq2_lpt_perms) |lp| {
                 const owned = lp.perms;
