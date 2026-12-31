@@ -1500,20 +1500,30 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
         }
 
         // Reload W from w_base (L1 hit) and fuse W_sc + P amax reduction barrier.
-        uint2 w_pk[4] = { make_uint2(0u, 0u), make_uint2(0u, 0u), make_uint2(0u, 0u), make_uint2(0u, 0u) };
-        #pragma unroll
-        for (uint32_t p = 0u; p < 2u; ++p) {
-            if (aa[p]) w_pk[p] = *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(ra[p]) * 128u + d4);
-            if (ab[p]) w_pk[2u + p] = *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(rb[p]) * 128u + d4);
+        {
+            uint2 w_pk[4] = { make_uint2(0u, 0u), make_uint2(0u, 0u), make_uint2(0u, 0u), make_uint2(0u, 0u) };
+            #pragma unroll
+            for (uint32_t p = 0u; p < 2u; ++p) {
+                if (aa[p]) w_pk[p] = *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(ra[p]) * 128u + d4);
+                if (ab[p]) w_pk[2u + p] = *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(rb[p]) * 128u + d4);
+            }
+            hix2_kir::gdn_chunk_scale_u2_reduce(w_pk, s_red8, wave, lane);
         }
-        hix2_kir::gdn_chunk_scale_u2_reduce(w_pk, s_red8, wave, lane);
         hix2_kir::gdn_chunk_pack_a32_reduce(s_p, s_red8 + 8u, tid, wave, lane);
         hix2_kir::kir_lds_barrier();
         const float w_sc = hix2_kir::gdn_chunk_scale_reg_finish(s_red8);
         const float p_sc = hix2_kir::gdn_chunk_pack_a32_finish(s_p, s_a_h2, s_red8 + 8u, tid);
         const float w_inv = (w_sc > 0.0f) ? (1.0f / w_sc) : 0.0f;
-        hix2_kir::gdn_chunk_store_bt_pair_u2(smem.bt.s_b_t, lane, jp_a_slot, aa[0], aa[1], w_pk[0], w_pk[1], w_inv);
-        hix2_kir::gdn_chunk_store_bt_pair_u2(smem.bt.s_b_t, lane, jp_b_slot, ab[0], ab[1], w_pk[2], w_pk[3], w_inv);
+        {
+            uint2 w0 = make_uint2(0u, 0u), w1 = make_uint2(0u, 0u);
+            if (aa[0]) w0 = *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(ra[0]) * 128u + d4);
+            if (aa[1]) w1 = *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(ra[1]) * 128u + d4);
+            hix2_kir::gdn_chunk_store_bt_pair_u2(smem.bt.s_b_t, lane, jp_a_slot, aa[0], aa[1], w0, w1, w_inv);
+            w0 = make_uint2(0u, 0u); w1 = make_uint2(0u, 0u);
+            if (ab[0]) w0 = *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(rb[0]) * 128u + d4);
+            if (ab[1]) w1 = *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(rb[1]) * 128u + d4);
+            hix2_kir::gdn_chunk_store_bt_pair_u2(smem.bt.s_b_t, lane, jp_b_slot, ab[0], ab[1], w0, w1, w_inv);
+        }
         hix2_kir::kir_lds_barrier();
 
         // 3. Q_eff = diag(exp(G)*inv_q) @ Q_raw - P @ W -> qeff_out_va (half2)
