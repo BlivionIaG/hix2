@@ -1481,7 +1481,7 @@ __device__ __forceinline__ void qsa_rkv_prefill_tile4_impl(
                     sp_pos += lbc_blks;
                     continue;
                 }
-                const uint32_t rem = n_buf - sp_pos;
+                const uint32_t rem = (n_buf > sp_pos) ? (n_buf - sp_pos) : 0u;
                 if (rem > 0u && s_off < win_len) {
                     if (ltid < rem) s_comp_blk[ltid] = s_comp_blk[sp_pos + ltid];
                     __syncthreads();
@@ -1502,8 +1502,9 @@ __device__ __forceinline__ void qsa_rkv_prefill_tile4_impl(
                             s_kp[ltid] = (entry >> 4) * lR + ri;
                             s_km[ltid] = static_cast<uint8_t>(entry & 0xFu);
                         }
-                        sp_pos = n_buf;
+                        sp_pos = 0u;
                         n_buf = 0u;
+                        sp_phase = 1u;
                         save_st();
                         __syncthreads();
                         return tn;
