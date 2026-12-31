@@ -1139,42 +1139,63 @@ void hix2_qwen4_qsa_attn_prefill_bm16_p1_br1_32t_f16(Hix2Qwen4QsaAttnArgs args) 
                         sc[ki] = -INFINITY;
                     }
                 }
-                const float o_sc = hw_exp2_f32(m_run[g] - mx);
+                const float mx_new = fmaxf(m_run[g], mx);
+                const float o_sc = (mx_new > m_run[g]) ? hw_exp2_f32(m_run[g] - mx_new) : 1.0f;
                 float ls = 0.0f;
                 #pragma unroll
                 for (uint32_t ki = 0u; ki < 4u; ++ki) {
-                    const float pv = (ki < n_k) ? hw_exp2_f32(sc[ki] - mx) : 0.0f;
+                    const float pv = (ki < n_k) ? hw_exp2_f32(sc[ki] - mx_new) : 0.0f;
                     p_val[g][ki] = pv;
                     ls += pv;
                 }
-                m_run[g] = mx;
-                l_run[g] = l_run[g] * o_sc + ls;
-                #pragma unroll
-                for (uint32_t i = 0u; i < 8u; ++i) o_acc[g][i] *= o_sc;
-            }
-            // Stream V one key at a time (keeps VGPRs <= 112, 0 spills, 0B scratch!)
-            for (uint32_t ki = 0u; ki < n_k; ++ki) {
-                G_CPTR(uint8_t) vr = kv_bytes + (static_cast<uint64_t>(rec[ki]) + pool_recs) * 288ull;
-                const uint2 vv = *reinterpret_cast<G_CPTR(uint2)>(vr + seg * 32u + sub * 8u);
-                const uint32_t vm = *reinterpret_cast<G_CPTR(uint32_t)>(vr + 256u + seg * 4u);
-                float vs, vz;
-                hix2_unpack_h2_word(vm, vs, vz);
-                const uint32_t w0 = vv.x, w1 = vv.y;
-                const float vf[8] = {
-                    fmaf(static_cast<float>(static_cast<int8_t>(w0 & 0xFFu)), vs, vz),
-                    fmaf(static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFFu)), vs, vz),
-                    fmaf(static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFFu)), vs, vz),
-                    fmaf(static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFFu)), vs, vz),
-                    fmaf(static_cast<float>(static_cast<int8_t>(w1 & 0xFFu)), vs, vz),
-                    fmaf(static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFFu)), vs, vz),
-                    fmaf(static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFFu)), vs, vz),
-                    fmaf(static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFFu)), vs, vz),
-                };
-                #pragma unroll
-                for (uint32_t g = 0u; g < 4u; ++g) {
-                    const float pv = p_val[g][ki];
+                if (mx_new > m_run[g]) {
+                    m_run[g] = mx_new;
+                    l_run[g] = l_run[g] * o_sc + ls;
                     #pragma unroll
-                    for (uint32_t i = 0u; i < 8u; ++i) o_acc[g][i] = fmaf(pv, vf[i], o_acc[g][i]);
+                    for (uint32_t i = 0u; i < 8u; ++i) o_acc[g][i] *= o_sc;
+                } else {
+                    l_run[g] += ls;
+                }
+            }
+            // Issue all V loads together (unrolled for n_k==4) so L2 latency overlaps!
+            uint2 vv_cur[2];
+            uint32_t vm_cur[2];
+            const uint32_t n_pairs = (n_k + 1u) >> 1;
+            for (uint32_t kp = 0u; kp < n_pairs; ++kp) {
+                const uint32_t i0 = kp * 2u;
+                const uint32_t i1 = i0 + 1u;
+                G_CPTR(uint8_t) vr0 = kv_bytes + (static_cast<uint64_t>(rec[i0]) + pool_recs) * 288ull;
+                vv_cur[0] = *reinterpret_cast<G_CPTR(uint2)>(vr0 + seg * 32u + sub * 8u);
+                vm_cur[0] = *reinterpret_cast<G_CPTR(uint32_t)>(vr0 + 256u + seg * 4u);
+                if (i1 < n_k) {
+                    G_CPTR(uint8_t) vr1 = kv_bytes + (static_cast<uint64_t>(rec[i1]) + pool_recs) * 288ull;
+                    vv_cur[1] = *reinterpret_cast<G_CPTR(uint2)>(vr1 + seg * 32u + sub * 8u);
+                    vm_cur[1] = *reinterpret_cast<G_CPTR(uint32_t)>(vr1 + 256u + seg * 4u);
+                }
+                #pragma unroll
+                for (uint32_t s = 0u; s < 2u; ++s) {
+                    const uint32_t ki = i0 + s;
+                    if (ki < n_k) {
+                        float vs, vz;
+                        hix2_unpack_h2_word(vm_cur[s], vs, vz);
+                        const uint32_t w0 = vv_cur[s].x, w1 = vv_cur[s].y;
+                        const float vf[8] = {
+                            fmaf(static_cast<float>(static_cast<int8_t>(w0 & 0xFFu)), vs, vz),
+                            fmaf(static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFFu)), vs, vz),
+                            fmaf(static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFFu)), vs, vz),
+                            fmaf(static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFFu)), vs, vz),
+                            fmaf(static_cast<float>(static_cast<int8_t>(w1 & 0xFFu)), vs, vz),
+                            fmaf(static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFFu)), vs, vz),
+                            fmaf(static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFFu)), vs, vz),
+                            fmaf(static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFFu)), vs, vz),
+                        };
+                        #pragma unroll
+                        for (uint32_t g = 0u; g < 4u; ++g) {
+                            const float pv = p_val[g][ki];
+                            #pragma unroll
+                            for (uint32_t i = 0u; i < 8u; ++i) o_acc[g][i] = fmaf(pv, vf[i], o_acc[g][i]);
+                        }
+                    }
                 }
             }
         };
