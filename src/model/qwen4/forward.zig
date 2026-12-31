@@ -5661,7 +5661,11 @@ pub fn submitQsaAttnPrefillRes(
             .kv_mode = @backingInt(self.cfg.kv_mode),
             .kv_res_va = 0,
         };
-        try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_prefill_bm16_p1_br4_128t.?, .{ (m_tokens + 3) / 4, h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qaa), null, opts);
+        if (rk.k.qsa_attn_prefill_bm16_p1_br2_64t) |k_br2| {
+            try self.device.submitKernelEx(rk.q, k_br2, .{ (m_tokens + 1) / 2, h_kv, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&qaa), null, opts);
+        } else {
+            try self.device.submitKernelEx(rk.q, rk.k.qsa_attn_prefill_bm16_p1_br4_128t.?, .{ (m_tokens + 3) / 4, h_kv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qaa), null, opts);
+        }
         return;
     }
 
