@@ -1157,45 +1157,57 @@ void hix2_qwen4_qsa_attn_prefill_bm16_p1_br1_32t_f16(Hix2Qwen4QsaAttnArgs args) 
                     l_run[g] += ls;
                 }
             }
-            // Issue all V loads together (unrolled for n_k==4) so L2 latency overlaps!
-            uint2 vv_cur[2];
-            uint32_t vm_cur[2];
-            const uint32_t n_pairs = (n_k + 1u) >> 1;
-            for (uint32_t kp = 0u; kp < n_pairs; ++kp) {
-                const uint32_t i0 = kp * 2u;
-                const uint32_t i1 = i0 + 1u;
-                G_CPTR(uint8_t) vr0 = kv_bytes + (static_cast<uint64_t>(rec[i0]) + pool_recs) * 288ull;
-                vv_cur[0] = *reinterpret_cast<G_CPTR(uint2)>(vr0 + seg * 32u + sub * 8u);
-                vm_cur[0] = *reinterpret_cast<G_CPTR(uint32_t)>(vr0 + 256u + seg * 4u);
-                if (i1 < n_k) {
-                    G_CPTR(uint8_t) vr1 = kv_bytes + (static_cast<uint64_t>(rec[i1]) + pool_recs) * 288ull;
-                    vv_cur[1] = *reinterpret_cast<G_CPTR(uint2)>(vr1 + seg * 32u + sub * 8u);
-                    vm_cur[1] = *reinterpret_cast<G_CPTR(uint32_t)>(vr1 + 256u + seg * 4u);
+            // In-register 4x4 byte transpose + sdot4 PV (0 LDS, 0 shuffle, 0 barrier, 8x tighter P scale than br4!)
+            uint2 vv[4];
+            float vsc[4], vzp[4];
+            #pragma unroll
+            for (uint32_t ki = 0u; ki < 4u; ++ki) {
+                if (ki < n_k) {
+                    G_CPTR(uint8_t) vr = kv_bytes + (static_cast<uint64_t>(rec[ki]) + pool_recs) * 288ull;
+                    vv[ki] = *reinterpret_cast<G_CPTR(uint2)>(vr + seg * 32u + sub * 8u);
+                    const uint32_t vm = *reinterpret_cast<G_CPTR(uint32_t)>(vr + 256u + seg * 4u);
+                    hix2_unpack_h2_word(vm, vsc[ki], vzp[ki]);
+                } else {
+                    vv[ki] = make_uint2(0u, 0u);
+                    vsc[ki] = 0.0f;
+                    vzp[ki] = 0.0f;
                 }
-                #pragma unroll
-                for (uint32_t s = 0u; s < 2u; ++s) {
-                    const uint32_t ki = i0 + s;
-                    if (ki < n_k) {
-                        float vs, vz;
-                        hix2_unpack_h2_word(vm_cur[s], vs, vz);
-                        const uint32_t w0 = vv_cur[s].x, w1 = vv_cur[s].y;
-                        const float vf[8] = {
-                            fmaf(static_cast<float>(static_cast<int8_t>(w0 & 0xFFu)), vs, vz),
-                            fmaf(static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFFu)), vs, vz),
-                            fmaf(static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFFu)), vs, vz),
-                            fmaf(static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFFu)), vs, vz),
-                            fmaf(static_cast<float>(static_cast<int8_t>(w1 & 0xFFu)), vs, vz),
-                            fmaf(static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFFu)), vs, vz),
-                            fmaf(static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFFu)), vs, vz),
-                            fmaf(static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFFu)), vs, vz),
-                        };
-                        #pragma unroll
-                        for (uint32_t g = 0u; g < 4u; ++g) {
-                            const float pv = p_val[g][ki];
-                            #pragma unroll
-                            for (uint32_t i = 0u; i < 8u; ++i) o_acc[g][i] = fmaf(pv, vf[i], o_acc[g][i]);
-                        }
+            }
+            // Transpose 4 keys x 4 dims for lo (x) and hi (y) words via pure in-lane v_perm_b32:
+            auto xpose4 = [](uint32_t a, uint32_t b, uint32_t c, uint32_t d,
+                             uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3) __attribute__((always_inline)) {
+                const uint32_t ab_lo = __builtin_amdgcn_perm(b, a, 0x05010400u); // a0 b0 a1 b1
+                const uint32_t ab_hi = __builtin_amdgcn_perm(b, a, 0x07030602u); // a2 b2 a3 b3
+                const uint32_t cd_lo = __builtin_amdgcn_perm(d, c, 0x05010400u); // c0 d0 c1 d1
+                const uint32_t cd_hi = __builtin_amdgcn_perm(d, c, 0x07030602u); // c2 d2 c3 d3
+                r0 = __builtin_amdgcn_perm(cd_lo, ab_lo, 0x05040100u); // a0 b0 c0 d0
+                r1 = __builtin_amdgcn_perm(cd_lo, ab_lo, 0x07060302u); // a1 b1 c1 d1
+                r2 = __builtin_amdgcn_perm(cd_hi, ab_hi, 0x05040100u); // a2 b2 c2 d2
+                r3 = __builtin_amdgcn_perm(cd_hi, ab_hi, 0x07060302u); // a3 b3 c3 d3
+            };
+            uint32_t vt[8];
+            xpose4(vv[0].x, vv[1].x, vv[2].x, vv[3].x, vt[0], vt[1], vt[2], vt[3]);
+            xpose4(vv[0].y, vv[1].y, vv[2].y, vv[3].y, vt[4], vt[5], vt[6], vt[7]);
+            #pragma unroll
+            for (uint32_t g = 0u; g < 4u; ++g) {
+                const float ps0 = p_val[g][0] * vsc[0];
+                const float ps1 = p_val[g][1] * vsc[1];
+                const float ps2 = p_val[g][2] * vsc[2];
+                const float ps3 = p_val[g][3] * vsc[3];
+                const float zp = fmaf(p_val[g][0], vzp[0], fmaf(p_val[g][1], vzp[1], fmaf(p_val[g][2], vzp[2], p_val[g][3] * vzp[3])));
+                const float max_p = fmaxf(fmaxf(fabsf(ps0), fabsf(ps1)), fmaxf(fabsf(ps2), fabsf(ps3)));
+                if (max_p > 1.0e-30f) {
+                    const float p_dn = max_p * (1.0f / 127.0f);
+                    const float inv_p = 126.9999f * __builtin_amdgcn_rcpf(max_p);
+                    const uint32_t pq = hix2_pack_i8x4_from_f(ps0, ps1, ps2, ps3, inv_p);
+                    #pragma unroll
+                    for (uint32_t i = 0u; i < 8u; ++i) {
+                        const int32_t id = hix2_kir::kir_dot4_i8(pq, vt[i], 0);
+                        o_acc[g][i] = fmaf(static_cast<float>(id), p_dn, o_acc[g][i] + zp);
                     }
+                } else if (zp != 0.0f) {
+                    #pragma unroll
+                    for (uint32_t i = 0u; i < 8u; ++i) o_acc[g][i] += zp;
                 }
             }
         };
