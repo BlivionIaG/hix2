@@ -547,15 +547,15 @@ __device__ __forceinline__ void qwen4_v7_dot_loop(
     uint32_t sk_splits,
     uint32_t lane,
     uint32_t m_act,
-    G_CPTR(uint32_t) const (&x_ptrs)[MaxM],
+    G_CPTR(uint32_t) x_u32_base,
+    const uint32_t (&x_row_offs)[MaxM],
     int32_t (&acc)[MaxM],
-    const uint32_t* lds_x_u32 = nullptr,
-    const uint32_t (*lds_row_offs)[MaxM] = nullptr) {
+    const uint32_t* lds_x_u32 = nullptr) {
     auto load_xv = [&](uint32_t m, uint32_t x_off) __attribute__((always_inline)) -> uint2 {
         if constexpr (UseLds) {
-            return *reinterpret_cast<const uint2*>(lds_x_u32 + (*lds_row_offs)[m] + x_off);
+            return *reinterpret_cast<const uint2*>(lds_x_u32 + x_row_offs[m] + x_off);
         } else {
-            return *reinterpret_cast<G_CPTR(uint2)>(x_ptrs[m] + x_off);
+            return *reinterpret_cast<G_CPTR(uint2)>(x_u32_base + x_row_offs[m] + x_off);
         }
     };
     const uint32_t k_step = sk_splits;
@@ -747,6 +747,7 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m_fallback(
     #pragma unroll
     for (uint32_t m = 0u; m < MaxM; ++m) acc[m] = 0;
 
+#if !defined(HIX2_QWEN4_HI2V7_VERIFY_MOE)
     if (cid == HIX2_HI2V7_CID_DRAFT_U2) {
         const uint32_t dr_in = lane & 15u;
         const uint32_t dr_half = lane >> 4;
@@ -805,72 +806,69 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m_fallback(
         }
         return;
     }
+#endif
 
     // Save VGPRs on register-tight slice megakernel (<=144v on gfx1100, <=128v on gfx1030/1011).
     if constexpr (!hix2_kir::kTargetArch.has_wmma_i8) {
 #if defined(HIX2_QWEN4_HI2V7_VERIFY_MOE)
-        auto dispatch_dot = [&](auto use_lds_tag, G_CPTR(uint32_t) const (&xp)[MaxM], const uint32_t* lx, const uint32_t (*lo)[MaxM]) __attribute__((always_inline)) {
+        auto dispatch_dot = [&](auto use_lds_tag, const uint32_t (&x_offs)[MaxM], const uint32_t* lx) __attribute__((always_inline)) {
             constexpr bool kUseLds = decltype(use_lds_tag)::value;
             if (!is_soa) {
                 switch (cid) {
                 case HIX2_HI2V7_CID_PLAIN8:
-                    qwen4_v7_dot_loop<HIX2_HI2V7_CID_PLAIN8, false, MaxM, IdentityRows, kUseLds>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, xp, acc, lx, lo);
+                    qwen4_v7_dot_loop<HIX2_HI2V7_CID_PLAIN8, false, MaxM, IdentityRows, kUseLds>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_u32_base, x_offs, acc, lx);
                     break;
                 case 9u:
-                    qwen4_v7_dot_loop<9u, false, MaxM, IdentityRows, kUseLds>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, xp, acc, lx, lo);
+                    qwen4_v7_dot_loop<9u, false, MaxM, IdentityRows, kUseLds>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_u32_base, x_offs, acc, lx);
                     break;
                 case 10u:
-                    qwen4_v7_dot_loop<10u, false, MaxM, IdentityRows, kUseLds>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, xp, acc, lx, lo);
+                    qwen4_v7_dot_loop<10u, false, MaxM, IdentityRows, kUseLds>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_u32_base, x_offs, acc, lx);
                     break;
                 case 17u:
-                    qwen4_v7_dot_loop<17u, false, MaxM, IdentityRows, kUseLds>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, xp, acc, lx, lo);
+                    qwen4_v7_dot_loop<17u, false, MaxM, IdentityRows, kUseLds>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_u32_base, x_offs, acc, lx);
                     break;
                 case 18u:
-                    qwen4_v7_dot_loop<18u, false, MaxM, IdentityRows, kUseLds>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, xp, acc, lx, lo);
+                    qwen4_v7_dot_loop<18u, false, MaxM, IdentityRows, kUseLds>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_u32_base, x_offs, acc, lx);
                     break;
                 case 38u:
-                    qwen4_v7_dot_loop<38u, false, MaxM, IdentityRows, kUseLds>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, xp, acc, lx, lo);
+                    qwen4_v7_dot_loop<38u, false, MaxM, IdentityRows, kUseLds>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_u32_base, x_offs, acc, lx);
                     break;
                 default:
-                    qwen4_v7_dot_loop<0u, false, MaxM, IdentityRows, kUseLds>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, xp, acc, lx, lo);
+                    qwen4_v7_dot_loop<0u, false, MaxM, IdentityRows, kUseLds>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_u32_base, x_offs, acc, lx);
                     break;
                 }
             } else {
-                qwen4_v7_dot_loop<0u, true, MaxM, IdentityRows, kUseLds>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, xp, acc, lx, lo);
+                qwen4_v7_dot_loop<0u, true, MaxM, IdentityRows, kUseLds>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, x_u32_base, x_offs, acc, lx);
             }
         };
         struct UseLdsFalse { enum { value = 0 }; };
         struct UseLdsTrue { enum { value = 1 }; };
+        uint32_t x_offs[MaxM];
         if (lds_x_buf != nullptr) {
             const uint32_t* lds_u32 = reinterpret_cast<const uint32_t*>(lds_x_buf);
             const uint32_t lds_k_u32 = staged_kt << 2;
-            uint32_t lds_offs[MaxM];
             #pragma unroll
             for (uint32_t m = 0u; m < MaxM; ++m) {
                 if (m < m_act) {
                     const uint32_t xr = IdentityRows ? m : static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
                     const uint32_t r_loc = (lds_rmap != nullptr) ? static_cast<uint32_t>(lds_rmap[xr]) : xr;
-                    lds_offs[m] = r_loc * lds_k_u32 + (khalf << 1);
+                    x_offs[m] = r_loc * lds_k_u32 + (khalf << 1);
                 } else {
-                    lds_offs[m] = 0u;
+                    x_offs[m] = 0u;
                 }
             }
-            G_CPTR(uint32_t) dummy_ptrs[MaxM];
-            #pragma unroll
-            for (uint32_t m = 0u; m < MaxM; ++m) dummy_ptrs[m] = x_u32_base;
-            dispatch_dot(UseLdsTrue{}, dummy_ptrs, lds_u32, &lds_offs);
+            dispatch_dot(UseLdsTrue{}, x_offs, lds_u32);
         } else {
-            G_CPTR(uint32_t) x_ptrs[MaxM];
             #pragma unroll
             for (uint32_t m = 0u; m < MaxM; ++m) {
                 if (m < m_act) {
                     const uint32_t xr = IdentityRows ? m : static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
-                    x_ptrs[m] = x_u32_base + static_cast<size_t>(xr) * k_u32 + (khalf << 1);
+                    x_offs[m] = xr * k_u32 + (khalf << 1);
                 } else {
-                    x_ptrs[m] = x_u32_base;
+                    x_offs[m] = 0u;
                 }
             }
-            dispatch_dot(UseLdsFalse{}, x_ptrs, nullptr, nullptr);
+            dispatch_dot(UseLdsFalse{}, x_offs, nullptr);
         }
 #else
         uint32_t x_off = sk_part << 2;

@@ -1018,19 +1018,16 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                     const uint32_t wave_grp = wave >> s_shift;
                     const uint32_t cta_stride = sub_n_ctas * tasks_per_cta;
                     const uint32_t n_iters = (tot_tasks + cta_stride - 1u) / cta_stride;
-                    const uint32_t grp_base = (wave & ~(s_splits - 1u)) * 32u;
+                    const uint32_t grp_base_w = wave & ~(s_splits - 1u);
                     const uint32_t row_in = lane >> 1;
-                    const uint32_t my_sk_off = wave * 32u + row_in;
-                    const bool write_sk = ((lane & 1u) == 0u);
+                    constexpr uint32_t kSkWaveStride = 16u;
+                    constexpr uint32_t kSkTokStride = static_cast<uint32_t>(kQwen4MegaWaves) * kSkWaveStride;
                     #pragma unroll 1
                     for (uint32_t it_k = 0u; it_k < n_iters; ++it_k) {
                         const uint32_t unit = (it_k * sub_n_ctas + sub_cta) * tasks_per_cta + wave_grp;
                         const bool active_u = (unit < tot_tasks);
                         uint64_t d_va = s_meta.p_desc_va, xrp = 0ull, orp = 0ull;
                         uint32_t blk = 0u, m_act = 0u;
-                        float part_acc[MaxM];
-                        #pragma unroll
-                        for (uint32_t m = 0u; m < MaxM; ++m) part_acc[m] = 0.0f;
                         if (active_u) {
                             const uint32_t u = is_grouped ? (unit / n_rt) : 0u;
                             blk = unit - u * n_rt;
@@ -1064,55 +1061,46 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                                 s_meta.p_xi8_va, s_meta.p_xsc_va,
                                 s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff,
                                 false, lane, sk_part, s_splits,
-                                (s_splits > 1u) ? part_acc : nullptr,
+                                (s_splits > 1u) ? (smem_sk + wave * kSkWaveStride) : nullptr,
                                 v7_x_raw_va, v7_x_raw_div,
-                                lds_xi, n_kt, lds_rmap, 1u);
+                                lds_xi, n_kt, lds_rmap, kSkTokStride);
                         }
                         if (s_splits > 1u) {
-                            #pragma unroll
-                            for (uint32_t m0 = 0u; m0 < MaxM; m0 += kSkBatch) {
-                                if (active_u && write_sk) {
+                            __syncthreads();
+                            if (active_u && sk_part == 0u && lane < 16u) {
+                                G_CPTR(Hix2Hi2V7Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(d_va);
+                                const uint32_t row = (blk << 4) + lane;
+                                if (row < desc->r_total) {
+                                    const float rscale = qwen4_v7_eff_row_scale(desc, row);
+                                    const bool has_out = (IS_M2 && desc->k_out != 0u);
+                                    const bool scale_svh = qwen4_v7_is_outer_svh_post_unrot(desc);
                                     #pragma unroll
-                                    for (uint32_t j = 0u; j < kSkBatch; ++j) {
-                                        if (m0 + j < MaxM) smem_sk[j * 256u + my_sk_off] = part_acc[m0 + j];
-                                    }
-                                }
-                                __syncthreads();
-                                if (active_u && sk_part == 0u && lane < 16u) {
-                                    G_CPTR(Hix2Hi2V7Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(d_va);
-                                    const uint32_t row = (blk << 4) + lane;
-                                    if (row < desc->r_total) {
-                                        const float rscale = qwen4_v7_eff_row_scale(desc, row);
-                                        const bool has_out = (IS_M2 && desc->k_out != 0u);
-                                        const bool scale_svh = qwen4_v7_is_outer_svh_post_unrot(desc);
-                                        #pragma unroll
-                                        for (uint32_t j = 0u; j < kSkBatch; ++j) {
-                                            const uint32_t m = m0 + j;
-                                            if (m >= MaxM || m >= m_act) break;
-                                            float sum = 0.0f;
-                                            for (uint32_t p = 0u; p < s_splits; ++p) {
-                                                sum += smem_sk[j * 256u + grp_base + p * 32u + lane];
-                                            }
-                                            float out_val = sum * rscale;
-                                            const uint32_t xr = static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
-                                            const uint32_t orow = static_cast<uint32_t>((orp >> (m * kPackBits)) & kPackMask);
-                                            if (has_out) {
-                                                const uint32_t raw_row = (v7_x_raw_div > 1u) ? (xr / v7_x_raw_div) : xr;
-                                                out_val += qwen4_v7_outlier_dot_f32(desc, st_v7->blk_in_va, raw_row, row, k_cols);
-                                            }
-                                            if (scale_svh) out_val *= kHi2V7OuterSvhFp16Scale;
-                                            qwen4_v7_store_out(
-                                                s_meta.p_out_va,
-                                                static_cast<uint64_t>(orow) * s_meta.p_ostride + s_meta.p_ooff + row,
-                                                out_val, false);
+                                    for (uint32_t m = 0u; m < MaxM; ++m) {
+                                        if (m >= m_act) break;
+                                        float sum = 0.0f;
+                                        const float* sk_m = smem_sk + m * kSkTokStride + grp_base_w * kSkWaveStride + lane;
+                                        for (uint32_t p = 0u; p < s_splits; ++p) {
+                                            sum += sk_m[p * kSkWaveStride];
                                         }
+                                        float out_val = sum * rscale;
+                                        const uint32_t xr = static_cast<uint32_t>((xrp >> (m * kPackBits)) & kPackMask);
+                                        const uint32_t orow = static_cast<uint32_t>((orp >> (m * kPackBits)) & kPackMask);
+                                        if (has_out) {
+                                            const uint32_t raw_row = (v7_x_raw_div > 1u) ? (xr / v7_x_raw_div) : xr;
+                                            out_val += qwen4_v7_outlier_dot_f32(desc, st_v7->blk_in_va, raw_row, row, k_cols);
+                                        }
+                                        if (scale_svh) out_val *= kHi2V7OuterSvhFp16Scale;
+                                        qwen4_v7_store_out(
+                                            s_meta.p_out_va,
+                                            static_cast<uint64_t>(orow) * s_meta.p_ostride + s_meta.p_ooff + row,
+                                            out_val, false);
                                     }
                                 }
-                                __syncthreads();
                             }
+                            __syncthreads();
                         }
                     }
-                    (void)total_waves; (void)g_wave;
+                    (void)row_in; (void)total_waves; (void)g_wave;
                 }
 #endif
             } else {
