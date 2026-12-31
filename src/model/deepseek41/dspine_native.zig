@@ -290,6 +290,7 @@ const SlotState = struct {
     source_freq_slice: arena.VramSlice,
     l36_va: u64,
     l32_va: u64,
+    history_va: u64,
     local_history: [4]u64,
     bank_freq_slices: [4]arena.VramSlice,
     filled: [captured]u16 = @splat(0),
@@ -318,7 +319,6 @@ pub const Native = struct {
     qs: [4]hal.QueueHandle,
     banks: [4]body.Bank,
     slots: [MAX_SLOTS]SlotState = undefined,
-    last_window_slot: usize = MAX_SLOTS,
     rope_cfg: loader.RopeConfig,
     window: body.Window,
     network: body.Body,
@@ -365,7 +365,6 @@ pub const Native = struct {
         self.q = q;
         self.rope_cfg = hf.rope;
         self.timing = @splat(0);
-        self.last_window_slot = MAX_SLOTS;
         self.extra_inited = 0;
         self.sig = try dev.allocSignal(0);
         errdefer dev.freeSignal(0, self.sig);
@@ -492,6 +491,7 @@ pub const Native = struct {
             .source_freq_slice = src_freq_sl,
             .l36_va = ep.buf.va + exchange + history,
             .l32_va = ep.buf.va + exchange + history + picks,
+            .history_va = ep.buf.va + exchange,
             .local_history = .{ banks[0].local_history, banks[1].local_history, banks[2].local_history, banks[3].local_history },
             .bank_freq_slices = bank_freq_slices,
         };
@@ -528,6 +528,7 @@ pub const Native = struct {
             };
             const l36_s = (try r0a.alloc(picks, 256)).va;
             const l32_s = (try r0a.alloc(picks, 256)).va;
+            const hist_va_s = (try r0a.alloc(history, 256)).va;
             var hist_s: [4]arena.VramArena = undefined;
             var lh_vas: [4]u64 = undefined;
             var bf_sls: [4]arena.VramSlice = undefined;
@@ -546,6 +547,7 @@ pub const Native = struct {
                 .source_freq_slice = sf_sl,
                 .l36_va = l36_s,
                 .l32_va = l32_s,
+                .history_va = hist_va_s,
                 .local_history = lh_vas,
                 .bank_freq_slices = bf_sls,
             };
@@ -635,7 +637,6 @@ pub const Native = struct {
         ss.window_base = prompt_len - window_rows;
         ss.last = 0;
         ss.filled = @splat(0);
-        if (self.last_window_slot == slot) self.last_window_slot = MAX_SLOTS;
         try self.ensureFreqForSlot(slot, ss.window_base);
     }
 
@@ -662,7 +663,6 @@ pub const Native = struct {
         @memset(ss.filled[window_rows..], 0);
         ss.window_base += shift;
         ss.last = 0;
-        if (self.last_window_slot == slot) self.last_window_slot = MAX_SLOTS;
         try self.ensureFreqForSlot(slot, ss.window_base);
     }
 
@@ -737,9 +737,10 @@ pub const Native = struct {
         const now = @import("util").common.nowNs;
         const started = now();
         try self.mem.copyIn(dev, self.anchor, std.mem.asBytes(&token));
-        // Refresh the 15-block prefix into shared window.history when starting a request,
-        // after sliding, or when switching active slot in c=2..4 batched DSpine2 mode.
-        if (ss.last == 0 or self.last_window_slot != slot) {
+        // Each slot owns its own window.history slice, so switching slots in c=2..4
+        // batched DSpine2 mode never replays the 15-block prefix.
+        self.window.history = ss.history_va;
+        if (ss.last == 0) {
             const base_row = count - window_rows;
             for (0..15) |prefix| try self.window.extend(&self.network, ss.source, base_row + prefix * 8);
         }
@@ -761,7 +762,6 @@ pub const Native = struct {
         for (result) |id| if (id >= V) return error.InvalidD7;
         self.timing = .{ projected - started, selected - projected, ended - selected, now() - ended };
         ss.last = pos;
-        self.last_window_slot = slot;
         return result;
     }
 };

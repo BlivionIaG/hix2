@@ -3190,6 +3190,11 @@ pub const DeepSeek41Engine = struct {
             const prev_pi = self.rn.fitq2_pair_issue;
             const prev_cb = self.rn.fitq2_copy_blocks;
             const prev_host = self.rn.fitq2_host_reduce;
+            const prev_mc = self.rn.fitq2_mask_copy;
+            const prev_de = self.rn.fitq2_defer_engram;
+            const prev_ni = self.rn.fitq2_narrow_index;
+            const prev_gn = self.rn.fitq2_gate_norm;
+            const prev_lg = self.rn.fitq2_limit_gate;
             defer self.rn.d7_prompt = prev_d7p;
             defer self.rn.fitq2_joint_shardq = prev_shard;
             defer self.rn.fitq2_grid24 = prev_grid;
@@ -3208,10 +3213,26 @@ pub const DeepSeek41Engine = struct {
             defer self.rn.fitq2_pair_issue = prev_pi;
             defer self.rn.fitq2_copy_blocks = prev_cb;
             defer self.rn.fitq2_host_reduce = prev_host;
+            defer self.rn.fitq2_mask_copy = prev_mc;
+            defer self.rn.fitq2_defer_engram = prev_de;
+            defer self.rn.fitq2_narrow_index = prev_ni;
+            defer self.rn.fitq2_gate_norm = prev_gn;
+            defer self.rn.fitq2_limit_gate = prev_lg;
             self.rn.d7_prompt = 0; // batch path dispatches strictly via refs[si].d7_slot
             if (self.w.quant_mode == .fitq2 and !self.rn.is_metal and
                 self.rn.device.gfxTarget(self.rn.ranks[0].dev_idx) == hal.parseGfxTarget("gfx1030"))
             {
+                var use_mc = true;
+                var use_de = true;
+                var use_gn = true;
+                var use_lg = true;
+                for (segs[0..n]) |seg| {
+                    const s = self.slots[seg.idx].sampling;
+                    use_mc = use_mc and s.hix2_fitq2_mask_copy;
+                    use_de = use_de and s.hix2_fitq2_defer_engram;
+                    use_gn = use_gn and s.hix2_fitq2_gate_norm;
+                    use_lg = use_lg and s.hix2_fitq2_limit_gate;
+                }
                 self.rn.fitq2_joint_shardq = self.rn.rcfg.min_verify_logits_cap >= 24;
                 self.rn.fitq2_grid24 = self.rn.rcfg.min_verify_logits_cap >= 24;
                 self.rn.fitq2_head24 = self.rn.rcfg.min_verify_logits_cap >= 24;
@@ -3223,6 +3244,11 @@ pub const DeepSeek41Engine = struct {
                 self.rn.fitq2_reuse8 = false;
                 self.rn.fitq2_row_select = false;
                 self.rn.fitq2_byte_cache = false;
+                self.rn.fitq2_mask_copy = use_mc;
+                self.rn.fitq2_defer_engram = use_de;
+                self.rn.fitq2_narrow_index = true;
+                self.rn.fitq2_gate_norm = use_gn;
+                self.rn.fitq2_limit_gate = use_lg;
                 self.rn.fitq2_gate_first = true;
                 self.rn.fitq2_resident_first = false;
                 self.rn.fitq2_frequency = false;
