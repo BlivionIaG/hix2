@@ -1758,7 +1758,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
                 const uint4 sv = s_i8.sc4[t];
                 __builtin_nontemporal_store(v4u32{sv.x, sv.y, sv.z, sv.w}, dst_sc4 + (g0 >> 3) + t);
             }
-            if (g0 + 256u < gE) __syncthreads();
+            if (g0 + 256u < gE || step + 1u < world) __syncthreads();
         }
     }
     if (tail_elems > 0u && b == 0u && rank != 0u && t < tail_elems) {
