@@ -702,9 +702,16 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
             G_PTR(uint16_t) row_scores = scores_base + static_cast<uint64_t>(t0 + tq) * scratch_stride;
             auto store4 = [&](uint32_t b_start, uint32_t pk0, uint32_t pk1) __attribute__((always_inline)) {
                 if (b_start + 4u <= n_vis && align8) {
-                    __builtin_nontemporal_store(
-                        qsa_v2u32{pk0, pk1},
-                        reinterpret_cast<G_PTR(qsa_v2u32)>(row_scores + b_start));
+                    // On L3-less GPUs (e.g. gfx1011, 4 MB L2), scores_scratch for a
+                    // 128-row tile fits in L2 and is immediately re-read twice by
+                    // qsa_idx_topk_select; skip NT/slc bypass so it stays L2-resident.
+                    if constexpr (hix2_kir::kTargetArch.l3_infinity_cache_mb == 0) {
+                        *reinterpret_cast<G_PTR(qsa_v2u32)>(row_scores + b_start) = qsa_v2u32{pk0, pk1};
+                    } else {
+                        __builtin_nontemporal_store(
+                            qsa_v2u32{pk0, pk1},
+                            reinterpret_cast<G_PTR(qsa_v2u32)>(row_scores + b_start));
+                    }
                 } else if (b_start + 4u <= n_vis && align4) {
                     G_PTR(uint32_t) row_u32 = reinterpret_cast<G_PTR(uint32_t)>(row_scores + b_start);
                     row_u32[0] = pk0;
