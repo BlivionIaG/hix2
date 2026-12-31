@@ -4916,22 +4916,17 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
             }
         }
 
-        // Prefetch V after QK^T (sK is now dead!), overlapped with Softmax!
-        uint4 v0_p[2], v1_p[2];
-        uint32_t vm_p[2];
-        #pragma unroll
-        for (uint32_t li = 0u; li < 2u; ++li) {
-            const uint32_t key = k0 + li * 16u;
+        // Prefetch V half 0 after QK^T (sK is now dead!), overlapped with Softmax (saves 9 VGPRs vs prefetching both halves!).
+        uint4 v0_p0 = make_uint4(0u, 0u, 0u, 0u), v1_p0 = make_uint4(0u, 0u, 0u, 0u);
+        uint32_t vm_p0 = 0u;
+        {
+            const uint32_t key = k0;
             if (key < tile_n) {
                 G_CPTR(uint8_t) v_rec = kv_bytes + (static_cast<uint64_t>(s_kp[key]) + pool_recs) * 288ull;
                 G_CPTR(uint4) v4 = reinterpret_cast<G_CPTR(uint4)>(v_rec + seg * 32u);
-                v0_p[li] = v4[0];
-                v1_p[li] = v4[1];
-                vm_p[li] = *reinterpret_cast<G_CPTR(uint32_t)>(v_rec + 256u + seg * 4u);
-            } else {
-                v0_p[li] = make_uint4(0u, 0u, 0u, 0u);
-                v1_p[li] = make_uint4(0u, 0u, 0u, 0u);
-                vm_p[li] = 0u;
+                v0_p0 = v4[0];
+                v1_p0 = v4[1];
+                vm_p0 = *reinterpret_cast<G_CPTR(uint32_t)>(v_rec + 256u + seg * 4u);
             }
         }
 
@@ -4998,33 +4993,44 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
         }
         hix2_lds_barrier();
 
-        // Transpose V (2 passes of 128 threads -> 32 keys in sV_i8_t)
-        #pragma unroll
-        for (uint32_t li = 0u; li < 2u; ++li) {
-            const uint32_t t_pv = tid + li * 128u;
-            const uint32_t q_grp = t_pv >> 5;
-            const uint32_t sub_k = (t_pv >> 3) & 3u;
-            const uint32_t seg8 = t_pv & 7u;
-            const uint32_t v_key = t_pv >> 3;
-            const uint32_t vw[8] = {
-                v0_p[li].x, v0_p[li].y, v0_p[li].z, v0_p[li].w,
-                v1_p[li].x, v1_p[li].y, v1_p[li].z, v1_p[li].w};
-            const uint32_t d_sub = (sub_k >> 1) | ((sub_k & 1u) << 1);
-            const uint32_t base_swz = q_grp ^ (seg8 & 4u);
-            #pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                const uint32_t partner1 = hix2_qsa_dpp_row_xor_u32<8>(vw[j]);
-                const uint32_t p_a = ((sub_k & 1u) == 0u)
-                    ? __builtin_amdgcn_perm(partner1, vw[j], 0x05010400u)
-                    : __builtin_amdgcn_perm(vw[j], partner1, 0x07030602u);
-                const uint32_t partner2 = hix2_shfl_xor_u32<16>(p_a);
-                const uint32_t out_w = ((sub_k & 2u) == 0u)
-                    ? __builtin_amdgcn_perm(partner2, p_a, 0x05040100u)
-                    : __builtin_amdgcn_perm(p_a, partner2, 0x07060302u);
-                const uint32_t col_swz = base_swz ^ (j & 4u);
-                sKV.sV_i8_t[4u * j + d_sub][seg8][col_swz] = out_w;
+        // Transpose V (half 0 prefetched, half 1 loaded after barrier -> drops 9 VGPRs, stays <= 116v!)
+        {
+            auto xpose_v_half = [&](uint32_t li, uint4 v0, uint4 v1, uint32_t vm) __attribute__((always_inline)) {
+                const uint32_t t_pv = tid + li * 128u;
+                const uint32_t q_grp = t_pv >> 5;
+                const uint32_t sub_k = (t_pv >> 3) & 3u;
+                const uint32_t seg8 = t_pv & 7u;
+                const uint32_t v_key = t_pv >> 3;
+                const uint32_t vw[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+                const uint32_t d_sub = (sub_k >> 1) | ((sub_k & 1u) << 1);
+                const uint32_t base_swz = q_grp ^ (seg8 & 4u);
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const uint32_t partner1 = hix2_qsa_dpp_row_xor_u32<8>(vw[j]);
+                    const uint32_t p_a = ((sub_k & 1u) == 0u)
+                        ? __builtin_amdgcn_perm(partner1, vw[j], 0x05010400u)
+                        : __builtin_amdgcn_perm(vw[j], partner1, 0x07030602u);
+                    const uint32_t partner2 = hix2_shfl_xor_u32<16>(p_a);
+                    const uint32_t out_w = ((sub_k & 2u) == 0u)
+                        ? __builtin_amdgcn_perm(partner2, p_a, 0x05040100u)
+                        : __builtin_amdgcn_perm(p_a, partner2, 0x07060302u);
+                    const uint32_t col_swz = base_swz ^ (j & 4u);
+                    sKV.sV_i8_t[4u * j + d_sub][seg8][col_swz] = out_w;
+                }
+                sKV.s_v_meta_i8[seg8][v_key] = vm;
+            };
+            xpose_v_half(0u, v0_p0, v1_p0, vm_p0);
+            uint4 v0_p1 = make_uint4(0u, 0u, 0u, 0u), v1_p1 = make_uint4(0u, 0u, 0u, 0u);
+            uint32_t vm_p1 = 0u;
+            const uint32_t key1 = k0 + 16u;
+            if (key1 < tile_n) {
+                G_CPTR(uint8_t) v_rec = kv_bytes + (static_cast<uint64_t>(s_kp[key1]) + pool_recs) * 288ull;
+                G_CPTR(uint4) v4 = reinterpret_cast<G_CPTR(uint4)>(v_rec + seg * 32u);
+                v0_p1 = v4[0];
+                v1_p1 = v4[1];
+                vm_p1 = *reinterpret_cast<G_CPTR(uint32_t)>(v_rec + 256u + seg * 4u);
             }
-            sKV.s_v_meta_i8[seg8][v_key] = vm_p[li];
+            xpose_v_half(1u, v0_p1, v1_p1, vm_p1);
         }
         hix2_lds_barrier();
 
