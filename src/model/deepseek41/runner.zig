@@ -4700,7 +4700,7 @@ pub const Runner = struct {
     pub fn lendKv(self: *Runner, kv: *KvState, context: usize) bool {
         const Loan = fitq2_experts.KvLoan;
         if (kv.lent) return true;
-        if (self.ranks.len != 4 or kv.n_ranks != 4 or self.is_metal or kv.kv_mode != .fp16 or kv.kv_ring_active or context >= Loan.max_contexts) return false;
+        if (self.ranks.len != 4 or kv.n_ranks != 4 or self.is_metal or (kv.kv_mode != .fp16 and kv.kv_mode != .hi2_8b) or kv.kv_ring_active or context >= Loan.max_contexts) return false;
         for (self.ranks, 0..) |*rk, ri| {
             const stage = rk.fitq2_decode_stage orelse return false;
             if (!stage.canLendKv() or rk.w.layers.len != 40) return false;

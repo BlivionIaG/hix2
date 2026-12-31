@@ -4398,6 +4398,12 @@ pub const DeepSeek41Engine = struct {
                 try self.rn.forwardPrefixStep(&sl.kv, toks, @intCast(start_pos), &sl.ngram, self.prompt_tail.?.prefix_layers, next_hint, sl.sampling.steer_alpha);
                 break :blk_ap 0;
             } else if (use_span) blk_sp: {
+                const prev_d7s = self.rn.d7_active_slot;
+                const prev_d7p = self.rn.d7_prompt;
+                defer self.rn.d7_active_slot = prev_d7s;
+                defer self.rn.d7_prompt = prev_d7p;
+                self.rn.d7_active_slot = sl.slot_idx;
+                self.rn.d7_prompt = if (sl.slot_idx < 4 and self.d7_slots[sl.slot_idx] != null) sl.orig_prompt_len else 0;
                 const sp = try self.rn.forwardSpanStepOpts(&sl.kv, toks, @intCast(start_pos), &sl.ngram, sl.sampling.steer_alpha, capture_span_taps, mtp_min_tail);
                 span_tap_start_rel = sp.tap_start_rel;
                 span_tap_len = sp.tap_len;
@@ -4611,6 +4617,12 @@ pub const DeepSeek41Engine = struct {
                 const was_wide_sp = self.rn.fitq2_wide_groups;
                 defer self.rn.fitq2_wide_groups = was_wide_sp;
                 if (sl.sampling.hix2_fitq2_wide_prefill and self.rn.ranks.len == 4 and self.w.quant_mode == .fitq2) self.rn.fitq2_wide_groups = true;
+                const prev_d7s = self.rn.d7_active_slot;
+                const prev_d7p = self.rn.d7_prompt;
+                defer self.rn.d7_active_slot = prev_d7s;
+                defer self.rn.d7_prompt = prev_d7p;
+                self.rn.d7_active_slot = sl.slot_idx;
+                self.rn.d7_prompt = if (sl.slot_idx < 4 and self.d7_slots[sl.slot_idx] != null) sl.orig_prompt_len else 0;
                 const sp = try self.rn.forwardSpanStepOpts(&sl.kv, span_toks, @intCast(span_start_pos), &sl.ngram, sl.sampling.steer_alpha, capture_span_taps, mtp_min_tail);
                 if (capture_span_taps and sp.tap_len > 0) {
                     if (self.mtp_rt) |*mr| {
