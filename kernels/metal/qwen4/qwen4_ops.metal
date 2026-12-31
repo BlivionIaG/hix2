@@ -8077,35 +8077,35 @@ static inline void qsa_rkv_attn_impl(
         }
     }
 
-    if (!active) return;
-
-    if constexpr (!IsSplit) {
-        const uint64_t q_off = (uint64_t(t) * a.num_q_heads + h) * 256u;
-        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-        device const uint16_t* g_ptr = reinterpret_cast<device const uint16_t*>(a.gate_va) + q_off;
-        device uint16_t* o_ptr = reinterpret_cast<device uint16_t*>(a.out_va) + q_off;
-        for (int b = 0; b < 2; ++b) {
-            const uint32_t d = uint32_t(b) * 128u + lane * 4u;
-            const float4 gf = hix2_metal::rkv_unpack_u2_f4(*reinterpret_cast<device const uint2*>(g_ptr + d));
-            *reinterpret_cast<device uint2*>(o_ptr + d) = uint2(
-                hix2_metal::rkv_gqa_pack_h2((acc[b * 4 + 0] * inv_l) / (1.0f + exp(-gf.x)),
-                                            (acc[b * 4 + 1] * inv_l) / (1.0f + exp(-gf.y))),
-                hix2_metal::rkv_gqa_pack_h2((acc[b * 4 + 2] * inv_l) / (1.0f + exp(-gf.z)),
-                                            (acc[b * 4 + 3] * inv_l) / (1.0f + exp(-gf.w))));
-        }
-    } else {
-        // Metal hix2_qwen4_qsa_attn_reduce_f16 uses exp2(m_s - g_m), so store base-2 m_i_l2 directly.
-        const uint64_t hs_idx = (uint64_t(t) * a.num_q_heads + h) * eff_splits + sp;
-        if (lane == 0u) {
-            device float* ml = reinterpret_cast<device float*>(partial_ml_va) + hs_idx * 2u;
-            ml[0] = (l_i > 0.0f) ? m_i_l2 : -1.0e30f;
-            ml[1] = l_i;
-        }
-        device float* po = reinterpret_cast<device float*>(partial_acc_va) + hs_idx * 256u;
-        for (int b = 0; b < 2; ++b) {
-            const uint32_t d = uint32_t(b) * 128u + lane * 4u;
-            *reinterpret_cast<device float4*>(po + d) = float4(
-                acc[b * 4 + 0], acc[b * 4 + 1], acc[b * 4 + 2], acc[b * 4 + 3]);
+    if (active) {
+        if constexpr (!IsSplit) {
+            const uint64_t q_off = (uint64_t(t) * a.num_q_heads + h) * 256u;
+            const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+            device const uint16_t* g_ptr = reinterpret_cast<device const uint16_t*>(a.gate_va) + q_off;
+            device uint16_t* o_ptr = reinterpret_cast<device uint16_t*>(a.out_va) + q_off;
+            for (int b = 0; b < 2; ++b) {
+                const uint32_t d = uint32_t(b) * 128u + lane * 4u;
+                const float4 gf = hix2_metal::rkv_unpack_u2_f4(*reinterpret_cast<device const uint2*>(g_ptr + d));
+                *reinterpret_cast<device uint2*>(o_ptr + d) = uint2(
+                    hix2_metal::rkv_gqa_pack_h2((acc[b * 4 + 0] * inv_l) / (1.0f + exp(-gf.x)),
+                                                (acc[b * 4 + 1] * inv_l) / (1.0f + exp(-gf.y))),
+                    hix2_metal::rkv_gqa_pack_h2((acc[b * 4 + 2] * inv_l) / (1.0f + exp(-gf.z)),
+                                                (acc[b * 4 + 3] * inv_l) / (1.0f + exp(-gf.w))));
+            }
+        } else {
+            // Metal hix2_qwen4_qsa_attn_reduce_f16 uses exp2(m_s - g_m), so store base-2 m_i_l2 directly.
+            const uint64_t hs_idx = (uint64_t(t) * a.num_q_heads + h) * eff_splits + sp;
+            if (lane == 0u) {
+                device float* ml = reinterpret_cast<device float*>(partial_ml_va) + hs_idx * 2u;
+                ml[0] = (l_i > 0.0f) ? m_i_l2 : -1.0e30f;
+                ml[1] = l_i;
+            }
+            device float* po = reinterpret_cast<device float*>(partial_acc_va) + hs_idx * 256u;
+            for (int b = 0; b < 2; ++b) {
+                const uint32_t d = uint32_t(b) * 128u + lane * 4u;
+                *reinterpret_cast<device float4*>(po + d) = float4(
+                    acc[b * 4 + 0], acc[b * 4 + 1], acc[b * 4 + 2], acc[b * 4 + 3]);
+            }
         }
     }
 }
@@ -8129,6 +8129,7 @@ static inline void qsa_rkv_prefill_impl(
     for (uint32_t tq = 0u; tq < ntok; ++tq) {
         qsa_rkv_attn_impl<KBits, VBits, false, IsSplit>(
             t0 + tq, kh, sp, num_splits, a, partial_ml_va, partial_acc_va, 0ull, 0u, 0u, tid, lds);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
