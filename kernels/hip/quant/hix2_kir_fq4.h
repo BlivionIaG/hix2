@@ -1197,6 +1197,14 @@ __device__ __forceinline__ void fq4_gemm_a8_wmma_m16_k32_core(
 //    UseWmma=true uses RDNA3 v_wmma_i32_16x16x16_iu8 (#if HIX2_RDNA3)
 //    UseWmma=false uses Wave32 v_dot4_i32_i8 (gfx1030 + gfx1100 WMMA-OFF)
 // ---------------------------------------------------------------------------
+__device__ __forceinline__ void fq4_nowmma_lds_barrier() {
+    if constexpr (kTargetArch.l3_infinity_cache_mb == 0) {
+        __syncthreads(); // RDNA1 LLVM SIInsertWaitcnts needs workgroup acquire to avoid K-loop vscnt inflation (24->82, +16.9%).
+    } else {
+        hix2_kir::kir_lds_barrier();
+    }
+}
+
 template <bool UseSlc>
 __device__ __forceinline__ void fq4_gemm_a8_nowmma_run(const Hix2Fq4GemmA8Args& args) {
     const uint32_t m0 = static_cast<uint32_t>(blockIdx.x) * 64u;
@@ -1217,7 +1225,7 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_run(const Hix2Fq4GemmA8Args& 
     if (tid < 64u) {
         x_sc_lds[tid] = (tid < count) ? reinterpret_cast<G_CPTR(float)>(args.x_sc_va)[m0 + tid] : 0.0f;
     }
-    hix2_kir::kir_lds_barrier();
+    fq4_nowmma_lds_barrier();
 
     const uint32_t n_groups = args.k_cols >> 8;
     const uint32_t k_words = args.k_cols >> 2;
@@ -1264,7 +1272,7 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_run(const Hix2Fq4GemmA8Args& 
                     x_lds[tm][kw] = 0u;
                 }
             }
-            hix2_kir::kir_lds_barrier();
+            fq4_nowmma_lds_barrier();
 
             #pragma unroll 1
             for (uint32_t kt_loc = 0u; kt_loc < 4u; ++kt_loc) {
@@ -1287,7 +1295,7 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_run(const Hix2Fq4GemmA8Args& 
                     __builtin_amdgcn_sched_barrier(0);
                 }
             }
-            hix2_kir::kir_lds_barrier();
+            fq4_nowmma_lds_barrier();
         }
 
         if (w_row_valid) {
@@ -1301,7 +1309,7 @@ __device__ __forceinline__ void fq4_gemm_a8_nowmma_run(const Hix2Fq4GemmA8Args& 
                 f_acc[tm] += ws * (xm * static_cast<float>(acc[tm]) + wo * xg);
             }
         }
-        hix2_kir::kir_lds_barrier();
+        fq4_nowmma_lds_barrier();
     }
 
     if (w_row_valid) {
