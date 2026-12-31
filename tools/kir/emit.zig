@@ -30,6 +30,17 @@ fn rdna3RastOverride(prob: planner.TileProblem) planner.TileProblem {
 fn rdna1RastOverride(prob: planner.TileProblem) planner.TileProblem {
     var copy = prob;
     if ((copy.rast_m orelse 0) > 0) copy.rast_m = null;
+    // RDNA1 (gfx1011) has 64 KiB LDS/WGP (half of RDNA2/3's 128 KiB): BK=64 on
+    // 64x128 needs 48 KiB (1 CTA/WGP = 4 waves/CU = 20% occupancy) and BK=64 on
+    // 64x64 needs 32 KiB (2 CTAs/WGP = 8 waves/CU). Halving BK to 32 doubles
+    // WGP residency on both tiles (64x128: 24 KiB -> 2 CTAs/WGP; 64x64: 16 KiB -> 4 CTAs/WGP).
+    if (copy.bk == 64) {
+        copy.bk = 32;
+        if (copy.bm == 64 and copy.bn == 128) {
+            copy.b_rot = 1;
+            copy.srp_override = 2;
+        }
+    }
     return copy;
 }
 
