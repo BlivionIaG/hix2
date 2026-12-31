@@ -104,6 +104,18 @@ pub const CompactPlacement = struct {
         baseline: StaticPlacement,
         wanted: ?[]const u32,
     ) !?CompactPlacement {
+        return withinStaticBudgetAuto(allocator, plans, page_sizes, baseline, wanted, null, 2);
+    }
+
+    pub fn withinStaticBudgetAuto(
+        allocator: std.mem.Allocator,
+        plans: []const LayerPlan,
+        page_sizes: []const usize,
+        baseline: StaticPlacement,
+        wanted: ?[]const u32,
+        local_counts: ?[]const u64,
+        min_slots_per_layer: u32,
+    ) !?CompactPlacement {
         if (plans.len == 0 or plans.len != page_sizes.len) return error.InvalidFitq2ExpertPlacement;
         const count = plans[0].experts.len;
         if (baseline.vram_slots >= count) return null;
@@ -123,7 +135,14 @@ pub const CompactPlacement = struct {
             }
         }
 
+        // Strict precedence: explicit layer_slots override > auto knapsack > uniform compact.
         if (wanted) |counts| return try packCounts(allocator, count, sizes, page_sizes, baseline, counts);
+        if (local_counts) |lc| {
+            if (try planAutoLayerSlots(allocator, lc, count, sizes, page_sizes, baseline, min_slots_per_layer)) |auto_counts| {
+                defer allocator.free(auto_counts);
+                return try packCounts(allocator, count, sizes, page_sizes, baseline, auto_counts);
+            }
+        }
 
         // Keep one regular slot per layer and pack the leading experts together.
         // The fixed budget already covers that regular slot on every layer.
@@ -142,6 +161,154 @@ pub const CompactPlacement = struct {
             .prefix = prefix,
             .expert_sizes = packed_sizes,
         };
+    }
+
+    /// Deterministic greedy marginal-hit-per-byte knapsack solver computing optimal uneven
+    /// per-layer resident slot counts `keep[l]` in `[min_keep .. n_local - 1]` strictly within
+    /// `budget.vram_bytes` and `budget.ram_bytes`. Returns `null` to fall back to uniform when
+    /// counts are empty, mismatched, flat (zero variance), or cannot fit inside the budget.
+    pub fn planAutoLayerSlots(
+        allocator: std.mem.Allocator,
+        local_counts: []const u64,
+        n_local: usize,
+        sizes: []const usize,
+        strides: []const usize,
+        budget: StaticPlacement,
+        min_slots_per_layer: u32,
+    ) !?[]u32 {
+        const num_layers = strides.len;
+        if (num_layers == 0 or n_local <= 2 or budget.vram_slots >= n_local) return null;
+        const expected = std.math.mul(usize, num_layers, n_local) catch return null;
+        if (local_counts.len != expected or sizes.len != expected) return null;
+
+        // Fall back to uniform when all expert counts are identical (including all zeros).
+        const first_c = local_counts[0];
+        var has_variance = false;
+        for (local_counts[1..]) |c| {
+            if (c != first_c) {
+                has_variance = true;
+                break;
+            }
+        }
+        if (!has_variance) return null;
+
+        const min_keep_raw = @max(@as(usize, min_slots_per_layer), 2);
+        const min_keep = @min(@min(min_keep_raw, n_local - 1), @max(@as(usize, budget.vram_slots), 2));
+        const keep = try allocator.alloc(u32, num_layers);
+        errdefer allocator.free(keep);
+
+        var used: usize = 0;
+        var host: usize = 0;
+        for (strides, keep, 0..) |stride, *k, li| {
+            k.* = @intCast(min_keep);
+            used = std.math.add(usize, used, stride) catch {
+                allocator.free(keep);
+                return null;
+            };
+            const row = sizes[li * n_local ..][0 .. min_keep - 1];
+            for (row) |b| {
+                used = std.math.add(usize, used, b) catch {
+                    allocator.free(keep);
+                    return null;
+                };
+            }
+            const rem_host = std.math.mul(usize, n_local - min_keep, stride) catch {
+                allocator.free(keep);
+                return null;
+            };
+            host = std.math.add(usize, host, rem_host) catch {
+                allocator.free(keep);
+                return null;
+            };
+        }
+        if (used > budget.vram_bytes) {
+            allocator.free(keep);
+            return null;
+        }
+
+        // Each iteration adds slot index `keep[l] - 1` on the layer with the highest
+        // exact rational marginal gain `hits / byte_cost` (u128 cross-multiplication).
+        while (true) {
+            const avail = budget.vram_bytes - used;
+            var best_l: ?usize = null;
+            var best_gain: u64 = 0;
+            var best_cost: usize = 0;
+            for (0..num_layers) |li| {
+                const k: usize = keep[li];
+                if (k >= n_local - 1) continue;
+                const slot = k - 1;
+                const cost = sizes[li * n_local + slot];
+                if (cost > avail) continue;
+                const gain = local_counts[li * n_local + slot];
+                const better = if (best_l == null)
+                    true
+                else if (cost == 0 and best_cost > 0)
+                    true
+                else if (best_cost == 0 and cost > 0)
+                    false
+                else if (best_cost == 0 and cost == 0)
+                    (gain > best_gain)
+                else blk: {
+                    const lhs: u128 = @as(u128, gain) * @as(u128, best_cost);
+                    const rhs: u128 = @as(u128, best_gain) * @as(u128, cost);
+                    break :blk if (lhs != rhs) lhs > rhs else cost < best_cost;
+                };
+                if (better) {
+                    best_l = li;
+                    best_gain = gain;
+                    best_cost = cost;
+                }
+            }
+            const li = best_l orelse break;
+            keep[li] += 1;
+            used += best_cost;
+            host -= strides[li];
+        }
+
+        if (used > budget.vram_bytes or host > budget.ram_bytes) {
+            allocator.free(keep);
+            return null;
+        }
+        return keep;
+    }
+
+    test "planAutoLayerSlots maximizes weighted decode hit rate inside budget and falls back on flat counts" {
+        const allocator = std.testing.allocator;
+        // 2 layers x 6 local experts. Layer 0 is heavily skewed hot; layer 1 is cold.
+        const sizes = [_]usize{
+            256, 256, 256, 256, 256, 256,
+            256, 256, 256, 256, 256, 256,
+        };
+        const strides = [_]usize{ 256, 256 };
+        const counts = [_]u64{
+            1000, 900, 800, 700, 10, 1,
+            100,  5,   4,   3,   2,  1,
+        };
+        // Uniform baseline: 3 slots/layer => used = 2*(256 + 2*256) = 1536, host = 2*(3*256) = 1536.
+        const budget = StaticPlacement{ .vram_slots = 3, .vram_bytes = 1536, .ram_bytes = 1536 };
+        const auto = (try planAutoLayerSlots(allocator, &counts, 6, &sizes, &strides, budget, 2)).?;
+        defer allocator.free(auto);
+
+        // Layer 0 gets strictly more slots than layer 1, all within [2..5] and exact budget.
+        try std.testing.expect(auto[0] > auto[1]);
+        try std.testing.expect(auto[0] <= 5 and auto[1] >= 2);
+        const packed_auto = try packCounts(allocator, 6, &sizes, &strides, budget, auto);
+        defer packed_auto.deinit(allocator);
+        try std.testing.expect(packed_auto.placement.vram_bytes <= budget.vram_bytes);
+        try std.testing.expect(packed_auto.placement.ram_bytes <= budget.ram_bytes);
+
+        // Weighted hits strictly exceed uniform (3, 3).
+        var uni_hits: u64 = 0;
+        var auto_hits: u64 = 0;
+        for (0..2) |li| {
+            for (0..3) |s| uni_hits += counts[li * 6 + s];
+            for (0..auto[li]) |s| auto_hits += counts[li * 6 + s];
+        }
+        try std.testing.expect(auto_hits > uni_hits);
+
+        // Flat counts return null (uniform fallback).
+        const flat: [12]u64 = @splat(42);
+        try std.testing.expect((try planAutoLayerSlots(allocator, &flat, 6, &sizes, &strides, budget, 2)) == null);
     }
 };
 

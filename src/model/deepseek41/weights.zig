@@ -3503,11 +3503,53 @@ pub fn loadFromPathEx(
                 try out_log.print("[fitq2-layer-slots] rank={d} counts={any}\n", .{ tp_rank, layer_slots.?.value[tp_rank] });
             }
         }
+        // Build per-layer local expert heat counts aligned with `fitq2_expert_plans[li].experts[slot]`.
+        var fitq2_local_counts: []u64 = &.{};
+        defer if (fitq2_local_counts.len > 0) allocator.free(fitq2_local_counts);
+        if (heat_order) |order| {
+            if (order.owned_counts.len == fitq2_expert_plans.len * mc.n_routed_experts) {
+                const lc = try allocator.alloc(u64, fitq2_expert_plans.len * plan.n_experts_local);
+                for (fitq2_expert_plans, 0..) |*layer, li| {
+                    for (layer.experts, 0..) |expert, slot| {
+                        const striped_id: usize = @as(usize, expert.local_id) * plan.moe_ep_world + plan.moe_ep_rank;
+                        const global_id: usize = if (fitq2_lpt_perms) |lp| lp.perms[li][striped_id] else striped_id;
+                        lc[li * plan.n_experts_local + slot] = order.owned_counts[li * mc.n_routed_experts + global_id];
+                    }
+                }
+                fitq2_local_counts = lc;
+            }
+        }
         const compact = if (fitq2_experts.compactResidencyEnabled())
-            try fitq2_experts.CompactPlacement.withinStaticBudget(allocator, fitq2_expert_plans, page_bytes, fixed_placement, if (layer_slots) |*ls| &ls.value[tp_rank] else null)
+            try fitq2_experts.CompactPlacement.withinStaticBudgetAuto(
+                allocator,
+                fitq2_expert_plans,
+                page_bytes,
+                fixed_placement,
+                if (layer_slots) |*ls| &ls.value[tp_rank] else null,
+                if (layer_slots == null and fitq2_local_counts.len > 0) fitq2_local_counts else null,
+                @min(@as(u32, 8), fixed_placement.vram_slots),
+            )
         else
             null;
         defer if (compact) |packed_layout| packed_layout.deinit(allocator);
+        if (compact) |packed_layout| {
+            if (layer_slots == null and fitq2_local_counts.len > 0) {
+                var min_k: usize = std.math.maxInt(usize);
+                var max_k: usize = 0;
+                var sum_k: usize = 0;
+                for (packed_layout.prefix) |row| {
+                    const k = row.len + 1;
+                    min_k = @min(min_k, k);
+                    max_k = @max(max_k, k);
+                    sum_k += k;
+                }
+                if (min_k != max_k) {
+                    try out_log.print("[fitq2-auto-slots] rank={d} min={d} max={d} sum={d} vram={d}/{d} ram={d}/{d}\n", .{
+                        tp_rank, min_k, max_k, sum_k, packed_layout.placement.vram_bytes, fixed_placement.vram_bytes, packed_layout.placement.ram_bytes, fixed_placement.ram_bytes,
+                    });
+                }
+            }
+        }
         const placement = if (compact) |packed_layout| packed_layout.placement else fixed_placement;
         fitq2_vram_slots_per_layer = placement.vram_slots;
         fitq2_expert_vram = placement.vram_bytes;
