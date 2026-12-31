@@ -3151,11 +3151,10 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
     G_CPTR(float) x_sc = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
     G_CPTR(int32_t) sorted_ids = reinterpret_cast<G_CPTR(int32_t)>(args.sorted_ids_va) + ci_start;
 
-    constexpr uint32_t kSmemStages = P3TriOnly ? 2u : 1u;
     union SmemBuf {
         struct {
-            hix2_kir::KirRowMajorU32Tile<32u, 16u, 4u> sA[kSmemStages];
-            hix2_kir::KirTransposedU32Tile<16u, 128u> sB[kSmemStages];
+            hix2_kir::KirRowMajorU32Tile<32u, 16u, 4u> sA;
+            hix2_kir::KirTransposedU32Tile<16u, 128u> sB;
         } gemm;
         alignas(16) float s_unrot[FusedUnrot128 ? 16 : 1][FusedUnrot128 ? 128 : 1];
     };
@@ -3213,18 +3212,18 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
     const uint32_t a_m_lane = ty + (lane & 3u);
     const bool rt_ok = (b_rt < n_rt);
 
-    auto compute_stage = [&](uint32_t st) __attribute__((always_inline)) {
+    auto compute_stage = [&]() __attribute__((always_inline)) {
         if (!active_m_wave) return;
         #pragma unroll 1
         for (uint32_t k4 = 0u; k4 < 4u; ++k4) {
             const uint32_t kw0 = k4 << 2;
-            const uint4 av4 = smem.gemm.sA[st].load_row_u4(a_m_lane, kw0);
+            const uint4 av4 = smem.gemm.sA.load_row_u4(a_m_lane, kw0);
             const uint32_t aw[4] = {av4.x, av4.y, av4.z, av4.w};
-            uint4 b_cur = smem.gemm.sB[st].load_vec4(kw0, tx);
+            uint4 b_cur = smem.gemm.sB.load_vec4(kw0, tx);
             #pragma unroll
             for (uint32_t k = 0u; k < 4u; ++k) {
                 uint4 b_nxt = b_cur;
-                if (k + 1u < 4u) b_nxt = smem.gemm.sB[st].load_vec4(kw0 + k + 1u, tx);
+                if (k + 1u < 4u) b_nxt = smem.gemm.sB.load_vec4(kw0 + k + 1u, tx);
                 const uint32_t a_w = aw[k];
                 #pragma unroll
                 for (int mi = 0; mi < 4; ++mi) {
@@ -3242,129 +3241,35 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
     auto run_kt_loop = [&](auto mode_tag) {
         constexpr int kMode = decltype(mode_tag)::value;
         // kMode: 0=p3sum(n_words<=32), 1=tri(5,6,9,n_words<=32), 2=tri10(10), 3=generic
-        if constexpr (P3TriOnly && (kMode == 0 || kMode == 1 || kMode == 2)) {
-            if (n_kt == 0u) return;
-            auto issue_a = [&](uint32_t kt0, uint4& xv_out) __attribute__((always_inline)) {
-                const uint32_t kt = kt0 + a_kt;
-                xv_out = make_uint4(0u, 0u, 0u, 0u);
-                if (a_row_ok && kt < n_kt) {
-                    xv_out = x_u4[static_cast<size_t>(a_xrow) * x_row_u4 + kt];
-                }
-            };
-            auto store_a = [&](uint32_t st, uint4 xv) __attribute__((always_inline)) {
-                if (a_valid && a_r < ci_count) smem.gemm.sA[st].store_row_u4(a_r, a_kk, xv);
-            };
-            auto issue_b = [&](uint32_t kt0, uint32_t (&w_lo)[4], uint32_t (&w_hi)[4]) __attribute__((always_inline)) {
+        for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
+            uint4 xv = make_uint4(0u, 0u, 0u, 0u);
+            if (a_row_ok && (kt0 + a_kt) < n_kt) {
+                xv = x_u4[static_cast<size_t>(a_xrow) * x_row_u4 + (kt0 + a_kt)];
+            }
+
+            if constexpr (kMode == 0 || kMode == 1) {
+                uint32_t wc[4];
                 #pragma unroll
                 for (uint32_t j = 0u; j < 4u; ++j) {
                     const uint32_t kt = kt0 + j;
-                    if (rt_ok && kt < n_kt) {
-                        if constexpr (kMode == 2) {
-                            v7_load_tile_words_var(codes, view, is_soa, use_slc, n_words, kt, b_rt, n_rt, lane, w_lo[j], w_hi[j]);
-                        } else {
-                            w_lo[j] = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt, b_rt, n_rt, lane);
-                        }
-                    } else {
-                        w_lo[j] = 0u;
-                        if constexpr (kMode == 2) w_hi[j] = 0u;
-                    }
+                    wc[j] = (rt_ok && kt < n_kt)
+                        ? v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt, b_rt, n_rt, lane)
+                        : 0u;
                 }
-            };
-            auto store_b = [&](uint32_t st, uint32_t kt0, const uint32_t (&w_lo)[4], const uint32_t (&w_hi)[4]) __attribute__((always_inline)) {
+                if (a_valid && a_r < ci_count) smem.gemm.sA.store_row_u4(a_r, a_kk, xv);
                 #pragma unroll
                 for (uint32_t j = 0u; j < 4u; ++j) {
                     uint32_t q03 = 0u, q47 = 0u;
                     if (rt_ok && (kt0 + j) < n_kt) {
-                        if constexpr (kMode == 0) v7_decode_v6_p3sum_from_w(cid, lane, w_lo[j], q03, q47);
-                        else if constexpr (kMode == 1) v7_decode_v6_tri_from_w(cid, lane, w_lo[j], 0u, q03, q47);
-                        else hix2_v6_decode_cid10_pre_w(lane, w_lo[j], w_hi[j], q03, q47);
+                        if constexpr (kMode == 0) v7_decode_v6_p3sum_from_w(cid, lane, wc[j], q03, q47);
+                        else v7_decode_v6_tri_from_w(cid, lane, wc[j], 0u, q03, q47);
                     }
                     const uint32_t kk = (j << 2) + (b_kh << 1);
-                    smem.gemm.sB[st].store_col_pair(kk, b_row, q03, q47);
-                }
-            };
-
-            uint4 xv_p = make_uint4(0u, 0u, 0u, 0u);
-            uint32_t wl_p[4] = {0u, 0u, 0u, 0u};
-            uint32_t wh_p[4] = {0u, 0u, 0u, 0u};
-            issue_a(0u, xv_p);
-            issue_b(0u, wl_p, wh_p);
-            store_a(0u, xv_p);
-            store_b(0u, 0u, wl_p, wh_p);
-            __syncthreads();
-
-            uint32_t st = 0u;
-            for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
-                const bool has_next = (kt0 + 4u < n_kt);
-                if (has_next) {
-                    issue_a(kt0 + 4u, xv_p);
-                    issue_b(kt0 + 4u, wl_p, wh_p);
-                }
-                compute_stage(st);
-                if (has_next) {
-                    st ^= 1u;
-                    store_a(st, xv_p);
-                    store_b(st, kt0 + 4u, wl_p, wh_p);
-                    __syncthreads();
-                }
-            }
-            return;
-        }
-        for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
-            if (a_valid && a_r < ci_count) {
-                const uint32_t kt = kt0 + a_kt;
-                uint4 xv = make_uint4(0u, 0u, 0u, 0u);
-                if (a_row_ok && kt < n_kt) {
-                    xv = x_u4[static_cast<size_t>(a_xrow) * x_row_u4 + kt];
-                }
-                smem.gemm.sA[0].store_row_u4(a_r, a_kk, xv);
-            }
-
-            if constexpr (kMode == 0 || kMode == 1) {
-                if constexpr (FusedUnrot128) {
-                    #pragma unroll
-                    for (uint32_t kb = 0u; kb < 4u; kb += 2u) {
-                        uint32_t wc[2];
-                        #pragma unroll
-                        for (uint32_t j = 0u; j < 2u; ++j) {
-                            const uint32_t kt = kt0 + kb + j;
-                            wc[j] = (rt_ok && kt < n_kt)
-                                ? v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt, b_rt, n_rt, lane)
-                                : 0u;
-                        }
-                        #pragma unroll
-                        for (uint32_t j = 0u; j < 2u; ++j) {
-                            uint32_t q03 = 0u, q47 = 0u;
-                            if (rt_ok && (kt0 + kb + j) < n_kt) {
-                                if constexpr (kMode == 0) v7_decode_v6_p3sum_from_w(cid, lane, wc[j], q03, q47);
-                                else v7_decode_v6_tri_from_w(cid, lane, wc[j], 0u, q03, q47);
-                            }
-                            const uint32_t kk = ((kb + j) << 2) + (b_kh << 1);
-                            smem.gemm.sB[0].store_col_pair(kk, b_row, q03, q47);
-                        }
-                    }
-                } else {
-                    uint32_t wc[4];
-                    #pragma unroll
-                    for (uint32_t j = 0u; j < 4u; ++j) {
-                        const uint32_t kt = kt0 + j;
-                        wc[j] = (rt_ok && kt < n_kt)
-                            ? v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt, b_rt, n_rt, lane)
-                            : 0u;
-                    }
-                    #pragma unroll
-                    for (uint32_t j = 0u; j < 4u; ++j) {
-                        uint32_t q03 = 0u, q47 = 0u;
-                        if (rt_ok && (kt0 + j) < n_kt) {
-                            if constexpr (kMode == 0) v7_decode_v6_p3sum_from_w(cid, lane, wc[j], q03, q47);
-                            else v7_decode_v6_tri_from_w(cid, lane, wc[j], 0u, q03, q47);
-                        }
-                        const uint32_t kk = (j << 2) + (b_kh << 1);
-                        smem.gemm.sB[0].store_col_pair(kk, b_row, q03, q47);
-                    }
+                    smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
                 }
             } else if constexpr (kMode == 2) {
                 if constexpr (FusedUnrot128) {
+                    if (a_valid && a_r < ci_count) smem.gemm.sA.store_row_u4(a_r, a_kk, xv);
                     #pragma unroll
                     for (uint32_t kb = 0u; kb < 4u; kb += 2u) {
                         uint32_t w_lo[2], w_hi[2];
@@ -3385,7 +3290,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                                 hix2_v6_decode_cid10_pre_w(lane, w_lo[j], w_hi[j], q03, q47);
                             }
                             const uint32_t kk = ((kb + j) << 2) + (b_kh << 1);
-                            smem.gemm.sB[0].store_col_pair(kk, b_row, q03, q47);
+                            smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
                         }
                     }
                 } else {
@@ -3400,6 +3305,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                             w_hi[j] = 0u;
                         }
                     }
+                    if (a_valid && a_r < ci_count) smem.gemm.sA.store_row_u4(a_r, a_kk, xv);
                     #pragma unroll
                     for (uint32_t j = 0u; j < 4u; ++j) {
                         uint32_t q03 = 0u, q47 = 0u;
@@ -3407,10 +3313,11 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                             hix2_v6_decode_cid10_pre_w(lane, w_lo[j], w_hi[j], q03, q47);
                         }
                         const uint32_t kk = (j << 2) + (b_kh << 1);
-                        smem.gemm.sB[0].store_col_pair(kk, b_row, q03, q47);
+                        smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
                     }
                 }
             } else {
+                if (a_valid && a_r < ci_count) smem.gemm.sA.store_row_u4(a_r, a_kk, xv);
                 #pragma unroll 1
                 for (uint32_t ki = 0u; ki < 4u; ++ki) {
                     const uint32_t kt = kt0 + ki;
@@ -3426,12 +3333,12 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                         }
                     }
                     const uint32_t kk = (ki << 2) + (b_kh << 1);
-                    smem.gemm.sB[0].store_col_pair(kk, b_row, q03, q47);
+                    smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
                 }
             }
 
             __syncthreads();
-            compute_stage(0u);
+            compute_stage();
             __syncthreads();
         }
     };
@@ -3530,7 +3437,6 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
     }
 
     if constexpr (FusedUnrot128) {
-        if constexpr (P3TriOnly) __syncthreads();
         G_CPTR(float) post_sc = reinterpret_cast<G_CPTR(float)>(entry->post_unrot_scale_va);
         const uint32_t i0 = lane << 2;
         float mults[4];
@@ -3604,7 +3510,8 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
 
 // 1024-VGPR RDNA3/3.5 (gfx1102/1103/1150) cap 16w/simd at 64 VGPRs and spill 2-3v;
 // 12w/simd gives 80 VGPRs/wave (matching build.zig). 1536-VGPR RDNA3 and RDNA1/2 stay at 16w.
-static constexpr int kV7Bm32P3triMinWaves = 8;
+static constexpr int kV7Bm32P3triMinWaves =
+    (hix2_kir::kTargetArch.has_wmma_i8 && hix2_kir::kTargetArch.vgprs_per_simd < 1536) ? 12 : 16;
 
 extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(kV7Bm32P3triMinWaves, 16))) void hix2_qwen4_hi2v7_moe_gemm_sorted_sdot4_bm32_p3tri(
     Hix2Qwen4Hi2V7MoeGemmArgs args) {
