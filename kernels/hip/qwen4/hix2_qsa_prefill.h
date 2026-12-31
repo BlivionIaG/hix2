@@ -640,23 +640,27 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
             }
         };
         const uint32_t b_hi = b_base + 4u;
-        uint4 q4_a = *reinterpret_cast<const uint4*>(&sQ_i8[0][q_base]);
-        uint4 k0_a = *reinterpret_cast<const uint4*>(&sK_i8[0][b_base]);
-        uint4 k1_a = *reinterpret_cast<const uint4*>(&sK_i8[0][b_hi]);
         #pragma nounroll
-        for (uint32_t kp = 0u; kp < kK32; kp += 2u) {
-            const uint32_t sw_b = ((kp + 1u) >> 2) << 2;
-            uint4 q4_b = *reinterpret_cast<const uint4*>(&sQ_i8[kp + 1u][q_base ^ sw_b]);
-            uint4 k0_b = *reinterpret_cast<const uint4*>(&sK_i8[kp + 1u][b_base ^ sw_b]);
-            uint4 k1_b = *reinterpret_cast<const uint4*>(&sK_i8[kp + 1u][b_hi ^ sw_b]);
-            accum_4x8(q4_a, k0_a, k1_a);
-            if (kp + 2u < kK32) {
-                const uint32_t sw_a = ((kp + 2u) >> 2) << 2;
-                q4_a = *reinterpret_cast<const uint4*>(&sQ_i8[kp + 2u][q_base ^ sw_a]);
-                k0_a = *reinterpret_cast<const uint4*>(&sK_i8[kp + 2u][b_base ^ sw_a]);
-                k1_a = *reinterpret_cast<const uint4*>(&sK_i8[kp + 2u][b_hi ^ sw_a]);
-            }
-            accum_4x8(q4_b, k0_b, k1_b);
+        for (uint32_t kb = 0u; kb < kK32; kb += 4u) {
+            const uint32_t q_c = q_base ^ kb;
+            const uint32_t k0_c = b_base ^ kb;
+            const uint32_t k1_c = b_hi ^ kb;
+            uint4 qa = *reinterpret_cast<const uint4*>(&sQ_i8[kb + 0u][q_c]);
+            uint4 k0a = *reinterpret_cast<const uint4*>(&sK_i8[kb + 0u][k0_c]);
+            uint4 k1a = *reinterpret_cast<const uint4*>(&sK_i8[kb + 0u][k1_c]);
+            uint4 qb = *reinterpret_cast<const uint4*>(&sQ_i8[kb + 1u][q_c]);
+            uint4 k0b = *reinterpret_cast<const uint4*>(&sK_i8[kb + 1u][k0_c]);
+            uint4 k1b = *reinterpret_cast<const uint4*>(&sK_i8[kb + 1u][k1_c]);
+            accum_4x8(qa, k0a, k1a);
+            qa = *reinterpret_cast<const uint4*>(&sQ_i8[kb + 2u][q_c]);
+            k0a = *reinterpret_cast<const uint4*>(&sK_i8[kb + 2u][k0_c]);
+            k1a = *reinterpret_cast<const uint4*>(&sK_i8[kb + 2u][k1_c]);
+            accum_4x8(qb, k0b, k1b);
+            qb = *reinterpret_cast<const uint4*>(&sQ_i8[kb + 3u][q_c]);
+            k0b = *reinterpret_cast<const uint4*>(&sK_i8[kb + 3u][k0_c]);
+            k1b = *reinterpret_cast<const uint4*>(&sK_i8[kb + 3u][k1_c]);
+            accum_4x8(qa, k0a, k1a);
+            accum_4x8(qb, k0b, k1b);
         }
         const float4 qsc = *reinterpret_cast<const float4*>(&sQ_sc[q_base]);
         const float4 ksc0 = *reinterpret_cast<const float4*>(&sK_sc[b_base]);
@@ -669,9 +673,11 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
             for (int p2 = 0; p2 < 4; ++p2) {
                 float c0, c1;
                 hix2_unpack_h2_word(sum_pk[mi][p2], c0, c1);
-                c0 += fmaxf(static_cast<float>(id[mi][p2 * 2 + 0]) * (qsa[mi] * ksa[p2 * 2 + 0]), 0.0f);
-                c1 += fmaxf(static_cast<float>(id[mi][p2 * 2 + 1]) * (qsa[mi] * ksa[p2 * 2 + 1]), 0.0f);
-                sum_pk[mi][p2] = hix2_nonneg_f32x2_to_u32_pk(c0, c1);
+                const float d0 = static_cast<float>(id[mi][p2 * 2 + 0] > 0 ? id[mi][p2 * 2 + 0] : 0);
+                const float d1 = static_cast<float>(id[mi][p2 * 2 + 1] > 0 ? id[mi][p2 * 2 + 1] : 0);
+                c0 = fminf(fmaf(d0, qsa[mi] * ksa[p2 * 2 + 0], c0), 65504.0f);
+                c1 = fminf(fmaf(d1, qsa[mi] * ksa[p2 * 2 + 1], c1), 65504.0f);
+                sum_pk[mi][p2] = hix2_kir::pack_h2_bits_rtz(c0, c1);
             }
         }
         if (h + 1u < idx_n_heads) hix2_lds_barrier();
