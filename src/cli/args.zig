@@ -369,6 +369,8 @@ fn parseKvCacheMode(s: []const u8) !?kv_conv_pager.KvCacheMode {
     if (std.mem.eql(u8, s, "hi2-5b")) return .hi2_5b;
     if (std.mem.eql(u8, s, "hi2-4b")) return .hi2_4b;
     if (std.mem.eql(u8, s, "hi4-kv")) return .hi4_kv;
+    if (std.mem.eql(u8, s, "fp8-e4m3")) return .fp8_e4m3;
+    if (std.mem.eql(u8, s, "fp8-e5m2")) return .fp8_e5m2;
     return error.InvalidArgs;
 }
 
@@ -831,7 +833,7 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
     } else if (std.mem.eql(u8, sp.flag, "--kv-cache")) {
         const kv = try takeOptionValue(sp.flag, sp.eq_val, arg_it, out);
         const parsed = parseKvCacheMode(kv) catch {
-            try out.print("Error: unknown --kv-cache '{s}' (expected auto, fp16, int8, hi2-8b, hi2-6b, hi2-5b, hi2-4b, or hi4-kv)\n", .{kv});
+            try out.print("Error: unknown --kv-cache '{s}' (expected auto, fp16, int8, fp8-e4m3, fp8-e5m2, hi2-8b, hi2-6b, hi2-5b, hi2-4b, or hi4-kv)\n", .{kv});
             return error.InvalidArgs;
         };
         c.kv_cache_mode_opt = parsed;
@@ -2044,6 +2046,17 @@ test "applyArgs parses subcommands, positional args, and rejects removed flags" 
         var it_hi2 = SliceArgIter{ .items = &argv_hi2 };
         try applyArgs(&c_hi2, &it_hi2, &hi2_dw);
         try std.testing.expectEqual(mode, c_hi2.kv_cache_mode_opt.?);
+    }
+    for ([_][]const u8{ "fp8-e4m3", "fp8-e5m2" }) |kv| {
+        const mode = (try parseKvCacheMode(kv)).?;
+        try std.testing.expect(kv_conv_pager.isFp8Kv(mode));
+        var c_fp8 = CliConfig{};
+        var fp8_buf: [256]u8 = undefined;
+        var fp8_dw: std.Io.Writer = .fixed(&fp8_buf);
+        const argv_fp8 = [_][]const u8{ "serve", "BlivionIaG/DSv4.1", "--kv-cache", kv };
+        var it_fp8 = SliceArgIter{ .items = &argv_fp8 };
+        try applyArgs(&c_fp8, &it_fp8, &fp8_dw);
+        try std.testing.expectEqual(mode, c_fp8.kv_cache_mode_opt.?);
     }
 
     // pack <dir> [out]

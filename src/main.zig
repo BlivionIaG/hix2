@@ -710,6 +710,10 @@ pub fn main(init: std.process.Init) !void {
         try out.print("Error: --allow-no-engram is only supported on deepseek41\n", .{});
         return error.InvalidArgs;
     }
+    if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isFp8Kv(kvm) and !is_deepseek41_serve) {
+        try out.print("Error: --kv-cache '{s}' is currently supported on DeepSeek-V4.1 MLA only\n", .{@tagName(kvm)});
+        return error.InvalidArgs;
+    };
     if (cli.suffix_spec_mode != .off and (cli.run_test_server or cli.isServe())) {
         try out.print("Error: --spec-suffix {s} is not yet wired into model serve loops (use off)\n", .{@import("spec/spec.zig").suffixSpecModeName(cli.suffix_spec_mode)});
         return error.InvalidArgs;
