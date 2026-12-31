@@ -1328,23 +1328,28 @@ kernel void hix2_ds41_sparse_mla_splitk_reduce(
     }
     float tot_d = exp(reinterpret_cast<device const float*>(a.sink_va)[head] - max_h);
     float acc0 = 0.0f, acc1 = 0.0f;
+    const uint64_t hd = (a.head_dim > 0u) ? uint64_t(a.head_dim) : 512ull;
     device const float* po_base = reinterpret_cast<device const float*>(a.partial_o_va) +
-        (uint64_t(m) * split_k * a.n_heads + head) * 512ull;
-    const uint64_t sp_stride = uint64_t(a.n_heads) * 512ull;
+        (uint64_t(m) * split_k * a.n_heads + head) * hd;
+    const uint64_t sp_stride = uint64_t(a.n_heads) * hd;
     for (uint32_t s = 0u; s < split_k; ++s) {
         const float2 lse = lse_ptr[uint64_t(s) * a.n_heads];
         if (lse.y > 0.0f) {
             const float w = exp(lse.x - max_h);
             tot_d += lse.y * w;
-            acc0 += po_base[uint64_t(s) * sp_stride + d0 + 0u] * w;
-            acc1 += po_base[uint64_t(s) * sp_stride + d0 + 1u] * w;
+            if (d0 + 1u < hd) {
+                acc0 += po_base[uint64_t(s) * sp_stride + d0 + 0u] * w;
+                acc1 += po_base[uint64_t(s) * sp_stride + d0 + 1u] * w;
+            }
         }
     }
-    const float inv_d = 1.0f / tot_d;
-    device uint16_t* out_row = reinterpret_cast<device uint16_t*>(a.out_va) +
-        (uint64_t(m) * a.n_heads + head) * 512ull;
-    out_row[d0 + 0u] = hix2_f2h_bits(acc0 * inv_d);
-    out_row[d0 + 1u] = hix2_f2h_bits(acc1 * inv_d);
+    if (d0 + 1u < hd) {
+        const float inv_d = 1.0f / tot_d;
+        device uint16_t* out_row = reinterpret_cast<device uint16_t*>(a.out_va) +
+            (uint64_t(m) * a.n_heads + head) * hd;
+        out_row[d0 + 0u] = hix2_f2h_bits(acc0 * inv_d);
+        out_row[d0 + 1u] = hix2_f2h_bits(acc1 * inv_d);
+    }
 }
 
 kernel void hix2_ds41_copy_rows(
@@ -3252,9 +3257,8 @@ static inline uint32_t k_pe_off(uint32_t kv_mode, uint32_t c_dim) {
 }
 
 static inline bool valid_geom(uint32_t head_dim, uint32_t rope_dim, uint32_t kv_mode) {
-    if (head_dim == 0u || head_dim > 512u || rope_dim >= head_dim) return false;
-    const uint32_t c_dim = head_dim - rope_dim;
-    if ((c_dim & 63u) != 0u || (rope_dim & 31u) != 0u) return false;
+    // Metal DSv4.1 RKV kernels and LDS tiles are sized for head_dim=512, rope_dim=64 (c_dim=448).
+    if (head_dim != 512u || rope_dim != 64u) return false;
     const uint32_t bits = rkv_mode_bits(kv_mode);
     return (bits == 8u || bits == 6u || bits == 5u || bits == 4u);
 }
@@ -3559,9 +3563,9 @@ static inline void sparse_mla_rkv_impl(
                 device const uint16_t* k_row = (a.prefill_kv_len > 0u && kpos >= a.start_pos)
                     ? (rec_ptr + uint64_t(kpos - a.start_pos) * a.head_dim)
                     : (win_ptr + uint64_t(kpos % a.window_cap) * a.head_dim);
-                for (uint32_t ui = lane; ui < fp16_u4; ui += 32u) {
+                for (uint32_t ui = lane; ui < 64u; ui += 32u) {
                     *reinterpret_cast<threadgroup uint4*>(&lds.u.k_f16[wave][ui * 2u]) =
-                        reinterpret_cast<device const uint4*>(k_row)[ui];
+                        (ui < fp16_u4) ? reinterpret_cast<device const uint4*>(k_row)[ui] : uint4(0u);
                 }
                 if (lane == 0u) lds.valid[0][wave] = 1u;
             } else if (lane == 0u) {

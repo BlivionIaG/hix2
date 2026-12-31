@@ -1051,6 +1051,9 @@ static inline void fitq2_swiglu_load_unrot128_group(
             }
         }
         float v = hix2_silu_f32(gi) * ui;
+        if constexpr (Clamped) {
+            v = hix2_h_bits2f(hix2_f2h_bits(v));
+        }
         if (w2_rot_in > 1u && w2_isig != nullptr) v = fitq2_apply_sign_word(v, isw, col + i);
         out4[i] = v;
     }
