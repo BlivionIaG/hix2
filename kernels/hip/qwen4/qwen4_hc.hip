@@ -222,7 +222,7 @@ void hix2_qwen4_hc_combine_norm_f16(Hix2Qwen4HcCombineNormArgs args) {
         const float wsum = hix2_kir::wave_sum_f32(sq_local);
         const uint32_t slot = c_idx & 7u;
         if (lane == 0u) lds_red[slot][wave] = wsum;
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         return lds_red[slot][0] + lds_red[slot][1] + lds_red[slot][2] + lds_red[slot][3] +
                lds_red[slot][4] + lds_red[slot][5] + lds_red[slot][6] + lds_red[slot][7];
     };
@@ -280,7 +280,7 @@ void hix2_qwen4_hc_combine_norm_f16(Hix2Qwen4HcCombineNormArgs args) {
             }
             const float wsum = hix2_kir::wave_sum_f32(sq_local);
             if (lane == 0u) lds_red[c][sub_wave] = wsum;
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             const float tot_sq = lds_red[c][0] + lds_red[c][1];
             const float inv_rms = rsqrtf(tot_sq / static_cast<float>(H) + args.eps);
             #pragma unroll
@@ -486,7 +486,7 @@ static __device__ __forceinline__ float hc_quant_inj_finalize_256(
             for (uint32_t cn = 0u; cn < 4u; ++cn) lds_inj[cn][wave] = inj_acc[cn];
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     const float tok_am = fmaxf(
         fmaxf(fmaxf(lds_max[0], lds_max[1]), fmaxf(lds_max[2], lds_max[3])),
         fmaxf(fmaxf(lds_max[4], lds_max[5]), fmaxf(lds_max[6], lds_max[7])));
@@ -902,7 +902,7 @@ __device__ __forceinline__ void qwen4_hc_down_silu_inj_v4(
         #pragma unroll
         for (int ti = 0; ti < NM; ++ti) lds_red[red_slot][hwave][ti] = acc[ti];
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     if (active && htid < static_cast<uint32_t>(NM)) {
         const uint32_t ti = htid;
         float sum = 0.0f;

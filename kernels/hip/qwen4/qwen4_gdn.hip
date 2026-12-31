@@ -1331,7 +1331,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             }
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if constexpr (BT == 32u) {
         if (wave < 4u) {
@@ -1359,7 +1359,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
                 if (lane == 0u) kend_sc_base[t] = sc_end;
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         if (tid < 128u) {
             const uint32_t blk = tid >> 6;
             const uint32_t r = (tid >> 3) & 7u;
@@ -1373,7 +1373,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             }
             s_m[blk * 8u + r][16u + c] = x;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         if (tid < 128u) {
             const uint32_t blk = tid >> 6;
             const uint32_t r = (tid >> 3) & 7u;
@@ -1387,7 +1387,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             }
             s_m[row_src + r][col_src + c] = t_val;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         {
             const uint32_t r = tid >> 4;
             const uint32_t c = tid & 15u;
@@ -1398,7 +1398,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             }
             s_m[r][16u + c] = x;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         {
             const uint32_t r = tid >> 4;
             const uint32_t c = tid & 15u;
@@ -1409,7 +1409,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             }
             s_m[16u + r][c] = t_val;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     } else {
         if (wave == 0u) {
             if (tid == 0u) s_m[0][0] = 1.0f;
@@ -1435,7 +1435,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
                 if (lane == 0u) kend_sc_base[t] = sc_end;
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     }
 
     // Load-balanced wave-parallel 4-column steps (32 lanes * 4 cols = 128 cols; 8 waves * BT/8 rows)
@@ -1605,7 +1605,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             w_pk_reg[p * 2u + 1u] = pkb;
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     #pragma unroll
     for (uint32_t p = 0u; p < kPairs; ++p) {
         *reinterpret_cast<uint2*>(&smem.qk.s_kh2[row_a[p]][d2 ^ ((row_a[p] & 7u) * 4u)]) =
@@ -1613,7 +1613,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
         *reinterpret_cast<uint2*>(&smem.qk.s_kh2[row_b[p]][d2 ^ ((row_b[p] & 7u) * 4u)]) =
             act_b[p] ? w_pk_reg[p * 2u + 1u] : make_uint2(0u, 0u);
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     #pragma unroll
     for (uint32_t p = 0u; p < kPairs; ++p) {
         if (act_a[p]) *reinterpret_cast<G_PTR(uint2)>(w_base + static_cast<uint64_t>(row_a[p]) * 128u + d4) = w_pk_reg[p * 2u + 0u];
@@ -1788,7 +1788,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
                 }
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         // V_scaled = diag(beta) @ V -> smem.s_f32
         #pragma unroll
@@ -1805,7 +1805,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             *reinterpret_cast<f32x4*>(&smem.s_f32[t][d4]) = vf;
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     // U_v = T @ V_scaled -> uv_out_va (f32x4) and smem.s_f32
     f32x4 uv_reg[kPairs * 2u];
@@ -1908,13 +1908,13 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             uv_reg[p * 2u + 1u] = sumb[p];
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     #pragma unroll
     for (uint32_t p = 0u; p < kPairs; ++p) {
         *reinterpret_cast<f32x4*>(&smem.s_f32[row_a[p]][d4]) = act_a[p] ? uv_reg[p * 2u + 0u] : f32x4{0.0f, 0.0f, 0.0f, 0.0f};
         *reinterpret_cast<f32x4*>(&smem.s_f32[row_b[p]][d4]) = act_b[p] ? uv_reg[p * 2u + 1u] : f32x4{0.0f, 0.0f, 0.0f, 0.0f};
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     #pragma unroll
     for (uint32_t p = 0u; p < kPairs; ++p) {
         if (act_a[p]) *reinterpret_cast<G_PTR(f32x4)>(uv_base + static_cast<uint64_t>(row_a[p]) * 128u + d4) = uv_reg[p * 2u + 0u];
