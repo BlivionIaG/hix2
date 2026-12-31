@@ -6,6 +6,7 @@ const abi = @import("abi");
 const model_config = @import("../../loader/model_config.zig");
 const fitq = @import("../../loader/fitq_loader_common.zig");
 const hal = @import("../../hal/hal.zig");
+const numa_pool = @import("../../hal/numa_pool.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const fitq2_projection = @import("fitq2_projection.zig");
 const pager_mod = @import("../../mem/expert_pager.zig");
@@ -2907,4 +2908,81 @@ test "LoanCacheGuard fast-path noop when static resident and hysteresis gating w
     try t.expect(tel.fills_free == 2);
     try t.expect(tel.blocked_min_residency >= 1);
     try t.expect(tel.blocked_hysteresis >= 1);
+}
+
+/// NUMA-local, hugepage-preferring host-RAM slab for cold FITQ2 staging and
+/// CPU-side expert buffers, backed by `#525`'s `src/hal/numa_pool.zig`
+/// (`MAP_HUGETLB` 2 MiB + `mbind` per PCIe root port + exact-range `mlock`,
+/// with graceful THP / 4 KiB / interleave / non-Linux fallback).
+///
+/// Note: KFD-registered cold expert DMA slabs in `src/mem/vpage.zig` keep
+/// `dev.allocMem(..., .host_pinned)` because SDMA and GPU kernels require
+/// KFD-mapped GPU VAs; replacing those directly with unregistered `mmap`
+/// slabs would break DMA visibility.
+pub const ColdHostSlab = struct {
+    slab: numa_pool.NumaSlab,
+    preferred_numa_node: ?u16,
+    try_hugetlb: bool,
+    try_mlock: bool,
+
+    pub fn allocForRank(
+        allocator: std.mem.Allocator,
+        preferred_numa_node: ?u16,
+        bytes: usize,
+        try_hugetlb: bool,
+        try_mlock: bool,
+    ) numa_pool.Error!ColdHostSlab {
+        const slab = try numa_pool.allocWithOpts(
+            allocator,
+            preferred_numa_node,
+            true,
+            bytes,
+            .{
+                .try_hugetlb = try_hugetlb,
+                .try_mlock = try_mlock,
+            },
+        );
+        return .{
+            .slab = slab,
+            .preferred_numa_node = preferred_numa_node,
+            .try_hugetlb = try_hugetlb,
+            .try_mlock = try_mlock,
+        };
+    }
+
+    pub fn slice(self: *ColdHostSlab) []align(numa_pool.PAGE_4K_BYTES) u8 {
+        return self.slab.slice();
+    }
+
+    pub fn constSlice(self: *const ColdHostSlab) []align(numa_pool.PAGE_4K_BYTES) const u8 {
+        return self.slab.constSlice();
+    }
+
+    pub fn isHugepageBacked(self: *const ColdHostSlab) bool {
+        return self.slab.isHugepageBacked();
+    }
+
+    pub fn deinit(self: *ColdHostSlab) void {
+        self.slab.deinit();
+    }
+};
+
+test "ColdHostSlab allocates via numa_pool with graceful fallback and clean deinit" {
+    const t = std.testing;
+    try t.expectError(error.InvalidSize, ColdHostSlab.allocForRank(t.allocator, 0, 0, true, true));
+
+    var s = try ColdHostSlab.allocForRank(t.allocator, 0, 8192, true, true);
+    defer s.deinit();
+    try t.expectEqual(@as(usize, 8192), s.constSlice().len);
+    try t.expectEqual(@as(?u16, 0), s.preferred_numa_node);
+    try t.expect(s.try_hugetlb and s.try_mlock);
+    const buf = s.slice();
+    buf[0] = 0x5A;
+    buf[8191] = 0xA5;
+    try t.expectEqual(@as(u8, 0x5A), s.constSlice()[0]);
+    try t.expectEqual(@as(u8, 0xA5), s.constSlice()[8191]);
+
+    // Idempotent teardown.
+    s.deinit();
+    try t.expectEqual(@as(usize, 0), s.slab.mapped_len);
 }
