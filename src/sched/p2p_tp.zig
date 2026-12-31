@@ -347,6 +347,7 @@ pub const TpGroup = struct {
     max_ar_blocks: u32 = 72,
     ti8_3k_ok: bool = false,
     ti8_3k_stage_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined,
+    ti8_3k_sig_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined,
     ti8_3k_p1_sigs: [abi.HIX2_TP_MAX_WORLD][TI8_3K_RING_LEN]hal.Signal = undefined,
     ti8_3k_p2_sigs: [abi.HIX2_TP_MAX_WORLD][TI8_3K_RING_LEN]hal.Signal = undefined,
     ti8_3k_p3_sigs: [abi.HIX2_TP_MAX_WORLD][TI8_3K_RING_LEN]hal.Signal = undefined,
@@ -556,31 +557,32 @@ pub const TpGroup = struct {
         {
             const pool_bytes = TI8_3K_RING_LEN * 2 * 4 * TI8_3K_SLOT_BYTES;
             if (allocAndMapStage(device, w, pool_bytes, .device_cached, &self.ti8_3k_stage_bufs)) {
-                var sig_ok = true;
-                var alloc_r: usize = 0;
-                outer: while (alloc_r < w) : (alloc_r += 1) {
-                    var alloc_s: usize = 0;
-                    while (alloc_s < TI8_3K_RING_LEN) : (alloc_s += 1) {
-                        self.ti8_3k_p1_sigs[alloc_r][alloc_s] = device.allocSignal(@intCast(alloc_r)) catch {
-                            sig_ok = false;
-                            break :outer;
-                        };
-                        self.ti8_3k_p2_sigs[alloc_r][alloc_s] = device.allocSignal(@intCast(alloc_r)) catch {
-                            device.freeSignal(@intCast(alloc_r), self.ti8_3k_p1_sigs[alloc_r][alloc_s]);
-                            sig_ok = false;
-                            break :outer;
-                        };
-                        self.ti8_3k_p3_sigs[alloc_r][alloc_s] = device.allocSignal(@intCast(alloc_r)) catch {
-                            device.freeSignal(@intCast(alloc_r), self.ti8_3k_p1_sigs[alloc_r][alloc_s]);
-                            device.freeSignal(@intCast(alloc_r), self.ti8_3k_p2_sigs[alloc_r][alloc_s]);
-                            sig_ok = false;
-                            break :outer;
-                        };
+                if (allocAndMapStage(device, w, 4096, .host_pinned, &self.ti8_3k_sig_bufs)) {
+                    for (0..w) |r| {
+                        const hp = self.ti8_3k_sig_bufs[r].host_ptr.?;
+                        @memset(hp[0..4096], 0);
+                        for (0..TI8_3K_RING_LEN) |s| {
+                            inline for (.{ 0, 1, 2 }) |ph| {
+                                const idx = s * 3 + ph;
+                                const off = idx * 64;
+                                const sig_p: [*]i64 = @ptrCast(@alignCast(hp + off));
+                                sig_p[0] = 1; // AMD_SIGNAL_KIND_USER
+                                sig_p[1] = 1; // value = 1
+                                const sig = hal.Signal{
+                                    .handle_va = self.ti8_3k_sig_bufs[r].va + off,
+                                    .host_ptr = @ptrCast(&sig_p[1]),
+                                };
+                                switch (ph) {
+                                    0 => self.ti8_3k_p1_sigs[r][s] = sig,
+                                    1 => self.ti8_3k_p2_sigs[r][s] = sig,
+                                    2 => self.ti8_3k_p3_sigs[r][s] = sig,
+                                    else => unreachable,
+                                }
+                            }
+                        }
                     }
-                }
-                if (sig_ok) {
                     self.ti8_3k_ok = true;
-                } else {
+                } else |_| {
                     for (0..w) |r| device.freeMem(self.ti8_3k_stage_bufs[r]);
                 }
             } else |_| {}
@@ -943,11 +945,7 @@ pub const TpGroup = struct {
         }
         if (self.ti8_3k_ok) {
             for (0..self.world) |r| {
-                for (0..TI8_3K_RING_LEN) |s| {
-                    self.device.freeSignal(@intCast(r), self.ti8_3k_p1_sigs[r][s]);
-                    self.device.freeSignal(@intCast(r), self.ti8_3k_p2_sigs[r][s]);
-                    self.device.freeSignal(@intCast(r), self.ti8_3k_p3_sigs[r][s]);
-                }
+                self.device.freeMem(self.ti8_3k_sig_bufs[r]);
                 self.device.freeMem(self.ti8_3k_stage_bufs[r]);
             }
             self.ti8_3k_ok = false;
