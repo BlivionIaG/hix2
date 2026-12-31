@@ -2974,21 +2974,25 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7Matmul
                     b_cur = b_nxt;
                 }
             } else {
-                uint4 b_cur = sB[st].load_vec4(kw0, tx);
+                uint4 b0 = sB[st].load_vec4(kw0, tx);
+                uint4 b1 = sB[st].load_vec4(kw0 + 1u, tx);
                 #pragma unroll
                 for (uint32_t k = 0u; k < 4u; ++k) {
-                    uint4 b_nxt = b_cur;
-                    if (k + 1u < 4u) b_nxt = sB[st].load_vec4(kw0 + k + 1u, tx);
+                    const uint4 bc = (k & 1u) ? b1 : b0;
                     const uint32_t a_w = aw[k];
                     #pragma unroll
                     for (int mi = 0; mi < 8; ++mi) {
                         const uint32_t av_r = hix2_kir::kir_readlane_u32(a_w, mi);
-                        acc[mi][0] = hix2_kir::kir_dot4_i8(b_cur.x, av_r, acc[mi][0]);
-                        acc[mi][1] = hix2_kir::kir_dot4_i8(b_cur.y, av_r, acc[mi][1]);
-                        acc[mi][2] = hix2_kir::kir_dot4_i8(b_cur.z, av_r, acc[mi][2]);
-                        acc[mi][3] = hix2_kir::kir_dot4_i8(b_cur.w, av_r, acc[mi][3]);
+                        acc[mi][0] = hix2_kir::kir_dot4_i8(bc.x, av_r, acc[mi][0]);
+                        acc[mi][1] = hix2_kir::kir_dot4_i8(bc.y, av_r, acc[mi][1]);
+                        acc[mi][2] = hix2_kir::kir_dot4_i8(bc.z, av_r, acc[mi][2]);
+                        acc[mi][3] = hix2_kir::kir_dot4_i8(bc.w, av_r, acc[mi][3]);
                     }
-                    b_cur = b_nxt;
+                    hix2_kir::kir_sched_barrier<0>();
+                    if (k + 2u < 4u) {
+                        if (k & 1u) b1 = sB[st].load_vec4(kw0 + k + 2u, tx);
+                        else b0 = sB[st].load_vec4(kw0 + k + 2u, tx);
+                    }
                 }
             }
         }
@@ -3100,7 +3104,7 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_rl_run(Hix2Hi2V7Matmul
 
 } // namespace
 
-extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8, 16))) void hix2_v7_gemm_plain8_sdot4_bm64_bn64(
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(12, 16))) void hix2_v7_gemm_plain8_sdot4_bm64_bn64(
     Hix2Hi2V7MatmulArgs args) {
     v7_gemm_plain8_sdot4_bm64_rl_run<64u>(args);
 }
