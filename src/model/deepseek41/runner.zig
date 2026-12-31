@@ -1099,6 +1099,7 @@ pub const BatchSlotRef = struct {
     // Physical rows are contiguous per sequence. The first row holds the
     // segment length and subsequent rows hold zero. D0 uses singletons.
     verify_rows: u32 = 1,
+    d7_slot: ?u8 = null,
     kv: *KvState,
     start_pos: u32,
     ngram: ?*engram_mod.NgramHashState = null,
@@ -2347,6 +2348,7 @@ pub const StepPath = enum(u8) { eager = 0, graph = 1, mega = 2 };
 pub const Runner = struct {
     d7_native: ?*@import("dspine_native.zig").Native = null,
     d7_prompt: usize = 0,
+    d7_active_slot: usize = 0,
     allocator: std.mem.Allocator,
     io: std.Io,
     device: hal.DeviceHAL,
@@ -4629,20 +4631,40 @@ pub const Runner = struct {
         try self.device.waitSignal(rk.q, rk.sig_ptr, 65_000_000_000);
     }
 
-    fn d7Rows(self: *Runner, name: []const u8, layer: usize, pos: usize, rows: usize, stride: usize, buf: hal.GpuBuf, va: u64) !void {
+    fn d7RowsBatch(self: *Runner, bs_opt: ?[]const BatchSlotRef, name: []const u8, layer: usize, pos: usize, rows: usize, stride: usize, buf: hal.GpuBuf, va: u64) !void {
+        const native = self.d7_native orelse return;
+        if (bs_opt) |bs| {
+            for (bs, 0..) |bref, si| {
+                if (bref.verify_rows == 0) continue;
+                const d7s = bref.d7_slot orelse continue;
+                const amount = @as(usize, bref.verify_rows) * stride;
+                const ptr = va + si * stride;
+                if (ptr < buf.va or ptr - buf.va + amount > buf.size) return error.InvalidArgs;
+                try native.captureSlot(d7s, self.ranks[0].q, name, layer, bref.start_pos, ptr, amount, stride);
+            }
+            return;
+        }
+        return self.d7Rows(self.d7_active_slot, name, layer, pos, rows, stride, buf, va);
+    }
+
+    fn d7Rows(self: *Runner, slot_idx: usize, name: []const u8, layer: usize, pos: usize, rows: usize, stride: usize, buf: hal.GpuBuf, va: u64) !void {
         const native = self.d7_native orelse return;
         if (self.d7_prompt == 0) return;
-        const win_base = native.window_base;
+        const win_base = native.slotWindowBase(slot_idx);
         if (pos + rows <= win_base) return;
         const first = @max(pos, win_base);
         const row_cnt = pos + rows - first;
         const amount = row_cnt * stride;
         const ptr = va + (first - pos) * stride;
         if (first + row_cnt > win_base + @import("d7.zig").CAPTURED_SLOTS or ptr < buf.va or ptr - buf.va + amount > buf.size) return error.InvalidArgs;
-        return native.capture(self.ranks[0].q, name, layer, first, ptr, amount, stride);
+        return native.captureSlot(slot_idx, self.ranks[0].q, name, layer, first, ptr, amount, stride);
     }
 
     pub fn d7Draft(self: *Runner, kv: *KvState, pos: usize, anchor: u32) ![7]u32 {
+        return self.d7DraftSlot(self.d7_active_slot, kv, pos, anchor);
+    }
+
+    pub fn d7DraftSlot(self: *Runner, slot_idx: usize, kv: *KvState, pos: usize, anchor: u32) ![7]u32 {
         // Supports lossless fp16 and near-lossless hi2-8b (lb12, exact FP16 k_pe + S4 sink rows).
         if ((kv.kv_mode != .fp16 and kv.kv_mode != .hi2_8b) or kv.kv_ring_active or self.ranks.len != 4) return error.InvalidD7;
         var globals: [4]u64 = undefined;
@@ -4660,7 +4682,8 @@ pub const Runner = struct {
             if (is_rkv) sinks[i] = kv.ranks[i].main_kv_sink_vas[slot];
         }
         try self.syncAll();
-        return self.d7_native.?.draftRkv(
+        return self.d7_native.?.draftSlotRkv(
+            slot_idx,
             pos,
             anchor,
             globals,
@@ -9721,8 +9744,8 @@ pub const Runner = struct {
                     const n_heads_loc = plan.n_heads_local;
                     const cur_gates_va = cur_gates_vas[ri];
                     const cur_prev_gates_va = cur_prev_gates_vas[ri];
-                    if (ri == 0 and self.d7_prompt != 0 and (li == 21 or li >= 37))
-                        try self.d7Rows("pre", li, start_pos, m_tokens, 81920, rk.scratch_arena.buf, rk.res_va);
+                    if (ri == 0 and (self.d7_prompt != 0 or batch_slots_opt != null) and self.d7_native != null and (li == 21 or li >= 37))
+                        try self.d7RowsBatch(batch_slots_opt, "pre", li, start_pos, m_tokens, 81920, rk.scratch_arena.buf, rk.res_va);
                     if (capture_dspark_taps and self.rank_dspark_taps_va[ri] != 0) {
                         if (ds41_cfg.dsparkTargetSlotForLayer(mc, l_u32)) |tap_idx| {
                             const tap_rows: u32 = if (tail_step == null) m_tokens else 256;
@@ -10592,9 +10615,9 @@ pub const Runner = struct {
                     const o_groups_loc = plan.o_groups_local;
                     const mtl = rk.k.metal;
 
-                    if (ri == 0 and self.d7_prompt != 0) {
-                        if (li >= 37) try self.d7Rows("kv", li, start_pos, m_tokens, head_dim * 2, rk.scratch_arena.buf, rk.kv_va);
-                        if (li == 32 or li == 36) try self.d7Rows("picks", li, start_pos, m_tokens, idx_topk * 4, rk.scratch_arena.buf, rk.selected_slots[lay.index_source_slot.?]);
+                    if (ri == 0 and (self.d7_prompt != 0 or batch_slots_opt != null) and self.d7_native != null) {
+                        if (li >= 37) try self.d7RowsBatch(batch_slots_opt, "kv", li, start_pos, m_tokens, head_dim * 2, rk.scratch_arena.buf, rk.kv_va);
+                        if (li == 32 or li == 36) try self.d7RowsBatch(batch_slots_opt, "picks", li, start_pos, m_tokens, idx_topk * 4, rk.scratch_arena.buf, rk.selected_slots[lay.index_source_slot.?]);
                     }
                     // 5. Sparse MLA + SWA window store + inverse RoPE + grouped wo_a -> wo_b
                     if (batch_slots_opt) |bs| {
@@ -12494,10 +12517,10 @@ pub const Runner = struct {
             if (steer_post_active) {
                 try self.submitSteerSite(parity_graph, cur_seg, steer_ctx, .post_layer, li, m_tokens);
             }
-            if (self.d7_prompt != 0 and li == 39) {
+            if ((self.d7_prompt != 0 or batch_slots_opt != null) and self.d7_native != null and li == 39) {
                 const src = &self.ranks[0];
-                try self.d7Rows("post", li, start_pos, m_tokens, 81920, src.scratch_arena.buf, src.res_va);
-                try self.d7Rows("gates", li, start_pos, m_tokens, 96, src.scratch_arena.buf, cur_prev_gates_vas[0]);
+                try self.d7RowsBatch(batch_slots_opt, "post", li, start_pos, m_tokens, 81920, src.scratch_arena.buf, src.res_va);
+                try self.d7RowsBatch(batch_slots_opt, "gates", li, start_pos, m_tokens, 96, src.scratch_arena.buf, cur_prev_gates_vas[0]);
             }
             if (capture_resid) {
                 if (self.resid_capture) |*rc| {
