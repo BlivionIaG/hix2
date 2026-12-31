@@ -616,6 +616,10 @@ pub fn main(init: std.process.Init) !void {
 
     if (cli.command == .serve and cli.model_spec != null) {
         if (cli_serve.isAceMusicModelDir(allocator, io, cli.model_spec.?)) {
+            if (cli.kv_cache_mode_opt) |kvm| if (kv_conv_pager.isFp8Kv(kvm)) {
+                try out.print("Error: --kv-cache '{s}' is currently supported on DeepSeek-V4.1 MLA only\n", .{@tagName(kvm)});
+                return error.InvalidArgs;
+            };
             try cli_serve.runAceMusicServe(allocator, io, cli.model_spec.?, cli.serve_host, cli.serve_port, cli.served_model_name_opt, out);
             return;
         }

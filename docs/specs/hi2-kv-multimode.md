@@ -111,7 +111,7 @@ Standalone `gfx1030` (`AMD Radeon Pro V620`, `sk=32`, 300 iters, heavy-tailed ML
 | `fp16` *(default)* | 1024 B | 0.0% | **39.16** | ∞ | 1.000000 | 0.0000 | All models | Lossless baseline & fastest raw attention when VRAM fits |
 | `fp8-e5m2` | **512 B** | **−50.0%** | **42.52** | 40.75 | 0.999959 | 0.0410 | DSv4.1 MLA (`512/64`) | Fastest compressed KV (`+8.6%` vs `fp16`, `−15.8%` vs `int8`, 0 scales) |
 | `fp8-e4m3` | **528 B** | **−48.4%** | **46.84** | **47.72** | **0.999992** | **0.0088** | DSv4.1 MLA (`512/64`) | Balanced outlier-safe default alternative (`FWHT-32` + 1 `fp16` row scale; `−7.2%` faster, `+5.47 dB`, `4.89×` lower `max_abs` vs `int8`) |
-| `int8` (`int8_per32`) | 576 B | −43.8% | 50.48 | 42.25 | 0.999970 | 0.0430 | All models | Legacy unrotated baseline (dominated on DSv4.1 by `fp8-e4m3` and `fp8-e5m2`) |
+| `int8` (`int8_per32`) | 576 B (on DSv4.1 Metal, primary rows stay FP16 w/ separate INT8 cache) | −43.8% | 50.48 | 42.25 | 0.999970 | 0.0430 | All models | Legacy unrotated baseline (dominated on DSv4.1 by `fp8-e4m3` and `fp8-e5m2`) |
 | `hi2-8b` (`lb12`) | 608 B | −40.6% | **52.56** | **63.37** | **1.000000** | **0.0020** | All 6 families | Near-lossless compressed KV (`k_pe` exact FP16; `21.5×` lower `max_abs` vs `int8`; `−15.1%` faster via LDS-cached scales) |
 | `hi2-6b` | 496 B | −51.6% | ~75–90* | ~52.7* | — | — | All 6 families | Strong VRAM savings (`+32 exp/L` vs `int8` on DSv4.1 `262K c=4`) with high quality |
 | `hi2-5b` | 448 B | −56.3% | ~75–90* | ~46.5* | — | — | All 6 families | High VRAM savings (DSv4.1 `u5` planar `+44.8 exp/L`; GQA asym `K6/V4`) |

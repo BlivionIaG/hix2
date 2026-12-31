@@ -1675,7 +1675,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --prefill-span <0..16>            Layer-batched prefill span sub-chunks for offloaded DeepSeek V4.1 FITQ2 (0=auto, 1=off)
             \\  --approx-prefill                  [LOSSY, opt-in] Skip upper layers on early DeepSeek V4.1 prompt prefix (disables prefix cache checkpoints)
             \\  --kv-cache <auto|fp16|int8|fp8-e4m3|fp8-e5m2|hi2-8b|hi2-6b|hi2-5b|hi2-4b|hi4-kv>
-            \\                                    KV cache precision (default: auto/lossless fp16). DSv4.1 MLA 512/64 row bytes:
+            \\                                    KV cache precision (default: auto; lossless fp16 on DSv4.1, int8 on Inkling2). DSv4.1 MLA 512/64 bytes:
             \\                                    fp16=1024B (lossless), fp8-e5m2=512B (fastest, 0 sc), fp8-e4m3=528B (FWHT-32, 1 sc,
             \\                                    outlier-safe), int8=576B (legacy), hi2-8b=608B (near-lossless), hi2-6b/5b/4b=496/448/384B,
             \\                                    hi4-kv=384B (RDNA2 2x dot8). fp8-* DSv4.1 MLA only; hi2-*/hi4-kv across all 6 families.

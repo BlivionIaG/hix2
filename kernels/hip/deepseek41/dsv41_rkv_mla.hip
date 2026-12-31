@@ -1177,10 +1177,10 @@ __device__ __forceinline__ uint8_t rkv_f32_to_e5m2_rne(float x) {
     const uint32_t sign = (h >> 8) & 0x80u;
     const uint32_t mag = h & 0x7FFFu;
     if (mag > 0x7C00u) return static_cast<uint8_t>(sign | 0x7Fu);
-    if (mag == 0x7C00u) return static_cast<uint8_t>(sign | 0x7Cu);
+    if (mag == 0x7C00u) return static_cast<uint8_t>(sign | 0x7Bu);
     const uint32_t round_bit = 0x7Fu + ((mag >> 8) & 1u);
     uint32_t q = (mag + round_bit) >> 8;
-    if (q > 0x7Cu) q = 0x7Cu;
+    if (q > 0x7Bu) q = 0x7Bu; // clamp overflow to max finite E5M2 (57344.0) to avoid Inf-Inf NaN
     return static_cast<uint8_t>(sign | q);
 }
 
@@ -1286,9 +1286,11 @@ __device__ __forceinline__ void rkv_fp8_quant_512_64_impl(Hix2Ds41KvQuantRkvArgs
             #pragma unroll
             for (int w = 1; w < 8; ++w) m = fmaxf(m, s_max[w]);
             const float sc = (m > 0.0f) ? (m * (1.0f / 448.0f)) : 1.0f;
-            const uint16_t sc_h = hix2_f2h_bits(sc);
+            uint16_t sc_h = hix2_f2h_bits(sc);
+            if (m > 0.0f && (sc_h & 0x7FFFu) == 0u) sc_h = 0x0001u; // smallest positive FP16 subnormal (2^-24)
             reinterpret_cast<G_PTR(uint16_t)>(dst + 512u)[0] = sc_h;
-            s_max[0] = (m > 0.0f) ? (1.0f / hix2_h_bits2f(sc_h)) : 0.0f;
+            const float sc_f = hix2_h_bits2f(sc_h);
+            s_max[0] = (m > 0.0f && sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
         }
         __syncthreads();
         const float inv = s_max[0];
