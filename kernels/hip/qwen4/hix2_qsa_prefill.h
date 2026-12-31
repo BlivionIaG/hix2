@@ -593,7 +593,9 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
     const uint32_t lm = lane >> 3;   // 0..3 (4 queries/thread)
     const uint32_t ln = lane & 7u;   // 0..7 (8 contiguous blocks/thread)
     const uint32_t q_base = wm * 16u + lm * 4u;
-    const uint32_t b_base = wn * 64u + ln * 8u; // 8 contiguous blocks -> one 16B store
+    // Stride-4 layout (ln*4 and +32) uses all 32 LDS banks conflict-free (stride-8 had 2-way conflict).
+    const uint32_t b_base = wn * 64u + ln * 4u;
+    const uint32_t b_hi = b_base + 32u;
 
     // Packed 2xFP16 non-negative accumulators (16 VGPRs instead of 32) with idx_scale folded into qsc.
     uint32_t sum_pk[4][4];
@@ -639,7 +641,6 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
                 }
             }
         };
-        const uint32_t b_hi = b_base + 4u;
         #pragma nounroll
         for (uint32_t kb = 0u; kb < kK32; kb += 4u) {
             const uint32_t q_c = q_base ^ kb;
@@ -688,6 +689,9 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
     const uint32_t scratch_stride = hix2_qsa_u16_scratch_stride(seq_len_total, R);
     const uint32_t base_mod16 = static_cast<uint32_t>(reinterpret_cast<uint64_t>(scores_scratch_va) & 15ull);
     G_PTR(uint16_t) scores_base = reinterpret_cast<G_PTR(uint16_t)>(scores_scratch_va);
+    using qsa_v2u32 = uint32_t __attribute__((ext_vector_type(2)));
+    const bool align8 = (base_mod16 & 7u) == 0u;
+    const bool align4 = (base_mod16 & 3u) == 0u;
     #pragma unroll
     for (int mi = 0; mi < 4; ++mi) {
         const uint32_t tq = q_base + static_cast<uint32_t>(mi);
@@ -695,26 +699,25 @@ __device__ __forceinline__ void hix2_qsa_idx_score_gemm_impl(
             const uint32_t p = (bidir && seq_len_total > 0u) ? (seq_len_total - 1u) : (pos_start + t0 + tq);
             const uint32_t n_vis_q = r_pow2 ? ((p + 1u) >> r_shift) : ((p + 1u) / R);
             const uint32_t n_vis = (n_vis_q < n_vis_tot) ? n_vis_q : n_vis_tot;
-            const uint32_t b_start = b0 + b_base;
             G_PTR(uint16_t) row_scores = scores_base + static_cast<uint64_t>(t0 + tq) * scratch_stride;
-            if (b_start + 8u <= n_vis && base_mod16 == 0u) {
-                __builtin_nontemporal_store(
-                    v4u32{sum_pk[mi][0], sum_pk[mi][1], sum_pk[mi][2], sum_pk[mi][3]},
-                    reinterpret_cast<G_PTR(v4u32)>(row_scores + b_start));
-            } else if (b_start + 8u <= n_vis && (base_mod16 & 3u) == 0u) {
-                G_PTR(uint32_t) row_u32 = reinterpret_cast<G_PTR(uint32_t)>(row_scores + b_start);
-                row_u32[0] = sum_pk[mi][0];
-                row_u32[1] = sum_pk[mi][1];
-                row_u32[2] = sum_pk[mi][2];
-                row_u32[3] = sum_pk[mi][3];
-            } else {
-                #pragma unroll
-                for (int p2 = 0; p2 < 4; ++p2) {
-                    const uint32_t b = b_start + static_cast<uint32_t>(p2) * 2u;
-                    if (b < n_vis) row_scores[b] = static_cast<uint16_t>(sum_pk[mi][p2] & 0xFFFFu);
-                    if (b + 1u < n_vis) row_scores[b + 1u] = static_cast<uint16_t>(sum_pk[mi][p2] >> 16);
+            auto store4 = [&](uint32_t b_start, uint32_t pk0, uint32_t pk1) __attribute__((always_inline)) {
+                if (b_start + 4u <= n_vis && align8) {
+                    __builtin_nontemporal_store(
+                        qsa_v2u32{pk0, pk1},
+                        reinterpret_cast<G_PTR(qsa_v2u32)>(row_scores + b_start));
+                } else if (b_start + 4u <= n_vis && align4) {
+                    G_PTR(uint32_t) row_u32 = reinterpret_cast<G_PTR(uint32_t)>(row_scores + b_start);
+                    row_u32[0] = pk0;
+                    row_u32[1] = pk1;
+                } else {
+                    if (b_start < n_vis) row_scores[b_start] = static_cast<uint16_t>(pk0 & 0xFFFFu);
+                    if (b_start + 1u < n_vis) row_scores[b_start + 1u] = static_cast<uint16_t>(pk0 >> 16);
+                    if (b_start + 2u < n_vis) row_scores[b_start + 2u] = static_cast<uint16_t>(pk1 & 0xFFFFu);
+                    if (b_start + 3u < n_vis) row_scores[b_start + 3u] = static_cast<uint16_t>(pk1 >> 16);
                 }
-            }
+            };
+            store4(b0 + b_base, sum_pk[mi][0], sum_pk[mi][1]);
+            store4(b0 + b_hi, sum_pk[mi][2], sum_pk[mi][3]);
         }
     }
 #endif
