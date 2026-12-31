@@ -9,6 +9,7 @@ const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const fitq2_projection = @import("fitq2_projection.zig");
 const pager_mod = @import("../../mem/expert_pager.zig");
+const moe_prefetch_policy = @import("../../mem/moe_prefetch_policy.zig");
 const weights = @import("weights.zig");
 
 pub const StaticPlacement = struct {
@@ -2712,4 +2713,198 @@ test "deepseek41 FITQ2 packed widths isolate live slots and both prefill overwri
         }
         try t.expect(cursor <= 2 * n * max);
     }
+}
+
+/// Host-side hysteresis and churn guard for FITQ2's GPU `LoanCache`.
+/// Wraps `#525`'s `SelfTuningOffloadControllerType` (EWMA frequency,
+/// `min_residency_steps`, `ColdHitTable` hysteresis, and `promote_margin`) to
+/// dynamically raise `DecodeStageOverlap.Options.min_uses` when bursty `c=4`
+/// or topic shifts try to thrash warm slots. Zero overhead when `has_cold` is
+/// false (static-resident fast path).
+pub const LoanCacheGuard = struct {
+    pub const MAX_LAYERS: usize = 40;
+    pub const MAX_EXPERTS: usize = 256;
+    pub const MAX_DYNAMIC_SLOTS: usize = abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS;
+    pub const Controller = moe_prefetch_policy.SelfTuningOffloadControllerType(
+        MAX_LAYERS,
+        MAX_EXPERTS,
+        MAX_DYNAMIC_SLOTS,
+    );
+
+    pub const Config = struct {
+        num_layers: usize = MAX_LAYERS,
+        experts_per_rank: usize,
+        dynamic_slots_per_layer: usize = MAX_DYNAMIC_SLOTS,
+        expert_page_bytes: u64 = 1,
+        base_min_uses: u8 = 1,
+        churn_boost_max: u8 = 4,
+        min_residency_steps: u32 = 8,
+        promote_margin: u32 = moe_prefetch_policy.EWMA_UNIT / 2,
+        min_cold_hits: u8 = 2,
+        ewma_decay_q16: u32 = moe_prefetch_policy.DEFAULT_EWMA_DECAY_Q16,
+        max_hit_age_steps: u32 = 64,
+        has_cold: bool = true,
+    };
+
+    ctrl: Controller = undefined,
+    base_min_uses: u8 = 1,
+    churn_boost_max: u8 = 4,
+    enabled: bool = false,
+
+    pub fn initInPlace(self: *LoanCacheGuard, cfg: Config) moe_prefetch_policy.OffloadBudgetError!void {
+        self.base_min_uses = cfg.base_min_uses;
+        self.churn_boost_max = cfg.churn_boost_max;
+        if (!cfg.has_cold or cfg.dynamic_slots_per_layer == 0) {
+            self.enabled = false;
+            return;
+        }
+        const dyn_slots = @min(cfg.dynamic_slots_per_layer, MAX_DYNAMIC_SLOTS);
+        const layer_bytes = std.math.mul(u64, @as(u64, dyn_slots), cfg.expert_page_bytes) catch return error.InvalidVramBudget;
+        const dyn_bytes = std.math.mul(u64, @as(u64, cfg.num_layers), layer_bytes) catch return error.InvalidVramBudget;
+        const budget: moe_prefetch_policy.RankExpertBudget = .{
+            .tp_world = 4,
+            .ep_world = 2,
+            .num_layers = cfg.num_layers,
+            .experts_per_rank = cfg.experts_per_rank,
+            .expert_page_bytes = cfg.expert_page_bytes,
+            .usable_vram_bytes = dyn_bytes,
+            .fixed_non_expert_bytes = 0,
+            .prefill_reserved_bytes = 0,
+            .decode_reserved_bytes = 0,
+            .reclaimable_prefill_bytes = 0,
+            .decode_stage_reserve_bytes = 0,
+            .static_slots_per_layer = 0,
+            .static_vram_bytes = 0,
+            .dynamic_slots_per_layer = dyn_slots,
+            .dynamic_vram_bytes = dyn_bytes,
+            .ram_experts_per_layer = cfg.experts_per_rank,
+            .ram_pool_bytes = 0,
+            .prefill_headroom_bytes = 0,
+            .decode_headroom_bytes = 0,
+            .fully_resident = false,
+        };
+        try self.ctrl.initInPlace(.{
+            .ewma_decay_q16 = cfg.ewma_decay_q16,
+            .min_cold_hits = cfg.min_cold_hits,
+            .max_hit_age_steps = cfg.max_hit_age_steps,
+            .min_residency_steps = cfg.min_residency_steps,
+            .promote_margin = cfg.promote_margin,
+        }, budget);
+        self.ctrl.applyPhaseHandoff(.{
+            .target_phase = .decode,
+            .reason = .reclaim_prefill_for_decode,
+            .target_dynamic_slots_per_layer = dyn_slots,
+            .slots_to_evict_per_layer = 0,
+            .slots_to_grant_per_layer = dyn_slots,
+            .invalidate_dynamic_tags = false,
+            .next_bank_generation = 0,
+            .must_drain_before_switch = false,
+            .prefill_scratch_reserved_bytes = 0,
+            .dynamic_slots_bytes = dyn_bytes,
+            .region_headroom_bytes = 0,
+        });
+        self.enabled = true;
+    }
+
+    pub fn init(allocator: std.mem.Allocator, cfg: Config) !*LoanCacheGuard {
+        const self = try allocator.create(LoanCacheGuard);
+        errdefer allocator.destroy(self);
+        try self.initInPlace(cfg);
+        return self;
+    }
+
+    pub fn deinit(self: *LoanCacheGuard, allocator: std.mem.Allocator) void {
+        allocator.destroy(self);
+    }
+
+    pub fn setStaticMask(self: *LoanCacheGuard, layer: usize, mask: []const u64) void {
+        if (!self.enabled) return;
+        self.ctrl.setStaticMask(layer, mask);
+    }
+
+    /// Evaluates one routed layer step and returns the effective GPU `min_uses`
+    /// threshold (`>= base_min_uses`). Returns `base_min_uses` immediately on
+    /// static-resident configurations (`enabled == false`).
+    pub fn observeAndGate(
+        self: *LoanCacheGuard,
+        layer: usize,
+        step_id: u32,
+        routed_eids: []const u32,
+        base_min_uses: u8,
+    ) u8 {
+        if (!self.enabled or routed_eids.len == 0) return base_min_uses;
+        const before = self.ctrl.telemetry;
+        var decisions: [MAX_DYNAMIC_SLOTS]moe_prefetch_policy.PromotionDecision = undefined;
+        _ = self.ctrl.evaluateDecodeStep(
+            layer,
+            step_id,
+            routed_eids,
+            .{ .max_promotions = self.ctrl.active_dynamic_slots },
+            &decisions,
+        );
+        const after = self.ctrl.telemetry;
+        const promoted = (after.fills_free -| before.fills_free) +| (after.promotions_evict -| before.promotions_evict);
+        if (promoted > 0) return base_min_uses;
+        const blocked_res = after.blocked_min_residency -| before.blocked_min_residency;
+        if (blocked_res > 0) {
+            return @max(base_min_uses, @min(@as(u8, 255), base_min_uses +| @min(self.churn_boost_max, 2)));
+        }
+        const blocked_hyst = after.blocked_hysteresis -| before.blocked_hysteresis;
+        const blocked_margin = after.blocked_margin -| before.blocked_margin;
+        if (blocked_hyst > 0 or blocked_margin > 0) {
+            return @max(base_min_uses, @min(@as(u8, 255), base_min_uses +| @min(self.churn_boost_max, 1)));
+        }
+        return base_min_uses;
+    }
+
+    pub fn snapshotTelemetry(self: *const LoanCacheGuard) moe_prefetch_policy.SelfTuneTelemetry {
+        return self.ctrl.telemetry;
+    }
+};
+
+test "LoanCacheGuard fast-path noop when static resident and hysteresis gating when offloaded" {
+    const t = std.testing;
+    const alloc = t.allocator;
+
+    // Static-resident fast path: zero work, returns base_min_uses untouched.
+    const static_guard = try LoanCacheGuard.init(alloc, .{
+        .num_layers = 2,
+        .experts_per_rank = 16,
+        .dynamic_slots_per_layer = 2,
+        .base_min_uses = 2,
+        .has_cold = false,
+    });
+    defer static_guard.deinit(alloc);
+    try t.expect(!static_guard.enabled);
+    try t.expectEqual(@as(u8, 2), static_guard.observeAndGate(0, 1, &.{ 0, 1, 2 }, 2));
+
+    // Offloaded guard: fills free slots at base_min_uses, then raises min_uses
+    // when cold one-off misses hit min_residency_steps and hysteresis.
+    const guard = try LoanCacheGuard.init(alloc, .{
+        .num_layers = 2,
+        .experts_per_rank = 16,
+        .dynamic_slots_per_layer = 2,
+        .expert_page_bytes = 4096,
+        .base_min_uses = 1,
+        .min_residency_steps = 4,
+        .min_cold_hits = 2,
+        .has_cold = true,
+    });
+    defer guard.deinit(alloc);
+    try t.expect(guard.enabled);
+    guard.setStaticMask(0, &.{0b1}); // expert 0 static
+
+    // Step 1: fill both free slots with cold experts 1 and 2 -> stays at base_min_uses.
+    try t.expectEqual(@as(u8, 1), guard.observeAndGate(0, 1, &.{ 0, 1, 2 }, 1));
+    // Step 2: one-off cold miss expert 3 while slots age 1 < min_residency_steps(4) -> boost by +2.
+    try t.expectEqual(@as(u8, 3), guard.observeAndGate(0, 2, &.{3}, 1));
+    // Step 6: slots now past min_residency_steps(4); first miss on expert 4 blocked by hysteresis -> +1.
+    try t.expectEqual(@as(u8, 2), guard.observeAndGate(0, 6, &.{4}, 1));
+    // Repeated hits on resident experts only -> base_min_uses.
+    try t.expectEqual(@as(u8, 1), guard.observeAndGate(0, 7, &.{ 0, 1, 2 }, 1));
+    const tel = guard.snapshotTelemetry();
+    try t.expect(tel.hits_static >= 2);
+    try t.expect(tel.fills_free == 2);
+    try t.expect(tel.blocked_min_residency >= 1);
+    try t.expect(tel.blocked_hysteresis >= 1);
 }
