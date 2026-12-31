@@ -269,12 +269,11 @@ __device__ __forceinline__ uint4 hi2_load_u4_slc(G_CPTR(uint4) __restrict__ p) {
 // ---------------------------------------------------------------------------
 
 __device__ __forceinline__ float kir_fwht_fast_sigmoid(float g) {
-#if defined(HIX2_RDNA)
-    const float e = hw_exp2_f32(-g * kLog2e);
-    return __builtin_amdgcn_rcpf(1.0f + e);
-#else
+    if constexpr (HIX2_IS_RDNA) {
+        const float e = hw_exp2_f32(-g * kLog2e);
+        return hw_rcpf_f32(1.0f + e);
+    }
     return 1.0f / (1.0f + expf(-g));
-#endif
 }
 
 template <uint32_t SwMode>

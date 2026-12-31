@@ -34,21 +34,12 @@ __device__ __forceinline__ void hix2_apply_rademacher8_aligned(float (&a)[8], ui
 
 template <int Mask>
 __device__ __forceinline__ float hix2_fwht_bfly_lane_f32(float a, uint32_t lane) {
-#if defined(HIX2_RDNA)
-    if constexpr (Mask == 1 || Mask == 2) {
+    if constexpr (HIX2_IS_RDNA && (Mask == 1 || Mask == 2)) {
         const uint32_t sign = ((lane & static_cast<uint32_t>(Mask)) != 0u) ? 0x80000000u : 0u;
         const float s = __uint_as_float(__float_as_uint(a) ^ sign);
-        float r;
-        if constexpr (Mask == 1) {
-            asm("v_add_f32_dpp %0, %1, %2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf"
-                : "=v"(r) : "v"(a), "v"(s));
-        } else {
-            asm("v_add_f32_dpp %0, %1, %2 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf"
-                : "=v"(r) : "v"(a), "v"(s));
-        }
-        return r;
+        if constexpr (Mask == 1) return hw_bfly_add_dpp_q1_f32(a, s);
+        return hw_bfly_add_dpp_q2_f32(a, s);
     }
-#endif
     const bool hi = (lane & static_cast<uint32_t>(Mask)) != 0u;
     const float p = hix2_shfl_xor_f32<Mask>(a);
     return hi ? (p - a) : (a + p);
@@ -56,15 +47,13 @@ __device__ __forceinline__ float hix2_fwht_bfly_lane_f32(float a, uint32_t lane)
 
 template <int Mask>
 __device__ __forceinline__ void hix2_fwht_bfly_step(float (&a)[4], uint32_t lane) {
-#if defined(HIX2_RDNA)
-    if constexpr (Mask == 1 || Mask == 2) {
+    if constexpr (HIX2_IS_RDNA && (Mask == 1 || Mask == 2)) {
         a[0] = hix2_fwht_bfly_lane_f32<Mask>(a[0], lane);
         a[1] = hix2_fwht_bfly_lane_f32<Mask>(a[1], lane);
         a[2] = hix2_fwht_bfly_lane_f32<Mask>(a[2], lane);
         a[3] = hix2_fwht_bfly_lane_f32<Mask>(a[3], lane);
         return;
     }
-#endif
     const bool hi = (lane & static_cast<uint32_t>(Mask)) != 0u;
     const float p0 = hix2_shfl_xor_f32<Mask>(a[0]);
     const float p1 = hix2_shfl_xor_f32<Mask>(a[1]);
@@ -145,15 +134,13 @@ __device__ __forceinline__ void hix2_fwht_block_wave32_regs(
 
 template <int Mask>
 __device__ __forceinline__ void hix2_fwht_bfly8_step(float (&a)[8], uint32_t lane) {
-#if defined(HIX2_RDNA)
-    if constexpr (Mask == 1 || Mask == 2) {
+    if constexpr (HIX2_IS_RDNA && (Mask == 1 || Mask == 2)) {
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             a[i] = hix2_fwht_bfly_lane_f32<Mask>(a[i], lane);
         }
         return;
     }
-#endif
     const bool hi = (lane & static_cast<uint32_t>(Mask)) != 0u;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
