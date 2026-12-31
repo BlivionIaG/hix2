@@ -4920,20 +4920,28 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
             }
         }
 
-        // Prefetch V half 0 after QK^T (sK is now dead!), overlapped with Softmax (saves 9 VGPRs vs prefetching both halves!).
-        uint4 v0_p0 = make_uint4(0u, 0u, 0u, 0u), v1_p0 = make_uint4(0u, 0u, 0u, 0u);
-        uint32_t vm_p0 = 0u;
+        // Prefetch V after QK^T (sK is now dead!), overlapped with Softmax!
+        uint4 v0_p[2], v1_p[2];
+        uint32_t vm_p[2];
         {
             uint32_t t_v0 = tid;
             asm("" : "+v"(t_v0));
             const uint32_t seg0 = t_v0 & 7u;
-            const uint32_t key = t_v0 >> 3;
-            if (key < tile_n) {
-                G_CPTR(uint8_t) v_rec = kv_bytes + (static_cast<uint64_t>(s_kp[key]) + pool_recs) * 288ull;
-                G_CPTR(uint4) v4 = reinterpret_cast<G_CPTR(uint4)>(v_rec + seg0 * 32u);
-                v0_p0 = v4[0];
-                v1_p0 = v4[1];
-                vm_p0 = *reinterpret_cast<G_CPTR(uint32_t)>(v_rec + 256u + seg0 * 4u);
+            const uint32_t k0_v = t_v0 >> 3;
+            #pragma unroll
+            for (uint32_t li = 0u; li < 2u; ++li) {
+                const uint32_t key = k0_v + li * 16u;
+                if (key < tile_n) {
+                    G_CPTR(uint8_t) v_rec = kv_bytes + (static_cast<uint64_t>(s_kp[key]) + pool_recs) * 288ull;
+                    G_CPTR(uint4) v4 = reinterpret_cast<G_CPTR(uint4)>(v_rec + seg0 * 32u);
+                    v0_p[li] = v4[0];
+                    v1_p[li] = v4[1];
+                    vm_p[li] = *reinterpret_cast<G_CPTR(uint32_t)>(v_rec + 256u + seg0 * 4u);
+                } else {
+                    v0_p[li] = make_uint4(0u, 0u, 0u, 0u);
+                    v1_p[li] = make_uint4(0u, 0u, 0u, 0u);
+                    vm_p[li] = 0u;
+                }
             }
         }
 
@@ -5005,7 +5013,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
         }
         hix2_lds_barrier();
 
-        // Transpose V (half 0 prefetched, half 1 loaded after barrier -> drops 9 VGPRs, stays <= 116v!)
+        // Transpose V (2 passes of 128 threads -> 32 keys in sV_i8_t)
         {
             auto xpose_v_half = [&](uint32_t li, uint4 v0, uint4 v1, uint32_t vm) __attribute__((always_inline)) {
                 uint32_t t_xv = tid;
@@ -5033,21 +5041,8 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_p1_br4_128t_impl(
                 }
                 sKV.s_v_meta_i8[seg8][v_key] = vm;
             };
-            xpose_v_half(0u, v0_p0, v1_p0, vm_p0);
-            uint4 v0_p1 = make_uint4(0u, 0u, 0u, 0u), v1_p1 = make_uint4(0u, 0u, 0u, 0u);
-            uint32_t vm_p1 = 0u;
-            uint32_t t_v1 = tid;
-            asm("" : "+v"(t_v1));
-            const uint32_t seg1 = t_v1 & 7u;
-            const uint32_t key1 = (t_v1 >> 3) + 16u;
-            if (key1 < tile_n) {
-                G_CPTR(uint8_t) v_rec = kv_bytes + (static_cast<uint64_t>(s_kp[key1]) + pool_recs) * 288ull;
-                G_CPTR(uint4) v4 = reinterpret_cast<G_CPTR(uint4)>(v_rec + seg1 * 32u);
-                v0_p1 = v4[0];
-                v1_p1 = v4[1];
-                vm_p1 = *reinterpret_cast<G_CPTR(uint32_t)>(v_rec + 256u + seg1 * 4u);
-            }
-            xpose_v_half(1u, v0_p1, v1_p1, vm_p1);
+            xpose_v_half(0u, v0_p[0], v1_p[0], vm_p[0]);
+            xpose_v_half(1u, v0_p[1], v1_p[1], vm_p[1]);
         }
         hix2_lds_barrier();
 
