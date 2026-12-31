@@ -660,6 +660,35 @@ pub const KvState = struct {
         return !sparse_bypass.mlaUseSparse(causal_rows, idx_topk);
     }
 
+    /// Returns true when the non-sharded indexer path can skip `wq_b`, RoPE,
+    /// i8 quant, and score GEMMs and let `hix2_ds41_indexer_topk_radix` emit
+    /// exact identity indices `[0..max_c_rows-1, -1..]` (and `cand=1` when
+    /// `is_cand_src` fits inside `cand_topk_blocks`). Matches the exact
+    /// score-free early exits in `dsv41_sparse_mla.hip`.
+    pub fn ds41ShouldBypassIndexer(
+        is_metal: bool,
+        check_index: bool,
+        has_parity_graph: bool,
+        has_radix_topk: bool,
+        use_cand: bool,
+        is_cand_src: bool,
+        prefill_shard: bool,
+        max_c_rows: u32,
+        idx_topk: u32,
+        cand_block_size: u32,
+        cand_topk_blocks: u32,
+    ) bool {
+        if (is_metal or check_index or has_parity_graph or !has_radix_topk) return false;
+        if (use_cand or prefill_shard or max_c_rows == 0) return false;
+        if (!ds41CanBypassIndexer(max_c_rows, idx_topk)) return false;
+        if (is_cand_src) {
+            if (cand_block_size == 0) return false;
+            const nblocks = (max_c_rows + cand_block_size - 1) / cand_block_size;
+            if (nblocks > cand_topk_blocks) return false;
+        }
+        return true;
+    }
+
     pub fn ringSubBatchTokens(n_ring_slots: usize, per_tok_keys: usize, m_tokens: u32) error{KvRingTooSmall}!u32 {
         if (m_tokens == 0 or per_tok_keys == 0) return m_tokens;
         if (n_ring_slots < per_tok_keys) return error.KvRingTooSmall;
@@ -7331,6 +7360,7 @@ pub const Runner = struct {
         can_record_patch: bool,
         patches_out: ?*std.ArrayList(DecodePatch),
         active_graph: *const ?aql_graph.AqlGraph,
+        bypass_indexer: bool,
     ) !void {
         const mc = &self.ranks[0].w.mc;
         const idx_heads = mc.indexer_n_heads;
@@ -7376,6 +7406,31 @@ pub const Runner = struct {
             const sub_cand_cnt_va: u64 = if (rk.cand_idx_cap > 0) rk.cand_cnt_va + @as(u64, cand_row) * 4 else 0;
             const sub_sel_va = out_sel_base + @as(u64, idx_m0) * idx_topk * 4;
             const sub_start_pos = slice_start_pos + idx_m0;
+
+            if (bypass_indexer and use_radix_topk and use_cand == 0) {
+                try self.sub(rk, rk.k.indexer_topk_radix.?, .{ sub_m, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerTopkRadixArgs{
+                    .scores_va = rk.scores_va,
+                    .out_indices_va = sub_sel_va,
+                    .out_cand_va = if (is_cand_src) sub_cand_va else 0,
+                    .in_cand_idx_va = 0,
+                    .in_cand_cnt_va = 0,
+                    .out_cand_idx_va = if (is_cand_src) sub_cand_idx_va else 0,
+                    .out_cand_cnt_va = if (is_cand_src) sub_cand_cnt_va else 0,
+                    .m_tokens = sub_m,
+                    .score_stride = max_c_rows,
+                    .start_pos = sub_start_pos,
+                    .ratio = ratio,
+                    .fixed_kv_len = max_c_rows,
+                    .topk = idx_topk,
+                    .candidate_blocks = if (is_cand_src) mc.candidate_topk_blocks else 0,
+                    .block_size = mc.candidate_block_size,
+                    .in_cand_stride = 0,
+                    .in_cand_len = 0,
+                    .out_cand_stride = if (is_cand_src) rk.cand_idx_cap else 0,
+                    .cand_mode = 0,
+                });
+                continue;
+            }
 
             const max_cand_blocks: u32 = if (mc.candidate_block_size > 0) (max_c_rows + mc.candidate_block_size - 1) / mc.candidate_block_size else 0;
             const use_w6a_crows: bool = mtl != null and self.is_metal and self.ranks.len == 1 and
@@ -10253,6 +10308,7 @@ pub const Runner = struct {
                                             false,
                                             null,
                                             &null_graph,
+                                            false,
                                         );
                                     }
                                 }
@@ -10309,11 +10365,24 @@ pub const Runner = struct {
                         cand_sharded_for_chunk = prefill_shard;
                     }
                     if (lay0_idx.is_index_source and max_c_rows0 > 0) {
-                        const solo = soloIndexEligible(self.fitq2_solo_index, self.ranks.len, m_tokens, max_c_rows0, start_pos + m_tokens, is_cand_src0) and
+                        const bypass_idx = KvState.ds41ShouldBypassIndexer(
+                            self.is_metal,
+                            self.fitq2_check_index,
+                            parity_graph != null,
+                            self.ranks[0].k.indexer_topk_radix != null,
+                            use_cand0,
+                            is_cand_src0,
+                            prefill_shard,
+                            max_c_rows0,
+                            idx_topk,
+                            mc.candidate_block_size,
+                            mc.candidate_topk_blocks,
+                        );
+                        const solo = !bypass_idx and soloIndexEligible(self.fitq2_solo_index, self.ranks.len, m_tokens, max_c_rows0, start_pos + m_tokens, is_cand_src0) and
                             self.tp_group != null and !self.is_metal and parity_graph == null and dropped == 0 and
                             total_rows == m_tokens and idx_heads == 32 and idx_dim == 128 and idx_topk == 512 and
                             self.ranks[0].idx_sel_shard_va != 0;
-                        const narrow = self.fitq2_narrow_index and !solo and !prefill_shard and !use_cand0 and
+                        const narrow = !bypass_idx and self.fitq2_narrow_index and !solo and !prefill_shard and !use_cand0 and
                             !self.is_metal and parity_graph == null and !self.fitq2_group_index and
                             dropped == 0 and total_rows == m_tokens and m_tokens >= 2 and (m_tokens <= 7 or (self.fitq2_solo9 and m_tokens == 9)) and
                             idx_heads == 32 and idx_dim == 128 and idx_topk == 512 and
@@ -10355,42 +10424,44 @@ pub const Runner = struct {
                                 // Keep the original projection width and reduction order at decode.
                                 // Only rotate and score the local contiguous rows. Quantization
                                 // writes them to local row zero, while masks keep global offsets.
-                                if (solo) {
-                                    try self.submitMat(rk, idxr.wq_b, rk.qr_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.q_idx_va);
-                                } else {
-                                    try self.submitMat(rk, idxr.wq_b, slice_qr_va, slice_x_i8_alt_va, slice_x_sc_alt_va, shard.m_loc, rk.q_idx_va);
-                                }
                                 const query = rk.q_idx_va + (if (solo) @as(u64, shard.m_start) * idx_heads * idx_dim * 2 else 0);
-                                try self.sub(rk, rk.k.rope_partial, .{ idx_heads, shard.m_loc, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
-                                    .x_va = query,
-                                    .m_tokens = shard.m_loc,
-                                    .n_heads = idx_heads,
-                                    .head_dim = idx_dim,
-                                    .rope_dim = mc.qk_rope_head_dim,
-                                    .start_pos = slice_start_pos,
-                                    .pos_stride = 1,
-                                    .inverse = 0,
-                                    .compressed = 1,
-                                    .orig_max_pos = mc.rope_compress_orig_max_pos,
-                                    .theta = mc.compress_rope_theta,
-                                    .factor = mc.rope_compress_factor,
-                                    .beta_fast = mc.rope_compress_beta_fast,
-                                    .beta_slow = mc.rope_compress_beta_slow,
-                                    .pad0 = 0,
-                                });
-                                if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
-
                                 const use_i8_idx_now = !self.is_metal and rk.use_i8_idx and idx_dim == 128 and idx_heads <= 32 and rkv.index_k_i8_vas[kv_owner] != 0 and rk.q_idx_i8_va != 0;
-                                if (use_i8_idx_now) {
-                                    try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (shard.m_loc * idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
-                                        .src_f16_va = query,
-                                        .dst_i8_va = rk.q_idx_i8_va,
-                                        .dst_sc_va = rk.q_idx_sc_va,
-                                        .n_rows = shard.m_loc * idx_heads,
+                                if (!bypass_idx) {
+                                    if (solo) {
+                                        try self.submitMat(rk, idxr.wq_b, rk.qr_va, rk.x_i8_alt_va, rk.x_sc_alt_va, m_tokens, rk.q_idx_va);
+                                    } else {
+                                        try self.submitMat(rk, idxr.wq_b, slice_qr_va, slice_x_i8_alt_va, slice_x_sc_alt_va, shard.m_loc, rk.q_idx_va);
+                                    }
+                                    try self.sub(rk, rk.k.rope_partial, .{ idx_heads, shard.m_loc, 1 }, .{ 32, 1, 1 }, abi.Hix2Ds41RopeArgs{
+                                        .x_va = query,
+                                        .m_tokens = shard.m_loc,
+                                        .n_heads = idx_heads,
                                         .head_dim = idx_dim,
-                                        .src_stride = idx_dim,
+                                        .rope_dim = mc.qk_rope_head_dim,
+                                        .start_pos = slice_start_pos,
+                                        .pos_stride = 1,
+                                        .inverse = 0,
+                                        .compressed = 1,
+                                        .orig_max_pos = mc.rope_compress_orig_max_pos,
+                                        .theta = mc.compress_rope_theta,
+                                        .factor = mc.rope_compress_factor,
+                                        .beta_fast = mc.rope_compress_beta_fast,
+                                        .beta_slow = mc.rope_compress_beta_slow,
                                         .pad0 = 0,
                                     });
+                                    if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .rope_pos });
+
+                                    if (use_i8_idx_now) {
+                                        try self.sub(rk, rk.k.indexer_quant_i8.?, .{ (shard.m_loc * idx_heads + 7) / 8, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41IndexerQuantI8Args{
+                                            .src_f16_va = query,
+                                            .dst_i8_va = rk.q_idx_i8_va,
+                                            .dst_sc_va = rk.q_idx_sc_va,
+                                            .n_rows = shard.m_loc * idx_heads,
+                                            .head_dim = idx_dim,
+                                            .src_stride = idx_dim,
+                                            .pad0 = 0,
+                                        });
+                                    }
                                 }
                                 if (narrow and !use_i8_idx_now) return error.InvalidArgs;
                                 try self.submitIndexerScoreAndTopk(
@@ -10409,6 +10480,7 @@ pub const Runner = struct {
                                     can_record_patch,
                                     patches_out,
                                     active_graph,
+                                    bypass_idx,
                                 );
                             }
                             if (shard_idx_now) {
@@ -16731,4 +16803,25 @@ test "C1 nine requires TP4 and wide scratch" {
     try std.testing.expect(!Runner.allowSoloNine(true, 2, 9, 24, true));
     try std.testing.expect(!Runner.allowSoloNine(true, 4, 9, 8, true));
     try std.testing.expect(!Runner.allowSoloNine(true, 4, 9, 24, false));
+}
+
+test "ds41ShouldBypassIndexer matches score-free topk_radix identity exits" {
+    const t = std.testing;
+    // Healthy non-cand layer at causal_rows <= idx_topk: bypass enabled.
+    try t.expect(KvState.ds41ShouldBypassIndexer(false, false, false, true, false, false, false, 1, 512, 64, 8));
+    try t.expect(KvState.ds41ShouldBypassIndexer(false, false, false, true, false, false, false, 512, 512, 64, 8));
+    // Boundary: causal_rows > idx_topk must run full scorer.
+    try t.expect(!KvState.ds41ShouldBypassIndexer(false, false, false, true, false, false, false, 513, 512, 64, 8));
+    try t.expect(!KvState.ds41ShouldBypassIndexer(false, false, false, true, false, false, false, 0, 512, 64, 8));
+    // Candidate source allowed iff nblocks <= cand_topk_blocks.
+    try t.expect(KvState.ds41ShouldBypassIndexer(false, false, false, true, false, true, false, 512, 512, 64, 8));
+    try t.expect(!KvState.ds41ShouldBypassIndexer(false, false, false, true, false, true, false, 512, 512, 64, 7));
+    try t.expect(!KvState.ds41ShouldBypassIndexer(false, false, false, true, false, true, false, 512, 512, 0, 8));
+    // Guard rails: metal, check_index, parity_graph, no radix kernel, use_cand, prefill_shard.
+    try t.expect(!KvState.ds41ShouldBypassIndexer(true, false, false, true, false, false, false, 128, 512, 64, 8));
+    try t.expect(!KvState.ds41ShouldBypassIndexer(false, true, false, true, false, false, false, 128, 512, 64, 8));
+    try t.expect(!KvState.ds41ShouldBypassIndexer(false, false, true, true, false, false, false, 128, 512, 64, 8));
+    try t.expect(!KvState.ds41ShouldBypassIndexer(false, false, false, false, false, false, false, 128, 512, 64, 8));
+    try t.expect(!KvState.ds41ShouldBypassIndexer(false, false, false, true, true, false, false, 128, 512, 64, 8));
+    try t.expect(!KvState.ds41ShouldBypassIndexer(false, false, false, true, false, false, true, 128, 512, 64, 8));
 }
