@@ -3853,7 +3853,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                     }
                 }
                 const float qs = qs_16 + hix2_qsa_dpp_row_xor_f32<1>(qs_16);
-                const float q_max = fmaxf(q_max_16, hix2_qsa_dpp_row_xor_f32<1>(q_max_16));
+                const float q_max = hix2_qsa_dpp_row_max_f32<1>(q_max_16);
                 q_sum_tmp[p] = qs;
                 q_sc_tmp[p] = q_max * (1.0f / 127.0f);
                 const float inv_q = (q_max > 0.0f) ? (127.0f * __builtin_amdgcn_rcpf(q_max)) : 0.0f;
@@ -4227,9 +4227,9 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                     sv[kb] = v;
                     mx = fmaxf(mx, v);
                 }
-                mx = fmaxf(mx, hix2_qsa_dpp_row_xor_f32<2>(mx));
-                mx = fmaxf(mx, hix2_qsa_dpp_row_xor_f32<4>(mx));
-                mx = fmaxf(mx, hix2_qsa_dpp_row_xor_f32<8>(mx));
+                mx = hix2_qsa_dpp_row_max_f32<2>(mx);
+                mx = hix2_qsa_dpp_row_max_f32<4>(mx);
+                mx = hix2_qsa_dpp_row_max_f32<8>(mx);
 
                 float o_scale_mine = 1.0f;
                 float pv[4] = {0.f, 0.f, 0.f, 0.f};
@@ -4470,7 +4470,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                         const float inv_p = 126.9999f * __builtin_amdgcn_rcpf(max_p);
                         #pragma unroll
                         for (uint32_t q = 0u; q < 8u; ++q) {
-                            uint32_t pq = br4_pack_i8x4(p_h2[q * 2u], p_h2[q * 2u + 1u], inv_p);
+                            uint32_t pq = hix2_qsa_pack_i8x4_f16x2(p_h2[q * 2u], p_h2[q * 2u + 1u], inv_p);
                             asm volatile("" : "+v"(pq));
                             p0_i8[q] = pq;
                         }
