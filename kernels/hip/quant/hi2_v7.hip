@@ -2234,40 +2234,28 @@ __device__ __forceinline__ void v7_gemv_plain8_sk_run(Hix2Hi2V7MatmulArgs args) 
             const bool has_nxt = (kt + kStepKt < n_kt);
             wp += w_step_u4;
             hix2_kir::kir_u32x4 wv_nxt = wv_cur;
-            if (has_nxt) wv_nxt = load_wv(wp);
             if constexpr (BM >= 4) {
                 #pragma unroll
-                for (int mb = 0; mb < BM; mb += 4) {
+                for (int mb = 0; mb < BM; mb += 2) {
                     const uint4 x0 = x_u4[x_off[mb + 0] + kt];
                     const uint4 x1 = x_u4[x_off[mb + 1] + kt];
-                    const uint4 x2 = x_u4[x_off[mb + 2] + kt];
-                    const uint4 x3 = x_u4[x_off[mb + 3] + kt];
+                    if (mb + 2 == BM && has_nxt) wv_nxt = load_wv(wp);
                     int32_t d0 = hix2_kir::kir_dot4_i8(wv_cur[0], x0.x, acc[mb + 0]);
                     int32_t d1 = hix2_kir::kir_dot4_i8(wv_cur[0], x1.x, acc[mb + 1]);
-                    int32_t d2 = hix2_kir::kir_dot4_i8(wv_cur[0], x2.x, acc[mb + 2]);
-                    int32_t d3 = hix2_kir::kir_dot4_i8(wv_cur[0], x3.x, acc[mb + 3]);
                     d0 = hix2_kir::kir_dot4_i8(wv_cur[1], x0.y, d0);
                     d1 = hix2_kir::kir_dot4_i8(wv_cur[1], x1.y, d1);
-                    d2 = hix2_kir::kir_dot4_i8(wv_cur[1], x2.y, d2);
-                    d3 = hix2_kir::kir_dot4_i8(wv_cur[1], x3.y, d3);
                     d0 = hix2_kir::kir_dot4_i8(wv_cur[2], x0.z, d0);
                     d1 = hix2_kir::kir_dot4_i8(wv_cur[2], x1.z, d1);
-                    d2 = hix2_kir::kir_dot4_i8(wv_cur[2], x2.z, d2);
-                    d3 = hix2_kir::kir_dot4_i8(wv_cur[2], x3.z, d3);
                     acc[mb + 0] = hix2_kir::kir_dot4_i8(wv_cur[3], x0.w, d0);
                     acc[mb + 1] = hix2_kir::kir_dot4_i8(wv_cur[3], x1.w, d1);
-                    acc[mb + 2] = hix2_kir::kir_dot4_i8(wv_cur[3], x2.w, d2);
-                    acc[mb + 3] = hix2_kir::kir_dot4_i8(wv_cur[3], x3.w, d3);
                 }
             } else {
-                #pragma unroll
-                for (int mi = 0; mi < BM; ++mi) {
-                    const uint4 xv = x_u4[x_off[mi] + kt];
-                    int32_t d = hix2_kir::kir_dot4_i8(wv_cur[0], xv.x, acc[mi]);
-                    d = hix2_kir::kir_dot4_i8(wv_cur[1], xv.y, d);
-                    d = hix2_kir::kir_dot4_i8(wv_cur[2], xv.z, d);
-                    acc[mi] = hix2_kir::kir_dot4_i8(wv_cur[3], xv.w, d);
-                }
+                const uint4 xv = x_u4[x_off[0] + kt];
+                if (has_nxt) wv_nxt = load_wv(wp);
+                int32_t d = hix2_kir::kir_dot4_i8(wv_cur[0], xv.x, acc[0]);
+                d = hix2_kir::kir_dot4_i8(wv_cur[1], xv.y, d);
+                d = hix2_kir::kir_dot4_i8(wv_cur[2], xv.z, d);
+                acc[0] = hix2_kir::kir_dot4_i8(wv_cur[3], xv.w, d);
             }
             wv_cur = wv_nxt;
         }
