@@ -1980,7 +1980,7 @@ void hix2_p2p_ti8_rs_f16(Hix2P2pTi8PhaseArgs args) {
                 const uint4 sv = s_sc4[t];
                 __builtin_nontemporal_store(v4u32{sv.x, sv.y, sv.z, sv.w}, dsc4 + (g0 >> 3) + t);
             }
-            if (g0 + 128u < gB) __syncthreads();
+            if (g0 + 128u < gB || s + 1u < 3u) __syncthreads();
         }
     }
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
