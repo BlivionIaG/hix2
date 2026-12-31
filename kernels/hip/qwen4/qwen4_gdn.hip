@@ -3168,47 +3168,58 @@ void hix2_qwen4_gdn_chunk_scan_32_nt_f32(Hix2Qwen4GdnChunkScanArgs args) {
     }
 }
 
+struct GdnChunkScanT32Smem {
+    union {
+        uint32_t s_w_h2[32][72];
+        uint32_t s_kend_v4[4][4][32][4]; // 8192B <= 9216B
+    };
+    uint32_t s_qeff_h2[32][72];
+    uint32_t s_state_h2[32][72];
+    float s_uv_t[32][36];
+    union {
+        float s_oi[32][36];
+        uint32_t s_uv_h2[32][20]; // 2560B <= 4608B
+    };
+    float s_ksc[32];
+    float s_red[8];
+    float s_uv_red[8];
+};
+
+// 32-row tile per CTA (grid = (hv, 4), block = 256):
+//   - Cuts redundant w/qeff/kend global loads 2x (8x -> 4x)
+//   - Coalesces uv/oi/y into single full-cacheline float4 ops (32 rows x 32 floats)
+//   - Runs 32 CTAs on 36 CUs (<= 1 CTA/CU, avoiding 4-CTA/WGP thrashing on RDNA1)
 template <bool NtState>
-__device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_32_t16_w256_impl(
+__device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_32_t32_w256_impl(
     Hix2Qwen4GdnChunkScanArgs args,
-    GdnChunkScanSmem<32u, NtState>& shared) {
+    GdnChunkScanT32Smem& sh) {
     const uint32_t hv = static_cast<uint32_t>(blockIdx.x);
     const uint32_t tile = static_cast<uint32_t>(blockIdx.y);
     const uint32_t M = args.m_tokens;
-    if (hv >= args.num_v_heads || tile >= 8u || M == 0u || args.head_dim != 128u) return;
+    if (hv >= args.num_v_heads || tile >= 4u || M == 0u || args.head_dim != 128u) return;
 
     constexpr uint32_t BT = 32u;
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const uint32_t wave_r = wave >> 1;      // 0..3 -> 4 state rows/wave
-    const uint32_t wave_c = wave & 1u;      // 0..1 -> cols {0,1} or {2,3} within each lane's 4-col quad
-    const uint32_t j_base = tile * 16u;
-    const uint32_t s_r0 = wave_r * 4u;
-    const uint32_t s_c0 = lane * 4u + wave_c * 2u;
-
-    auto& smem = shared.smem;
-    auto& s_state_h2 = shared.s_state_h2;
-    auto& s_uv_t = shared.s_uv_t;
-    auto& s_oi = shared.s_oi;
-    auto& s_ksc = shared.s_ksc;
-    auto& s_red = shared.s_red;
-    auto& s_uv_red = shared.s_uv_red;
+    const uint32_t j_base = tile * 32u;
+    const uint32_t s_r0 = wave * 4u;
+    const uint32_t s_c0 = lane * 4u;
 
     const bool do_update = (args.update_state & HIX2_QWEN4_GDN_UPDATE_BIT) != 0u;
     G_PTR(float) state_tile = reinterpret_cast<G_PTR(float)>(args.state_io_va) +
                               (static_cast<uint64_t>(hv) * 128u + j_base) * 128u;
-    float s_reg[4][2];
+    f32x4 s_reg[4];
     #pragma unroll
     for (uint32_t r = 0u; r < 4u; ++r) {
         G_CPTR(float) row_p = state_tile + static_cast<uint64_t>(s_r0 + r) * 128u + s_c0;
         if constexpr (NtState) {
             s_reg[r][0] = __builtin_nontemporal_load(row_p + 0u);
             s_reg[r][1] = __builtin_nontemporal_load(row_p + 1u);
+            s_reg[r][2] = __builtin_nontemporal_load(row_p + 2u);
+            s_reg[r][3] = __builtin_nontemporal_load(row_p + 3u);
         } else {
-            const float2 v = *reinterpret_cast<G_CPTR(float2)>(row_p);
-            s_reg[r][0] = v.x;
-            s_reg[r][1] = v.y;
+            s_reg[r] = *reinterpret_cast<G_CPTR(f32x4)>(row_p);
         }
     }
 
@@ -3217,19 +3228,22 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_32_t16_w256_impl(
         #pragma unroll
         for (uint32_t r = 0u; r < 4u; ++r) {
             amax = fmaxf(amax, fmaxf(fabsf(s_reg[r][0]), fabsf(s_reg[r][1])));
+            amax = fmaxf(amax, fmaxf(fabsf(s_reg[r][2]), fabsf(s_reg[r][3])));
         }
         amax = hix2_wave_max_f32(amax);
-        if (lane == 0u) s_red[wave] = amax;
+        if (lane == 0u) sh.s_red[wave] = amax;
         hix2_kir::kir_lds_barrier();
-        const float am0 = fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
-        const float am1 = fmaxf(fmaxf(s_red[4], s_red[5]), fmaxf(s_red[6], s_red[7]));
+        const float am0 = fmaxf(fmaxf(sh.s_red[0], sh.s_red[1]), fmaxf(sh.s_red[2], sh.s_red[3]));
+        const float am1 = fmaxf(fmaxf(sh.s_red[4], sh.s_red[5]), fmaxf(sh.s_red[6], sh.s_red[7]));
         const float tile_amax = fmaxf(am0, am1);
         const float sc = (tile_amax > 1.0e-30f) ? (1.0f / tile_amax) : 1.0f;
         const float inv_sc = (tile_amax > 1.0e-30f) ? tile_amax : 1.0f;
-        const uint32_t half_c = lane * 2u + wave_c;
+        const uint32_t half_c = lane * 2u;
         #pragma unroll
         for (uint32_t r = 0u; r < 4u; ++r) {
-            s_state_h2[s_r0 + r][half_c] = hix2_pack_h2_bits(s_reg[r][0] * sc, s_reg[r][1] * sc);
+            const uint32_t pk0 = hix2_pack_h2_bits(s_reg[r][0] * sc, s_reg[r][1] * sc);
+            const uint32_t pk1 = hix2_pack_h2_bits(s_reg[r][2] * sc, s_reg[r][3] * sc);
+            *reinterpret_cast<uint2*>(&sh.s_state_h2[s_r0 + r][half_c]) = make_uint2(pk0, pk1);
         }
         return inv_sc;
     };
@@ -3252,14 +3266,14 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_32_t16_w256_impl(
     const uint32_t k_half = lane & 1u;
     const uint32_t j_grp = (lane >> 1) & 3u;
     const uint32_t t_grp = lane >> 3;
-
     const uint32_t lt0 = tid >> 4;          // 0..15 (2 rows/thread covers 32)
     const uint32_t lkw4 = (tid & 15u) * 4u;
-    const uint32_t ke_tp0 = tid >> 4;       // 0..15 (1 even/odd pair/thread covers 32)
+    const uint32_t uv_t = tid >> 3;         // 0..31 (all 32 rows in 1 float4!)
+    const uint32_t uv_c4 = (tid & 7u) * 4u; // 0,4,..,28 (128B full cacheline)
+    const uint32_t ke_tp0 = tid >> 4;       // 0..15
     const uint32_t ke_kb = tid & 15u;       // 0..15
     const uint32_t ke_ln0 = ke_kb * 2u;
     const uint32_t ke_ln1 = ke_ln0 + 1u;
-    const uint32_t k_off_c = wave_c * 2u;   // 0 or 2
 
     for (uint32_t c = 0u; c < num_chunks; ++c) {
         const uint32_t c_start = c * BT;
@@ -3267,8 +3281,6 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_32_t16_w256_impl(
 
         uint4 w_tmp[2];
         uint4 q_tmp[2];
-        float uv_tmp[2];
-        float oi_tmp[2];
         #pragma unroll
         for (uint32_t b = 0u; b < 2u; ++b) {
             const uint32_t t = lt0 + b * 16u;
@@ -3276,59 +3288,64 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_32_t16_w256_impl(
                 const uint32_t row_off = (c_start + t) * 64u + lkw4;
                 w_tmp[b] = *reinterpret_cast<G_CPTR(uint4)>(w_head_h2 + row_off);
                 q_tmp[b] = *reinterpret_cast<G_CPTR(uint4)>(qeff_head_h2 + row_off);
-                const uint32_t tok_col = (c_start + t) * 128u + j_base + (tid & 15u);
-                uv_tmp[b] = uv_head[tok_col];
-                oi_tmp[b] = ointra_head[tok_col];
             } else {
                 w_tmp[b] = make_uint4(0u, 0u, 0u, 0u);
                 q_tmp[b] = make_uint4(0u, 0u, 0u, 0u);
-                uv_tmp[b] = 0.0f;
-                oi_tmp[b] = 0.0f;
             }
         }
+        f32x4 uv4 = f32x4{0.0f, 0.0f, 0.0f, 0.0f};
+        f32x4 oi4 = f32x4{0.0f, 0.0f, 0.0f, 0.0f};
+        if (uv_t < c_len) {
+            const uint32_t tok_col = (c_start + uv_t) * 128u + j_base + uv_c4;
+            uv4 = *reinterpret_cast<G_CPTR(f32x4)>(uv_head + tok_col);
+            oi4 = *reinterpret_cast<G_CPTR(f32x4)>(ointra_head + tok_col);
+        }
         const float ksc_t = (tid < BT && tid < c_len) ? kend_sc_head[c_start + tid] : 0.0f;
-        const uint32_t uv_col = tid & 15u;
         #pragma unroll
         for (uint32_t b = 0u; b < 2u; ++b) {
             const uint32_t t = lt0 + b * 16u;
-            *reinterpret_cast<uint4*>(&smem.s_w_h2[t][lkw4]) = w_tmp[b];
-            *reinterpret_cast<uint4*>(&smem.s_qeff_h2[t][lkw4]) = q_tmp[b];
-            s_uv_t[uv_col][t] = uv_tmp[b];
-            s_oi[t][uv_col] = oi_tmp[b];
+            *reinterpret_cast<uint4*>(&sh.s_w_h2[t][lkw4]) = w_tmp[b];
+            *reinterpret_cast<uint4*>(&sh.s_qeff_h2[t][lkw4]) = q_tmp[b];
         }
-        if (tid < BT) s_ksc[tid] = ksc_t;
+        *reinterpret_cast<f32x4*>(&sh.s_oi[uv_t][uv_c4]) = oi4;
+        #pragma unroll
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            sh.s_uv_t[uv_c4 + e][uv_t] = uv4[e];
+        }
+        if (tid < BT) sh.s_ksc[tid] = ksc_t;
         hix2_kir::kir_lds_barrier();
 
-        // 1 token per thread (8 waves x 4 t_grp = 32 tokens).
+        // 1 token/thread across 32 rows of S (8 waves x 4 t_grp = 32 tokens).
+        // wm and qm are reused across all 8 state rows per thread (2x reuse vs t16!).
         const uint32_t t0 = wave * 4u + t_grp;
-        float accW[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float accQ[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float accW[8] = {0};
+        float accQ[8] = {0};
         #pragma nounroll
         for (uint32_t p = 0u; p < 8u; ++p) {
             const uint32_t kw = p * 8u + k_half * 4u;
-            const uint4 wm = *reinterpret_cast<const uint4*>(&smem.s_w_h2[t0][kw]);
-            const uint4 qm = *reinterpret_cast<const uint4*>(&smem.s_qeff_h2[t0][kw]);
+            const uint4 wm = *reinterpret_cast<const uint4*>(&sh.s_w_h2[t0][kw]);
+            const uint4 qm = *reinterpret_cast<const uint4*>(&sh.s_qeff_h2[t0][kw]);
             #pragma unroll
-            for (uint32_t r = 0u; r < 4u; ++r) {
-                const uint4 sr = *reinterpret_cast<const uint4*>(&s_state_h2[j_grp + r * 4u][kw]);
+            for (uint32_t r = 0u; r < 8u; ++r) {
+                const uint4 sr = *reinterpret_cast<const uint4*>(&sh.s_state_h2[j_grp + r * 4u][kw]);
                 __builtin_amdgcn_sched_barrier(0);
                 hix2_kir::kir_dot_u4_pair_f16(wm, sr, accW[r], qm, sr, accQ[r]);
             }
             __builtin_amdgcn_sched_barrier(0);
         }
         #pragma unroll
-        for (uint32_t r = 0u; r < 4u; ++r) {
+        for (uint32_t r = 0u; r < 8u; ++r) {
             accW[r] += hix2_shfl_xor_f32<1>(accW[r]);
             accQ[r] += hix2_shfl_xor_f32<1>(accQ[r]);
             const uint32_t jr = j_grp + r * 4u;
             if (k_half == 0u && t0 < c_len) {
-                s_uv_t[jr][t0] -= accW[r] * inv_s_scale;
-                s_oi[t0][jr] += accQ[r] * inv_s_scale;
+                sh.s_uv_t[jr][t0] -= accW[r] * inv_s_scale;
+                sh.s_oi[t0][jr] += accQ[r] * inv_s_scale;
             }
         }
         hix2_kir::kir_lds_barrier();
 
-        // Overlap 1 even/odd K_end pair load + 2-row Y store.
+        // Overlap 1 even/odd K_end pair load + 1 coalesced float4 Y store.
         const float dec_c = decay_head[c];
         const uint32_t te = ke_tp0 * 2u;
         const uint32_t to = te + 1u;
@@ -3336,84 +3353,94 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_32_t16_w256_impl(
         uint4 ke_o = make_uint4(0u, 0u, 0u, 0u);
         if (te < c_len) ke_e = *reinterpret_cast<G_CPTR(uint4)>(kend_q_head_h2 + ((c_start + te) * 64u + ke_kb * 4u));
         if (to < c_len) ke_o = *reinterpret_cast<G_CPTR(uint4)>(kend_q_head_h2 + ((c_start + to) * 64u + ke_kb * 4u));
-        #pragma unroll
-        for (uint32_t b = 0u; b < 2u; ++b) {
-            const uint32_t t = lt0 + b * 16u;
-            if (t < c_len) {
-                y_head[(c_start + t) * y_tok_stride + uv_col] = s_oi[t][uv_col];
-            }
+        if (uv_t < c_len) {
+            *reinterpret_cast<G_PTR(f32x4)>(y_head + (c_start + uv_t) * y_tok_stride + uv_c4) =
+                *reinterpret_cast<const f32x4*>(&sh.s_oi[uv_t][uv_c4]);
         }
         {
             const uint32_t tb4 = ke_tp0 >> 2;
             const uint32_t u = ke_tp0 & 3u;
-            smem.s_kend_v4[tb4][0][ke_ln0][u] = (ke_e.x & 0xFFFFu) | (ke_o.x << 16);
-            smem.s_kend_v4[tb4][1][ke_ln0][u] = (ke_e.x >> 16)    | (ke_o.x & 0xFFFF0000u);
-            smem.s_kend_v4[tb4][2][ke_ln0][u] = (ke_e.y & 0xFFFFu) | (ke_o.y << 16);
-            smem.s_kend_v4[tb4][3][ke_ln0][u] = (ke_e.y >> 16)    | (ke_o.y & 0xFFFF0000u);
-            smem.s_kend_v4[tb4][0][ke_ln1][u] = (ke_e.z & 0xFFFFu) | (ke_o.z << 16);
-            smem.s_kend_v4[tb4][1][ke_ln1][u] = (ke_e.z >> 16)    | (ke_o.z & 0xFFFF0000u);
-            smem.s_kend_v4[tb4][2][ke_ln1][u] = (ke_e.w & 0xFFFFu) | (ke_o.w << 16);
-            smem.s_kend_v4[tb4][3][ke_ln1][u] = (ke_e.w >> 16)    | (ke_o.w & 0xFFFF0000u);
+            sh.s_kend_v4[tb4][0][ke_ln0][u] = (ke_e.x & 0xFFFFu) | (ke_o.x << 16);
+            sh.s_kend_v4[tb4][1][ke_ln0][u] = (ke_e.x >> 16)    | (ke_o.x & 0xFFFF0000u);
+            sh.s_kend_v4[tb4][2][ke_ln0][u] = (ke_e.y & 0xFFFFu) | (ke_o.y << 16);
+            sh.s_kend_v4[tb4][3][ke_ln0][u] = (ke_e.y >> 16)    | (ke_o.y & 0xFFFF0000u);
+            sh.s_kend_v4[tb4][0][ke_ln1][u] = (ke_e.z & 0xFFFFu) | (ke_o.z << 16);
+            sh.s_kend_v4[tb4][1][ke_ln1][u] = (ke_e.z >> 16)    | (ke_o.z & 0xFFFF0000u);
+            sh.s_kend_v4[tb4][2][ke_ln1][u] = (ke_e.w & 0xFFFFu) | (ke_o.w << 16);
+            sh.s_kend_v4[tb4][3][ke_ln1][u] = (ke_e.w >> 16)    | (ke_o.w & 0xFFFF0000u);
         }
         __builtin_amdgcn_sched_barrier(0);
 
         const uint32_t uv_pr = tid >> 4;    // 0..15
         const uint32_t uv_pt = tid & 15u;   // 0..15
         const uint32_t ut2 = uv_pt * 2u;
-        const float uv_a0 = s_uv_t[uv_pr][ut2] * s_ksc[ut2];
-        const float uv_a1 = s_uv_t[uv_pr][ut2 + 1u] * s_ksc[ut2 + 1u];
-        float uv_am = hix2_wave_max_f32(fmaxf(fabsf(uv_a0), fabsf(uv_a1)));
-        if (lane == 0u) s_uv_red[wave] = uv_am;
+        const float ks0 = sh.s_ksc[ut2];
+        const float ks1 = sh.s_ksc[ut2 + 1u];
+        const float uv_a0 = sh.s_uv_t[uv_pr][ut2] * ks0;
+        const float uv_a1 = sh.s_uv_t[uv_pr][ut2 + 1u] * ks1;
+        const float uv_b0 = sh.s_uv_t[uv_pr + 16u][ut2] * ks0;
+        const float uv_b1 = sh.s_uv_t[uv_pr + 16u][ut2 + 1u] * ks1;
+        float uv_am = fmaxf(fmaxf(fabsf(uv_a0), fabsf(uv_a1)), fmaxf(fabsf(uv_b0), fabsf(uv_b1)));
+        uv_am = hix2_wave_max_f32(uv_am);
+        if (lane == 0u) sh.s_uv_red[wave] = uv_am;
         #pragma unroll
         for (uint32_t r = 0u; r < 4u; ++r) {
-            s_reg[r][0] *= dec_c;
-            s_reg[r][1] *= dec_c;
+            s_reg[r] *= dec_c;
         }
         hix2_kir::kir_lds_barrier();
 
-        const float um0 = fmaxf(fmaxf(s_uv_red[0], s_uv_red[1]), fmaxf(s_uv_red[2], s_uv_red[3]));
-        const float um1 = fmaxf(fmaxf(s_uv_red[4], s_uv_red[5]), fmaxf(s_uv_red[6], s_uv_red[7]));
+        const float um0 = fmaxf(fmaxf(sh.s_uv_red[0], sh.s_uv_red[1]), fmaxf(sh.s_uv_red[2], sh.s_uv_red[3]));
+        const float um1 = fmaxf(fmaxf(sh.s_uv_red[4], sh.s_uv_red[5]), fmaxf(sh.s_uv_red[6], sh.s_uv_red[7]));
         const float u_ta = fmaxf(um0, um1);
         if (u_ta == 0.0f) {
             // Keep decayed s_reg intact.
         } else if (u_ta > 1.0e-30f && u_ta < 1.0e30f) {
             const float u_sc = 1.0f / u_ta;
-            uint32_t (*s_uv_h2)[20] = reinterpret_cast<uint32_t (*)[20]>(s_oi);
-            s_uv_h2[uv_pr][uv_pt] = hix2_pack_h2_bits(uv_a0 * u_sc, uv_a1 * u_sc);
+            sh.s_uv_h2[uv_pr][uv_pt] = hix2_pack_h2_bits(uv_a0 * u_sc, uv_a1 * u_sc);
+            sh.s_uv_h2[uv_pr + 16u][uv_pt] = hix2_pack_h2_bits(uv_b0 * u_sc, uv_b1 * u_sc);
             hix2_kir::kir_lds_barrier();
-            float dlt[4][2] = {{0}};
+            float dlt[4][4] = {{0}};
             const uint32_t tb4_end = (((c_len + 1u) >> 1) + 3u) >> 2;
             #pragma nounroll
             for (uint32_t tb4 = 0u; tb4 < tb4_end; ++tb4) {
                 const uint32_t tb = tb4 * 4u;
-                const uint4 uv0 = *reinterpret_cast<const uint4*>(&s_uv_h2[s_r0 + 0u][tb]);
-                const uint4 uv1 = *reinterpret_cast<const uint4*>(&s_uv_h2[s_r0 + 1u][tb]);
-                const uint4 uv2 = *reinterpret_cast<const uint4*>(&s_uv_h2[s_r0 + 2u][tb]);
-                const uint4 uv3 = *reinterpret_cast<const uint4*>(&s_uv_h2[s_r0 + 3u][tb]);
-                const uint4 kv0 = *reinterpret_cast<const uint4*>(&smem.s_kend_v4[tb4][k_off_c + 0u][lane][0]);
-                const uint4 kv1 = *reinterpret_cast<const uint4*>(&smem.s_kend_v4[tb4][k_off_c + 1u][lane][0]);
+                const uint4 uv0 = *reinterpret_cast<const uint4*>(&sh.s_uv_h2[s_r0 + 0u][tb]);
+                const uint4 uv1 = *reinterpret_cast<const uint4*>(&sh.s_uv_h2[s_r0 + 1u][tb]);
+                const uint4 uv2 = *reinterpret_cast<const uint4*>(&sh.s_uv_h2[s_r0 + 2u][tb]);
+                const uint4 uv3 = *reinterpret_cast<const uint4*>(&sh.s_uv_h2[s_r0 + 3u][tb]);
+                const uint4 kv0 = *reinterpret_cast<const uint4*>(&sh.s_kend_v4[tb4][0][lane][0]);
+                const uint4 kv1 = *reinterpret_cast<const uint4*>(&sh.s_kend_v4[tb4][1][lane][0]);
                 __builtin_amdgcn_sched_barrier(0);
                 hix2_kir::kir_dot_u4_pair_f16(uv0, kv0, dlt[0][0], uv0, kv1, dlt[0][1]);
                 hix2_kir::kir_dot_u4_pair_f16(uv1, kv0, dlt[1][0], uv1, kv1, dlt[1][1]);
                 hix2_kir::kir_dot_u4_pair_f16(uv2, kv0, dlt[2][0], uv2, kv1, dlt[2][1]);
                 hix2_kir::kir_dot_u4_pair_f16(uv3, kv0, dlt[3][0], uv3, kv1, dlt[3][1]);
+                const uint4 kv2 = *reinterpret_cast<const uint4*>(&sh.s_kend_v4[tb4][2][lane][0]);
+                const uint4 kv3 = *reinterpret_cast<const uint4*>(&sh.s_kend_v4[tb4][3][lane][0]);
+                __builtin_amdgcn_sched_barrier(0);
+                hix2_kir::kir_dot_u4_pair_f16(uv0, kv2, dlt[0][2], uv0, kv3, dlt[0][3]);
+                hix2_kir::kir_dot_u4_pair_f16(uv1, kv2, dlt[1][2], uv1, kv3, dlt[1][3]);
+                hix2_kir::kir_dot_u4_pair_f16(uv2, kv2, dlt[2][2], uv2, kv3, dlt[2][3]);
+                hix2_kir::kir_dot_u4_pair_f16(uv3, kv2, dlt[3][2], uv3, kv3, dlt[3][3]);
                 __builtin_amdgcn_sched_barrier(0);
             }
             #pragma unroll
             for (uint32_t r = 0u; r < 4u; ++r) {
                 s_reg[r][0] = fmaf(dlt[r][0], u_ta, s_reg[r][0]);
                 s_reg[r][1] = fmaf(dlt[r][1], u_ta, s_reg[r][1]);
+                s_reg[r][2] = fmaf(dlt[r][2], u_ta, s_reg[r][2]);
+                s_reg[r][3] = fmaf(dlt[r][3], u_ta, s_reg[r][3]);
             }
         } else {
             const uint32_t num_tb4 = (((c_len + 1u) >> 1) + 3u) >> 2;
             #pragma nounroll
             for (uint32_t tb4 = 0u; tb4 < num_tb4; ++tb4) {
                 const uint32_t t_base = tb4 * 8u;
-                const f32x4 ksc0 = *reinterpret_cast<const f32x4*>(&s_ksc[t_base + 0u]);
-                const f32x4 ksc1 = *reinterpret_cast<const f32x4*>(&s_ksc[t_base + 4u]);
+                const f32x4 ksc0 = *reinterpret_cast<const f32x4*>(&sh.s_ksc[t_base + 0u]);
+                const f32x4 ksc1 = *reinterpret_cast<const f32x4*>(&sh.s_ksc[t_base + 4u]);
                 #pragma nounroll
-                for (uint32_t k = 0u; k < 2u; ++k) {
-                    const uint4 kv = *reinterpret_cast<const uint4*>(&smem.s_kend_v4[tb4][k_off_c + k][lane][0]);
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint4 kv = *reinterpret_cast<const uint4*>(&sh.s_kend_v4[tb4][k][lane][0]);
                     const uint32_t w0 = kv.x, w1 = kv.y, w2 = kv.z, w3 = kv.w;
                     const float k0 = hix2_h_bits2f(static_cast<uint16_t>(w0 & 0xFFFFu)) * ksc0[0];
                     const float k1 = hix2_h_bits2f(static_cast<uint16_t>(w0 >> 16)) * ksc0[1];
@@ -3425,8 +3452,8 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_32_t16_w256_impl(
                     const float k7 = hix2_h_bits2f(static_cast<uint16_t>(w3 >> 16)) * ksc1[3];
                     #pragma unroll
                     for (uint32_t r = 0u; r < 4u; ++r) {
-                        const f32x4 ua = *reinterpret_cast<const f32x4*>(&s_uv_t[s_r0 + r][t_base + 0u]);
-                        const f32x4 ub = *reinterpret_cast<const f32x4*>(&s_uv_t[s_r0 + r][t_base + 4u]);
+                        const f32x4 ua = *reinterpret_cast<const f32x4*>(&sh.s_uv_t[s_r0 + r][t_base + 0u]);
+                        const f32x4 ub = *reinterpret_cast<const f32x4*>(&sh.s_uv_t[s_r0 + r][t_base + 4u]);
                         float acc = s_reg[r][k];
                         acc = fmaf(ua[0], k0, acc); acc = fmaf(ua[1], k1, acc);
                         acc = fmaf(ua[2], k2, acc); acc = fmaf(ua[3], k3, acc);
@@ -3449,23 +3476,25 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_32_t16_w256_impl(
             if constexpr (NtState) {
                 __builtin_nontemporal_store(s_reg[r][0], row_p + 0u);
                 __builtin_nontemporal_store(s_reg[r][1], row_p + 1u);
+                __builtin_nontemporal_store(s_reg[r][2], row_p + 2u);
+                __builtin_nontemporal_store(s_reg[r][3], row_p + 3u);
             } else {
-                *reinterpret_cast<G_PTR(float2)>(row_p) = make_float2(s_reg[r][0], s_reg[r][1]);
+                *reinterpret_cast<G_PTR(f32x4)>(row_p) = s_reg[r];
             }
         }
     }
 }
 
 extern "C" __global__ __launch_bounds__(256)
-void hix2_qwen4_gdn_chunk_scan_32_w256_f32(Hix2Qwen4GdnChunkScanArgs args) {
-    alignas(16) __shared__ GdnChunkScanSmem<32u, false> shared;
-    if (gridDim.y != 8u) return;
-    hix2_qwen4_gdn_chunk_scan_32_t16_w256_impl<false>(args, shared);
+void hix2_qwen4_gdn_chunk_scan_32_t32_w256_f32(Hix2Qwen4GdnChunkScanArgs args) {
+    alignas(16) __shared__ GdnChunkScanT32Smem sh;
+    if (gridDim.y != 4u) return;
+    hix2_qwen4_gdn_chunk_scan_32_t32_w256_impl<false>(args, sh);
 }
 
 extern "C" __global__ __launch_bounds__(256)
-void hix2_qwen4_gdn_chunk_scan_32_w256_nt_f32(Hix2Qwen4GdnChunkScanArgs args) {
-    alignas(16) __shared__ GdnChunkScanSmem<32u, true> shared;
-    if (gridDim.y != 8u) return;
-    hix2_qwen4_gdn_chunk_scan_32_t16_w256_impl<true>(args, shared);
+void hix2_qwen4_gdn_chunk_scan_32_t32_w256_nt_f32(Hix2Qwen4GdnChunkScanArgs args) {
+    alignas(16) __shared__ GdnChunkScanT32Smem sh;
+    if (gridDim.y != 4u) return;
+    hix2_qwen4_gdn_chunk_scan_32_t32_w256_impl<true>(args, sh);
 }
