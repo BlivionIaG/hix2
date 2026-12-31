@@ -2112,7 +2112,7 @@ fn benchGdnGroup(
     // 1-shot parity check starting from identical zeroed states
     try device.submitKernel(q, bk.gdn_recurrence, .{ H_v, rec_y, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gra), null);
     try device.submitKernel(q, bk.gdn_chunk_prep_32, .{ H_v, n_chunks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cpa), null);
-    try device.submitKernel(q, bk.gdn_chunk_scan_32, .{ H_v, scan_y, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&csa), sig);
+    try device.submitKernel(q, bk.gdn_chunk_scan_32, .{ H_v, scan_y, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&csa), sig);
     try device.waitSignal(q, sig, 30_000_000_000);
 
     const y_rec = try allocator.alloc(f32, y_elems);
@@ -2149,7 +2149,7 @@ fn benchGdnGroup(
 
     const st_wy = try benchKernelList(device, q, sig, pool, sys_freq, iters_heavy, &.{
         .{ .kern = bk.gdn_chunk_prep_32, .grid = .{ H_v, n_chunks, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&cpa) },
-        .{ .kern = bk.gdn_chunk_scan_32, .grid = .{ H_v, scan_y, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&csa) },
+        .{ .kern = bk.gdn_chunk_scan_32, .grid = .{ H_v, scan_y, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&csa) },
     });
     const speedup = st_rec.avg_us / @max(st_wy.avg_us, 1.0e-9);
     try out.print("  {s:<28} M={d:4} tiles={d:2} it={d:3} | avg={d:8.2} us  best={d:8.2} us  wall={d:8.2} us | prep={d:7.2}us scan={d:7.2}us rec/wy={d:.2}x\n", .{

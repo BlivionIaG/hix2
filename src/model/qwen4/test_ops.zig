@@ -3467,8 +3467,7 @@ fn testGdnConv2dAndChunkSuite(
                 .update_state = 1,
             };
             const scan_k = if (bt == 32) k.gdn_chunk_scan_32 else k.gdn_chunk_scan_16;
-            const scan_blk: u32 = if (bt == 32) 256 else 128;
-            try device.submitKernel(q, scan_k, .{ H_v, 8, 1 }, .{ scan_blk, 1, 1 }, 0, std.mem.asBytes(&csa), sig);
+            try device.submitKernel(q, scan_k, .{ H_v, 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&csa), sig);
             try device.waitSignal(q, sig, 5_000_000_000);
 
             const y_chk = try allocator.alloc(f32, M * Vdim);
