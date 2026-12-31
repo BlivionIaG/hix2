@@ -2288,11 +2288,32 @@ test "Wave K4c remaining Tier 1 blocks and full 43-kernel Vulkan bundle validate
     try std.testing.expectEqual(vulkan_bundle.total_tier1_kernels, manifest.len);
     for (manifest, 0..) |e, i| {
         try std.testing.expect(e.block_threads % ast.wave_size == 0);
-        try std.testing.expect(e.num_params == e.num_buffer_params + e.push_const_bytes / 4);
+        try std.testing.expectEqual(e.num_params, e.num_bda_ptr_params + e.num_scalar_params);
+        try std.testing.expect(e.push_const_bytes >= e.num_bda_ptr_params * 8 + e.num_scalar_params * 2);
+        try std.testing.expect(e.push_const_range_bytes == std.mem.alignForward(u32, e.push_const_bytes, 4));
         for (manifest[i + 1 ..]) |other| {
             try std.testing.expect(!std.mem.eql(u8, e.name, other.name));
         }
     }
+    // Verify exact `emit_spirv.zig` BDA PushConstant alignment rules:
+    //   ptr@0 (+8) -> f16@8 (+2) -> align8 ptr@16 (+8) -> f32@24 (+4) => 28B.
+    {
+        var pb = ast.Builder.init(allocator, "pc_layout_probe", 32);
+        defer pb.deinit();
+        _ = try pb.addParam("p0", .ptr_const, .f16);
+        _ = try pb.addParam("s_h", .scalar, .f16);
+        _ = try pb.addParam("p1", .ptr_mut, .f16);
+        _ = try pb.addParam("s_f", .scalar, .f32);
+        var pk = try pb.finish(&.{});
+        defer pk.deinit(allocator);
+        try std.testing.expectEqual(@as(u32, 2), vulkan_bundle.kernelBdaPtrCount(&pk));
+        try std.testing.expectEqual(@as(u32, 28), vulkan_bundle.kernelPushConstBytes(&pk));
+    }
+    // Verify `rms_norm_f16`: (ptr x, ptr w, ptr out, u32 hidden, f32 eps) => 3*8 + 2*4 = 32B.
+    const rms_entry = vulkan_bundle.findManifestEntry(&manifest, "rms_norm_f16") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 3), rms_entry.num_bda_ptr_params);
+    try std.testing.expectEqual(@as(u32, 2), rms_entry.num_scalar_params);
+    try std.testing.expectEqual(@as(u32, 32), rms_entry.push_const_bytes);
     try std.testing.expect(vulkan_bundle.findManifestEntry(&manifest, "fitq2_dot4_gemm_f16") != null);
     try std.testing.expect(vulkan_bundle.findManifestEntry(&manifest, "hy41_mla_scale_norm_f16") != null);
     try std.testing.expect(vulkan_bundle.findManifestEntry(&manifest, "nonexistent_kernel") == null);
@@ -2303,6 +2324,8 @@ test "Wave K4c remaining Tier 1 blocks and full 43-kernel Vulkan bundle validate
     defer allocator.free(json_b);
     try std.testing.expectEqualStrings(json_a, json_b);
     try std.testing.expect(std.mem.indexOf(u8, json_a, "\"kernel_count\":43") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_a, "\"bda_pointer_params\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_a, "\"buffer_bindings\"") == null);
 
     const spv_bundle_a = try vulkan_bundle.emitCombinedSpirvBundle(allocator);
     defer allocator.free(spv_bundle_a);

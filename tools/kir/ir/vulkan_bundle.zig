@@ -46,8 +46,13 @@ pub const KernelEntry = struct {
     block_threads: u32,
     lds_bytes: u32,
     num_params: u32,
-    num_buffer_params: u32,
+    /// Number of `PhysicalStorageBuffer` 64-bit BDA pointer params packed into `PushConstant`.
+    num_bda_ptr_params: u32,
+    num_scalar_params: u32,
+    /// Exact SPIR-V `PushConstant` struct byte size matching `emit_spirv.zig` layout.
     push_const_bytes: u32,
+    /// `push_const_bytes` rounded up to 4 bytes for `VkPushConstantRange::size`.
+    push_const_range_bytes: u32,
 };
 
 pub fn groupForIndex(idx: usize) KernelGroup {
@@ -60,18 +65,25 @@ pub fn groupForIndex(idx: usize) KernelGroup {
     return .model_other;
 }
 
-/// Computes scalar push-constant struct size matching `emit_spirv.zig` (4-byte slots).
+/// Computes exact SPIR-V `PushConstant` struct size mirroring `emit_spirv.zig` BDA layout:
+///   - pointers (`p.kind != .scalar`): align 8, size 8 (`u64` `PhysicalStorageBuffer` address)
+///   - scalars (`p.kind == .scalar`): align/size 2 for `.f16`, 4 for `.f32`/`.u32`/`.i32`/`.bool`.
 pub fn kernelPushConstBytes(k: *const ast.Kernel) u32 {
-    var bytes: u32 = 0;
+    var offset: u32 = 0;
     for (k.params) |p| {
         if (p.kind == .scalar) {
-            bytes += 4;
+            const alignment: u32 = if (p.dtype == .f16) 2 else 4;
+            offset = std.mem.alignForward(u32, offset, alignment);
+            offset += alignment;
+        } else {
+            offset = std.mem.alignForward(u32, offset, 8);
+            offset += 8;
         }
     }
-    return bytes;
+    return offset;
 }
 
-pub fn kernelBufferCount(k: *const ast.Kernel) u32 {
+pub fn kernelBdaPtrCount(k: *const ast.Kernel) u32 {
     var count: u32 = 0;
     for (k.params) |p| {
         if (p.kind != .scalar) count += 1;
@@ -133,14 +145,18 @@ pub fn buildAllTier1Kernels(allocator: std.mem.Allocator) ![total_tier1_kernels]
 pub fn buildManifest(kernels: *const [total_tier1_kernels]ast.Kernel) [total_tier1_kernels]KernelEntry {
     var entries: [total_tier1_kernels]KernelEntry = undefined;
     for (kernels, 0..) |*k, i| {
+        const ptr_count = kernelBdaPtrCount(k);
+        const pc_bytes = kernelPushConstBytes(k);
         entries[i] = .{
             .name = k.name,
             .group = groupForIndex(i),
             .block_threads = k.block_threads,
             .lds_bytes = k.ldsBytes(),
             .num_params = @intCast(k.params.len),
-            .num_buffer_params = kernelBufferCount(k),
-            .push_const_bytes = kernelPushConstBytes(k),
+            .num_bda_ptr_params = ptr_count,
+            .num_scalar_params = @as(u32, @intCast(k.params.len)) - ptr_count,
+            .push_const_bytes = pc_bytes,
+            .push_const_range_bytes = std.mem.alignForward(u32, pc_bytes, 4),
         };
     }
     return entries;
@@ -163,8 +179,8 @@ pub fn emitManifestJson(entries: []const KernelEntry, allocator: std.mem.Allocat
         if (i != 0) try buf.append(allocator, ',');
         try buf.print(
             allocator,
-            "{{\"name\":\"{s}\",\"group\":\"{s}\",\"block_threads\":{d},\"lds_bytes\":{d},\"num_params\":{d},\"buffer_bindings\":{d},\"push_const_bytes\":{d}}}",
-            .{ e.name, e.group.label(), e.block_threads, e.lds_bytes, e.num_params, e.num_buffer_params, e.push_const_bytes },
+            "{{\"name\":\"{s}\",\"group\":\"{s}\",\"block_threads\":{d},\"lds_bytes\":{d},\"num_params\":{d},\"bda_pointer_params\":{d},\"scalar_params\":{d},\"push_const_bytes\":{d},\"push_const_range_bytes\":{d}}}",
+            .{ e.name, e.group.label(), e.block_threads, e.lds_bytes, e.num_params, e.num_bda_ptr_params, e.num_scalar_params, e.push_const_bytes, e.push_const_range_bytes },
         );
     }
     try buf.appendSlice(allocator, "]}\n");
