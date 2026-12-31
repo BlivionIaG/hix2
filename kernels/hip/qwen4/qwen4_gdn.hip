@@ -1449,8 +1449,8 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
         hix2_kir::gdn_chunk_store_bt_pair_h2(smem.bt.s_b_t, lane, jp_b_slot, ab[0], ab[1], kb[0], kb[1], k_inv);
         hix2_kir::kir_lds_barrier();
 
-        // 1. W = T @ K_scaled -> w_out_va (half2) and compact uint2 w_pk[4] (8 VGPRs).
-        uint2 w_pk[4];
+        // 1. W = T @ K_scaled -> w_out_va (half2). Drop W from regs after store
+        // (L1-resident) so vgpr_count stays <= 64 (16w/simd on RDNA2/3).
         {
             f32x4 wa[2] = { f32x4{0.0f,0.0f,0.0f,0.0f}, f32x4{0.0f,0.0f,0.0f,0.0f} };
             f32x4 wb[2] = { f32x4{0.0f,0.0f,0.0f,0.0f}, f32x4{0.0f,0.0f,0.0f,0.0f} };
@@ -1460,10 +1460,10 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             }
             #pragma unroll
             for (uint32_t p = 0u; p < 2u; ++p) {
-                w_pk[p] = make_uint2(hix2_pack_h2_bits(wa[p][0], wa[p][1]), hix2_pack_h2_bits(wa[p][2], wa[p][3]));
-                w_pk[2u + p] = make_uint2(hix2_pack_h2_bits(wb[p][0], wb[p][1]), hix2_pack_h2_bits(wb[p][2], wb[p][3]));
-                if (aa[p]) *reinterpret_cast<G_PTR(uint2)>(w_base + static_cast<uint64_t>(ra[p]) * 128u + d4) = w_pk[p];
-                if (ab[p]) *reinterpret_cast<G_PTR(uint2)>(w_base + static_cast<uint64_t>(rb[p]) * 128u + d4) = w_pk[2u + p];
+                if (aa[p]) *reinterpret_cast<G_PTR(uint2)>(w_base + static_cast<uint64_t>(ra[p]) * 128u + d4) =
+                    make_uint2(hix2_pack_h2_bits(wa[p][0], wa[p][1]), hix2_pack_h2_bits(wa[p][2], wa[p][3]));
+                if (ab[p]) *reinterpret_cast<G_PTR(uint2)>(w_base + static_cast<uint64_t>(rb[p]) * 128u + d4) =
+                    make_uint2(hix2_pack_h2_bits(wb[p][0], wb[p][1]), hix2_pack_h2_bits(wb[p][2], wb[p][3]));
             }
         }
 
@@ -1501,7 +1501,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
         hix2_kir::gdn_chunk_store_bt_pair_h2(smem.bt.s_b_t, lane, jp_b_slot, ab[0], ab[1], kb[0], kb[1], v_inv);
         hix2_kir::kir_lds_barrier();
 
-        // 2. U_v = T @ V_scaled -> uv_out_va (f32x4) and regs ka/kb (reusing T in s_a_h2!)
+        // 2. U_v = T @ V_scaled -> uv_out_va (f32x4). Reload from L1 for O_intra.
         ka[0] = f32x4{0.0f,0.0f,0.0f,0.0f}; ka[1] = f32x4{0.0f,0.0f,0.0f,0.0f};
         kb[0] = f32x4{0.0f,0.0f,0.0f,0.0f}; kb[1] = f32x4{0.0f,0.0f,0.0f,0.0f};
         if (any_act && t_sc > 0.0f && v_sc > 0.0f) {
@@ -1514,7 +1514,13 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             if (ab[p]) *reinterpret_cast<G_PTR(f32x4)>(uv_base + static_cast<uint64_t>(rb[p]) * 128u + d4) = kb[p];
         }
 
-        // Single fused barrier for W_sc reduction and P amax reduction.
+        // Reload W from w_base (L1 hit) and fuse W_sc + P amax reduction barrier.
+        uint2 w_pk[4];
+        #pragma unroll
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            w_pk[p] = aa[p] ? *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(ra[p]) * 128u + d4) : make_uint2(0u, 0u);
+            w_pk[2u + p] = ab[p] ? *reinterpret_cast<G_CPTR(uint2)>(w_base + static_cast<uint64_t>(rb[p]) * 128u + d4) : make_uint2(0u, 0u);
+        }
         hix2_kir::gdn_chunk_scale_u2_reduce(w_pk, s_red8, wave, lane);
         hix2_kir::gdn_chunk_pack_a32_reduce(s_p, s_red8 + 8u, tid, wave, lane);
         hix2_kir::kir_lds_barrier();
@@ -1562,7 +1568,12 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             }
         }
 
-        // Pack U_v (ka/kb) -> s_b_t (reusing P in s_a_h2!)
+        // Reload U_v from uv_base (L1 hit) -> s_b_t (reusing P in s_a_h2!)
+        #pragma unroll
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            ka[p] = aa[p] ? *reinterpret_cast<G_CPTR(f32x4)>(uv_base + static_cast<uint64_t>(ra[p]) * 128u + d4) : f32x4{0.0f,0.0f,0.0f,0.0f};
+            kb[p] = ab[p] ? *reinterpret_cast<G_CPTR(f32x4)>(uv_base + static_cast<uint64_t>(rb[p]) * 128u + d4) : f32x4{0.0f,0.0f,0.0f,0.0f};
+        }
         hix2_kir::gdn_chunk_scale_reg_reduce(ka, kb, s_red8, wave, lane);
         hix2_kir::kir_lds_barrier();
         const float u_sc = hix2_kir::gdn_chunk_scale_reg_finish(s_red8);

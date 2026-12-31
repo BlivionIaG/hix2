@@ -169,7 +169,7 @@ __device__ __forceinline__ void gdn_chunk_mm32x128_dot2_adj(
     const bool do_a = (ra0 < c_len);
     const bool do_b = (rb0 < c_len);
     if (do_a && do_b) {
-        #pragma unroll 2
+        #pragma nounroll
         for (uint32_t jp = 0u; jp <= jp_both; ++jp) {
             const uint4 bv = *reinterpret_cast<const uint4*>(&s_b_t[jp][lane][0]);
             const uint32_t a00 = s_a_h2[ra0][jp];
@@ -194,7 +194,7 @@ __device__ __forceinline__ void gdn_chunk_mm32x128_dot2_adj(
             sumb[1][2] = hix2_dot2_u32(b01, bv.z, sumb[1][2]);
             sumb[1][3] = hix2_dot2_u32(b01, bv.w, sumb[1][3]);
         }
-        #pragma unroll 2
+        #pragma nounroll
         for (uint32_t jp = jp_both + 1u; jp <= jp_b; ++jp) {
             const uint4 bv = *reinterpret_cast<const uint4*>(&s_b_t[jp][lane][0]);
             const uint32_t b00 = s_a_h2[rb0][jp];
@@ -210,7 +210,7 @@ __device__ __forceinline__ void gdn_chunk_mm32x128_dot2_adj(
             sumb[1][3] = hix2_dot2_u32(b01, bv.w, sumb[1][3]);
         }
     } else if (do_a) {
-        #pragma unroll 2
+        #pragma nounroll
         for (uint32_t jp = 0u; jp <= jp_a; ++jp) {
             const uint4 bv = *reinterpret_cast<const uint4*>(&s_b_t[jp][lane][0]);
             const uint32_t a00 = s_a_h2[ra0][jp];
