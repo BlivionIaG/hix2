@@ -4779,10 +4779,10 @@ pub const Runner = struct {
         if (w <= 1) return;
         var vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
         for (0..w) |ri| vas[ri] = getVa(&self.ranks[ri]);
-        const tp = if (self.fitq2_host_reduce) blk: {
-            if (self.fitq2_decode_tp_group) |*alternate| break :blk alternate;
-            return error.UnsupportedTopology;
-        } else &self.tp_group.?;
+        const tp = if (self.fitq2_host_reduce)
+            if (self.fitq2_decode_tp_group) |*alternate| alternate else &self.tp_group.?
+        else
+            &self.tp_group.?;
         try tp.allReduceF16Async(vas[0..w], vas[0..w], n_elems, self.tp_queues[0..w]);
     }
 
@@ -4795,10 +4795,10 @@ pub const Runner = struct {
     ) !bool {
         const w = self.ranks.len;
         if (w <= 1 or self.is_metal or self.tp_group == null) return false;
-        const tp = if (self.fitq2_host_reduce and self.tp_group.?.ar_oneshot_mhc[0] != null) blk: {
-            if (self.fitq2_decode_tp_group) |*alternate| break :blk alternate;
-            return error.UnsupportedTopology;
-        } else &self.tp_group.?;
+        const tp = if (self.fitq2_host_reduce and self.tp_group.?.ar_oneshot_mhc[0] != null)
+            if (self.fitq2_decode_tp_group) |*alternate| alternate else &self.tp_group.?
+        else
+            &self.tp_group.?;
         const hier = tp.hier_mode != .off and tp.ar_hier_mhc_f16[0] != null;
         const flat = tp.ar_oneshot_mhc[0] != null and self.ranks[0].w.quant_mode == .fitq2;
         if (!hier and !flat) return false;
