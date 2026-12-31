@@ -3797,7 +3797,6 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
     constexpr uint32_t kD = LdsT::kD;
     constexpr uint32_t kThreads = LdsT::kThreads;
     constexpr uint32_t kKStride = LdsT::kKStride;
-    constexpr uint32_t kRowsPerSlot = (!is_fp16 && kChunkBR == 4u) ? 1u : 2u;
     constexpr float kLn2 = 0.6931471805599453f;
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
@@ -3815,7 +3814,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
     uint32_t tqg_packed = 0u;
     float q_sum_mine = 0.0f;
     float q_sc_mine = 0.0f;
-    uint32_t q_i8[kRowsPerSlot][4];
+    uint32_t q_i8[2][4];
     {
         uint32_t t_init = tid;
         asm("" : "+v"(t_init));
@@ -3825,8 +3824,8 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
         float q_sum_tmp[2] = {0.0f, 0.0f};
         float q_sc_tmp[2] = {0.0f, 0.0f};
         #pragma unroll
-        for (uint32_t p = 0u; p < kRowsPerSlot; ++p) {
-            const uint32_t rr = slot * kRowsPerSlot + p;
+        for (uint32_t p = 0u; p < 2u; ++p) {
+            const uint32_t rr = slot * 2u + p;
             const uint32_t tq = rr / gqa;
             const uint32_t g = rr - tq * gqa;
             tqg_packed |= ((tq << 3) | g) << (p * 10u);
@@ -3871,21 +3870,16 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             }
         }
         if constexpr (!is_fp16) {
-            if constexpr (kRowsPerSlot == 1u) {
-                q_sum_mine = q_sum_tmp[0] * attn_scale_l2;
-                q_sc_mine = q_sc_tmp[0] * attn_scale_l2;
-            } else {
-                q_sum_mine = ((half16 == 0u) ? q_sum_tmp[0] : q_sum_tmp[1]) * attn_scale_l2;
-                q_sc_mine = ((half16 == 0u) ? q_sc_tmp[0] : q_sc_tmp[1]) * attn_scale_l2;
-            }
+            q_sum_mine = ((half16 == 0u) ? q_sum_tmp[0] : q_sum_tmp[1]) * attn_scale_l2;
+            q_sc_mine = ((half16 == 0u) ? q_sc_tmp[0] : q_sc_tmp[1]) * attn_scale_l2;
         }
     }
 
     float m_mine = -INFINITY;
     float l_mine = 0.0f;
-    f32x4 o_acc[kRowsPerSlot][4];
+    f32x4 o_acc[2][4];
     #pragma unroll
-    for (uint32_t p = 0u; p < kRowsPerSlot; ++p) {
+    for (uint32_t p = 0u; p < 2u; ++p) {
         #pragma unroll
         for (int i = 0; i < 4; ++i) o_acc[p][i] = f32x4{0.f, 0.f, 0.f, 0.f};
     }
@@ -4121,7 +4115,7 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             }
             hix2_lds_barrier();
 
-            if (slot_q * kRowsPerSlot < active_rows) {
+            if (slot_q * 2u < active_rows) {
                 #pragma nounroll
                 for (uint32_t kb = 0u; kb < 4u; ++kb) {
                     float d[8];
@@ -4140,18 +4134,13 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                         idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(q_i8[0][1]), static_cast<int32_t>(kv_cur.y), idot0);
                         idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(q_i8[0][2]), static_cast<int32_t>(kv_cur.z), idot0);
                         idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(q_i8[0][3]), static_cast<int32_t>(kv_cur.w), idot0);
-                        int32_t idot_grp = 0;
-                        if constexpr (kRowsPerSlot == 1u) {
-                            idot_grp = idot0 + hix2_qsa_dpp_row_xor_i32<1>(idot0);
-                        } else {
-                            int32_t idot1 = hix2_kir::kir_dot4_i8(static_cast<uint32_t>(q_i8[1][0]), static_cast<uint32_t>(kv_cur.x), 0);
-                            idot1 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(q_i8[1][1]), static_cast<int32_t>(kv_cur.y), idot1);
-                            idot1 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(q_i8[1][2]), static_cast<int32_t>(kv_cur.z), idot1);
-                            idot1 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(q_i8[1][3]), static_cast<int32_t>(kv_cur.w), idot1);
-                            const int32_t my_id = (half16_q == 0u) ? idot0 : idot1;
-                            const int32_t oth_id = (half16_q == 0u) ? idot1 : idot0;
-                            idot_grp = my_id + hix2_qsa_dpp_row_xor_i32<1>(oth_id);
-                        }
+                        int32_t idot1 = hix2_kir::kir_dot4_i8(static_cast<uint32_t>(q_i8[1][0]), static_cast<uint32_t>(kv_cur.x), 0);
+                        idot1 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(q_i8[1][1]), static_cast<int32_t>(kv_cur.y), idot1);
+                        idot1 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(q_i8[1][2]), static_cast<int32_t>(kv_cur.z), idot1);
+                        idot1 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(q_i8[1][3]), static_cast<int32_t>(kv_cur.w), idot1);
+                        const int32_t my_id = (half16_q == 0u) ? idot0 : idot1;
+                        const int32_t oth_id = (half16_q == 0u) ? idot1 : idot0;
+                        const int32_t idot_grp = my_id + hix2_qsa_dpp_row_xor_i32<1>(oth_id);
                         float k_sc = 0.0f, k_zp = 0.0f;
                         const uint32_t k_meta_w = (j < 4u)
                             ? ((j == 0u) ? km_v0.x : ((j == 1u) ? km_v0.y : ((j == 2u) ? km_v0.z : km_v0.w)))
@@ -4219,12 +4208,12 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             const uint32_t kg_s = t_sm & 15u;
             const uint32_t grp_s = kg_s >> 1;
             const uint32_t half16_s = kg_s & 1u;
-            const uint32_t rr_s = slot_s * kRowsPerSlot + ((kRowsPerSlot == 2u) ? half16_s : 0u);
-            if (slot_s * kRowsPerSlot < active_rows) {
+            const uint32_t rr_s = slot_s * 2u + half16_s;
+            if (slot_s * 2u < active_rows) {
                 const bool active_s = (rr_s < active_rows);
-                const uint32_t tq_mine = ((kRowsPerSlot == 2u) && (half16_s != 0u))
-                    ? ((tqg_packed >> 13) & 127u)
-                    : ((tqg_packed >> 3) & 127u);
+                const uint32_t tq_mine = (half16_s == 0u)
+                    ? ((tqg_packed >> 3) & 127u)
+                    : ((tqg_packed >> 13) & 127u);
                 const float raw_arr[4] = {sv0, sv1, sv2, sv3};
                 const uint32_t km_arr[4] = {
                     s_km[grp_s], s_km[8u + grp_s], s_km[16u + grp_s], s_km[24u + grp_s]};
@@ -4262,20 +4251,15 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                     m_mine = m_new;
                     l_mine = l_old * o_scale_mine + ls;
                 }
-                if constexpr (kRowsPerSlot == 1u) {
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) o_acc[0][i] *= o_scale_mine;
-                } else {
-                    const float o_scale_other = hix2_qsa_dpp_row_xor_f32<1>(o_scale_mine);
-                    const float o_scale0 = (half16_s == 0u) ? o_scale_mine : o_scale_other;
-                    const float o_scale1 = (half16_s == 0u) ? o_scale_other : o_scale_mine;
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        o_acc[0][i] *= o_scale0;
-                        o_acc[1][i] *= o_scale1;
-                    }
+                const float o_scale_other = hix2_qsa_dpp_row_xor_f32<1>(o_scale_mine);
+                const float o_scale0 = (half16_s == 0u) ? o_scale_mine : o_scale_other;
+                const float o_scale1 = (half16_s == 0u) ? o_scale_other : o_scale_mine;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    o_acc[0][i] *= o_scale0;
+                    o_acc[1][i] *= o_scale1;
                 }
-                if (active_s && (kRowsPerSlot == 2u || half16_s == 0u)) {
+                if (active_s) {
                     #pragma unroll
                     for (uint32_t kb = 0u; kb < 4u; ++kb) {
                         const uint32_t k0 = kb * 8u + grp_s;
@@ -4415,8 +4399,8 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
             const uint32_t kg_p = t_pq & 15u;
             const uint32_t grp_p = kg_p >> 1;
             const uint32_t half16_p = kg_p & 1u;
-            const uint32_t rr_p = slot_p * kRowsPerSlot + ((kRowsPerSlot == 2u) ? half16_p : 0u);
-            if (slot_p * kRowsPerSlot < active_rows) {
+            const uint32_t rr_p = slot_p * 2u + half16_p;
+            if (slot_p * 2u < active_rows) {
                 float zp_mine = 0.0f;
                 float p_dn_mine = 0.0f;
                 uint32_t p0_i8[8];
@@ -4498,42 +4482,6 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                     #pragma unroll
                     for (uint32_t q = 0u; q < 8u; ++q) p0_i8[q] = 0u;
                 }
-                if constexpr (kRowsPerSlot == 1u) {
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        o_acc[0][i][0] += zp_mine; o_acc[0][i][1] += zp_mine;
-                        o_acc[0][i][2] += zp_mine; o_acc[0][i][3] += zp_mine;
-                    }
-                    if (p_dn_mine > 0.0f) {
-                        const uint32_t q_off = grp_p & 4u;
-                        const uint32_t d_base = half16_p * 16u;
-                        uint4 v0 = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_base][grp_p][q_off]);
-                        uint4 v1 = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_base][grp_p][4u ^ q_off]);
-                        #pragma unroll
-                        for (uint32_t d_i = 0u; d_i < 16u; ++d_i) {
-                            uint4 v0_next = v0;
-                            uint4 v1_next = v1;
-                            if (d_i + 1u < 16u) {
-                                v0_next = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_base + d_i + 1u][grp_p][q_off]);
-                                v1_next = *reinterpret_cast<const uint4*>(&sKV.sV_i8_t[d_base + d_i + 1u][grp_p][4u ^ q_off]);
-                            }
-                            int32_t idot0 = hix2_kir::kir_dot4_i8(static_cast<uint32_t>(p0_i8[0]), static_cast<uint32_t>(v0.x), 0);
-                            idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p0_i8[1]), static_cast<int32_t>(v0.y), idot0);
-                            idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p0_i8[2]), static_cast<int32_t>(v0.z), idot0);
-                            idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p0_i8[3]), static_cast<int32_t>(v0.w), idot0);
-                            idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p0_i8[4]), static_cast<int32_t>(v1.x), idot0);
-                            idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p0_i8[5]), static_cast<int32_t>(v1.y), idot0);
-                            idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p0_i8[6]), static_cast<int32_t>(v1.z), idot0);
-                            idot0 = hix2_kir::kir_dot4_i8(static_cast<int32_t>(p0_i8[7]), static_cast<int32_t>(v1.w), idot0);
-                            const uint32_t d_grp = d_i >> 2;
-                            const uint32_t d_sub = d_i & 3u;
-                            o_acc[0][d_grp][d_sub] = fmaf(static_cast<float>(idot0), p_dn_mine, o_acc[0][d_grp][d_sub]);
-                            v0 = v0_next;
-                            v1 = v1_next;
-                            if ((d_i & 1u) == 1u) __builtin_amdgcn_sched_barrier(0);
-                        }
-                    }
-                } else {
                 const float zp_other = hix2_qsa_dpp_row_xor_f32<1>(zp_mine);
                 const float zp0 = (half16_p == 0u) ? zp_mine : zp_other;
                 const float zp1 = (half16_p == 0u) ? zp_other : zp_mine;
@@ -4597,7 +4545,6 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
                         if ((d_i & 1u) == 1u) __builtin_amdgcn_sched_barrier(0);
                     }
                 }
-                }
             }
         }
     }
@@ -4609,20 +4556,20 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_rdna2_p1(
         const uint32_t slot_e = t_ep >> 4;
         const uint32_t kg_e = t_ep & 15u;
         const uint32_t half16_e = kg_e & 1u;
-        if (slot_e * kRowsPerSlot < active_rows) {
-            const float m_other = (kRowsPerSlot == 2u) ? hix2_qsa_dpp_row_xor_f32<1>(m_mine) : m_mine;
-            const float l_other = (kRowsPerSlot == 2u) ? hix2_qsa_dpp_row_xor_f32<1>(l_mine) : l_mine;
+        if (slot_e * 2u < active_rows) {
+            const float m_other = hix2_qsa_dpp_row_xor_f32<1>(m_mine);
+            const float l_other = hix2_qsa_dpp_row_xor_f32<1>(l_mine);
             const uint32_t d_off_e = kg_e * 16u;
             #pragma unroll
-            for (uint32_t p = 0u; p < kRowsPerSlot; ++p) {
-                const uint32_t rr = slot_e * kRowsPerSlot + p;
+            for (uint32_t p = 0u; p < 2u; ++p) {
+                const uint32_t rr = slot_e * 2u + p;
                 if (rr >= active_rows) continue;
                 const uint32_t pk = (tqg_packed >> (p * 10u)) & 1023u;
                 const uint32_t tq = pk >> 3;
                 const uint32_t g = pk & 7u;
                 const uint32_t h = pm.kh * gqa + g;
-                const float m_r = (kRowsPerSlot == 1u || (p ^ half16_e) == 0u) ? m_mine : m_other;
-                const float l_r = (kRowsPerSlot == 1u || (p ^ half16_e) == 0u) ? l_mine : l_other;
+                const float m_r = ((p ^ half16_e) == 0u) ? m_mine : m_other;
+                const float l_r = ((p ^ half16_e) == 0u) ? l_mine : l_other;
                 if constexpr (!IsSplit) {
                     const float inv_l = (l_r > 0.0f) ? __builtin_amdgcn_rcpf(l_r) : 0.0f;
                     const uint64_t q_off = (static_cast<uint64_t>(pm.t0 + tq) * pm.num_q_heads + h) * kD + d_off_e;
@@ -4731,16 +4678,20 @@ __device__ __forceinline__ void hix2_qsa_prefill_bm16_impl(
         } else if ((use_sparse & HIX2_QSA_ATTN_SPARSE_BIT) != 0u && (num_q_heads / num_kv_heads) <= 4u) {
             #pragma unroll 1
             for (uint32_t sub = 0u; sub < 2u; ++sub) {
-                const uint32_t t_sub = t0 + sub * 4u;
-                if (t_sub >= m_tokens) break;
                 if (sub > 0u) {
                     hix2_lds_barrier();
+                    if (s_lds.params.t0 + 4u >= s_lds.params.m_tokens) break;
                     if (static_cast<uint32_t>(threadIdx.x) == 0u) {
-                        const uint32_t p_next = (is_bidir && seq_len_total > 0u) ? (seq_len_total - 1u) : (pos_start + t_sub);
-                        const uint32_t nv_next_q = (p_next + 1u) / R;
-                        const uint32_t nv_next = (nv_next_q < n_vis_tot) ? nv_next_q : n_vis_tot;
+                        const uint32_t t_sub = s_lds.params.t0 + 4u;
+                        const uint32_t cr = (s_lds.params.compress_ratio > 0u) ? s_lds.params.compress_ratio : 1u;
+                        const uint32_t sl = s_lds.params.seq_len_total;
+                        const uint32_t nv_tot = sl / cr;
+                        const bool bidir = (s_lds.params.use_sparse & HIX2_QSA_ATTN_BIDIR_BIT) != 0u;
+                        const uint32_t p_next = (bidir && sl > 0u) ? (sl - 1u) : (s_lds.params.pos_start + t_sub);
+                        const uint32_t nv_next_q = (p_next + 1u) / cr;
+                        const uint32_t nv_next = (nv_next_q < nv_tot) ? nv_next_q : nv_tot;
                         s_lds.params.t0 = t_sub;
-                        s_lds.sp_st = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, nv_next * R, 0ull };
+                        s_lds.sp_st = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, nv_next * cr, 0ull };
                     }
                     hix2_lds_barrier();
                 }
