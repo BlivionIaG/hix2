@@ -4,6 +4,7 @@
 #include "hix2_hi2_v5.h"
 #include "hix2_kir_mma.h"
 #include "hix2_kir_norm.h"
+#include "hix2_kir_sched.h"
 #include "hix2_qwen4.h"
 
 #define block_sum_128 hix2_block_sum_128_f32
@@ -2093,7 +2094,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(
         if (!has_tile16 && (tid & 1u) == 0u) {
             s_state_h2[11][tid >> 1] = 0u;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     } else {
         for (uint32_t p = tid; p < tile_rows * 32u; p += 128u) {
             const uint32_t r = p >> 5;
@@ -2104,12 +2105,12 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(
         if (!has_tile16 && (tid & 1u) == 0u) {
             s_state_h2[11][tid >> 1] = 0u;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         for (uint32_t r = 0u; r < 16u; ++r) {
             s_reg[r] = (r < tile_rows) ? smem.s_init[r][tid] : 0.0f;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     }
 
     auto pack_state_h2 = [&]() -> float {
@@ -2122,7 +2123,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(
                 }
                 amax = hix2_wave_max_f32(amax);
                 if (lane == 0u) s_red[wave] = amax;
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
                 const float tile_amax = fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
                 const float sc = (tile_amax > 1.0e-30f) ? (1.0f / tile_amax) : 1.0f;
                 const float inv_sc = (tile_amax > 1.0e-30f) ? tile_amax : 1.0f;
@@ -2156,7 +2157,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(
         }
         amax = hix2_wave_max_f32(amax);
         if (lane == 0u) s_red[wave] = amax;
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         const float tile_amax = fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
         const float sc = (tile_amax > 1.0e-30f) ? (1.0f / tile_amax) : 1.0f;
         const float inv_sc = (tile_amax > 1.0e-30f) ? tile_amax : 1.0f;
@@ -2271,7 +2272,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(
             s_uv_t[uv_col][t] = uv_tmp[b];
             s_oi[t][uv_col] = oi_tmp[b];
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         if constexpr (BT == 32u) {
             const uint32_t t0 = wave * 8u + t_grp * 2u;
@@ -2411,7 +2412,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(
                 }
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         // Overlap K_end global load + coalesced Y store, then scale S after ke_tmp dies
         const float dec_c = decay_head[c];
@@ -2480,7 +2481,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(
                 s_reg[r] *= dec_c;
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         if constexpr (BT == 16u) {
             #pragma nounroll
@@ -2554,7 +2555,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(
                 uint32_t (*s_uv_h2)[20] = reinterpret_cast<uint32_t (*)[20]>(s_oi);
                 s_uv_h2[uv_pr][uv_pt] = hix2_pack_h2_bits(uv_a0 * u_sc, uv_a1 * u_sc);
                 s_uv_h2[uv_pr + 8u][uv_pt] = hix2_pack_h2_bits(uv_b0 * u_sc, uv_b1 * u_sc);
-                __syncthreads();
+                hix2_kir::kir_lds_barrier();
                 float dlt[16];
                 #pragma unroll
                 for (uint32_t r = 0u; r < 16u; ++r) dlt[r] = 0.0f;
@@ -2631,12 +2632,12 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(
                 }
             }
         } else {
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             #pragma unroll
             for (uint32_t r = 0u; r < 16u; ++r) {
                 if (r < tile_rows) smem.s_init[r][tid] = s_reg[r];
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             for (uint32_t p = tid; p < tile_rows * 32u; p += 128u) {
                 const uint32_t r = p >> 5;
                 const uint32_t d4 = (p & 31u) * 4u;
@@ -2699,7 +2700,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_32_t16_impl(
         }
         amax = hix2_wave_max_f32(amax);
         if (lane == 0u) s_red[wave] = amax;
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         const float tile_amax = fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
         const float sc = (tile_amax > 1.0e-30f) ? (1.0f / tile_amax) : 1.0f;
         const float inv_sc = (tile_amax > 1.0e-30f) ? tile_amax : 1.0f;
@@ -2802,7 +2803,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_32_t16_impl(
             s_uv_t[uv_col][t] = uv_tmp[b];
             s_oi[t][uv_col] = oi_tmp[b];
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         const uint32_t t0 = wave * 8u + t_grp * 2u;
         const uint32_t t1 = t0 + 1u;
@@ -2844,7 +2845,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_32_t16_impl(
                 }
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         // Overlap K_end global loads (even/odd pairs) + coalesced Y store, then pack into s_kend_v4.
         const float dec_c = decay_head[c];
@@ -2911,7 +2912,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_32_t16_impl(
             s_reg[r][2] *= dec_c;
             s_reg[r][3] *= dec_c;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
 
         const float u_ta = fmaxf(fmaxf(s_uv_red[0], s_uv_red[1]), fmaxf(s_uv_red[2], s_uv_red[3]));
         if (u_ta == 0.0f) {
@@ -2921,7 +2922,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_32_t16_impl(
             uint32_t (*s_uv_h2)[20] = reinterpret_cast<uint32_t (*)[20]>(s_oi);
             s_uv_h2[uv_pr][uv_pt] = hix2_pack_h2_bits(uv_a0 * u_sc, uv_a1 * u_sc);
             s_uv_h2[uv_pr + 8u][uv_pt] = hix2_pack_h2_bits(uv_b0 * u_sc, uv_b1 * u_sc);
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             float dlt[4][4] = {{0}};
             const uint32_t num_tb4 = ((c_len + 1u) >> 1) + 3u;
             const uint32_t tb4_end = num_tb4 >> 2;
