@@ -3492,7 +3492,8 @@ fn submitRoutedMoeHi2V7Grouped(
         }
         if (sorted_ok and uniform_w13_fwht and has_ref and ref_rot_in > 0 and (H % ref_rot_in) == 0) {
             const can_bm128 = (want_sorted_wmma and bm128_codecs_ok and pairs >= 24576 and kv7.moe_gemm_sorted_wmma_bm128 != null and kv7.moe_gemm_sorted_wmma_bm128_unrot128 != null);
-            const can_sdot4_bm64 = (!want_sorted_wmma and p3tri_w13_ok and p3tri_w2_ok and pairs >= 4096 and
+            const can_sdot4_bm64 = (!want_sorted_wmma and p3tri_w13_ok and p3tri_w2_ok and n_exp > 0 and
+                @as(u64, pairs) >= @as(u64, n_exp) * 24 and
                 kv7.moe_gemm_sorted_sdot4_bm64_p3tri != null and kv7.moe_gemm_sorted_sdot4_bm64_unrot128_p3tri != null);
             const tile_bm: u32 = if (want_sorted_wmma)
                 (if (can_bm128) 128 else if (pairs >= 12288) 64 else 32)
