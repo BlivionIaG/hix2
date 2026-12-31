@@ -4712,7 +4712,7 @@ pub const Runner = struct {
             if (is_rkv) @backingInt(kv.kv_mode) else 0,
             rb,
             if (is_rkv) @intCast(RKV_SINK_ROWS) else 0,
-            if (self.fitq2_greedy_order and !is_rkv) floor else 0,
+            if (self.fitq2_greedy_order) floor else 0,
         );
     }
 
@@ -14357,7 +14357,7 @@ pub const Runner = struct {
         const prior_gate = self.fitq2_gate_norm;
         defer self.fitq2_ordered_verify = prior_order;
         defer self.fitq2_gate_norm = prior_gate;
-        self.fitq2_ordered_verify = orderedSolo(self.fitq2_greedy_order, tokens.len, prev_wide, kv.kv_ring_active, kv.kv_mode == .fp16);
+        self.fitq2_ordered_verify = orderedSolo(self.fitq2_greedy_order, tokens.len, prev_wide, kv.kv_ring_active, kv.kv_mode == .fp16 or kv.kv_mode == .hi2_8b);
         if (self.fitq2_ordered_verify) self.fitq2_gate_norm = false;
         const previous_split = self.fitq2_reference_split;
         defer self.fitq2_reference_split = previous_split;
