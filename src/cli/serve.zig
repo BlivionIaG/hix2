@@ -3601,6 +3601,26 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         return;
     }
 
+    // Best-effort exact-range mlock() across distinct rank host_embed arenas outside the banner log callback.
+    for (eng.w_ranks, 0..) |*rk_w, ri| {
+        if (!rk_w.host_embed) continue;
+        const ea = rk_w.embed_host_arena orelse continue;
+        const hp = ea.buf.host_ptr orelse continue;
+        const addr = @intFromPtr(hp);
+        var dup = false;
+        for (eng.w_ranks[0..ri]) |prev_w| {
+            if (prev_w.embed_host_arena) |pea| {
+                if (pea.buf.host_ptr) |php| {
+                    if (@intFromPtr(php) == addr) {
+                        dup = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!dup) rk_w.host_embed_mlocked = ebpf_monitor.tryMlockRange(addr, ea.buf.size);
+    }
+
     try serveHttpWithModel(
         c,
         eng,
@@ -3611,14 +3631,13 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
             fn log(cmn: CommonServeOpts, eng_ptr: *ds41_engine.DeepSeek41Engine, at: *const live_autotune.LiveAutotuner, w: anytype) !void {
                 const integ = ebpf_monitor.checkHostIntegrity(null, false);
                 const vm_t = ebpf_monitor.snapshotTelemetry(cmn.io, cmn.allocator);
-                const he_mlocked: bool = if (eng_ptr.w.host_embed) blk_hm: {
-                    if (eng_ptr.w.embed_host_arena) |ea| {
-                        if (ea.buf.host_ptr) |hp| {
-                            break :blk_hm ebpf_monitor.tryMlockRange(@intFromPtr(hp), ea.buf.size);
-                        }
+                var he_mlocked = false;
+                for (eng_ptr.w_ranks) |rk_w| {
+                    if (rk_w.host_embed_mlocked) {
+                        he_mlocked = true;
+                        break;
                     }
-                    break :blk_hm false;
-                } else false;
+                }
                 const steer_mode_s: []const u8 = if (eng_ptr.rn.steer) |*st| @tagName(st.plan.mode) else if (eng_ptr.rn.act_prog != null) "asp" else "off";
                 try w.print(
                     "[hix2-serve] arch=deepseek41 model={s} quant={s} tp={d} layers={d} engram={s} mtp={s} kv={s} max_seq_len={d} chunk={d} span={d} max_seqs={d} host_cache={d}MiB host_embed={} host_embed_mlocked={} offload_vram={d}MiB resident={d:.2}GiB steer={s} memlock_unlimited={} compact_unevictable={} evicted_ms={d}",
