@@ -1977,6 +1977,13 @@ pub fn resolveGpuList(c: *CliConfig, allocator: std.mem.Allocator, out: anytype)
         }
         c.tp_world = inferred_tp;
         c.gpu_idx = gpu_list.items[0];
+        if (c.pd_local and c.sdma_explicit and !c.sdma_enabled) {
+            try out.print("Error: --pd-local requires SDMA and cannot be combined with --no-sdma\n", .{});
+            return error.InvalidArgs;
+        }
+        if (c.pd_local and !c.sdma_explicit) {
+            c.sdma_enabled = true;
+        }
     } else {
         if (c.tp_world_opt) |req_tp| {
             if (req_tp > 1) {
@@ -3657,6 +3664,7 @@ test "applyArgs parses --pd-local and --pd-threshold-tokens and validates topolo
         const ids = try resolveGpuList(&c, alloc, &dw);
         defer alloc.free(ids);
         try std.testing.expect(c.pd_local);
+        try std.testing.expect(c.sdma_enabled);
         try std.testing.expectEqual(@as(u32, 2), c.tp_world);
         try std.testing.expectEqual(@as(u32, 1), c.pp_world);
         try std.testing.expect(c.pd_threshold_tokens == null);
