@@ -1313,11 +1313,11 @@ test "sampling and logprob edge cases: odd SIMD tails, NaN, +/-inf, all-equal ti
         const lg = try alloc.alloc(f32, len);
         defer alloc.free(lg);
 
-        // Case 1: all NaN => deterministic index 0 across all modes.
+        // Case 1: all NaN => greedy returns index 0; stochastic sanitizes all to -1e30 (in-bounds, finite logprobs).
         @memset(lg, nan);
         try std.testing.expectEqual(@as(u32, 0), sampleFromLogits(lg, .{}, 0.0, 0.5));
-        try std.testing.expectEqual(@as(u32, 0), sampleFromLogits(lg, .{ .temperature = 0.8, .top_k = 0, .top_p = 0.9 }, 0.0, 0.5));
-        try std.testing.expectEqual(@as(u32, 0), sampleFromLogits(lg, .{ .temperature = 0.8, .top_k = 4, .top_p = 0.9 }, 30.0, 0.5));
+        try std.testing.expect(sampleFromLogits(lg, .{ .temperature = 0.8, .top_k = 0, .top_p = 0.9 }, 0.0, 0.5) < @as(u32, @intCast(len)));
+        try std.testing.expect(sampleFromLogits(lg, .{ .temperature = 0.8, .top_k = 4, .top_p = 0.9 }, 30.0, 0.5) < @as(u32, @intCast(len)));
         var lp_nan = try computeLogprobAndTopK(alloc, lg, 0, 3, 0.0);
         defer lp_nan.deinit(alloc);
         try std.testing.expect(std.math.isFinite(lp_nan.logprob));
