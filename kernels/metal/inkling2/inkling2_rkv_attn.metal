@@ -242,6 +242,7 @@ static inline void ink_rkv_kv_prep_step(
     if (lane == 0u) lds_sq[wave] = sq;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float tot_sq = lds_sq[0] + lds_sq[1] + lds_sq[2] + lds_sq[3];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     const float mul = (side == 0u)
         ? fmin(1.0f, qk_clip / (sqrt(tot_sq) + 1.0e-6f))
         : rsqrt(tot_sq / float(kInkRkvHeadDim) + rms_eps);
@@ -629,16 +630,17 @@ static inline void ink_rkv_batched_split_entry(
 }
 
 template <uint32_t KMode, uint32_t VMode, bool ForceSplit>
-static inline void ink_rkv_prefill_entry(
+static inline void ink_rkv_prefill_entry_rc(
     constant Hix2Inkling2PrefillAttnSplitRkvArgs& args,
-    uint3 tg_id,
+    uint32_t t0,
+    uint32_t kv_h,
+    uint32_t s_idx,
+    uint32_t ns_in,
     uint tid,
     threadgroup float* rel_lds) {
-    const uint32_t t0 = tg_id.x;
-    const uint32_t kv_h = tg_id.y;
-    const uint32_t s_idx = ForceSplit ? tg_id.z : 0u;
-    const uint32_t ns = ForceSplit ? args.base.num_splits : 1u;
-    if (t0 >= args.base.m_tokens || kv_h >= args.base.num_kv_heads || s_idx >= ns) return;
+    const uint32_t ns = ForceSplit ? ((ns_in > 0u) ? ns_in : 1u) : 1u;
+    const uint32_t sp = ForceSplit ? s_idx : 0u;
+    if (t0 >= args.base.m_tokens || kv_h >= args.base.num_kv_heads || sp >= ns) return;
     if (args.base.head_dim != kInkRkvHeadDim || args.base.d_rel != kInkRkvDRel) return;
     if (args.base.num_heads != args.base.num_kv_heads * kInkRkvGqa) return;
 
@@ -646,7 +648,7 @@ static inline void ink_rkv_prefill_entry(
     const uint32_t lo = (args.base.window > 0u && pos >= args.base.window) ? (pos - args.base.window + 1u) : 0u;
     const uint32_t span = (pos >= lo) ? (pos - lo + 1u) : 1u;
     const uint32_t per_sp = (span + ns - 1u) / ns;
-    const uint32_t p_lo = lo + s_idx * per_sp;
+    const uint32_t p_lo = lo + sp * per_sp;
     const uint32_t p_hi = min(pos + 1u, p_lo + per_sp);
     if (p_lo >= p_hi) {
         if (ForceSplit) {
@@ -654,7 +656,7 @@ static inline void ink_rkv_prefill_entry(
             const uint32_t lane = tid & 31u;
             if (wave < kInkRkvGqa && lane == 0u) {
                 const uint32_t q_h = kv_h * kInkRkvGqa + wave;
-                const uint64_t ml_idx = uint64_t(s_idx) * (uint64_t(args.base.m_tokens) * args.base.num_heads) +
+                const uint64_t ml_idx = uint64_t(sp) * (uint64_t(args.base.m_tokens) * args.base.num_heads) +
                                         uint64_t(t0) * args.base.num_heads + q_h;
                 reinterpret_cast<device float*>(args.base.split_m_va)[ml_idx] = kInkRkvNegInf;
                 reinterpret_cast<device float*>(args.base.split_l_va)[ml_idx] = 0.0f;
@@ -676,13 +678,31 @@ static inline void ink_rkv_prefill_entry(
         t0, pos, kv_h, p_lo, p_hi,
         args.base.num_heads, args.base.num_kv_heads, args.base.block_size,
         args.base.window, args.base.rel_extent,
-        s_idx, args.base.m_tokens, ns,
+        sp, args.base.m_tokens, ns,
         args.base.qk_clip, args.base.rel_clip, args.base.log_alpha, args.base.log_n_floor,
         tid, rel_lds);
 }
 
+// Untiled prefill matches HIP grid=(nkv, m_tokens, ns) and honors runtime args.base.num_splits.
+template <uint32_t KMode, uint32_t VMode>
+static inline void ink_rkv_prefill_entry(
+    constant Hix2Inkling2PrefillAttnSplitRkvArgs& args,
+    uint3 tg_id,
+    uint tid,
+    threadgroup float* rel_lds) {
+    const uint32_t kv_h = tg_id.x;
+    const uint32_t t0 = tg_id.y;
+    const uint32_t s_idx = tg_id.z;
+    const uint32_t ns = (args.base.num_splits > 0u) ? args.base.num_splits : 1u;
+    if (ns > 1u) {
+        ink_rkv_prefill_entry_rc<KMode, VMode, true>(args, t0, kv_h, s_idx, ns, tid, rel_lds);
+    } else {
+        ink_rkv_prefill_entry_rc<KMode, VMode, false>(args, t0, kv_h, 0u, 1u, tid, rel_lds);
+    }
+}
+
 // Note: Tiled prefill entrypoints accept (ceil(m_tokens / 10), nkv, ns) grid with 128 threads;
-// each kernel cleanly loops over the <= 10 tokens in its tile via ink_rkv_prefill_entry so
+// each kernel cleanly loops over the <= 10 tokens in its tile via ink_rkv_prefill_entry_rc so
 // all 22 kernel symbols match HIP ABI and launch geometry verbatim.
 template <uint32_t KMode, uint32_t VMode, bool ForceSplit>
 static inline void ink_rkv_prefill_tiled_entry(
@@ -693,7 +713,7 @@ static inline void ink_rkv_prefill_tiled_entry(
     const uint32_t t_base = tg_id.x * 10u;
     const uint32_t t_end = min(args.base.m_tokens, t_base + 10u);
     for (uint32_t t = t_base; t < t_end; ++t) {
-        ink_rkv_prefill_entry<KMode, VMode, ForceSplit>(args, uint3(t, tg_id.y, tg_id.z), tid, rel_lds);
+        ink_rkv_prefill_entry_rc<KMode, VMode, ForceSplit>(args, t, tg_id.y, tg_id.z, args.base.num_splits, tid, rel_lds);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
@@ -711,7 +731,7 @@ static inline void ink_rkv_prefill_tiled_entry(
         uint3 tg_id [[threadgroup_position_in_grid]],                                               \
         uint tid [[thread_index_in_threadgroup]]) {                                                 \
         threadgroup float rel_lds[kInkRkvGqa * kInkRkvDRel];                                        \
-        ink_rkv_prefill_entry<KMODE, VMODE, false>(a, tg_id, tid, rel_lds);                         \
+        ink_rkv_prefill_entry<KMODE, VMODE>(a, tg_id, tid, rel_lds);                                \
     }                                                                                               \
     kernel void hix2_inkling2_prefill_rel_attn_tiled_rkv_##SUFFIX(                                  \
         constant Hix2Inkling2PrefillAttnSplitRkvArgs& a [[buffer(0)]],                              \
