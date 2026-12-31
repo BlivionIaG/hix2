@@ -235,9 +235,12 @@ static inline void rkv_decode_x4_i8_dev(
 
 template <uint32_t Bits>
 static inline uint2 rkv_i8x4_to_h2_pair(uint32_t kw, float sc) {
-    constexpr float kBias = (Bits == 8u) ? 0.0f : 0.5f;
+    if constexpr (Bits == 8u) {
+        const half4 h = half4(as_type<char4>(kw)) * half(sc);
+        return uint2(as_type<uint32_t>(h.xy), as_type<uint32_t>(h.zw));
+    }
+    const float b_off = 0.5f - 128.0f;
     const uint32_t kwu = kw ^ 0x80808080u;
-    const float b_off = kBias - 128.0f;
     const float v0 = (float(kwu & 0xFFu) + b_off) * sc;
     const float v1 = (float((kwu >> 8) & 0xFFu) + b_off) * sc;
     const float v2 = (float((kwu >> 16) & 0xFFu) + b_off) * sc;
@@ -247,14 +250,38 @@ static inline uint2 rkv_i8x4_to_h2_pair(uint32_t kw, float sc) {
 
 template <uint32_t Bits>
 static inline float4 rkv_i8x4_to_f4(uint32_t kw, float sc) {
-    constexpr float kBias = (Bits == 8u) ? 0.0f : 0.5f;
+    if constexpr (Bits == 8u) {
+        return float4(as_type<char4>(kw)) * sc;
+    }
     const uint32_t kwu = kw ^ 0x80808080u;
-    const float b_off = kBias - 128.0f;
+    const float b_off = 0.5f - 128.0f;
     return float4(
         (float(kwu & 0xFFu) + b_off) * sc,
         (float((kwu >> 8) & 0xFFu) + b_off) * sc,
         (float((kwu >> 16) & 0xFFu) + b_off) * sc,
         (float(kwu >> 24) + b_off) * sc);
+}
+
+// Fast 32-element in-register FWHT-32 (0 warp shuffles; used by tiled prefill Q/O).
+static inline void rkv_fwht32_reg32_butterfly(thread float (&x)[32]) {
+    for (uint32_t step = 1u; step < 32u; step <<= 1) {
+        for (uint32_t i = 0u; i < 32u; i += (step << 1)) {
+            for (uint32_t j = 0u; j < step; ++j) {
+                const float a = x[i + j];
+                const float b = x[i + j + step];
+                x[i + j] = a + b;
+                x[i + j + step] = a - b;
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < 32u; ++i) x[i] *= kRkvInvSqrt32;
+}
+
+static inline void rkv_flip_signs_reg32(thread float (&x)[32], uint32_t g) {
+    const uint32_t w = rkv_sign_word(g);
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        x[i] = as_type<float>(as_type<uint32_t>(x[i]) ^ (((w >> i) & 1u) << 31));
+    }
 }
 
 static inline float4 rkv_unpack_u2_f4(uint2 v) {
@@ -409,14 +436,24 @@ struct RkvGqaD128Lds {
     uint8_t s_v[2][TileK][kVStride];
 };
 
-// Generic cooperative D=128 tiled prefill (BR=32/gqa, BC=32, 128t = 4 Wave32s).
-// Shared by Muse-Glimmer-1.5 and LFM3 — uses vectorized FP32 FMA over rotated KV
-// (avoids Apple Silicon's slow i8 dot while staying bit-faithful to quantized KV).
+// Fast cooperative D=128 tiled prefill (BR=32/gqa, BC=32, 128t = 4 Wave32s).
+// Shared by Muse-Glimmer-1.5 and LFM3:
+//   - 32 Q-rows live simultaneously (r = tid >> 2, g = tid & 3u, 4 lanes/row -> 2 shuffles/tile)
+//   - Pure register 32-elem FWHT-32 on Q (once at start) and O (once at end, zero shuffles)
+//   - Half-precision Qs[32][136], Ks[32][136], Vt[128][36], Ps[32][36] (28,288 B < 32 KiB)
+//   - Vectorized uint4/half2 dot2 QK^T (8 keys/iter) and PV (32 dims/iter) matching fp16 speed!
+constant constexpr uint32_t kRkvGqaPfFastBC = 32u;
+constant constexpr uint32_t kRkvGqaPfQKStride = 136u;
+constant constexpr uint32_t kRkvGqaPfVtStride = 36u;
+constant constexpr uint32_t kRkvGqaPfPStride = 36u;
+
 template <uint32_t KBits, uint32_t VBits, bool IsSplit>
-struct RkvGqaPfD128Lds {
-    float s_k[kRkvGqaPfBC][132];
-    float s_v[kRkvGqaPfBC][132];
-};
+struct alignas(16) RkvGqaPfD128Lds {
+    uint16_t Qs[kRkvGqaPfRows * kRkvGqaPfQKStride];   // 8,704 B (8704 % 16 == 0)
+    uint16_t Ks[kRkvGqaPfFastBC * kRkvGqaPfQKStride]; // 8,704 B (8704 % 16 == 0)
+    uint16_t Vt[128u * kRkvGqaPfVtStride];            // 9,216 B
+    uint16_t Ps[kRkvGqaPfRows * kRkvGqaPfPStride];    // 2,304 B
+}; // Total = 28,928 B (< 32 KiB Metal limit)
 
 template <uint32_t KBits, uint32_t VBits, bool IsSplit, typename ResolveKvFn, typename StoreOutFn>
 static inline void rkv_gqa_prefill_d128_impl(
@@ -439,121 +476,182 @@ static inline void rkv_gqa_prefill_d128_impl(
     const uint32_t chunk_br = kRkvGqaPfRows / gqa;
     const uint32_t ntok = (m_tokens - t0 < chunk_br) ? (m_tokens - t0) : chunk_br;
     const uint32_t active_rows = ntok * gqa;
+
+    // 1. Load Q[32][128] once: 1 thread per (row, grp32) -> 0-shuffle in-register FWHT-32.
+    {
+        const uint32_t row = tid >> 2;
+        const uint32_t grp = tid & 3u;
+        float qv[32];
+        if (row < active_rows) {
+            const uint32_t tq = row / gqa;
+            const uint32_t qg = row - tq * gqa;
+            const uint32_t q_h = kv_h * gqa + qg;
+            device const uint4* qp = reinterpret_cast<device const uint4*>(
+                q_base + (uint64_t(t0 + tq) * n_q + q_h) * 128u + grp * 32u);
+            for (uint32_t u = 0u; u < 4u; ++u) {
+                const uint4 w = qp[u];
+                const half2 h0 = as_type<half2>(w.x);
+                const half2 h1 = as_type<half2>(w.y);
+                const half2 h2 = as_type<half2>(w.z);
+                const half2 h3 = as_type<half2>(w.w);
+                qv[u * 8u + 0u] = float(h0.x); qv[u * 8u + 1u] = float(h0.y);
+                qv[u * 8u + 2u] = float(h1.x); qv[u * 8u + 3u] = float(h1.y);
+                qv[u * 8u + 4u] = float(h2.x); qv[u * 8u + 5u] = float(h2.y);
+                qv[u * 8u + 6u] = float(h3.x); qv[u * 8u + 7u] = float(h3.y);
+            }
+            rkv_flip_signs_reg32(qv, grp);
+            rkv_fwht32_reg32_butterfly(qv);
+            threadgroup uint4* qd = reinterpret_cast<threadgroup uint4*>(&lds.Qs[row * kRkvGqaPfQKStride + grp * 32u]);
+            for (uint32_t u = 0u; u < 4u; ++u) {
+                qd[u] = uint4(
+                    rkv_gqa_pack_h2(qv[u * 8u + 0u], qv[u * 8u + 1u]),
+                    rkv_gqa_pack_h2(qv[u * 8u + 2u], qv[u * 8u + 3u]),
+                    rkv_gqa_pack_h2(qv[u * 8u + 4u], qv[u * 8u + 5u]),
+                    rkv_gqa_pack_h2(qv[u * 8u + 6u], qv[u * 8u + 7u]));
+            }
+        } else {
+            threadgroup uint4* qd = reinterpret_cast<threadgroup uint4*>(&lds.Qs[row * kRkvGqaPfQKStride + grp * 32u]);
+            for (uint32_t u = 0u; u < 4u; ++u) qd[u] = uint4(0u);
+        }
+    }
+
+    // 4 lanes per query row (exact match with lfm3_block.metal hix2_lfm3_attn_tiled_f16!).
+    const uint32_t r = tid >> 2;
+    const uint32_t g = tid & 3u;
+    const uint32_t tq_r = r / gqa;
+    const bool row_ok = (r < active_rows);
+    const uint32_t pos = pos_start + t0 + tq_r;
+    const uint32_t row_lo = (window != 0u && pos + 1u > window) ? (pos + 1u - window) : 0u;
+
+    const uint32_t first_pos = pos_start + t0;
+    const uint32_t kv_hi = pos_start + t0 + ntok;
+    const uint32_t kv_lo = (window != 0u && first_pos >= window) ? (first_pos + 1u - window) : 0u;
+    const uint32_t total_keys = (kv_hi > kv_lo) ? (kv_hi - kv_lo) : 0u;
+    const uint32_t c0 = IsSplit ? (kv_lo + uint32_t((uint64_t(total_keys) * sp) / num_splits)) : kv_lo;
+    const uint32_t c1 = IsSplit ? (kv_lo + uint32_t((uint64_t(total_keys) * (sp + 1u)) / num_splits)) : kv_hi;
+
+    float acc[32];
+    for (int j = 0; j < 32; ++j) acc[j] = 0.0f;
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
+
+    for (uint32_t tile0 = c0; tile0 < c1; tile0 += kRkvGqaPfFastBC) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Cooperative load+dequant of 32 K/V records (128 threads -> 1 (key, grp32) per thread).
+        const uint32_t key_ld = tid >> 2;
+        const uint32_t grp_ld = tid & 3u;
+        const uint32_t kp_ld = tile0 + key_ld;
+        if (kp_ld < c1) {
+            device const uint8_t* k_rec = nullptr;
+            device const uint8_t* v_rec = nullptr;
+            resolve_kv_fn(kp_ld, k_rec, v_rec);
+            threadgroup uint2* kd = reinterpret_cast<threadgroup uint2*>(&lds.Ks[key_ld * kRkvGqaPfQKStride + grp_ld * 32u]);
+            const uint32_t base_c = grp_ld * 32u;
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                uint32_t kw = 0u, vw = 0u;
+                float ksc = 0.0f, vsc = 0.0f;
+                rkv_decode_x4_i8_dev<KBits, 128u>(k_rec, grp_ld, t, kw, ksc);
+                rkv_decode_x4_i8_dev<VBits, 128u>(v_rec, grp_ld, t, vw, vsc);
+                kd[t] = rkv_i8x4_to_h2_pair<KBits>(kw, ksc);
+                const uint2 vh = rkv_i8x4_to_h2_pair<VBits>(vw, vsc);
+                const uint32_t c0v = base_c + t * 4u;
+                lds.Vt[(c0v + 0u) * kRkvGqaPfVtStride + key_ld] = uint16_t(vh.x & 0xFFFFu);
+                lds.Vt[(c0v + 1u) * kRkvGqaPfVtStride + key_ld] = uint16_t(vh.x >> 16);
+                lds.Vt[(c0v + 2u) * kRkvGqaPfVtStride + key_ld] = uint16_t(vh.y & 0xFFFFu);
+                lds.Vt[(c0v + 3u) * kRkvGqaPfVtStride + key_ld] = uint16_t(vh.y >> 16);
+            }
+        } else {
+            threadgroup uint4* kd4 = reinterpret_cast<threadgroup uint4*>(&lds.Ks[key_ld * kRkvGqaPfQKStride + grp_ld * 32u]);
+            for (uint32_t u = 0u; u < 4u; ++u) kd4[u] = uint4(0u);
+            const uint32_t base_c = grp_ld * 32u;
+            for (uint32_t d = 0u; d < 32u; ++d) lds.Vt[(base_c + d) * kRkvGqaPfVtStride + key_ld] = 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // QK^T via half2 dot2 over uint4 (8 keys/thread, 16 steps).
+        float s[8];
+        for (int j = 0; j < 8; ++j) s[j] = 0.0f;
+        for (uint32_t c = 0u; c < 16u; ++c) {
+            const uint4 qv = *reinterpret_cast<threadgroup const uint4*>(&lds.Qs[r * kRkvGqaPfQKStride + c * 8u]);
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint4 kv = *reinterpret_cast<threadgroup const uint4*>(&lds.Ks[(g + 4u * j) * kRkvGqaPfQKStride + c * 8u]);
+                s[j] = hix2_dot_u4_f16(qv, kv, s[j]);
+            }
+        }
+        float mx = -INFINITY;
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t kp = tile0 + g + 4u * j;
+            const bool valid = row_ok && (kp < c1) && (kp <= pos) && (window == 0u || kp >= row_lo);
+            s[j] = valid ? (s[j] * attn_scale_l2) : -INFINITY;
+            mx = metal::max(mx, s[j]);
+        }
+        mx = metal::max(mx, metal::simd_shuffle_xor(mx, ushort(1u)));
+        mx = metal::max(mx, metal::simd_shuffle_xor(mx, ushort(2u)));
+        const float m_new = metal::max(m_run, mx);
+        const bool live = (m_new != -INFINITY);
+        const float corr = (live && m_run != -INFINITY) ? metal::exp2(m_run - m_new) : (live ? 0.0f : 1.0f);
+        float lsum = 0.0f;
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint16_t ph = hix2_f2h_bits((live && s[j] != -INFINITY) ? metal::exp2(s[j] - m_new) : 0.0f);
+            lsum += hix2_h_bits2f(ph);
+            lds.Ps[r * kRkvGqaPfPStride + g + 4u * j] = ph;
+        }
+        lsum += metal::simd_shuffle_xor(lsum, ushort(1u));
+        lsum += metal::simd_shuffle_xor(lsum, ushort(2u));
+        l_run = l_run * corr + lsum;
+        m_run = m_new;
+        for (int j = 0; j < 32; ++j) acc[j] *= corr;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // PV via half2 dot2 (32 dims/thread, 16 half2 pairs).
+        for (uint32_t i = 0u; i < kRkvGqaPfFastBC / 2u; ++i) {
+            const uint32_t pp = *reinterpret_cast<threadgroup const uint32_t*>(&lds.Ps[r * kRkvGqaPfPStride + 2u * i]);
+            for (uint32_t j = 0u; j < 32u; ++j) {
+                const uint32_t vv = *reinterpret_cast<threadgroup const uint32_t*>(&lds.Vt[(g + 4u * j) * kRkvGqaPfVtStride + 2u * i]);
+                acc[j] = hix2_dot2_u32(pp, vv, acc[j]);
+            }
+        }
+    }
+
+    // Reuse contiguous Qs+Ks (17,408 B >= 32*132*4 = 16,896 B) for FP32 inv FWHT-32.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint32_t j = 0u; j < 32u; ++j) {
+        reinterpret_cast<threadgroup float*>(lds.Qs)[r * 132u + g + 4u * j] = acc[j];
+    }
+    if (g == 0u) {
+        reinterpret_cast<threadgroup float*>(lds.Ps)[r * 2u + 0u] = m_run;
+        reinterpret_cast<threadgroup float*>(lds.Ps)[r * 2u + 1u] = l_run;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    {
+        const uint32_t row = tid >> 2;
+        const uint32_t grp = tid & 3u;
+        if (row < active_rows) {
+            threadgroup float* op = reinterpret_cast<threadgroup float*>(lds.Qs) + row * 132u + grp * 32u;
+            float ov[32];
+            for (uint32_t i = 0u; i < 32u; ++i) ov[i] = op[i];
+            rkv_fwht32_reg32_butterfly(ov);
+            rkv_flip_signs_reg32(ov, grp);
+            for (uint32_t i = 0u; i < 32u; ++i) op[i] = ov[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Store via existing store_out_fn(tok, q_h, lane, m_r, l_r, of[4]) contract: 4 rows per iteration, 1 wave/row!
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-    const uint32_t g = lane >> 3;
-    const uint32_t tl = lane & 7u;
-
-    // Each wave handles 1 active row at a time; iterate waves across active_rows (stride 4).
-    const uint32_t p_first = pos_start + t0;
-    const uint32_t lo_all = (window > 0u && p_first >= window) ? (p_first - window + 1u) : 0u;
-    const uint32_t hi_all = pos_start + t0 + ntok;
-    const uint32_t n_tiles = (hi_all > lo_all) ? ((hi_all - lo_all + kRkvGqaPfBC - 1u) / kRkvGqaPfBC) : 0u;
-    const uint32_t tile_lo = IsSplit ? uint32_t((uint64_t(sp) * n_tiles) / num_splits) : 0u;
-    const uint32_t tile_hi = IsSplit ? uint32_t((uint64_t(sp + 1u) * n_tiles) / num_splits) : n_tiles;
-
-    // Max 8 rows per wave (active_rows <= 32, 4 waves).
-    float q_rot[8][4];
-    float m_r[8];
-    float l_r[8];
-    float o_acc[8][4];
     const uint32_t n_iters = (active_rows + 3u) >> 2;
     for (uint32_t ri = 0u; ri < n_iters; ++ri) {
         const uint32_t rr = ri * 4u + wave;
-        m_r[ri] = -INFINITY;
-        l_r[ri] = 0.0f;
-        o_acc[ri][0] = 0.0f; o_acc[ri][1] = 0.0f; o_acc[ri][2] = 0.0f; o_acc[ri][3] = 0.0f;
-        if (rr < active_rows) {
-            const uint32_t tq = rr / gqa;
-            const uint32_t qg = rr - tq * gqa;
-            const uint32_t q_h = kv_h * gqa + qg;
-            const uint2 qv2 = *reinterpret_cast<device const uint2*>(
-                q_base + (uint64_t(t0 + tq) * n_q + q_h) * 128u + lane * 4u);
-            const float4 qf = rkv_unpack_u2_f4(qv2);
-            q_rot[ri][0] = qf.x; q_rot[ri][1] = qf.y; q_rot[ri][2] = qf.z; q_rot[ri][3] = qf.w;
-            rkv_fwht32_fwd_b4(q_rot[ri][0], q_rot[ri][1], q_rot[ri][2], q_rot[ri][3], g, lane);
-        } else {
-            q_rot[ri][0] = 0.0f; q_rot[ri][1] = 0.0f; q_rot[ri][2] = 0.0f; q_rot[ri][3] = 0.0f;
-        }
-    }
-
-    for (uint32_t ti = tile_lo; ti < tile_hi; ++ti) {
-        const uint32_t n0 = lo_all + ti * kRkvGqaPfBC;
-        const uint32_t rem = hi_all - n0;
-        const uint32_t tile_n = (rem < kRkvGqaPfBC) ? rem : kRkvGqaPfBC;
-
-        // Cooperative load+dequant of up to 32 K/V records (128 threads -> 8 keys per loop? 4 waves -> 8 keys/wave, 32 lanes = 4 elems/lane).
-        for (uint32_t key = wave; key < tile_n; key += 4u) {
-            device const uint8_t* k_rec = nullptr;
-            device const uint8_t* v_rec = nullptr;
-            resolve_kv_fn(n0 + key, k_rec, v_rec);
-            uint32_t kw = 0u, vw = 0u;
-            float ksc = 0.0f, vsc = 0.0f;
-            rkv_decode_x4_i8_dev<KBits, 128u>(k_rec, g, tl, kw, ksc);
-            rkv_decode_x4_i8_dev<VBits, 128u>(v_rec, g, tl, vw, vsc);
-            const float4 kf = rkv_i8x4_to_f4<KBits>(kw, ksc);
-            const float4 vf = rkv_i8x4_to_f4<VBits>(vw, vsc);
-            const uint32_t base_d = lane * 4u;
-            lds.s_k[key][base_d + 0u] = kf.x;
-            lds.s_k[key][base_d + 1u] = kf.y;
-            lds.s_k[key][base_d + 2u] = kf.z;
-            lds.s_k[key][base_d + 3u] = kf.w;
-            lds.s_v[key][base_d + 0u] = vf.x;
-            lds.s_v[key][base_d + 1u] = vf.y;
-            lds.s_v[key][base_d + 2u] = vf.z;
-            lds.s_v[key][base_d + 3u] = vf.w;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        for (uint32_t ri = 0u; ri < n_iters; ++ri) {
-            const uint32_t rr = ri * 4u + wave;
-            if (rr >= active_rows) continue;
-            const uint32_t tq = rr / gqa;
-            const uint32_t pos_tq = pos_start + t0 + tq;
-            const float q0 = q_rot[ri][0], q1 = q_rot[ri][1], q2 = q_rot[ri][2], q3 = q_rot[ri][3];
-            float m_cur = m_r[ri];
-            float l_cur = l_r[ri];
-            float a0 = o_acc[ri][0], a1 = o_acc[ri][1], a2 = o_acc[ri][2], a3 = o_acc[ri][3];
-            const uint32_t base_d = lane * 4u;
-
-            for (uint32_t key = 0u; key < tile_n; ++key) {
-                const uint32_t kp = n0 + key;
-                if (kp > pos_tq) break;
-                if (window != 0u && kp + window <= pos_tq) continue;
-                const float4 kv = *reinterpret_cast<threadgroup const float4*>(&lds.s_k[key][base_d]);
-                const float dot = metal::fma(q0, kv.x, metal::fma(q1, kv.y, metal::fma(q2, kv.z, q3 * kv.w)));
-                const float sc_l2 = rkv_wave_sum_asc_f32(dot) * attn_scale_l2;
-                float w;
-                if (sc_l2 > m_cur) {
-                    const float alpha = (m_cur == -INFINITY) ? 0.0f : metal::exp2(m_cur - sc_l2);
-                    l_cur *= alpha;
-                    a0 *= alpha; a1 *= alpha; a2 *= alpha; a3 *= alpha;
-                    m_cur = sc_l2;
-                    w = 1.0f;
-                } else {
-                    w = metal::exp2(sc_l2 - m_cur);
-                }
-                l_cur += w;
-                const float4 vv = *reinterpret_cast<threadgroup const float4*>(&lds.s_v[key][base_d]);
-                a0 = metal::fma(w, vv.x, a0);
-                a1 = metal::fma(w, vv.y, a1);
-                a2 = metal::fma(w, vv.z, a2);
-                a3 = metal::fma(w, vv.w, a3);
-            }
-            m_r[ri] = m_cur;
-            l_r[ri] = l_cur;
-            o_acc[ri][0] = a0; o_acc[ri][1] = a1; o_acc[ri][2] = a2; o_acc[ri][3] = a3;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    for (uint32_t ri = 0u; ri < n_iters; ++ri) {
-        const uint32_t rr = ri * 4u + wave;
         if (rr >= active_rows) continue;
-        rkv_fwht32_inv_b4(o_acc[ri][0], o_acc[ri][1], o_acc[ri][2], o_acc[ri][3], g, lane);
+        threadgroup const float* op = reinterpret_cast<threadgroup const float*>(lds.Qs) + rr * 132u + lane * 4u;
+        float o4[4] = { op[0], op[1], op[2], op[3] };
+        const float mr = reinterpret_cast<threadgroup const float*>(lds.Ps)[rr * 2u + 0u];
+        const float lr = reinterpret_cast<threadgroup const float*>(lds.Ps)[rr * 2u + 1u];
         const uint32_t tq = rr / gqa;
         const uint32_t qg = rr - tq * gqa;
-        store_out_fn(t0 + tq, kv_h * gqa + qg, lane, m_r[ri], l_r[ri], o_acc[ri]);
+        store_out_fn(t0 + tq, kv_h * gqa + qg, lane, mr, lr, o4);
     }
 }
 
