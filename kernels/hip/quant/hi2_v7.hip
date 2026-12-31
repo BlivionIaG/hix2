@@ -3246,9 +3246,10 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
             if (n_kt == 0u) return;
             auto issue_a = [&](uint32_t kt0, uint4& xv_out) __attribute__((always_inline)) {
                 const uint32_t kt = kt0 + a_kt;
-                xv_out = (a_row_ok && kt < n_kt)
-                    ? x_u4[static_cast<size_t>(a_xrow) * x_row_u4 + kt]
-                    : make_uint4(0u, 0u, 0u, 0u);
+                xv_out = make_uint4(0u, 0u, 0u, 0u);
+                if (a_row_ok && kt < n_kt) {
+                    xv_out = x_u4[static_cast<size_t>(a_xrow) * x_row_u4 + kt];
+                }
             };
             auto store_a = [&](uint32_t st, uint4 xv) __attribute__((always_inline)) {
                 if (a_valid && a_r < ci_count) smem.gemm.sA[st].store_row_u4(a_r, a_kk, xv);
@@ -3312,9 +3313,10 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
         for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
             if (a_valid && a_r < ci_count) {
                 const uint32_t kt = kt0 + a_kt;
-                const uint4 xv = (a_row_ok && kt < n_kt)
-                    ? x_u4[static_cast<size_t>(a_xrow) * x_row_u4 + kt]
-                    : make_uint4(0u, 0u, 0u, 0u);
+                uint4 xv = make_uint4(0u, 0u, 0u, 0u);
+                if (a_row_ok && kt < n_kt) {
+                    xv = x_u4[static_cast<size_t>(a_xrow) * x_row_u4 + kt];
+                }
                 smem.gemm.sA[0].store_row_u4(a_r, a_kk, xv);
             }
 
