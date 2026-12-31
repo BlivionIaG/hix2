@@ -3216,33 +3216,36 @@ __device__ __forceinline__ void v7_gemm_plain8_sdot4_bm64_bn128_4x8_run(Hix2Hi2V
 
     auto compute_tile = [&](uint32_t st) __attribute__((always_inline)) {
         uint4 av0 = *reinterpret_cast<const uint4*>(&sA[st][0][m_base_v]);
-        uint4 b0 = *reinterpret_cast<const uint4*>(&sB[st][0][c0_v]);
-        uint4 b1 = *reinterpret_cast<const uint4*>(&sB[st][0][c1_v]);
+        uint4 b0_0 = *reinterpret_cast<const uint4*>(&sB[st][0][c0_v]);
+        uint4 b1_0 = *reinterpret_cast<const uint4*>(&sB[st][0][c1_v]);
         #pragma nounroll
         for (uint32_t kp = 0u; kp < 14u; kp += 2u) {
-            sdot4_4x4(0, b0, av0);
             const uint32_t k1 = kp + 1u;
             const uint32_t swz1 = (k1 & 12u) << 1;
             const uint4 av1 = *reinterpret_cast<const uint4*>(&sA[st][k1][m_base_v ^ swz1]);
-            b0 = *reinterpret_cast<const uint4*>(&sB[st][k1][c0_v ^ swz1]);
-            sdot4_4x4(4, b1, av0);
-            b1 = *reinterpret_cast<const uint4*>(&sB[st][k1][c1_v ^ swz1]);
-            sdot4_4x4(0, b0, av1);
+            const uint4 b0_1 = *reinterpret_cast<const uint4*>(&sB[st][k1][c0_v ^ swz1]);
+            const uint4 b1_1 = *reinterpret_cast<const uint4*>(&sB[st][k1][c1_v ^ swz1]);
+            hix2_kir::kir_sched_barrier<0>();
+            sdot4_4x4(0, b0_0, av0);
+            sdot4_4x4(4, b1_0, av0);
             const uint32_t k2 = kp + 2u;
             const uint32_t swz2 = (k2 & 12u) << 1;
             av0 = *reinterpret_cast<const uint4*>(&sA[st][k2][m_base_v ^ swz2]);
-            b0 = *reinterpret_cast<const uint4*>(&sB[st][k2][c0_v ^ swz2]);
-            sdot4_4x4(4, b1, av1);
-            b1 = *reinterpret_cast<const uint4*>(&sB[st][k2][c1_v ^ swz2]);
+            b0_0 = *reinterpret_cast<const uint4*>(&sB[st][k2][c0_v ^ swz2]);
+            b1_0 = *reinterpret_cast<const uint4*>(&sB[st][k2][c1_v ^ swz2]);
+            hix2_kir::kir_sched_barrier<0>();
+            sdot4_4x4(0, b0_1, av1);
+            sdot4_4x4(4, b1_1, av1);
         }
-        sdot4_4x4(0, b0, av0);
         constexpr uint32_t swz15 = (15u & 12u) << 1;
         const uint4 av1 = *reinterpret_cast<const uint4*>(&sA[st][15][m_base_v ^ swz15]);
-        b0 = *reinterpret_cast<const uint4*>(&sB[st][15][c0_v ^ swz15]);
-        sdot4_4x4(4, b1, av0);
-        b1 = *reinterpret_cast<const uint4*>(&sB[st][15][c1_v ^ swz15]);
-        sdot4_4x4(0, b0, av1);
-        sdot4_4x4(4, b1, av1);
+        const uint4 b0_1 = *reinterpret_cast<const uint4*>(&sB[st][15][c0_v ^ swz15]);
+        const uint4 b1_1 = *reinterpret_cast<const uint4*>(&sB[st][15][c1_v ^ swz15]);
+        hix2_kir::kir_sched_barrier<0>();
+        sdot4_4x4(0, b0_0, av0);
+        sdot4_4x4(4, b1_0, av0);
+        sdot4_4x4(0, b0_1, av1);
+        sdot4_4x4(4, b1_1, av1);
     };
 
     const bool full_tile = (n_kt != 0u) && ((n_kt & 3u) == 0u) && (m0 + 64u <= args.m_tokens) && (n0 + 128u <= r_total);
