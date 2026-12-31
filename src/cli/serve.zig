@@ -770,6 +770,7 @@ pub const CommonServeOpts = struct {
     gpu_mem_util: f64,
     max_seq_len_opt: ?usize,
     prefill_chunk_opt: ?usize = null,
+    prefill_chunk_explicit: bool = false,
     prefill_span_opt: ?usize = null,
     approx_prefill: bool = false,
     sdma_explicit: bool = false,
@@ -2945,7 +2946,7 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
     else
         2048;
     const explicit_chunk: ?u32 = if (c.prefill_chunk_opt) |pc| @intCast(pc) else null;
-    const dsv41_chunk: u32 = explicit_chunk orelse default_chunk;
+    var dsv41_chunk: u32 = explicit_chunk orelse default_chunk;
     const dsv41_kv_ring: u32 = if (c.topo.backend != .metal) c.kv_resident_tokens else 0;
     const req_kv_mode: kv_conv_pager.KvCacheMode = opts.kv_cache_mode_opt orelse .fp16;
     const dsv41_kv_rkv: bool = (dsv41_kv_ring == 0) and (c.topo.backend != .metal) and ds41_runner.isMlaRkvMode(req_kv_mode);
@@ -3047,11 +3048,12 @@ pub fn runDeepSeek41Serve(opts: DeepSeek41ServeOpts, out: anytype) !void {
         }
         if (tp_policy.samePcieSwitch(&sw_ids, &rp_ids)) {
             util_mod.env.fitq2_preset.symmetric_pcie = true;
+            if (!c.prefill_chunk_explicit and dsv41_chunk == 4096) dsv41_chunk = 2048;
             if (!c.moe_offload_pct_explicit) {
                 eff_moe_offload_pct = defaultSymmetricPresetOffloadPct(dsv41_kv_mode);
-                try out.print("[hix2-serve] symmetric 4-GPU PCIe switch detected: auto-selected ASYM_PAIRS=0 (1152/1152) moe_offload_pct={d}\n", .{eff_moe_offload_pct.?});
+                try out.print("[hix2-serve] symmetric 4-GPU PCIe switch detected: auto-selected ASYM_PAIRS=0 (1152/1152) moe_offload_pct={d} chunk={d}\n", .{ eff_moe_offload_pct.?, dsv41_chunk });
             } else {
-                try out.print("[hix2-serve] symmetric 4-GPU PCIe switch detected: auto-selected ASYM_PAIRS=0 (1152/1152)\n", .{});
+                try out.print("[hix2-serve] symmetric 4-GPU PCIe switch detected: auto-selected ASYM_PAIRS=0 (1152/1152) chunk={d}\n", .{dsv41_chunk});
             }
         }
     }

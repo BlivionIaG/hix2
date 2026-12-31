@@ -274,6 +274,7 @@ fn makeCommonServeOpts(
         .moe_adaptive_skip = cli.moe_adaptive_skip,
         .cpu_threads = cli.cpu_threads,
         .prefill_chunk_opt = cli.prefill_chunk_opt,
+        .prefill_chunk_explicit = cli.prefill_chunk_explicit,
         .prefill_span_opt = cli.prefill_span_opt,
         .approx_prefill = cli.approx_prefill,
         .sdma_explicit = cli.sdma_explicit,

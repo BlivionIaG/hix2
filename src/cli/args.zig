@@ -259,6 +259,7 @@ pub const CliConfig = struct {
     ref_path: ?[]const u8 = null,
     prefill_len: usize = 16384,
     prefill_chunk_opt: ?usize = null,
+    prefill_chunk_explicit: bool = false,
     prefill_span_opt: ?usize = null,
     approx_prefill: bool = false,
     golden_dir: ?[]const u8 = null,
@@ -819,6 +820,7 @@ fn parseServeOption(c: *CliConfig, arg: []const u8, arg_it: anytype, out: anytyp
         c.max_seq_len_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 128, std.math.maxInt(usize));
     } else if (std.mem.eql(u8, sp.flag, "--prefill-chunk")) {
         c.prefill_chunk_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 32, 4096);
+        c.prefill_chunk_explicit = true;
     } else if (std.mem.eql(u8, sp.flag, "--prefill-span")) {
         c.prefill_span_opt = try parseIntRange(usize, try takeOptionValue(sp.flag, sp.eq_val, arg_it, out), 0, 16);
     } else if (std.mem.eql(u8, sp.flag, "--approx-prefill")) {
