@@ -1383,23 +1383,8 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
     const uint32_t d2 = lane * 2u;
     constexpr uint32_t kPairs = BT / 16u; // BT=32 -> 2 pairs (4 rows/wave), BT=16 -> 1 pair (2 rows/wave)
 
-    uint32_t row_a[kPairs];
-    uint32_t row_b[kPairs];
-    bool act_a[kPairs];
-    bool act_b[kPairs];
-    uint32_t j_end = 0u;
-    bool any_act = false;
-    #pragma unroll
-    for (uint32_t p = 0u; p < kPairs; ++p) {
-        row_a[p] = p * 8u + wave;
-        row_b[p] = (BT - 1u - p * 8u) - wave;
-        act_a[p] = (row_a[p] < c_len);
-        act_b[p] = (row_b[p] < c_len);
-        if (act_a[p]) { any_act = true; j_end = (row_a[p] > j_end) ? row_a[p] : j_end; }
-        if (act_b[p]) { any_act = true; j_end = (row_b[p] > j_end) ? row_b[p] : j_end; }
-    }
-
     if constexpr (BT == 32u) {
+        const bool any_act = (c_len > 0u);
         // Scaled FP16 v_dot2_f32_f16 path for all 4 32x32 @ 32x128 matmuls.
         // Wave w owns adjacent row pairs:
         //   ra = {2*w, 2*w+1}      -> s_b_t slot w
@@ -1598,6 +1583,22 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
         }
         return;
         }
+    }
+
+    uint32_t row_a[kPairs];
+    uint32_t row_b[kPairs];
+    bool act_a[kPairs];
+    bool act_b[kPairs];
+    uint32_t j_end = 0u;
+    bool any_act = false;
+    #pragma unroll
+    for (uint32_t p = 0u; p < kPairs; ++p) {
+        row_a[p] = p * 8u + wave;
+        row_b[p] = (BT - 1u - p * 8u) - wave;
+        act_a[p] = (row_a[p] < c_len);
+        act_b[p] = (row_b[p] < c_len);
+        if (act_a[p]) { any_act = true; j_end = (row_a[p] > j_end) ? row_a[p] : j_end; }
+        if (act_b[p]) { any_act = true; j_end = (row_b[p] > j_end) ? row_b[p] : j_end; }
     }
 
     // W = T @ diag(beta * exp(G) * inv_k) @ K_raw -> w_out_va (half2) and s_kh2 (half2)
