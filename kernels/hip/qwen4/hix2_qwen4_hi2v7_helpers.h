@@ -839,8 +839,8 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m_fallback(
                 qwen4_v7_dot_loop<0u, true, MaxM, IdentityRows, kUseLds>(desc, codes, n_words, rt, n_rt, n_kt, sk_part, sk_splits, lane, m_act, xp, acc, lx, lo);
             }
         };
-        struct UseLdsFalse { static constexpr bool value = false; };
-        struct UseLdsTrue { static constexpr bool value = true; };
+        struct UseLdsFalse { enum { value = 0 }; };
+        struct UseLdsTrue { enum { value = 1 }; };
         if (lds_x_buf != nullptr) {
             const uint32_t* lds_u32 = reinterpret_cast<const uint32_t*>(lds_x_buf);
             const uint32_t lds_k_u32 = staged_kt << 2;
