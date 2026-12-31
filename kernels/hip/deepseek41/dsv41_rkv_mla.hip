@@ -288,7 +288,7 @@ void hix2_ds41_kv_quant_rkv_8b(Hix2Ds41KvQuantRkvArgs a) {
             reinterpret_cast<G_PTR(uint16_t)>(dst_rec + kCDim)[g] = sh;
         }
     } else {
-        *reinterpret_cast<G_PTR(uint2)>(dst_rec + kPeOff + (g - kCGrp) * 32u + t * 4u) = v;
+        *reinterpret_cast<G_PTR(uint2)>(dst_rec + kPeOff + ((g - kCGrp) * 32u + t * 4u) * 2u) = v;
     }
 }
 
@@ -1497,6 +1497,7 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
                     float d_pe = 0.0f;
                     uint32_t kw_r[4];
                     float ksc_r[4];
+                    uint32_t kpe_y_r = 0u;
                     #pragma unroll
                     for (int b = 0; b < 4; ++b) {
                         const uint32_t g = static_cast<uint32_t>(b) * 4u + g_in_b;
@@ -1511,7 +1512,8 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
                             const uint32_t pe_d = (g - kCGrp) * 32u + t * 4u;
                             const uint2 kpe = *reinterpret_cast<const uint2*>(pe_ptr + pe_d);
                             kw_r[b] = kpe.x;
-                            ksc_r[b] = __uint_as_float(kpe.y);
+                            kpe_y_r = kpe.y;
+                            ksc_r[b] = 0.0f;
                             d_pe = rkv_dot2_h2(qp_pe.x, kpe.x, d_pe);
                             d_pe = rkv_dot2_h2(qp_pe.y, kpe.y, d_pe);
                         }
@@ -1546,7 +1548,7 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
                         } else {
                             float k0, k1, k2, k3;
                             hix2_unpack_h2_word(kw_r[b], k0, k1);
-                            hix2_unpack_h2_word(__float_as_uint(ksc_r[b]), k2, k3);
+                            hix2_unpack_h2_word(kpe_y_r, k2, k3);
                             acc[b * 4 + 0] = fmaf(p, k0, acc[b * 4 + 0]);
                             acc[b * 4 + 1] = fmaf(p, k1, acc[b * 4 + 1]);
                             acc[b * 4 + 2] = fmaf(p, k2, acc[b * 4 + 2]);
