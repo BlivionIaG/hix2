@@ -2827,7 +2827,7 @@ test "applyArgs parses --steer-* GLP options and rejects invalid values" {
     }
     // Help text includes mandatory Matt Suiche / weightle.ss attribution
     {
-        var hbuf: [8192]u8 = undefined;
+        var hbuf: [16384]u8 = undefined;
         var hw = std.Io.Writer.fixed(&hbuf);
         try printUsage(.serve, &hw);
         const help_s = hbuf[0..hw.end];
