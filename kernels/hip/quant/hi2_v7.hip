@@ -3242,34 +3242,60 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
         constexpr int kMode = decltype(mode_tag)::value;
         // kMode: 0=p3sum(n_words<=32), 1=tri(5,6,9,n_words<=32), 2=tri10(10), 3=generic
         for (uint32_t kt0 = 0u; kt0 < n_kt; kt0 += 4u) {
-            uint4 xv = make_uint4(0u, 0u, 0u, 0u);
-            if (a_row_ok && (kt0 + a_kt) < n_kt) {
-                xv = x_u4[static_cast<size_t>(a_xrow) * x_row_u4 + (kt0 + a_kt)];
+            if (a_valid && a_r < ci_count) {
+                uint4 xv = make_uint4(0u, 0u, 0u, 0u);
+                const uint32_t kt = kt0 + a_kt;
+                if (a_row_ok && kt < n_kt) {
+                    xv = x_u4[static_cast<size_t>(a_xrow) * x_row_u4 + kt];
+                }
+                smem.gemm.sA.store_row_u4(a_r, a_kk, xv);
             }
 
             if constexpr (kMode == 0 || kMode == 1) {
-                uint32_t wc[4];
-                #pragma unroll
-                for (uint32_t j = 0u; j < 4u; ++j) {
-                    const uint32_t kt = kt0 + j;
-                    wc[j] = (rt_ok && kt < n_kt)
-                        ? v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt, b_rt, n_rt, lane)
-                        : 0u;
-                }
-                if (a_valid && a_r < ci_count) smem.gemm.sA.store_row_u4(a_r, a_kk, xv);
-                #pragma unroll
-                for (uint32_t j = 0u; j < 4u; ++j) {
-                    uint32_t q03 = 0u, q47 = 0u;
-                    if (rt_ok && (kt0 + j) < n_kt) {
-                        if constexpr (kMode == 0) v7_decode_v6_p3sum_from_w(cid, lane, wc[j], q03, q47);
-                        else v7_decode_v6_tri_from_w(cid, lane, wc[j], 0u, q03, q47);
+                if constexpr (FusedUnrot128) {
+                    #pragma unroll
+                    for (uint32_t kb = 0u; kb < 4u; kb += 2u) {
+                        uint32_t wc[2];
+                        #pragma unroll
+                        for (uint32_t j = 0u; j < 2u; ++j) {
+                            const uint32_t kt = kt0 + kb + j;
+                            wc[j] = (rt_ok && kt < n_kt)
+                                ? v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt, b_rt, n_rt, lane)
+                                : 0u;
+                        }
+                        #pragma unroll
+                        for (uint32_t j = 0u; j < 2u; ++j) {
+                            uint32_t q03 = 0u, q47 = 0u;
+                            if (rt_ok && (kt0 + kb + j) < n_kt) {
+                                if constexpr (kMode == 0) v7_decode_v6_p3sum_from_w(cid, lane, wc[j], q03, q47);
+                                else v7_decode_v6_tri_from_w(cid, lane, wc[j], 0u, q03, q47);
+                            }
+                            const uint32_t kk = ((kb + j) << 2) + (b_kh << 1);
+                            smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
+                        }
                     }
-                    const uint32_t kk = (j << 2) + (b_kh << 1);
-                    smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
+                } else {
+                    uint32_t wc[4];
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        const uint32_t kt = kt0 + j;
+                        wc[j] = (rt_ok && kt < n_kt)
+                            ? v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt, b_rt, n_rt, lane)
+                            : 0u;
+                    }
+                    #pragma unroll
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        uint32_t q03 = 0u, q47 = 0u;
+                        if (rt_ok && (kt0 + j) < n_kt) {
+                            if constexpr (kMode == 0) v7_decode_v6_p3sum_from_w(cid, lane, wc[j], q03, q47);
+                            else v7_decode_v6_tri_from_w(cid, lane, wc[j], 0u, q03, q47);
+                        }
+                        const uint32_t kk = (j << 2) + (b_kh << 1);
+                        smem.gemm.sB.store_col_pair(kk, b_row, q03, q47);
+                    }
                 }
             } else if constexpr (kMode == 2) {
                 if constexpr (FusedUnrot128) {
-                    if (a_valid && a_r < ci_count) smem.gemm.sA.store_row_u4(a_r, a_kk, xv);
                     #pragma unroll
                     for (uint32_t kb = 0u; kb < 4u; kb += 2u) {
                         uint32_t w_lo[2], w_hi[2];
@@ -3305,7 +3331,6 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                             w_hi[j] = 0u;
                         }
                     }
-                    if (a_valid && a_r < ci_count) smem.gemm.sA.store_row_u4(a_r, a_kk, xv);
                     #pragma unroll
                     for (uint32_t j = 0u; j < 4u; ++j) {
                         uint32_t q03 = 0u, q47 = 0u;
