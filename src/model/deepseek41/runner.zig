@@ -17,6 +17,7 @@ const arena_mod = @import("../../mem/arena.zig");
 const kv_pager = @import("../../mem/kv_pager.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
 const prof_mod = @import("../../sched/prof.zig");
+const ebpf_monitor = @import("../../sched/ebpf_monitor.zig");
 const expert_profile_mod = @import("../../sched/expert_profile.zig");
 const sparse_bypass = @import("../../sched/sparse_bypass.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
@@ -2362,6 +2363,11 @@ pub const Runner = struct {
     fitq2_resident_first: bool = false,
     fitq2_frequency: bool = false,
     fitq2_adaptive_loan: bool = false,
+    fitq2_ev_baseline_ms: u64 = 0,
+    fitq2_ev_baseline_set: bool = false,
+    fitq2_ev_delta_last: u64 = 0,
+    fitq2_ev_last_poll_ns: i128 = 0,
+    fitq2_ev_freeze_logged: bool = false,
     // Expert pages in idle KV contexts, one plan and one lease set per rank.
     fitq2_kv_plans: [4]?fitq2_experts.KvLoan.Plan = @splat(null),
     fitq2_kv_leases: [4]fitq2_experts.KvLoan.Leases = @splat(.{}),
@@ -7284,6 +7290,30 @@ pub const Runner = struct {
         }
     }
 
+    /// Rate-limited (100 ms) KFD eviction-delta poll used to freeze dynamic
+    /// FITQ2 LoanCache/KvLoan promotions immediately if any eviction occurs.
+    fn pollFitq2EvDelta(self: *Runner) u64 {
+        const now = util.common.nowNs();
+        if (self.fitq2_ev_baseline_set and (now - self.fitq2_ev_last_poll_ns) < 100 * std.time.ns_per_ms) {
+            return self.fitq2_ev_delta_last;
+        }
+        self.fitq2_ev_last_poll_ns = now;
+        const cur = ebpf_monitor.readKfdEvictedMs();
+        if (!self.fitq2_ev_baseline_set) {
+            self.fitq2_ev_baseline_ms = cur;
+            self.fitq2_ev_baseline_set = true;
+            self.fitq2_ev_delta_last = 0;
+            return 0;
+        }
+        const delta = cur -| self.fitq2_ev_baseline_ms;
+        self.fitq2_ev_delta_last = delta;
+        if (delta != 0 and !self.fitq2_ev_freeze_logged) {
+            self.fitq2_ev_freeze_logged = true;
+            std.debug.print("[fitq2-ev-freeze] kfd_evicted_ms_delta={d} freezing dynamic LoanCache/KvLoan promotions\n", .{delta});
+        }
+        return delta;
+    }
+
     fn submitIndexerScoreAndTopk(
         self: *const Runner,
         rk: *const RankState,
@@ -11124,7 +11154,8 @@ pub const Runner = struct {
                                             self.fitq2_adaptive_loan and !self.fitq2_frequency and bank.packed_loan != null and
                                             bank.packed_loan.?.untouched(loan.slot_bytes, bank.n_experts_local);
                                         if (preserve) self.fitq2_preserved[ri] |= @as(u64, 1) << @intCast(li);
-                                        staged_banks[ri] = try overlap.beginWithOptions(self.device, rk.q, li, rk.fitq2_decode_stage.?, bank, loan, routes_va, pairs, .{
+                                        const ev_delta = self.pollFitq2EvDelta();
+                                        const stage_opts = fitq2_experts.gateDecodeStageOptions(.{
                                             .min_uses = self.fitq2_stage_min_uses,
                                             .sample = decode_profile and use_gpu_ts,
                                             .mask_copy = self.fitq2_mask_copy,
@@ -11144,7 +11175,8 @@ pub const Runner = struct {
                                             .preserve_hot = preserve,
                                             .kv_pages = self.kvPages(ri, li),
                                             .frequency = self.fitq2_frequency and self.fitq2_adaptive_loan and self.ranks.len == 4 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"),
-                                        });
+                                        }, 0, 1, ev_delta);
+                                        staged_banks[ri] = try overlap.beginWithOptions(self.device, rk.q, li, rk.fitq2_decode_stage.?, bank, loan, routes_va, pairs, stage_opts);
                                         // Grouped GEMV writes only its selected pair positions. Keep the
                                         // original routes and weights for the final ordered reduction.
                                         // Both large-prefill sort buffers are idle for verification.
