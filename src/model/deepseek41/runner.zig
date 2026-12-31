@@ -11236,7 +11236,7 @@ pub const Runner = struct {
                             .pad1 = 0,
                         });
                         try self.sub(rk, rk.k.router_p2, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
-                    } else if (!self.is_metal and m_tokens >= 128 and rk.k.router_gemm_bf16 != null) {
+                    } else if (!self.is_metal and m_tokens >= 32 and rk.k.router_gemm_bf16 != null) {
                         try self.sub(rk, rk.k.router_gemm_bf16.?, .{ (ne + 63) / 64, (m_tokens + 31) / 32, 1 }, .{ 256, 1, 1 }, rt_args);
                         try self.sub(rk, rk.k.router_p2, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, rt_args);
                     } else {
