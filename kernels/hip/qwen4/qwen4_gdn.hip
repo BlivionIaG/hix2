@@ -2483,15 +2483,16 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(Hix2Qwen4GdnChunk
             const float u_ta = fmaxf(fmaxf(s_uv_red[0], s_uv_red[1]), fmaxf(s_uv_red[2], s_uv_red[3]));
             if (u_ta == 0.0f) {
                 // Entire chunk has zero scaled U_v; keep decayed s_reg intact.
-            } else if (u_ta > 1.0e-30f && u_ta < 1.0e30f) {
+            } else if (u_ta > 1.0e-12f && u_ta < 1.0e12f) {
                 const float u_sc = 1.0f / u_ta;
                 uint32_t (*s_uv_h2)[20] = reinterpret_cast<uint32_t (*)[20]>(s_oi);
                 s_uv_h2[uv_pr][uv_pt] = hix2_pack_h2_bits(uv_a0 * u_sc, uv_a1 * u_sc);
                 s_uv_h2[uv_pr + 8u][uv_pt] = hix2_pack_h2_bits(uv_b0 * u_sc, uv_b1 * u_sc);
-                __syncthreads();
-                float dlt[16];
                 #pragma unroll
-                for (uint32_t r = 0u; r < 16u; ++r) dlt[r] = 0.0f;
+                for (uint32_t r = 0u; r < 16u; ++r) {
+                    s_reg[r] *= u_sc;
+                }
+                __syncthreads();
                 const uint32_t t_pairs = (c_len + 1u) >> 1;
                 #pragma nounroll
                 for (uint32_t tb = 0u; tb < t_pairs; tb += 4u) {
@@ -2513,19 +2514,19 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_impl(Hix2Qwen4GdnChunk
                             u_nxt = *reinterpret_cast<const uint4*>(&s_uv_h2[r + 1u][tb]);
                         }
                         __builtin_amdgcn_sched_barrier(0);
-                        float acc = dlt[r];
+                        float acc = s_reg[r];
                         acc = hix2_dot2_u32(u_cur.x, k0, acc);
                         acc = hix2_dot2_u32(u_cur.y, k1, acc);
                         acc = hix2_dot2_u32(u_cur.z, k2, acc);
                         acc = hix2_dot2_u32(u_cur.w, k3, acc);
-                        dlt[r] = acc;
+                        s_reg[r] = acc;
                         u_cur = u_nxt;
                         __builtin_amdgcn_sched_barrier(0);
                     }
                 }
                 #pragma unroll
                 for (uint32_t r = 0u; r < 16u; ++r) {
-                    s_reg[r] = fmaf(dlt[r], u_ta, s_reg[r]);
+                    s_reg[r] *= u_ta;
                 }
             } else {
                 #pragma nounroll
