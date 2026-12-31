@@ -3332,12 +3332,10 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_scan_32_t16_w256_impl(
         const float dec_c = decay_head[c];
         const uint32_t te = ke_tp0 * 2u;
         const uint32_t to = te + 1u;
-        const uint4 ke_e = (te < c_len)
-            ? *reinterpret_cast<G_CPTR(uint4)>(kend_q_head_h2 + ((c_start + te) * 64u + ke_kb * 4u))
-            : make_uint4(0u, 0u, 0u, 0u);
-        const uint4 ke_o = (to < c_len)
-            ? *reinterpret_cast<G_CPTR(uint4)>(kend_q_head_h2 + ((c_start + to) * 64u + ke_kb * 4u))
-            : make_uint4(0u, 0u, 0u, 0u);
+        uint4 ke_e = make_uint4(0u, 0u, 0u, 0u);
+        uint4 ke_o = make_uint4(0u, 0u, 0u, 0u);
+        if (te < c_len) ke_e = *reinterpret_cast<G_CPTR(uint4)>(kend_q_head_h2 + ((c_start + te) * 64u + ke_kb * 4u));
+        if (to < c_len) ke_o = *reinterpret_cast<G_CPTR(uint4)>(kend_q_head_h2 + ((c_start + to) * 64u + ke_kb * 4u));
         #pragma unroll
         for (uint32_t b = 0u; b < 2u; ++b) {
             const uint32_t t = lt0 + b * 16u;
