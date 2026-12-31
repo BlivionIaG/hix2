@@ -549,7 +549,7 @@ OP(global_kv_rkv){
         a.o[r*512u+d]=float(halfptr(a.p)[crow*512u+d]);
         return;
     }
-    G_CPTR(uint8_t) rec=reinterpret_cast<G_CPTR(uint8_t)>(a.w)+static_cast<uint64_t>(crow)*a.k;
+    G_CPTR(uint8_t) rec=reinterpret_cast<G_CPTR(uint8_t)>(reinterpret_cast<uint64_t>(a.w))+static_cast<uint64_t>(crow)*a.k;
     if(g<14u){
         const float y=rkv_decode_group32(lane,g,448u,a.flag,rec);
         a.o[r*512u+d]=rkv_fwht32_inv(y,lane,g);
