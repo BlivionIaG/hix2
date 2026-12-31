@@ -1009,23 +1009,16 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                     const uint32_t s_shift = (n_kb >= 8u && tot_tasks <= sub_n_ctas * 40u) ? 2u
                         : ((n_kb >= 4u && tot_tasks <= sub_n_ctas * 40u) ? 1u : 0u);
                     const uint32_t s_splits = 1u << s_shift;
-                    G_CPTR(Hix2Qwen4VerifyState) st_v7 = reinterpret_cast<G_CPTR(Hix2Qwen4VerifyState)>(hix2_uniform_u64<true>(s_meta.state_va));
-                    const uint32_t v7_x_raw_div = (IS_M2 && is_grouped && pair_q_f) ? hix2_uniform_u32<false>(st_v7->top_k) : 1u;
-                    constexpr uint32_t kSkBatch = (MaxM <= 6u) ? 6u : 4u;
-                    float* smem_sk = &s_moe.gemv.fitq2_sk[0];
                     const uint32_t tasks_per_cta = static_cast<uint32_t>(kQwen4MegaWaves) >> s_shift;
-                    const uint32_t sk_part = wave & (s_splits - 1u);
-                    const uint32_t wave_grp = wave >> s_shift;
                     const uint32_t cta_stride = sub_n_ctas * tasks_per_cta;
                     const uint32_t n_iters = (tot_tasks + cta_stride - 1u) / cta_stride;
-                    const uint32_t grp_base_w = wave & ~(s_splits - 1u);
-                    const uint32_t row_in = lane >> 1;
                     constexpr uint32_t kSkWaveStride = 16u;
                     constexpr uint32_t kSkTokStride = static_cast<uint32_t>(kQwen4MegaWaves) * kSkWaveStride;
                     #pragma unroll 1
                     for (uint32_t it_k = 0u; it_k < n_iters; ++it_k) {
-                        const uint32_t unit = (it_k * sub_n_ctas + sub_cta) * tasks_per_cta + wave_grp;
+                        const uint32_t unit = (it_k * sub_n_ctas + sub_cta) * tasks_per_cta + (wave >> s_shift);
                         const bool active_u = (unit < tot_tasks);
+                        const uint32_t sk_part = wave & (s_splits - 1u);
                         uint64_t d_va = s_meta.p_desc_va, xrp = 0ull, orp = 0ull;
                         uint32_t blk = 0u, m_act = 0u;
                         if (active_u) {
@@ -1055,13 +1048,15 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                                 m_act = m_tokens; xrp = seq_p; orp = seq_p;
                             }
                             G_CPTR(Hix2Hi2V7Desc) desc = reinterpret_cast<G_CPTR(Hix2Hi2V7Desc)>(d_va);
+                            G_CPTR(Hix2Qwen4VerifyState) st_v7 = reinterpret_cast<G_CPTR(Hix2Qwen4VerifyState)>(s_meta.state_va);
                             const uint64_t v7_x_raw_va = (IS_M2 && desc->k_out != 0u) ? st_v7->blk_in_va : 0ull;
+                            const uint32_t v7_x_raw_div = (IS_M2 && is_grouped && pair_q_f) ? st_v7->top_k : 1u;
                             qwen4_hi2v7_gemm_wave_m<MaxM, false>(
                                 desc, blk, m_act, xrp, orp,
                                 s_meta.p_xi8_va, s_meta.p_xsc_va,
                                 s_meta.p_out_va, s_meta.p_ostride, s_meta.p_ooff,
                                 false, lane, sk_part, s_splits,
-                                (s_splits > 1u) ? (smem_sk + wave * kSkWaveStride) : nullptr,
+                                (s_splits > 1u) ? (&s_moe.gemv.fitq2_sk[wave * kSkWaveStride]) : nullptr,
                                 v7_x_raw_va, v7_x_raw_div,
                                 lds_xi, n_kt, lds_rmap, kSkTokStride);
                         }
@@ -1074,11 +1069,15 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                                     const float rscale = qwen4_v7_eff_row_scale(desc, row);
                                     const bool has_out = (IS_M2 && desc->k_out != 0u);
                                     const bool scale_svh = qwen4_v7_is_outer_svh_post_unrot(desc);
+                                    const uint32_t grp_base_w = wave & ~(s_splits - 1u);
+                                    G_CPTR(Hix2Qwen4VerifyState) st_v7 = reinterpret_cast<G_CPTR(Hix2Qwen4VerifyState)>(s_meta.state_va);
+                                    const uint32_t v7_x_raw_div = (IS_M2 && is_grouped && pair_q_f) ? st_v7->top_k : 1u;
+                                    const uint32_t ep_k = desc->k_cols;
                                     #pragma unroll
                                     for (uint32_t m = 0u; m < MaxM; ++m) {
                                         if (m >= m_act) break;
                                         float sum = 0.0f;
-                                        const float* sk_m = smem_sk + m * kSkTokStride + grp_base_w * kSkWaveStride + lane;
+                                        const float* sk_m = &s_moe.gemv.fitq2_sk[m * kSkTokStride + grp_base_w * kSkWaveStride + lane];
                                         for (uint32_t p = 0u; p < s_splits; ++p) {
                                             sum += sk_m[p * kSkWaveStride];
                                         }
@@ -1087,7 +1086,7 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                                         const uint32_t orow = static_cast<uint32_t>((orp >> (m * kPackBits)) & kPackMask);
                                         if (has_out) {
                                             const uint32_t raw_row = (v7_x_raw_div > 1u) ? (xr / v7_x_raw_div) : xr;
-                                            out_val += qwen4_v7_outlier_dot_f32(desc, st_v7->blk_in_va, raw_row, row, k_cols);
+                                            out_val += qwen4_v7_outlier_dot_f32(desc, st_v7->blk_in_va, raw_row, row, ep_k);
                                         }
                                         if (scale_svh) out_val *= kHi2V7OuterSvhFp16Scale;
                                         qwen4_v7_store_out(
@@ -1100,7 +1099,7 @@ __device__ __forceinline__ bool moe_run_gemv_phase() {
                             __syncthreads();
                         }
                     }
-                    (void)row_in; (void)total_waves; (void)g_wave;
+                    (void)total_waves; (void)g_wave;
                 }
 #endif
             } else {
