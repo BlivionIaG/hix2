@@ -1155,9 +1155,9 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             const float av = hix2_h_bits2f(a_base[static_cast<uint64_t>(tid) * args.num_v_heads + hv]);
             const float bv = hix2_h_bits2f(b_base[static_cast<uint64_t>(tid) * args.num_v_heads + hv]);
             const float x_dt = av + dt_b;
-            const float sp = (x_dt > 20.0f) ? x_dt : log1pf(expf(x_dt));
+            const float sp = (x_dt > 20.0f) ? x_dt : log1pf(hw_exp2_f32(x_dt * 1.4426950408889634f));
             s_g[tid] = neg_exp_a_log * sp;
-            s_beta[tid] = 1.0f / (1.0f + expf(-bv));
+            s_beta[tid] = hw_rcpf_f32(1.0f + hw_exp2_f32(-bv * 1.4426950408889634f));
         } else {
             s_g[tid] = 0.0f;
             s_beta[tid] = 0.0f;
@@ -1175,7 +1175,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
         if (tid < BT) s_g[tid] = g_val;
         if (tid == c_len - 1u) {
             reinterpret_cast<G_PTR(float)>(args.decay_out_va)[static_cast<uint64_t>(hv) * num_chunks + chunk_idx] =
-                expf(fminf(g_val, 0.0f));
+                hw_exp2_f32(fminf(g_val, 0.0f) * 1.4426950408889634f);
         }
     }
     __syncthreads();
@@ -1183,10 +1183,10 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
     const float g_last = s_g[c_len - 1u];
     if (tid < BT) {
         if (tid < c_len) {
-            const float gexp = expf(fminf(s_g[tid], 0.0f));
+            const float gexp = hw_exp2_f32(fminf(s_g[tid], 0.0f) * 1.4426950408889634f);
             s_bexp[tid] = s_beta[tid] * gexp * s_inv_k[tid];
             s_qsc[tid] = gexp * s_inv_q[tid];
-            s_gend[tid] = s_inv_k[tid] * expf(fminf(g_last - s_g[tid], 0.0f));
+            s_gend[tid] = s_inv_k[tid] * hw_exp2_f32(fminf(g_last - s_g[tid], 0.0f) * 1.4426950408889634f);
         } else {
             s_bexp[tid] = 0.0f;
             s_qsc[tid] = 0.0f;
@@ -1214,7 +1214,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
                     dot_qk = hix2_kir::kir_dot_u4_split_f16(qi, kj, dot_qk);
                 }
             }
-            const float dec = expf(fminf(s_g[i] - s_g[j], 0.0f));
+            const float dec = hw_exp2_f32(fminf(s_g[i] - s_g[j], 0.0f) * 1.4426950408889634f);
             const float inv_kj = s_inv_k[j];
             s_p[i][j] = dec * s_inv_q[i] * inv_kj * dot_qk;
             s_m[i][j] = (j < i) ? (s_beta[i] * dec * s_inv_k[i] * inv_kj * dot_kk) : 0.0f;
@@ -1279,7 +1279,7 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
         auto store_pm = [&](uint32_t row, uint32_t col, float qk, float kk) __attribute__((always_inline)) {
             if (col > row) return;
             if (row < c_len) {
-                const float dec = expf(fminf(s_g[row] - s_g[col], 0.0f));
+                const float dec = hw_exp2_f32(fminf(s_g[row] - s_g[col], 0.0f) * 1.4426950408889634f);
                 const float ikc = s_inv_k[col];
                 s_p[row][col] = dec * s_inv_q[row] * ikc * qk;
                 s_m[row][col] = (col < row) ? (s_beta[row] * dec * s_inv_k[row] * ikc * kk) : 0.0f;
@@ -1604,6 +1604,11 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             w_pk_reg[p * 2u + 1u] = pkb;
         }
     }
+    #pragma unroll
+    for (uint32_t p = 0u; p < kPairs; ++p) {
+        if (act_a[p]) *reinterpret_cast<G_PTR(uint2)>(w_base + static_cast<uint64_t>(row_a[p]) * 128u + d4) = w_pk_reg[p * 2u + 0u];
+        if (act_b[p]) *reinterpret_cast<G_PTR(uint2)>(w_base + static_cast<uint64_t>(row_b[p]) * 128u + d4) = w_pk_reg[p * 2u + 1u];
+    }
     __syncthreads();
     #pragma unroll
     for (uint32_t p = 0u; p < kPairs; ++p) {
@@ -1613,11 +1618,6 @@ __device__ __forceinline__ void hix2_qwen4_gdn_chunk_prep_impl(Hix2Qwen4GdnChunk
             act_b[p] ? w_pk_reg[p * 2u + 1u] : make_uint2(0u, 0u);
     }
     __syncthreads();
-    #pragma unroll
-    for (uint32_t p = 0u; p < kPairs; ++p) {
-        if (act_a[p]) *reinterpret_cast<G_PTR(uint2)>(w_base + static_cast<uint64_t>(row_a[p]) * 128u + d4) = w_pk_reg[p * 2u + 0u];
-        if (act_b[p]) *reinterpret_cast<G_PTR(uint2)>(w_base + static_cast<uint64_t>(row_b[p]) * 128u + d4) = w_pk_reg[p * 2u + 1u];
-    }
 
     // Q_eff = diag(exp(G) * inv_q) @ Q_raw - P @ W -> qeff_out_va (half2)
     {
