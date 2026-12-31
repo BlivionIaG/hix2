@@ -1374,7 +1374,7 @@ __device__ __forceinline__ void ds41_indexer_topk_radix_impl(
             if (read_cand_entry(j, row, k0) && k0 > thresh_ord) emit_row(row);
         }
     }
-    ds41_mla_lds_barrier();
+    __syncthreads();
 
     // 4. Parallel deterministic ascending-index tie-break for elements == thresh_ord (coarse-pruned).
     const uint32_t emit_gt = s_emit;
