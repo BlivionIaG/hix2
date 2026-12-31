@@ -1190,3 +1190,129 @@ test "TrailingPrefillHeat promotes tail-chunk experts without altering raw count
     try t.expectEqual(@as(u64, 100), prof.layerCountsSlice(.prefill, 0)[0]);
     try t.expectEqual(@as(u64, 0), prof.layerCountsSlice(.prefill, 0)[7]);
 }
+
+/// Strict `<0.5 s` startup microbench contract (`768x1` decode + `768x32` prefill)
+/// used to auto-balance the CPU vs PCIe MoE offload split without GPU locks in unit tests.
+pub const BOOT_BENCH_MAX_NS: u64 = 500_000_000;
+pub const BOOT_BENCH_DIM: u32 = 768;
+pub const BOOT_BENCH_M_DECODE: u32 = 1;
+pub const BOOT_BENCH_M_PREFILL: u32 = 32;
+
+pub const BootBenchPath = enum {
+    cpu,
+    pcie,
+};
+
+pub const BootBenchSample = struct {
+    cpu_decode_ns: u64 = 0,
+    pcie_decode_ns: u64 = 0,
+    cpu_prefill_ns: u64 = 0,
+    pcie_prefill_ns: u64 = 0,
+    elapsed_ns: u64 = 0,
+    budget_exceeded: bool = false,
+};
+
+pub const OffloadSplit = struct {
+    decode_cpu_pct: u8 = 0,
+    prefill_cpu_pct: u8 = 0,
+    cpu_faster_decode: bool = false,
+    valid: bool = false,
+};
+
+fn inverseLatencyCpuPct(cpu_ns: u64, pcie_ns: u64) u8 {
+    if (cpu_ns == 0 or pcie_ns == 0) return 0;
+    const sum: u128 = @as(u128, cpu_ns) + @as(u128, pcie_ns);
+    const pct = (@as(u128, pcie_ns) * 100 + (sum / 2)) / sum;
+    return @intCast(@min(@as(u128, 100), pct));
+}
+
+/// Computes an inverse-latency work-balanced CPU vs PCIe split from a boot microbench sample.
+pub fn recommendCpuOffloadSplit(sample: BootBenchSample) OffloadSplit {
+    if (sample.budget_exceeded or
+        sample.cpu_decode_ns == 0 or sample.pcie_decode_ns == 0 or
+        sample.cpu_prefill_ns == 0 or sample.pcie_prefill_ns == 0)
+    {
+        return .{ .valid = false };
+    }
+    return .{
+        .decode_cpu_pct = inverseLatencyCpuPct(sample.cpu_decode_ns, sample.pcie_decode_ns),
+        .prefill_cpu_pct = inverseLatencyCpuPct(sample.cpu_prefill_ns, sample.pcie_prefill_ns),
+        .cpu_faster_decode = sample.cpu_decode_ns < sample.pcie_decode_ns,
+        .valid = true,
+    };
+}
+
+/// Runs the optional `768x1` + `768x32` boot offload microbench under a hard `max_budget_ns`
+/// wall-clock cap (defaults to `BOOT_BENCH_MAX_NS = 500 ms` when `max_budget_ns == 0`).
+pub fn runBootOffloadBench(
+    ctx: ?*anyopaque,
+    run_leg: *const fn (ctx: ?*anyopaque, path: BootBenchPath, m: u32, dim: u32) u64,
+    now_ns: *const fn (ctx: ?*anyopaque) u64,
+    max_budget_ns: u64,
+) BootBenchSample {
+    const budget = if (max_budget_ns == 0) BOOT_BENCH_MAX_NS else max_budget_ns;
+    const t0 = now_ns(ctx);
+    var s: BootBenchSample = .{};
+
+    const legs = [_]struct { path: BootBenchPath, m: u32, dst: *u64 }{
+        .{ .path = .cpu, .m = BOOT_BENCH_M_DECODE, .dst = &s.cpu_decode_ns },
+        .{ .path = .pcie, .m = BOOT_BENCH_M_DECODE, .dst = &s.pcie_decode_ns },
+        .{ .path = .cpu, .m = BOOT_BENCH_M_PREFILL, .dst = &s.cpu_prefill_ns },
+        .{ .path = .pcie, .m = BOOT_BENCH_M_PREFILL, .dst = &s.pcie_prefill_ns },
+    };
+    for (legs) |leg| {
+        const elapsed = now_ns(ctx) -| t0;
+        if (elapsed >= budget) {
+            s.elapsed_ns = elapsed;
+            s.budget_exceeded = true;
+            return s;
+        }
+        leg.dst.* = run_leg(ctx, leg.path, leg.m, BOOT_BENCH_DIM);
+    }
+    s.elapsed_ns = now_ns(ctx) -| t0;
+    if (s.elapsed_ns > budget) s.budget_exceeded = true;
+    return s;
+}
+
+test "BootOffloadBench balances CPU vs PCIe split and enforces 500ms wall cap" {
+    const t = std.testing;
+    const FakeCtx = struct {
+        clock_ns: u64 = 0,
+        step_ns: u64 = 50_000_000,
+        cpu_dec: u64 = 400_000,
+        pcie_dec: u64 = 1_200_000,
+        cpu_pf: u64 = 9_000_000,
+        pcie_pf: u64 = 3_000_000,
+
+        fn run(raw: ?*anyopaque, path: BootBenchPath, m: u32, dim: u32) u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            std.debug.assert(dim == BOOT_BENCH_DIM);
+            self.clock_ns += self.step_ns;
+            if (m == BOOT_BENCH_M_DECODE) return if (path == .cpu) self.cpu_dec else self.pcie_dec;
+            return if (path == .cpu) self.cpu_pf else self.pcie_pf;
+        }
+        fn now(raw: ?*anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return self.clock_ns;
+        }
+    };
+
+    var ctx: FakeCtx = .{};
+    const s = runBootOffloadBench(&ctx, FakeCtx.run, FakeCtx.now, 0);
+    try t.expect(!s.budget_exceeded);
+    try t.expectEqual(@as(u64, 200_000_000), s.elapsed_ns);
+    const split = recommendCpuOffloadSplit(s);
+    try t.expect(split.valid);
+    try t.expect(split.cpu_faster_decode);
+    try t.expectEqual(@as(u8, 75), split.decode_cpu_pct); // 1200 / (400 + 1200)
+    try t.expectEqual(@as(u8, 25), split.prefill_cpu_pct); // 3000 / (9000 + 3000)
+
+    // Budget exceed aborts cleanly and invalidates split recommendation.
+    var slow: FakeCtx = .{ .step_ns = 300_000_000 };
+    const sb = runBootOffloadBench(&slow, FakeCtx.run, FakeCtx.now, BOOT_BENCH_MAX_NS);
+    try t.expect(sb.budget_exceeded);
+    try t.expect(!recommendCpuOffloadSplit(sb).valid);
+
+    // Zero timings fail closed cleanly.
+    try t.expect(!recommendCpuOffloadSplit(.{}).valid);
+}
