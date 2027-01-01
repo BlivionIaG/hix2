@@ -176,10 +176,13 @@ __device__ __forceinline__ float v7_load_x_raw_elem(
     uint32_t col,
     bool x_raw_f32) {
     const size_t off = static_cast<size_t>(m) * x_raw_stride + col;
+    // Prevent AMDGPU clang from promoting dynamic activation loads (x_raw_va) to
+    // SMEM/K$ scalar loads (s_load_*), which are not coherent with prior-kernel VMEM writes.
     if (x_raw_f32) {
-        return reinterpret_cast<G_CPTR(float)>(x_raw_va)[off];
+        return reinterpret_cast<const volatile __attribute__((address_space(1))) float*>(x_raw_va)[off];
     }
-    return hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(x_raw_va)[off]);
+    return hix2_h_bits2f(
+        reinterpret_cast<const volatile __attribute__((address_space(1))) uint16_t*>(x_raw_va)[off]);
 }
 
 __device__ __forceinline__ float v7_outlier_dot_f32(
@@ -3433,22 +3436,11 @@ __device__ __forceinline__ void v7_gemv_p3tri_cid_sk_d4_rpt2_run(Hix2Hi2V7Matmul
     }
 
     __shared__ float s_red[2][SK][16];
-    __shared__ float s_ov[HasExp64 ? 2u : 1u][HasExp64 ? 16u : 1u];
-    const bool has_out = HasExp64 &&
-                         (desc->k_out != 0u && args.x_raw_va != 0ull &&
-                          desc->out_idx_va != 0ull && desc->out_w_va != 0ull && desc->out_scale_va != 0ull);
     const float s0 = hix2_dpp_add_step<1>(out_acc0);
     const float s1 = hix2_dpp_add_step<1>(out_acc1);
     if (h == 0u) {
         s_red[0][kw][row_in] = s0;
         s_red[1][kw][row_in] = s1;
-        // Hide outlier dot latency inside tail-wave slack (kw == SK-1 does 1 fewer iter when K blocks % SK != 0).
-        if constexpr (HasExp64) {
-            if (has_out && kw == (SK - 1u)) {
-                s_ov[0][row_in] = v7_outlier_dot_f32(desc, args.x_raw_va, 0u, r0, x_raw_stride, x_raw_f32);
-                s_ov[1][row_in] = v7_outlier_dot_f32(desc, args.x_raw_va, 0u, r1, x_raw_stride, x_raw_f32);
-            }
-        }
     }
     hix2_kir::kir_lds_barrier();
 
@@ -3464,16 +3456,8 @@ __device__ __forceinline__ void v7_gemv_p3tri_cid_sk_d4_rpt2_run(Hix2Hi2V7Matmul
         }
         const float rs0 = ((row_sc != nullptr) ? row_sc[r0] : 1.0f) * v7_qad_scale_mult(desc, r0);
         const float rs1 = ((row_sc != nullptr) ? row_sc[r1] : 1.0f) * v7_qad_scale_mult(desc, r1);
-        float ov0, ov1;
-        if constexpr (HasExp64) {
-            ov0 = has_out ? s_ov[0][row_in] : 0.0f;
-            ov1 = has_out ? s_ov[1][row_in] : 0.0f;
-        } else {
-            ov0 = v7_outlier_dot_f32(desc, args.x_raw_va, 0u, r0, x_raw_stride, x_raw_f32);
-            ov1 = v7_outlier_dot_f32(desc, args.x_raw_va, 0u, r1, x_raw_stride, x_raw_f32);
-        }
-        float v0 = sum0 * (xsc * rs0) + ov0;
-        float v1 = sum1 * (xsc * rs1) + ov1;
+        float v0 = sum0 * (xsc * rs0) + v7_outlier_dot_f32(desc, args.x_raw_va, 0u, r0, x_raw_stride, x_raw_f32);
+        float v1 = sum1 * (xsc * rs1) + v7_outlier_dot_f32(desc, args.x_raw_va, 0u, r1, x_raw_stride, x_raw_f32);
         v7_store_out_elem(args.out_va, r0, v0, out_f32);
         v7_store_out_elem(args.out_va, r1, v1, out_f32);
     }

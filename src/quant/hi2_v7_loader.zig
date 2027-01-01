@@ -3268,7 +3268,7 @@ test "launchMatmul routes dense p3tri/exp64 (HIP) and cid=9/38 sk16 (Metal)" {
     m_c17_med.n_words = 26;
     fake.order_len = 0;
     try launchMatmul(fake.device(), undefined, k, m_c17_med, 0x3000_0000, 0x4000_0000, 0x5000_0000, 0, 1, m_c17_med.rows, m_c17_med.cols, m_c17_med.cols, false, false, true, .{});
-    try std.testing.expectEqual(@as(u8, 47), fake.order_log[0]); // exp64_c17_sk8_m1_rpt2 (cols < 8192)
+    try std.testing.expectEqual(@as(u8, 47), fake.order_log[0]); // exp64_c17_sk8_m1_rpt2 (cols < 12288)
 
     // Truncated descriptor (n_words < kMinWords=24 for cid=6) must fall back to scalar reference.
     var m_down_trunc = m_down;
