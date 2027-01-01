@@ -199,6 +199,72 @@ pub const HybriMoEDynamicSplitter = struct {
         if (item.vram_resident or !item.host_resident) return false;
         return item.m_count <= self.max_cpu_m;
     }
+
+    /// Optimal CPU share of cold-expert bytes using the calibrated contention model:
+    ///   `f_cpu = link / (link + k * R)`
+    /// where `link` is PCIe H2D link service time per expert (`1 / link_bw_gbps`),
+    /// `R` is standalone CPU cold-expert service time per expert (`1 / cpu_bw_gbps`),
+    /// and `k >= 1.0` is the measured concurrent DRAM/DMA contention factor.
+    pub fn cpuShareFromLinkRatio(link_bw_gbps: f64, cpu_bw_gbps: f64, contention_k: f64) f64 {
+        if (!std.math.isFinite(link_bw_gbps) or !std.math.isFinite(cpu_bw_gbps) or !std.math.isFinite(contention_k)) return 0.0;
+        if (link_bw_gbps <= 0.0 or cpu_bw_gbps <= 0.0) return 0.0;
+        const k = @max(1.0, contention_k);
+        const link_t = 1.0 / link_bw_gbps;
+        const cpu_t = 1.0 / cpu_bw_gbps;
+        return std.math.clamp(link_t / (link_t + k * cpu_t), 0.0, 1.0);
+    }
+
+    /// Calibrates `contention_k` from measured standalone CPU BW vs concurrent CPU BW
+    /// observed while PCIe H2D DMA runs simultaneously. Returns `k >= 1.0` (or `inf`
+    /// when concurrent CPU throughput collapses to zero).
+    pub fn calibrateContentionK(standalone_cpu_bw_gbps: f64, concurrent_cpu_bw_gbps: f64) f64 {
+        if (!std.math.isFinite(standalone_cpu_bw_gbps) or standalone_cpu_bw_gbps <= 0.0) return std.math.inf(f64);
+        if (!std.math.isFinite(concurrent_cpu_bw_gbps) or concurrent_cpu_bw_gbps <= 0.0) return std.math.inf(f64);
+        return @max(1.0, standalone_cpu_bw_gbps / concurrent_cpu_bw_gbps);
+    }
+
+    /// Updates splitter EMAs and contention factor directly from measured link/CPU GB/s.
+    /// `expert_bytes` converts GB/s (`bytes/ns`) into `ns/expert`.
+    pub fn calibrateFromBandwidth(
+        self: *HybriMoEDynamicSplitter,
+        expert_bytes: f64,
+        link_bw_gbps: f64,
+        cpu_bw_gbps: f64,
+        contention_k: f64,
+    ) void {
+        if (!std.math.isFinite(expert_bytes) or expert_bytes <= 0.0) return;
+        const share = cpuShareFromLinkRatio(link_bw_gbps, cpu_bw_gbps, contention_k);
+        self.last_cpu_fraction = share;
+        if (std.math.isFinite(link_bw_gbps) and link_bw_gbps > 0.0) {
+            self.gpu_ns_per_expert = expert_bytes / link_bw_gbps;
+        }
+        if (std.math.isFinite(cpu_bw_gbps) and cpu_bw_gbps > 0.0) {
+            self.cpu_ns_per_expert = expert_bytes / cpu_bw_gbps;
+        }
+        if (std.math.isFinite(contention_k) and contention_k >= 1.0) {
+            self.cpu_contention_factor = @min(8.0, contention_k);
+        } else if (!std.math.isFinite(contention_k)) {
+            self.cpu_contention_factor = 8.0;
+        }
+    }
+
+    /// Recommends how many cold experts to assign to CPU under `link / (link + k * R)`.
+    /// Returns `0` when aggregate concurrent BW does not beat pure PCIe H2D.
+    pub fn recommendColdSplitForBw(
+        cold_host_count: usize,
+        link_bw_gbps: f64,
+        cpu_bw_gbps: f64,
+        contention_k: f64,
+        concurrent_agg_bw_gbps: f64,
+    ) usize {
+        if (cold_host_count == 0) return 0;
+        if (!std.math.isFinite(concurrent_agg_bw_gbps) or !std.math.isFinite(link_bw_gbps)) return 0;
+        if (concurrent_agg_bw_gbps <= link_bw_gbps) return 0;
+        const share = cpuShareFromLinkRatio(link_bw_gbps, cpu_bw_gbps, contention_k);
+        if (share <= 0.0) return 0;
+        const target = @round(@as(f64, @floatFromInt(cold_host_count)) * share);
+        return @intFromFloat(std.math.clamp(target, 0.0, @as(f64, @floatFromInt(cold_host_count))));
+    }
 };
 
 /// Contention-adaptive dual-ended queue (`HybridExpertDeque`).
@@ -1010,4 +1076,36 @@ test "HybridExpertDeque submitBatchIfIdle and resetIfIdle serialize with worker 
     try std.testing.expect(!dq.tryComplete(gpu_race.slot_idx, .gpu));
     try std.testing.expect(!dq.hasInFlight());
     try std.testing.expect(try dq.submitBatchIfIdle(&batch2));
+}
+
+test "HybriMoEDynamicSplitter link/(link+k*R) auto-split calibration" {
+    const S = HybriMoEDynamicSplitter;
+
+    // With link=25 GB/s, cpu=100 GB/s, k=1.0: share = (1/25) / (1/25 + 1/100) = 0.80.
+    try std.testing.expectApproxEqAbs(@as(f64, 0.80), S.cpuShareFromLinkRatio(25.0, 100.0, 1.0), 1e-9);
+    // With contention k=4.0: share = (1/25) / (1/25 + 4/100) = 0.50.
+    try std.testing.expectApproxEqAbs(@as(f64, 0.50), S.cpuShareFromLinkRatio(25.0, 100.0, 4.0), 1e-9);
+    // Contention factor k clamps to >= 1.0 and tracks standalone/concurrent ratio.
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), S.calibrateContentionK(100.0, 120.0), 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.25), S.calibrateContentionK(100.0, 80.0), 1e-9);
+    try std.testing.expect(std.math.isInf(S.calibrateContentionK(100.0, 0.0)));
+
+    // Guards against zero/negative/non-finite inputs cleanly disable CPU share.
+    try std.testing.expectEqual(@as(f64, 0.0), S.cpuShareFromLinkRatio(0.0, 100.0, 1.0));
+    try std.testing.expectEqual(@as(f64, 0.0), S.cpuShareFromLinkRatio(25.0, 0.0, 1.0));
+    try std.testing.expectEqual(@as(f64, 0.0), S.cpuShareFromLinkRatio(std.math.nan(f64), 100.0, 1.0));
+    try std.testing.expectEqual(@as(f64, 0.0), S.cpuShareFromLinkRatio(25.0, 100.0, std.math.inf(f64)));
+
+    // Recommend returns 0 when concurrent aggregate BW does not beat pure PCIe H2D.
+    try std.testing.expectEqual(@as(usize, 0), S.recommendColdSplitForBw(20, 25.0, 100.0, 1.0, 24.0));
+    try std.testing.expectEqual(@as(usize, 0), S.recommendColdSplitForBw(20, 25.0, 100.0, 1.0, 25.0));
+    // And splits proportionally when concurrent aggregate BW beats pure PCIe H2D.
+    try std.testing.expectEqual(@as(usize, 10), S.recommendColdSplitForBw(20, 25.0, 100.0, 4.0, 45.0));
+
+    var sp = S.initDefault();
+    sp.calibrateFromBandwidth(5_750_000.0, 25.0, 100.0, 2.0);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0 / 3.0), sp.last_cpu_fraction, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), sp.cpu_contention_factor, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 230_000.0), sp.gpu_ns_per_expert, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 57_500.0), sp.cpu_ns_per_expert, 1e-6);
 }
