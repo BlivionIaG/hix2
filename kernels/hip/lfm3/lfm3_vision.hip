@@ -251,29 +251,30 @@ void hix2_lfm3_vattn_f16(Hix2Lfm3VAttnArgs a) {
 #else
     constexpr uint32_t kBQ = 64u;
     constexpr uint32_t kBKV = 32u;
-    constexpr uint32_t kQStride = 36u;
-    constexpr uint32_t kKStride = 36u;
-    constexpr uint32_t kPStride = 18u;
-    constexpr uint32_t kVStride = 64u;
-    __shared__ __attribute__((aligned(16))) uint32_t sQ[kBQ * kQStride];
-    __shared__ __attribute__((aligned(16))) uint32_t sK[kBKV * kKStride];
-    __shared__ __attribute__((aligned(16))) uint32_t sV[16u * kVStride];
-    __shared__ __attribute__((aligned(16))) uint32_t sP[kBQ * kPStride];
+    __shared__ __attribute__((aligned(16))) uint32_t sQ[kBQ * 32u];
+    __shared__ __attribute__((aligned(16))) uint32_t sV[16u * 64u];
+    __shared__ __attribute__((aligned(16))) union {
+        uint32_t sK[kBKV * 32u];
+        uint32_t sP[kBQ * 16u];
+    } kp; // 16,384 B exact -> 4 CTAs/WGP on RDNA1/2; XOR swizzles eliminate bank conflicts
 
     const uint32_t tx = tid & 7u, ty = tid >> 3;
+    const uint32_t q_swz = (ty & 3u) << 2;
+    const uint32_t k_swz = tx << 2;
+    const uint32_t p_swz = (ty & 3u) << 1;
 
     #pragma unroll 1
     for (uint32_t q_off = 0u; q_off < 128u; q_off += kBQ) {
         if (q_blk0 + q_off >= T) break;
         #pragma unroll
-        for (uint32_t v = 0u; v < 4u; ++v) {
-            const uint32_t c = tid + v * 128u, row = c >> 3, cc = c & 7u;
+        for (uint32_t vv = 0u; vv < 4u; ++vv) {
+            const uint32_t c = tid + vv * 128u, row = c >> 3, cc = c & 7u;
             lfm3v_u32x4 qv = {0u, 0u, 0u, 0u};
             if (q_blk0 + q_off + row < T) {
                 qv = *reinterpret_cast<G_CPTR(lfm3v_u32x4)>(
                     q + ((fbase + q_blk0 + q_off + row) * n_q + h) * 64u + cc * 8u);
             }
-            *reinterpret_cast<lfm3v_u32x4*>(&sQ[row * kQStride + cc * 4u]) = qv;
+            *reinterpret_cast<lfm3v_u32x4*>(&sQ[row * 32u + ((cc << 2) ^ ((row & 3u) << 2))]) = qv;
         }
 
         float o[4][8], m[4], l[4];
@@ -286,16 +287,16 @@ void hix2_lfm3_vattn_f16(Hix2Lfm3VAttnArgs a) {
         }
 
         for (uint32_t tile0 = 0u; tile0 < T; tile0 += kBKV) {
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
 #pragma unroll
-            for (uint32_t v = 0u; v < 2u; ++v) {
-                const uint32_t c = tid + v * 128u, row = c >> 3, cc = c & 7u;
+            for (uint32_t vv = 0u; vv < 2u; ++vv) {
+                const uint32_t c = tid + vv * 128u, row = c >> 3, cc = c & 7u;
                 lfm3v_u32x4 kv = {0u, 0u, 0u, 0u};
                 if (tile0 + row < T) {
                     kv = *reinterpret_cast<G_CPTR(lfm3v_u32x4)>(
                         k + ((fbase + tile0 + row) * n_kv + kvh) * 64u + cc * 8u);
                 }
-                *reinterpret_cast<lfm3v_u32x4*>(&sK[row * kKStride + cc * 4u]) = kv;
+                *reinterpret_cast<lfm3v_u32x4*>(&kp.sK[row * 32u + ((cc << 2) ^ (((row >> 1) & 7u) << 2))]) = kv;
             }
             {
                 const uint32_t tp = tid >> 3, cc = tid & 7u;
@@ -320,10 +321,10 @@ void hix2_lfm3_vattn_f16(Hix2Lfm3VAttnArgs a) {
                     __builtin_amdgcn_perm(vb[3], va[3], 0x05040100u),
                     __builtin_amdgcn_perm(vb[3], va[3], 0x07060302u),
                 };
-                *reinterpret_cast<lfm3v_u32x4*>(&sV[tp * kVStride + cc * 8u]) = lo4;
-                *reinterpret_cast<lfm3v_u32x4*>(&sV[tp * kVStride + cc * 8u + 4u]) = hi4;
+                *reinterpret_cast<lfm3v_u32x4*>(&sV[tp * 64u + cc * 8u]) = lo4;
+                *reinterpret_cast<lfm3v_u32x4*>(&sV[tp * 64u + cc * 8u + 4u]) = hi4;
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
 
             float s[4][4];
 #pragma unroll
@@ -331,23 +332,29 @@ void hix2_lfm3_vattn_f16(Hix2Lfm3VAttnArgs a) {
 #pragma unroll
                 for (int j = 0; j < 4; ++j) s[i][j] = 0.0f;
 
-#pragma unroll 1
+#pragma unroll 2
             for (uint32_t kk = 0u; kk < 16u; ++kk) {
-                uint2 qa[4];
+                const uint32_t k2 = 2u * kk;
+                uint2 qa[4], kb[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    qa[i] = *reinterpret_cast<const uint2*>(&sQ[(ty + 16u * static_cast<uint32_t>(i)) * kQStride + 2u * kk]);
+                    qa[i] = *reinterpret_cast<const uint2*>(&sQ[(ty + 16u * static_cast<uint32_t>(i)) * 32u + (k2 ^ q_swz)]);
                 }
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const uint2 kb = *reinterpret_cast<const uint2*>(
-                        &sK[(2u * tx + 16u * static_cast<uint32_t>(j >> 1) + static_cast<uint32_t>(j & 1)) * kKStride + 2u * kk]);
+                    kb[j] = *reinterpret_cast<const uint2*>(
+                        &kp.sK[(2u * tx + 16u * static_cast<uint32_t>(j >> 1) + static_cast<uint32_t>(j & 1)) * 32u + (k2 ^ k_swz)]);
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
-                        s[i][j] = hix2_dot2_u32(qa[i].y, kb.y, hix2_dot2_u32(qa[i].x, kb.x, s[i][j]));
+                        s[i][j] = hix2_dot2_u32(qa[i].y, kb[j].y, hix2_dot2_u32(qa[i].x, kb[j].x, s[i][j]));
                     }
                 }
             }
+            // All threads finish reading kp.sK before softmax overwrites kp.sP.
+            hix2_kir::kir_lds_barrier();
 
             const uint32_t kcol0 = tile0 + 2u * tx;
 #pragma unroll
@@ -377,32 +384,34 @@ void hix2_lfm3_vattn_f16(Hix2Lfm3VAttnArgs a) {
                 for (int j = 0; j < 8; ++j) o[i][j] *= corr;
 #pragma unroll
                 for (int u = 0; u < 2; ++u) {
-                    sP[(ty + 16u * static_cast<uint32_t>(i)) * kPStride + tx + 8u * static_cast<uint32_t>(u)] =
+                    kp.sP[(ty + 16u * static_cast<uint32_t>(i)) * 16u + ((tx + 8u * static_cast<uint32_t>(u)) ^ p_swz)] =
                         hix2_pack_h2_bits(s[i][2 * u], s[i][2 * u + 1]);
                 }
-                __builtin_amdgcn_sched_barrier(0);
             }
             asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 
-#pragma unroll 1
+#pragma unroll 2
             for (uint32_t t2 = 0u; t2 < 8u; ++t2) {
                 uint2 pa[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    pa[i] = *reinterpret_cast<const uint2*>(&sP[(ty + 16u * static_cast<uint32_t>(i)) * kPStride + 2u * t2]);
+                    pa[i] = *reinterpret_cast<const uint2*>(&kp.sP[(ty + 16u * static_cast<uint32_t>(i)) * 16u + ((2u * t2) ^ p_swz)]);
                 }
 #pragma unroll
                 for (int tt = 0; tt < 2; ++tt) {
+                    uint2 vv[4];
 #pragma unroll
                     for (int u = 0; u < 4; ++u) {
-                        const uint2 vv = *reinterpret_cast<const uint2*>(&sV[(2u * t2 + static_cast<uint32_t>(tt)) * kVStride + 2u * tx + 16u * static_cast<uint32_t>(u)]);
+                        vv[u] = *reinterpret_cast<const uint2*>(&sV[(2u * t2 + static_cast<uint32_t>(tt)) * 64u + 2u * tx + 16u * static_cast<uint32_t>(u)]);
+                    }
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
 #pragma unroll
                         for (int i = 0; i < 4; ++i) {
                             const uint32_t pk = (tt != 0) ? pa[i].y : pa[i].x;
-                            o[i][2 * u] = hix2_dot2_u32(pk, vv.x, o[i][2 * u]);
-                            o[i][2 * u + 1] = hix2_dot2_u32(pk, vv.y, o[i][2 * u + 1]);
+                            o[i][2 * u] = hix2_dot2_u32(pk, vv[u].x, o[i][2 * u]);
+                            o[i][2 * u + 1] = hix2_dot2_u32(pk, vv[u].y, o[i][2 * u + 1]);
                         }
-                        __builtin_amdgcn_sched_barrier(0);
                     }
                 }
             }
@@ -425,7 +434,7 @@ void hix2_lfm3_vattn_f16(Hix2Lfm3VAttnArgs a) {
                 }
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     }
 #endif
 }

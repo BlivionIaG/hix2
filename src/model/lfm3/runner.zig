@@ -2897,7 +2897,7 @@ pub const Runner = struct {
             });
             const total: u64 = @as(u64, m) * C.inter;
             const sa = abi.Hix2Lfm3SwigluArgs{ .a_va = self.ma, .b_va = self.mb, .out_va = self.ms, .n = total };
-            try self.submit(self.k.swiglu, .{ @intCast((total + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, &sa);
+            try self.submit(self.k.swiglu, .{ @intCast((total + 2047) / 2048), 1, 1 }, .{ 256, 1, 1 }, &sa);
             try self.proj(self.ms, m, C.inter, &.{.{ .w = l.w2, .out = self.t1, .n = C.hidden }});
         }
         try self.submitSteerSite(.ffn_out_pre_residual, li, m, self.t1);
@@ -3524,7 +3524,7 @@ pub const Runner = struct {
             mlp_gemv_ms += try dt(self, t0);
             t0 = nowNs();
             const sa = abi.Hix2Lfm3SwigluArgs{ .a_va = self.ma, .b_va = self.mb, .out_va = self.ms, .n = C.inter };
-            try self.device.submitKernel(self.q, self.k.swiglu, .{ (C.inter + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null);
+            try self.device.submitKernel(self.q, self.k.swiglu, .{ (C.inter + 2047) / 2048, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sa), null);
             swiglu_ms += try dt(self, t0);
             t0 = nowNs();
             try self.proj(self.ms, 1, C.inter, &.{.{ .w = l.w2, .out = self.t1, .n = C.hidden }});

@@ -146,14 +146,17 @@ kernel void hix2_lfm3_bias_act_f16(
 kernel void hix2_lfm3_swiglu_f16(
     constant Hix2Lfm3SwigluArgs& a [[buffer(0)]],
     uint3 gid [[threadgroup_position_in_grid]],
+    uint3 tgs [[threadgroups_per_grid]],
     uint3 lid [[thread_position_in_threadgroup]]) {
-    const uint64_t i = uint64_t(gid.x) * 256ull + lid.x;
-    if (i >= a.n) return;
+    const uint64_t stride = uint64_t(tgs.x) * 256ull;
+    const uint64_t tid = uint64_t(gid.x) * 256ull + lid.x;
     device const uint16_t* pa = reinterpret_cast<device const uint16_t*>(a.a_va);
     device const uint16_t* pb = reinterpret_cast<device const uint16_t*>(a.b_va);
     device uint16_t* out = reinterpret_cast<device uint16_t*>(a.out_va);
-    const float g = hix2_h_bits2f(pa[i]);
-    out[i] = hix2_f2h_bits(hix2_silu_f32(g) * hix2_h_bits2f(pb[i]));
+    for (uint64_t i = tid; i < a.n; i += stride) {
+        const float g = hix2_h_bits2f(pa[i]);
+        out[i] = hix2_f2h_bits(hix2_silu_f32(g) * hix2_h_bits2f(pb[i]));
+    }
 }
 
 template <uint32_t KSize>

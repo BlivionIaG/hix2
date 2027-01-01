@@ -106,7 +106,7 @@ pub const BlockOps = struct {
 
     pub fn swiglu(self: *const BlockOps, a_va: u64, b_va: u64, out_va: u64, n: u64) !void {
         const a = abi.Hix2Lfm3SwigluArgs{ .a_va = a_va, .b_va = b_va, .out_va = out_va, .n = n };
-        try self.device.submitKernel(self.q, self.swiglu_k, .{ @intCast((n + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a), null);
+        try self.device.submitKernel(self.q, self.swiglu_k, .{ @intCast((n + 2047) / 2048), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&a), null);
     }
 
     pub fn layerNorm(self: *const BlockOps, x: u64, w: u64, b: u64, out: u64, rows: u32, width: u32, eps: f32) !void {

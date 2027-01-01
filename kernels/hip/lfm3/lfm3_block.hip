@@ -211,14 +211,38 @@ void hix2_lfm3_bias_act_f16(Hix2Lfm3BiasActArgs a) {
 // out[i] = silu(a[i]) * b[i]       grid=(ceil(n/256)), block=(256)
 extern "C" __global__ __launch_bounds__(256)
 void hix2_lfm3_swiglu_f16(Hix2Lfm3SwigluArgs a) {
+    const uint64_t n = a.n;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * 256u;
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * 256u + threadIdx.x;
+    if (((a.a_va | a.b_va | a.out_va) & 3ull) == 0ull) {
+        const uint64_t n2 = n >> 1;
+        G_CPTR(uint32_t) __restrict__ pa = reinterpret_cast<G_CPTR(uint32_t)>(a.a_va);
+        G_CPTR(uint32_t) __restrict__ pb = reinterpret_cast<G_CPTR(uint32_t)>(a.b_va);
+        G_PTR(uint32_t) __restrict__ po = reinterpret_cast<G_PTR(uint32_t)>(a.out_va);
+        for (uint64_t i = tid; i < n2; i += stride) {
+            float g0, g1, b0, b1;
+            hix2_unpack_h2_word(pa[i], g0, g1);
+            hix2_unpack_h2_word(pb[i], b0, b1);
+            po[i] = hix2_pack_h2_bits(
+                (g0 / (1.0f + hw_exp2_f32(-g0 * HIX2_LOG2E))) * b0,
+                (g1 / (1.0f + hw_exp2_f32(-g1 * HIX2_LOG2E))) * b1);
+        }
+        if ((n & 1ull) != 0ull && tid == 0u) {
+            const uint64_t last = n - 1ull;
+            const float g = hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(a.a_va)[last]);
+            reinterpret_cast<G_PTR(uint16_t)>(a.out_va)[last] =
+                hix2_f2h_bits((g / (1.0f + hw_exp2_f32(-g * HIX2_LOG2E))) *
+                              hix2_h_bits2f(reinterpret_cast<G_CPTR(uint16_t)>(a.b_va)[last]));
+        }
+        return;
+    }
     G_CPTR(uint16_t) __restrict__ pa = reinterpret_cast<G_CPTR(uint16_t)>(a.a_va);
     G_CPTR(uint16_t) __restrict__ b = reinterpret_cast<G_CPTR(uint16_t)>(a.b_va);
     G_PTR(uint16_t) __restrict__ out = reinterpret_cast<G_PTR(uint16_t)>(a.out_va);
-    const uint64_t n = a.n;
-    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * 256u + threadIdx.x;
-    if (i >= n) return;
-    const float g = hix2_h_bits2f(pa[i]);
-    out[i] = hix2_f2h_bits((g / (1.0f + hw_exp2_f32(-g * HIX2_LOG2E))) * hix2_h_bits2f(b[i]));
+    for (uint64_t i = tid; i < n; i += stride) {
+        const float g = hix2_h_bits2f(pa[i]);
+        out[i] = hix2_f2h_bits((g / (1.0f + hw_exp2_f32(-g * HIX2_LOG2E))) * hix2_h_bits2f(b[i]));
+    }
 }
 
 namespace {
