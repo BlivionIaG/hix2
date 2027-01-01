@@ -1122,8 +1122,8 @@ const BlitFallbackBytes = struct {
 };
 
 fn formatBlitFallbackPaths(dir: []const u8, arch: []const u8, arch_buf: *[512]u8, flat_buf: *[512]u8) ?struct { arch: [:0]const u8, flat: [:0]const u8 } {
-    const arch_path = std.fmt.bufPrintZ(arch_buf, "{s}/{s}/blit_copy.hsaco", .{ dir, arch }) catch return null;
-    const flat_path = std.fmt.bufPrintZ(flat_buf, "{s}/blit_copy.hsaco", .{dir}) catch return null;
+    const arch_path = bufPrintZ(arch_buf, "{s}/{s}/blit_copy.hsaco", .{ dir, arch }) catch return null;
+    const flat_path = bufPrintZ(flat_buf, "{s}/blit_copy.hsaco", .{dir}) catch return null;
     return .{ .arch = arch_path, .flat = flat_path };
 }
 
