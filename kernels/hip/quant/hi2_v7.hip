@@ -1884,6 +1884,36 @@ __device__ __forceinline__ int32_t v7_dot_p3tri_loop_sk_impl(
         return acc_i;
     }
 
+    if constexpr (SK == 1u) {
+        uint32_t wc0 = load_ptr(w_ptr);
+        uint32_t whc0 = IS_C10 ? load_ptr(wh_ptr) : 0u;
+        uint2 xc0 = x_ptr[0];
+        w_ptr += kt_step1;
+        wh_ptr += kt_step1;
+        x_ptr += (SK * 2u);
+        #pragma unroll 1
+        for (; kt + SK < n_kt; kt += SK) {
+            const uint32_t wn0 = load_ptr(w_ptr);
+            const uint32_t whn0 = IS_C10 ? load_ptr(wh_ptr) : 0u;
+            const uint2 xn0 = x_ptr[0];
+            w_ptr += kt_step1;
+            wh_ptr += kt_step1;
+            x_ptr += (SK * 2u);
+            uint32_t q03 = 0u, q47 = 0u;
+            decode_one(wc0, whc0, q03, q47);
+            acc_i = hix2_kir::kir_dot4_i8(q03, xc0.x, acc_i);
+            acc_i = hix2_kir::kir_dot4_i8(q47, xc0.y, acc_i);
+            wc0 = wn0;
+            whc0 = whn0;
+            xc0 = xn0;
+        }
+        uint32_t q03 = 0u, q47 = 0u;
+        decode_one(wc0, whc0, q03, q47);
+        acc_i = hix2_kir::kir_dot4_i8(q03, xc0.x, acc_i);
+        acc_i = hix2_kir::kir_dot4_i8(q47, xc0.y, acc_i);
+        return acc_i;
+    }
+
     uint32_t wc0 = load_ptr(w_ptr);
     uint32_t wc1 = load_ptr(w_ptr + kt_step1);
     uint32_t whc0 = IS_C10 ? load_ptr(wh_ptr) : 0u;
