@@ -1744,8 +1744,7 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
             mega_sync();
             if (hix2_mega_sync_aborted(s_gen)) return;
 
-            const uint32_t c = cta * 256u + tid;
-            if (c < hidden) {
+            for (uint32_t c = cta * 256u + tid; c < hidden; c += mega_ctas * 256u) {
                 lfm3_short_conv_run<7u>(
                     reinterpret_cast<G_CPTR(uint16_t)>(st->bcx_va),
                     reinterpret_cast<G_CPTR(uint16_t)>(l.conv_w),
@@ -1834,7 +1833,7 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
             mega_sync();
             if (hix2_mega_sync_aborted(s_gen)) return;
 
-            if (global_wave < st->n_q + 2u * st->n_kv) {
+            for (uint32_t qkh = global_wave; qkh < st->n_q + 2u * st->n_kv; qkh += total_waves) {
                 lfm3_mega_qk_prep_head(
                     reinterpret_cast<G_CPTR(uint16_t)>(st->qb_va),
                     reinterpret_cast<G_CPTR(uint16_t)>(st->kb_va),
@@ -1845,7 +1844,7 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
                     reinterpret_cast<G_PTR(uint16_t)>(dsc[0].k_cache[li]),
                     reinterpret_cast<G_PTR(uint16_t)>(dsc[0].v_cache[li]),
                     reinterpret_cast<G_CPTR(int32_t)>(dsc[0].block_table),
-                    st->page_size, pos, 0u, global_wave, lane,
+                    st->page_size, pos, 0u, qkh, lane,
                     st->n_q, st->n_kv, st->head_dim, l.rope_angles, l.rope_theta, eps, (l.window != 0u) ? st->pad : 0u);
             }
             mega_sync();
@@ -1860,29 +1859,42 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
             uint32_t n_splits = (need_sp < cap_sp) ? need_sp : cap_sp;
             if (n_splits == 0u) n_splits = 1u;
 
-            if (cta < (mega_ctas & ~3u)) {
-                const uint32_t kvh = cta & 3u;
-                const uint32_t split = (cta >> 2) * 2u + (wave >> 2);
-                const uint32_t q_local = wave & 3u;
-                if (split < n_splits) {
+            if (mega_ctas >= 4u) {
+                if (cta < (mega_ctas & ~3u)) {
+                    const uint32_t kvh = cta & 3u;
+                    const uint32_t split = (cta >> 2) * 2u + (wave >> 2);
+                    const uint32_t q_local = wave & 3u;
+                    if (split < n_splits) {
+                        lfm3_mega_attn_split_wave(
+                            reinterpret_cast<G_CPTR(uint16_t)>(st->qo_va),
+                            reinterpret_cast<G_CPTR(uint16_t)>(dsc[0].k_cache[li]),
+                            reinterpret_cast<G_CPTR(uint16_t)>(dsc[0].v_cache[li]),
+                            reinterpret_cast<G_CPTR(int32_t)>(dsc[0].block_table),
+                            reinterpret_cast<G_PTR(float)>(st->attn_partial_va),
+                            st->page_size, pos, l.window, (l.window != 0u) ? st->pad : 0u, 0u, kvh, q_local, split, n_splits, lane, st->n_q, st->n_kv);
+                    }
+                }
+            } else {
+                const uint32_t G = st->n_q / st->n_kv;
+                for (uint32_t h = global_wave; h < st->n_q; h += total_waves) {
                     lfm3_mega_attn_split_wave(
                         reinterpret_cast<G_CPTR(uint16_t)>(st->qo_va),
                         reinterpret_cast<G_CPTR(uint16_t)>(dsc[0].k_cache[li]),
                         reinterpret_cast<G_CPTR(uint16_t)>(dsc[0].v_cache[li]),
                         reinterpret_cast<G_CPTR(int32_t)>(dsc[0].block_table),
                         reinterpret_cast<G_PTR(float)>(st->attn_partial_va),
-                        st->page_size, pos, l.window, (l.window != 0u) ? st->pad : 0u, 0u, kvh, q_local, split, n_splits, lane, st->n_q, st->n_kv);
+                        st->page_size, pos, l.window, (l.window != 0u) ? st->pad : 0u, 0u, h / G, h % G, 0u, 1u, lane, st->n_q, st->n_kv);
                 }
             }
             mega_sync();
             if (hix2_mega_sync_aborted(s_gen)) return;
 
-            if (global_wave < st->n_q) {
+            for (uint32_t h = global_wave; h < st->n_q; h += total_waves) {
                 lfm3_mega_attn_combine_wave(
                     reinterpret_cast<G_CPTR(float)>(st->attn_partial_va),
                     reinterpret_cast<G_CPTR(uint16_t)>(st->gate_va),
                     reinterpret_cast<G_PTR(uint16_t)>(st->ao_va),
-                    0u, global_wave, n_splits, lane, st->n_q);
+                    0u, h, n_splits, lane, st->n_q);
             }
             mega_sync();
             if (hix2_mega_sync_aborted(s_gen)) return;
@@ -3255,8 +3267,7 @@ void hix2_lfm3_decode_mega_b1_hi4v2(Hix2Lfm3DecodeMegaArgs a) {
             mega_sync();
             if (hix2_mega_sync_aborted(s_gen)) return;
 
-            const uint32_t c = cta * 256u + tid;
-            if (c < hidden) {
+            for (uint32_t c = cta * 256u + tid; c < hidden; c += st->mega_ctas * 256u) {
                 lfm3_short_conv_run<7u>(
                     reinterpret_cast<G_CPTR(uint16_t)>(st->bcx_va),
                     reinterpret_cast<G_CPTR(uint16_t)>(layers[li].conv_w),
@@ -3299,8 +3310,9 @@ void hix2_lfm3_decode_mega_b1_hi4v2(Hix2Lfm3DecodeMegaArgs a) {
                 run_proj_sw(pp, dst, 0ull, nr, hidden, false);
             }
 
-            if (global_wave < st->n_q) {
-                G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(layers[li].gate_proj) + static_cast<uint64_t>(global_wave) * nv4_h;
+            const uint32_t total_waves_hi4 = st->mega_ctas * 8u;
+            for (uint32_t gh = global_wave; gh < st->n_q; gh += total_waves_hi4) {
+                G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(layers[li].gate_proj) + static_cast<uint64_t>(gh) * nv4_h;
                 float s0 = 0.0f, s1 = 0.0f;
                 for (uint32_t p = 0u; p + 64u <= nv4_h; p += 64u) {
                     hix2_dot_u4_pair_f16(
@@ -3308,12 +3320,12 @@ void hix2_lfm3_decode_mega_b1_hi4v2(Hix2Lfm3DecodeMegaArgs a) {
                         s_x[p + lane + 32u], lfm3_mega_load_u4_slc(&w4[p + lane + 32u]), s1);
                 }
                 const float tot = hix2_wave_sum_f32(s0 + s1);
-                if (lane == 0u) reinterpret_cast<G_PTR(uint16_t)>(st->gate_va)[global_wave] = hix2_f2h_bits(tot);
+                if (lane == 0u) reinterpret_cast<G_PTR(uint16_t)>(st->gate_va)[gh] = hix2_f2h_bits(tot);
             }
             mega_sync();
             if (hix2_mega_sync_aborted(s_gen)) return;
 
-            if (global_wave < st->n_q + 2u * st->n_kv) {
+            for (uint32_t qkh = global_wave; qkh < st->n_q + 2u * st->n_kv; qkh += total_waves_hi4) {
                 lfm3_mega_qk_prep_head(
                     reinterpret_cast<G_CPTR(uint16_t)>(st->qb_va),
                     reinterpret_cast<G_CPTR(uint16_t)>(st->kb_va),
@@ -3324,7 +3336,7 @@ void hix2_lfm3_decode_mega_b1_hi4v2(Hix2Lfm3DecodeMegaArgs a) {
                     reinterpret_cast<G_PTR(uint16_t)>(dsc[0].k_cache[li]),
                     reinterpret_cast<G_PTR(uint16_t)>(dsc[0].v_cache[li]),
                     reinterpret_cast<G_CPTR(int32_t)>(dsc[0].block_table),
-                    st->page_size, pos, 0u, global_wave, lane,
+                    st->page_size, pos, 0u, qkh, lane,
                     st->n_q, st->n_kv, st->head_dim, layers[li].rope_angles, layers[li].rope_theta, eps, (layers[li].window != 0u) ? st->pad : 0u);
             }
             mega_sync();
@@ -3341,29 +3353,42 @@ void hix2_lfm3_decode_mega_b1_hi4v2(Hix2Lfm3DecodeMegaArgs a) {
             uint32_t n_splits = (need_sp < cap_sp) ? need_sp : cap_sp;
             if (n_splits == 0u) n_splits = 1u;
 
-            if (cta < (mega_ctas & ~3u)) {
-                const uint32_t kvh = cta & 3u;
-                const uint32_t split = (cta >> 2) * 2u + (wave >> 2);
-                const uint32_t q_local = wave & 3u;
-                if (split < n_splits) {
+            if (mega_ctas >= 4u) {
+                if (cta < (mega_ctas & ~3u)) {
+                    const uint32_t kvh = cta & 3u;
+                    const uint32_t split = (cta >> 2) * 2u + (wave >> 2);
+                    const uint32_t q_local = wave & 3u;
+                    if (split < n_splits) {
+                        lfm3_mega_attn_split_wave(
+                            reinterpret_cast<G_CPTR(uint16_t)>(st->qo_va),
+                            reinterpret_cast<G_CPTR(uint16_t)>(dsc[0].k_cache[li]),
+                            reinterpret_cast<G_CPTR(uint16_t)>(dsc[0].v_cache[li]),
+                            reinterpret_cast<G_CPTR(int32_t)>(dsc[0].block_table),
+                            reinterpret_cast<G_PTR(float)>(st->attn_partial_va),
+                            st->page_size, pos, win, (win != 0u) ? st->pad : 0u, 0u, kvh, q_local, split, n_splits, lane, st->n_q, st->n_kv);
+                    }
+                }
+            } else {
+                const uint32_t G = st->n_q / st->n_kv;
+                for (uint32_t h = global_wave; h < st->n_q; h += total_waves_hi4) {
                     lfm3_mega_attn_split_wave(
                         reinterpret_cast<G_CPTR(uint16_t)>(st->qo_va),
                         reinterpret_cast<G_CPTR(uint16_t)>(dsc[0].k_cache[li]),
                         reinterpret_cast<G_CPTR(uint16_t)>(dsc[0].v_cache[li]),
                         reinterpret_cast<G_CPTR(int32_t)>(dsc[0].block_table),
                         reinterpret_cast<G_PTR(float)>(st->attn_partial_va),
-                        st->page_size, pos, win, (win != 0u) ? st->pad : 0u, 0u, kvh, q_local, split, n_splits, lane, st->n_q, st->n_kv);
+                        st->page_size, pos, win, (win != 0u) ? st->pad : 0u, 0u, h / G, h % G, 0u, 1u, lane, st->n_q, st->n_kv);
                 }
             }
             mega_sync();
             if (hix2_mega_sync_aborted(s_gen)) return;
 
-            if (global_wave < st->n_q) {
+            for (uint32_t h = global_wave; h < st->n_q; h += total_waves_hi4) {
                 lfm3_mega_attn_combine_wave(
                     reinterpret_cast<G_CPTR(float)>(st->attn_partial_va),
                     reinterpret_cast<G_CPTR(uint16_t)>(st->gate_va),
                     reinterpret_cast<G_PTR(uint16_t)>(st->ao_va),
-                    0u, global_wave, n_splits, lane, st->n_q);
+                    0u, h, n_splits, lane, st->n_q);
             }
             mega_sync();
             if (hix2_mega_sync_aborted(s_gen)) return;
