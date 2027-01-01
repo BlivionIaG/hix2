@@ -1162,12 +1162,43 @@ const TopoGpu = struct {
     ctl_stack_size: u32,
     location_id: u32,
     vram_bytes: u64 = 0,
+    is_apu: bool = false,
     simd_per_cu: u32 = 2,
     max_waves_per_simd: u32 = 16,
     lds_size_bytes: u32 = 64 * 1024,
     wave_size: u32 = 32,
     array_count: u32 = 0,
 };
+
+/// True when a KFD GPU node's primary memory bank is unified system GTT rather than
+/// dedicated VRAM (e.g., RDNA APUs where DRM exposes a small carveout
+/// `mem_info_vram_total < mem_info_gtt_total` and KFD reports `bank0 == gtt_total`).
+/// Discrete GPUs with Resizable BAR also report `local_mem_size == 0` and `heap_type == 1`,
+/// but their `bank0_bytes` equals `drm_vram_total`, not `drm_gtt_total`.
+pub fn isUnifiedGttApu(bank0_bytes: u64, drm_vram_total: ?u64, drm_gtt_total: ?u64) bool {
+    const vram = drm_vram_total orelse return false;
+    const gtt = drm_gtt_total orelse return false;
+    if (vram == 0 or gtt == 0) return false;
+    return vram < gtt and bank0_bytes == gtt;
+}
+
+/// Clamp APU GTT pool size to current host `MemAvailable` so planners never promise
+/// more unified memory than the OS can actually back.
+pub fn effectiveApuGttBytes(gtt_bytes: u64, mem_avail_bytes: ?u64) u64 {
+    return if (mem_avail_bytes) |av| @min(gtt_bytes, av) else gtt_bytes;
+}
+
+fn readSysfsU64(path_buf: *[128]u8, text_buf: *[4096]u8, comptime fmt: []const u8, args: anytype) ?u64 {
+    const p = bufPrintZ(path_buf, fmt, args) catch return null;
+    const raw = readSmallSysfs(p.ptr, text_buf) orelse return null;
+    return std.fmt.parseInt(u64, std.mem.trim(u8, raw, " \t\r\n"), 10) catch null;
+}
+
+fn readMemAvailableBytes(text_buf: *[4096]u8) ?u64 {
+    const raw = readSmallSysfs("/proc/meminfo", text_buf) orelse return null;
+    const kb = parsePropU64(raw, "MemAvailable:") orelse return null;
+    return kb *| 1024;
+}
 
 fn bufPrintZ(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
     const s = try std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args);
@@ -1214,10 +1245,17 @@ fn discoverRdnaGpus(out: *[16]TopoGpu, arch_filter_gfx: ?u32) usize {
         const ctl = parsePropU32(props, "ctl_stack_size") orelse DEFAULT_CTL_STACK_SIZE;
         const loc = parsePropU32(props, "location_id") orelse 0;
         const mb_path = bufPrintZ(&path_buf, "/sys/class/kfd/kfd/topology/nodes/{d}/mem_banks/0/properties", .{node}) catch null;
-        const vram_bytes: u64 = if (mb_path) |mp| blk_v: {
+        const bank0_bytes: u64 = if (mb_path) |mp| blk_v: {
             const mb_props = readSmallSysfs(mp.ptr, &text_buf) orelse break :blk_v 0;
             break :blk_v parsePropU64(mb_props, "size_in_bytes") orelse 0;
         } else 0;
+        const drm_vram_total = readSysfsU64(&path_buf, &text_buf, "/sys/class/drm/renderD{d}/device/mem_info_vram_total", .{drm});
+        const drm_gtt_total = readSysfsU64(&path_buf, &text_buf, "/sys/class/drm/renderD{d}/device/mem_info_gtt_total", .{drm});
+        const is_apu = isUnifiedGttApu(bank0_bytes, drm_vram_total, drm_gtt_total);
+        const vram_bytes: u64 = if (is_apu)
+            effectiveApuGttBytes(bank0_bytes, readMemAvailableBytes(&text_buf))
+        else
+            bank0_bytes;
 
         if (count < out.len) {
             out[count] = .{
@@ -1229,6 +1267,7 @@ fn discoverRdnaGpus(out: *[16]TopoGpu, arch_filter_gfx: ?u32) usize {
                 .ctl_stack_size = ctl,
                 .location_id = loc,
                 .vram_bytes = vram_bytes,
+                .is_apu = is_apu,
                 .simd_per_cu = simd_per_cu,
                 .max_waves_per_simd = max_waves_per_simd,
                 .lds_size_bytes = lds_kb * 1024,
@@ -1958,6 +1997,14 @@ pub const KfdAql = struct {
             };
             try kfdIoctl(self.kfd_fd, IOC_SET_TRAP_HANDLER, &th_args);
 
+            if (topo.is_apu) {
+                const cus: u32 = if (topo.simd_per_cu > 0) topo.simd_count / topo.simd_per_cu else 0;
+                std.debug.print(
+                    "[hix2] GPU {d} (gfx{d}, {d} CUs) detected as unified-GTT APU; routing device allocations to GTT ({d:.2} GiB)\n",
+                    .{ i, topo.gfx_target, cus, @as(f64, @floatFromInt(topo.vram_bytes)) / (1024.0 * 1024.0 * 1024.0) },
+                );
+            }
+
             info.gpus[i] = .{
                 .dev_idx = @intCast(i),
                 .gpu_id = topo.gpu_id,
@@ -2281,6 +2328,14 @@ pub const KfdAql = struct {
 
         if (kind == .host_pinned or kind == .host_gpu_cached) {
             return self.allocGttBuf(dev, bytes, kind == .host_gpu_cached);
+        }
+
+        // Unified-GTT APUs expose a tiny carveout (`mem_info_vram_total << gtt_total`).
+        // Route device allocations straight into GTT so models larger than the carveout
+        // fit natively. Keep `.device_cached` read-only on host (H2D routes via blit) and
+        // `.host_vram_bar` / `.device_uncached` host-RW coherent (so module load writes work).
+        if (d.topo.is_apu) {
+            return self.allocGttBuf(dev, bytes, kind == .device_cached);
         }
 
         // VRAM allocation (device_cached, device_uncached, or host_vram_bar)
@@ -5419,4 +5474,27 @@ test "setHsacoDir stores owned copy and replaces previous path" {
     try std.testing.expectEqualStrings("/tmp/a", kd.hsaco_dir.?);
     try kd.setHsacoDir("/opt/hsaco");
     try std.testing.expectEqualStrings("/opt/hsaco", kd.hsaco_dir.?);
+}
+
+test "isUnifiedGttApu distinguishes APUs from discrete ReBAR GPUs and clamps to MemAvailable" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    // gfx1036 APU: 2 GiB carveout, 46 GiB GTT, bank0 == 46 GiB -> true
+    try std.testing.expect(isUnifiedGttApu(46 * gib, 2 * gib, 46 * gib));
+    // Strix Halo APU: 512 MiB carveout, 96 GiB GTT, bank0 == 96 GiB -> true
+    try std.testing.expect(isUnifiedGttApu(96 * gib, gib / 2, 96 * gib));
+    // Discrete V620 with ReBAR ON: 30 GiB VRAM, 256 GiB GTT, bank0 == 30 GiB -> false
+    try std.testing.expect(!isUnifiedGttApu(30 * gib, 30 * gib, 256 * gib));
+    // Discrete V520: 8 GiB VRAM, 32 GiB GTT, bank0 == 8 GiB -> false
+    try std.testing.expect(!isUnifiedGttApu(8 * gib, 8 * gib, 32 * gib));
+    // APU with large BIOS carveout (vram >= gtt) -> stay on carveout (false)
+    try std.testing.expect(!isUnifiedGttApu(64 * gib, 64 * gib, 32 * gib));
+    // Missing sysfs -> conservatively false
+    try std.testing.expect(!isUnifiedGttApu(46 * gib, null, 46 * gib));
+    try std.testing.expect(!isUnifiedGttApu(46 * gib, 2 * gib, null));
+    try std.testing.expect(!isUnifiedGttApu(0, 0, 46 * gib));
+
+    // Clamp unified GTT pool to MemAvailable when tighter.
+    try std.testing.expectEqual(46 * gib, effectiveApuGttBytes(46 * gib, 60 * gib));
+    try std.testing.expectEqual(30 * gib, effectiveApuGttBytes(46 * gib, 30 * gib));
+    try std.testing.expectEqual(46 * gib, effectiveApuGttBytes(46 * gib, null));
 }

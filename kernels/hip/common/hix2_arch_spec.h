@@ -76,6 +76,7 @@ inline constexpr ArchSpec kArch_gfx1150 = {32, 2, 1024, 16, 16, 65536, 1024, 32,
 inline constexpr ArchSpec kArch_gfx1151 = {32, 2, 1536, 24, 16, 65536, 1024, 32, 32, 256, 4, 32, 128, true, false, true, true, true, true, true, 16, 16, 16, {4, 0, 2, 2, true, true, true, 256, 16, 16384}};
 inline constexpr ArchSpec kArch_gfx1200 = {32, 2, 1536, 24, 16, 65536, 1024, 32, 32, 256, 4, 32, 128, true, false, true, true, true, true, true, 16, 16, 16, {5, 0, 1, 1, true, true, false, 256, 16, 16384}};
 inline constexpr ArchSpec kArch_gfx1201 = {32, 2, 1536, 24, 16, 65536, 1024, 32, 32, 256, 8, 64, 128, true, false, true, true, true, true, true, 16, 16, 16, {5, 0, 1, 1, true, true, false, 256, 16, 16384}};
+inline constexpr ArchSpec kArch_gfx1036 = {32, 2, 1024, 16, 16, 65536, 1024, 32, 16, 128, 1, 0, 128, true, true, true, false, false, false, false, 0, 0, 0, {3, 1, 1, 1, false, true, true, 256, 16, 16384}};
 
 #if defined(__HIPCC__) && (defined(__gfx1010__))
 inline constexpr ArchSpec kTargetArch = kArch_gfx1010;
@@ -103,6 +104,8 @@ inline constexpr ArchSpec kTargetArch = kArch_gfx1151;
 inline constexpr ArchSpec kTargetArch = kArch_gfx1200;
 #elif defined(__HIPCC__) && (defined(__gfx1201__))
 inline constexpr ArchSpec kTargetArch = kArch_gfx1201;
+#elif defined(__HIPCC__) && (defined(__gfx1036__))
+inline constexpr ArchSpec kTargetArch = kArch_gfx1036;
 #else
 inline constexpr ArchSpec kTargetArch = kArch_gfx1030;
 #endif
