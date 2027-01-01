@@ -2392,6 +2392,54 @@ pub const DeepSeek41ActProgRuntime = struct {
 pub const PROF_BUCKET_COUNT: usize = 14;
 pub const StepPath = enum(u8) { eager = 0, graph = 1, mega = 2 };
 
+pub const RankSkewSummary = struct {
+    slowest_work_rank: usize = 0,
+    slowest_work_ms: f64 = 0.0,
+    fastest_work_ms: f64 = 0.0,
+    work_skew_ms: f64 = 0.0,
+    slowest_moe_rank: usize = 0,
+    slowest_moe_ms: f64 = 0.0,
+    max_ar2_rank: usize = 0,
+    max_ar2_ms: f64 = 0.0,
+    min_ar2_ms: f64 = 0.0,
+    ar2_spread_ms: f64 = 0.0,
+};
+
+/// Summarizes cross-rank work skew and `ar2` barrier wait imbalance from
+/// per-rank phase timings (`buckets 0..11` = pre-`ar2` work, `8..11` = MoE,
+/// `12` = `ar2` barrier wait). Zero-allocation and safe for any rank count.
+pub fn computeRankSkewSummary(rank_ms: []const [PROF_BUCKET_COUNT]f64) RankSkewSummary {
+    if (rank_ms.len == 0) return .{};
+    var out: RankSkewSummary = .{};
+    var min_work: f64 = std.math.inf(f64);
+    var min_ar2: f64 = std.math.inf(f64);
+    for (rank_ms, 0..) |rm, ri| {
+        var work: f64 = 0.0;
+        for (rm[0..12]) |v| work += v;
+        const moe = rm[8] + rm[9] + rm[10] + rm[11];
+        const ar2 = rm[12];
+        if (ri == 0 or work > out.slowest_work_ms) {
+            out.slowest_work_ms = work;
+            out.slowest_work_rank = ri;
+        }
+        if (work < min_work) min_work = work;
+        if (ri == 0 or moe > out.slowest_moe_ms) {
+            out.slowest_moe_ms = moe;
+            out.slowest_moe_rank = ri;
+        }
+        if (ri == 0 or ar2 > out.max_ar2_ms) {
+            out.max_ar2_ms = ar2;
+            out.max_ar2_rank = ri;
+        }
+        if (ar2 < min_ar2) min_ar2 = ar2;
+    }
+    out.fastest_work_ms = if (std.math.isFinite(min_work)) min_work else 0.0;
+    out.work_skew_ms = @max(0.0, out.slowest_work_ms - out.fastest_work_ms);
+    out.min_ar2_ms = if (std.math.isFinite(min_ar2)) min_ar2 else 0.0;
+    out.ar2_spread_ms = @max(0.0, out.max_ar2_ms - out.min_ar2_ms);
+    return out;
+}
+
 pub const Runner = struct {
     d7_native: ?*@import("dspine_native.zig").Native = null,
     d7_prompt: usize = 0,
@@ -12758,13 +12806,25 @@ pub const Runner = struct {
                 try self.device.waitSignal(self.ranks[0].q, &self.prof_ts_sigs[ts_len - 1], 60_000_000_000);
                 harvestGpuPhaseSignals(self.device, self.prof_ts_sigs[0..ts_len], self.prof_ts_buckets[0..ts_len], self.prof_sys_freq, &p_acc);
                 if (all_ranks) {
+                    var all_rank_ms: [abi.HIX2_TP_MAX_WORLD][PROF_BUCKET_COUNT]f64 = @splat(@splat(0.0));
+                    all_rank_ms[0] = p_acc;
+                    std.debug.print("[DSV41-PROF-RANK r=0 m={d} pos={d}] engram_gpu={d:.2}ms qkv={d:.2}ms comp_idx={d:.2}ms mla={d:.2}ms wo={d:.2}ms ar1={d:.2}ms ffn_sh={d:.2}ms moe={d:.2}ms ar2={d:.2}ms lm={d:.2}ms\n", .{
+                        m_tokens, start_pos, p_acc[0], p_acc[1], p_acc[2], p_acc[3], p_acc[4], p_acc[5], p_acc[6] + p_acc[7], p_acc[8] + p_acc[9] + p_acc[10] + p_acc[11], p_acc[12], p_acc[13],
+                    });
                     for (self.ranks[1..], 0..) |*rk, i| {
                         const sigs = self.prof_other_rank_sigs[i * self.prof_ts_sigs.len ..][0..ts_len];
                         try self.device.waitSignal(rk.q, &sigs[ts_len - 1], 60_000_000_000);
                         var rank_ms: [PROF_BUCKET_COUNT]f64 = @splat(0.0);
                         harvestGpuPhaseSignals(self.device, sigs, self.prof_ts_buckets[0..ts_len], self.prof_sys_freq, &rank_ms);
+                        all_rank_ms[i + 1] = rank_ms;
                         std.debug.print("[DSV41-PROF-RANK r={d} m={d} pos={d}] engram_gpu={d:.2}ms qkv={d:.2}ms comp_idx={d:.2}ms mla={d:.2}ms wo={d:.2}ms ar1={d:.2}ms ffn_sh={d:.2}ms moe={d:.2}ms ar2={d:.2}ms lm={d:.2}ms\n", .{
                             i + 1, m_tokens, start_pos, rank_ms[0], rank_ms[1], rank_ms[2], rank_ms[3], rank_ms[4], rank_ms[5], rank_ms[6] + rank_ms[7], rank_ms[8] + rank_ms[9] + rank_ms[10] + rank_ms[11], rank_ms[12], rank_ms[13],
+                        });
+                    }
+                    if (self.ranks.len > 1) {
+                        const skew = computeRankSkewSummary(all_rank_ms[0..self.ranks.len]);
+                        std.debug.print("[DSV41-PROF-RANK-SUMMARY m={d} pos={d}] slowest_work_r={d} ({d:.2}ms skew={d:.2}ms) slowest_moe_r={d} ({d:.2}ms) max_ar2_r={d} ({d:.2}ms spread={d:.2}ms)\n", .{
+                            m_tokens, start_pos, skew.slowest_work_rank, skew.slowest_work_ms, skew.work_skew_ms, skew.slowest_moe_rank, skew.slowest_moe_ms, skew.max_ar2_rank, skew.max_ar2_ms, skew.ar2_spread_ms,
                         });
                     }
                 }
@@ -17055,4 +17115,43 @@ test "deepseek41 candMaskAllocBytes drops 1M-2M dense scratch on compact RDNA pa
     const compact = Runner.estimateScratchBytesForInit(&mc, rcfg1m, 4, 0, false, false, false, .fitq2, 0);
     try t.expectEqual(m2k * Runner.maxCompressedLen(&mc, 1_048_576) + 256, full - compact);
     try t.expect(full - compact >= 2 * 1024 * 1024 * 1024);
+}
+
+test "computeRankSkewSummary identifies straggling MoE rank and ar2 wait spread" {
+    const t = std.testing;
+    _ = @import("indexer_stripe.zig");
+
+    var ranks: [4][PROF_BUCKET_COUNT]f64 = @splat(@splat(0.0));
+    // Rank 0: fast MoE (1.0ms), waits longest at ar2 (5.2ms).
+    ranks[0][1] = 2.0;
+    ranks[0][9] = 1.0;
+    ranks[0][12] = 5.2;
+    // Rank 1: balanced (MoE 2.5ms, ar2 3.7ms).
+    ranks[1][1] = 2.0;
+    ranks[1][9] = 2.5;
+    ranks[1][12] = 3.7;
+    // Rank 2: slowest MoE straggler (6.0ms), minimal ar2 wait (0.2ms).
+    ranks[2][1] = 2.0;
+    ranks[2][9] = 6.0;
+    ranks[2][12] = 0.2;
+    // Rank 3: medium (MoE 3.0ms, ar2 3.2ms).
+    ranks[3][1] = 2.0;
+    ranks[3][9] = 3.0;
+    ranks[3][12] = 3.2;
+
+    const s = computeRankSkewSummary(&ranks);
+    try t.expectEqual(@as(usize, 2), s.slowest_work_rank);
+    try t.expectApproxEqAbs(@as(f64, 8.0), s.slowest_work_ms, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 3.0), s.fastest_work_ms, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 5.0), s.work_skew_ms, 1e-9);
+    try t.expectEqual(@as(usize, 2), s.slowest_moe_rank);
+    try t.expectApproxEqAbs(@as(f64, 6.0), s.slowest_moe_ms, 1e-9);
+    try t.expectEqual(@as(usize, 0), s.max_ar2_rank);
+    try t.expectApproxEqAbs(@as(f64, 5.2), s.max_ar2_ms, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 0.2), s.min_ar2_ms, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 5.0), s.ar2_spread_ms, 1e-9);
+
+    const empty = computeRankSkewSummary(&.{});
+    try t.expectEqual(@as(usize, 0), empty.slowest_work_rank);
+    try t.expectApproxEqAbs(@as(f64, 0.0), empty.work_skew_ms, 1e-9);
 }
