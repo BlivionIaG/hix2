@@ -1426,7 +1426,7 @@ fn buildAllHipModulesForArch(
         },
         .{
             .name = "hix2_v7_gemv_p3tri_exp64_c6_sk4_m4",
-            .max_vgprs = if (std.mem.startsWith(u8, gpu_arch, "gfx101")) "120" else if (is_rdna3) "96" else "80",
+            .max_vgprs = if (std.mem.startsWith(u8, gpu_arch, "gfx101") or std.mem.eql(u8, gpu_arch, "gfx1036")) "120" else if (is_rdna3) "96" else "80",
             .max_sgprs = "64",
             .require_insns = &.{DOT4_I8},
             .forbid_insns = &.{"flat_load_|flat_store_"},
