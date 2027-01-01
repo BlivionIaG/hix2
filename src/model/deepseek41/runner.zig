@@ -729,6 +729,20 @@ pub const KvState = struct {
         return .{ .va = va, .bytes = rkv.verify_comp_kv_va - va };
     }
 
+    /// Overflow-safe live KV occupancy estimate `(used_bytes, cap_bytes)` for
+    /// rank `rank` at sequence position `seq_pos`, derived from actual arena
+    /// capacity and `max_seq_len` (zero hardcoded VRAM constants).
+    /// Returns `(0, 1)` when `cap == 0` or `max_seq_len == 0` so callers stay
+    /// neutral rather than falsely triggering the 85% freeze.
+    pub fn estimateOccupancy(self: *const KvState, rank: usize, seq_pos: usize) struct { used: u64, cap: u64 } {
+        if (rank >= self.n_ranks or self.max_seq_len == 0) return .{ .used = 0, .cap = 1 };
+        const cap: u64 = self.ranks[rank].arena.buf.size;
+        if (cap == 0) return .{ .used = 0, .cap = 1 };
+        const clamped_pos: u128 = @min(seq_pos, self.max_seq_len);
+        const used: u64 = @intCast((clamped_pos * @as(u128, cap)) / @as(u128, self.max_seq_len));
+        return .{ .used = used, .cap = cap };
+    }
+
     pub fn estimateBytes(mc: *const model_config.ModelConfig, rcfg: RunnerConfig) usize {
         return estimateBytesForArch(mc, rcfg, arch_spec.specFor(.gfx1030), .kfd_aql);
     }
@@ -2636,6 +2650,8 @@ pub const Runner = struct {
     fitq2_ev_baseline_ms: u64 = 0,
     fitq2_ev_baseline_set: bool = false,
     fitq2_ev_delta_last: u64 = 0,
+    last_kv_used_bytes: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+    last_kv_cap_bytes: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(1),
     fitq2_ev_last_poll_ns: i128 = 0,
     fitq2_ev_freeze_logged: bool = false,
     // Expert pages in idle KV contexts and idle spanned prompt-arena tail,
@@ -5768,7 +5784,7 @@ pub const Runner = struct {
                         .preserve_hot = preserve,
                         .kv_pages = self.kvPages(ri, li),
                         .frequency = self.fitq2_frequency and self.fitq2_adaptive_loan and self.ranks.len == 4 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"),
-                    }, 0, 1, self.pollFitq2EvDelta());
+                    }, self.last_kv_used_bytes[ri], self.last_kv_cap_bytes[ri], self.pollFitq2EvDelta());
                     staged_bank = try stage.submitWithOptions(self.device, rk.q, bank, loan, rk.wave_eids_va, pairs, stage_opts, null, null);
                     if (stage.wouldClobberLoanCache(pairs, loan.slots, bank.loan_cache_layer)) {
                         pager.invalidatePrefillBankLoanCache();
@@ -12873,6 +12889,9 @@ pub const Runner = struct {
                                         // Freeze ev_delta=0 while capturing so all 40 layers match
                                         // transfer_q_masked and loan options; post-capture ev check discards.
                                         const ev_delta: u64 = if (parity_graph != null) 0 else self.pollFitq2EvDelta();
+                                        const kv_occ = kv.estimateOccupancy(ri, start_pos + m_tokens);
+                                        self.last_kv_used_bytes[ri] = kv_occ.used;
+                                        self.last_kv_cap_bytes[ri] = kv_occ.cap;
                                         const stage_opts = fitq2_experts.gateDecodeStageOptions(.{
                                             .min_uses = self.fitq2_stage_min_uses,
                                             .sample = decode_profile and use_gpu_ts,
@@ -12894,7 +12913,7 @@ pub const Runner = struct {
                                             .kv_pages = self.kvPages(ri, li),
                                             .frequency = self.fitq2_frequency and self.fitq2_adaptive_loan and self.ranks.len == 4 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"),
                                             .capture = stage_cap,
-                                        }, 0, 1, ev_delta);
+                                        }, kv_occ.used, kv_occ.cap, ev_delta);
                                         if (parity_graph) |pg| {
                                             if (pg.ranks[ri].transfer_seg != null) {
                                                 std.debug.assert(stage_opts.mask_copy == pg.ranks[ri].transfer_q_masked);
@@ -18973,4 +18992,29 @@ test "deepseek41 Fitq2GraphKey, KvVerifyGraphSet m<=16, and patchStageGraphArgs"
     try t.expectEqualSlices(u64, &.{ 0, 0, 0, 0 }, &kv_args.kv_va);
     try t.expectEqualSlices(u64, &.{ 0, 0, 0, 0 }, &kv_args.kv_generation);
     try t.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, &kv_args.kv_pages);
+}
+
+test "KvState.estimateOccupancy drives proactive 85% freeze before ev_delta != 0" {
+    const t = std.testing;
+    var kv: KvState = undefined;
+    kv.n_ranks = 1;
+    kv.max_seq_len = 262_144;
+    kv.ranks[0].arena.buf.size = 4 * 1024 * 1024 * 1024;
+
+    const occ0 = kv.estimateOccupancy(0, 0);
+    try t.expect(!fitq2_experts.shouldFreezeDynamicPromotion(occ0.used, occ0.cap, 0));
+
+    const occ84 = kv.estimateOccupancy(0, 220_000); // ~83.9%
+    try t.expect(!fitq2_experts.shouldFreezeDynamicPromotion(occ84.used, occ84.cap, 0));
+
+    const occ85 = kv.estimateOccupancy(0, 222_823); // 85.000%
+    try t.expect(fitq2_experts.shouldFreezeDynamicPromotion(occ85.used, occ85.cap, 0));
+
+    // Zero capacity or out-of-range rank returns neutral (0, 1) without false freeze.
+    kv.ranks[0].arena.buf.size = 0;
+    const occ_zero = kv.estimateOccupancy(0, 262_144);
+    try t.expectEqual(@as(u64, 0), occ_zero.used);
+    try t.expectEqual(@as(u64, 1), occ_zero.cap);
+    try t.expect(!fitq2_experts.shouldFreezeDynamicPromotion(occ_zero.used, occ_zero.cap, 0));
+    try t.expectEqual(@as(u64, 1), kv.estimateOccupancy(3, 262_144).cap);
 }
