@@ -13613,7 +13613,7 @@ pub const Runner = struct {
 
                 if (!ffn_ar_mhc_fused) {
                     var can_fuse_next = (li + 1 < layer_count) and tail_step == null and !taper and
-                        !steer_post_active and !capture_dspark_taps and self.d7_native == null and
+                        !steer_post_active and
                         parity_graph == null and self.ranks[0].w.layers[li + 1].engram == null and
                         self.ranks[0].w.quant_mode == .fitq2 and
                         shouldShardMhcGates(
