@@ -804,6 +804,7 @@ pub fn main(init: std.process.Init) !void {
         .kfd_aql => blk_kfd: {
             if (comptime builtin.os.tag != .linux) return error.UnsupportedBackend;
             const kd = try kfd_aql.KfdAql.createWithArch(allocator, cli.gpu_arch_opt);
+            errdefer kd.halHandle().deinit();
             try kd.setHsacoDir(hsaco_dir);
             kd.setSdmaEnabled(cli.sdma_enabled);
             kd.setDecodeQosMode(switch (cli.decode_qos_mode) {

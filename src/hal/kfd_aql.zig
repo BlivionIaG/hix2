@@ -1110,7 +1110,10 @@ fn readHsacoFileLinux(allocator: std.mem.Allocator, path: [*:0]const u8, max_byt
             return null;
         };
     }
-    return out.toOwnedSlice(allocator) catch null;
+    return out.toOwnedSlice(allocator) catch {
+        out.deinit(allocator);
+        return null;
+    };
 }
 
 const BlitFallbackBytes = struct {
