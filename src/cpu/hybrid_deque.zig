@@ -313,6 +313,8 @@ pub const HybriMoEDynamicSplitter = struct {
         self.observations += 1;
     }
 
+    pub const default_auto_disable_min_obs: u64 = 6;
+
     /// Returns true when repeated closed-loop observations show CPU contributes negligible value
     /// (`f_cpu < 0.05` after warmup), signaling clean auto-disable back to GPU-only.
     /// Waits for at least 4 real GPU-timed observations (or `3 * min_obs` sustained straggler
@@ -338,10 +340,16 @@ pub const HybriMoEDynamicSplitter = struct {
     }
 
     /// Recommends CPU expert count directly from the current closed-loop `last_cpu_fraction`.
+    /// While auto-disable warmup is still incomplete, probes at least 1 cold expert so
+    /// `observeOverlapBalance` keeps advancing until the disable decision resolves.
     pub fn recommendClosedLoopCpuCount(self: *const HybriMoEDynamicSplitter, cold_host_count: usize) usize {
         if (cold_host_count == 0 or self.last_cpu_fraction <= 0.0) return 0;
         const target = @round(@as(f64, @floatFromInt(cold_host_count)) * self.last_cpu_fraction);
-        return @intFromFloat(std.math.clamp(target, 0.0, @as(f64, @floatFromInt(cold_host_count))));
+        const count: usize = @intFromFloat(std.math.clamp(target, 0.0, @as(f64, @floatFromInt(cold_host_count))));
+        if (count == 0 and self.gpu_observations < 4 and self.observations < default_auto_disable_min_obs * 3) {
+            return 1;
+        }
+        return count;
     }
 };
 
@@ -1242,10 +1250,14 @@ test "HybriMoEDynamicSplitter closed-loop overlap convergence and auto-disable g
     try std.testing.expectApproxEqAbs(@as(f64, 11_400_000.0 / 7.0), warmup.gpu_ns_per_expert, 1.0);
     try std.testing.expect(!warmup.shouldAutoDisableFromObservations(6));
 
-    // Sustained slow CPU still auto-disables cleanly after 3*min_obs observations.
+    // Sustained slow CPU driven via recommendClosedLoopCpuCount(12) must keep probing
+    // 1 expert through warmup so it still reaches auto-disable instead of stalling at 0.
     var dead_cpu = S.initNeutral();
     for (0..25) |_| {
-        dead_cpu.observeOverlapBalance(5_000_000, 2, 0, 4, true);
+        if (dead_cpu.shouldAutoDisableFromObservations(S.default_auto_disable_min_obs)) break;
+        const cpu_n = dead_cpu.recommendClosedLoopCpuCount(12);
+        try std.testing.expect(cpu_n >= 1);
+        dead_cpu.observeOverlapBalance(5_000_000 * cpu_n, cpu_n, 0, 12 - cpu_n, true);
     }
-    try std.testing.expect(dead_cpu.shouldAutoDisableFromObservations(6));
+    try std.testing.expect(dead_cpu.shouldAutoDisableFromObservations(S.default_auto_disable_min_obs));
 }
