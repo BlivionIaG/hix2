@@ -72,6 +72,29 @@ pub fn selectGemmMode(caps: ArchCaps, prefer_wmma: bool) GemmMode {
     return .wave32_sdot4;
 }
 
+/// Choose persistent CTA count for concurrent PCIe cold-expert staging strictly
+/// from hardware capability properties (zero arch names, card checks, or magic caps).
+/// Scales proportionally to live CU count and achievable wave occupancy relative to
+/// CTA width (1 copy CTA per `2 * waves_per_cta` effective CUs at full occupancy),
+/// keeping dense shared FFN and resident routed MoE schedulable across all CUs.
+pub fn selectPersistentCopyWorkers(
+    caps: ArchCaps,
+    slots: u32,
+    cta_threads: u32,
+    wave_size: u32,
+    kernel_vgprs: u32,
+) u32 {
+    if (slots == 0 or caps.cu_count == 0 or cta_threads == 0 or wave_size == 0) return 0;
+    const waves_per_cta = @max(@as(u32, 1), (cta_threads + wave_size - 1) / wave_size);
+    const waves_per_simd = defaultMinWavesForVgprs(caps, kernel_vgprs);
+    if (waves_per_simd == 0) return @min(slots, 1);
+    const max_waves = @max(@as(u32, 1), caps.max_waves_per_simd);
+    const num: u64 = @as(u64, caps.cu_count) * @as(u64, waves_per_simd);
+    const denom: u64 = @as(u64, 2) * @as(u64, max_waves) * @as(u64, waves_per_cta);
+    const scaled: u64 = @max(@as(u64, 1), num / denom);
+    return @min(slots, @as(u32, @intCast(scaled)));
+}
+
 /// Epilogue / synchronization mode for work-centric Stream-K GEMM decomposition.
 pub const StreamKEpilogueMode = enum {
     /// Full output tiles only; zero cross-CTA reduction or spin-wait barriers.
@@ -612,4 +635,41 @@ test "canUseInterCtaBarrier rejects restricted CU masks" {
     try std.testing.expect(restricted.cu_mask_restricted);
     try std.testing.expect(!restricted.barrier_safe);
     try std.testing.expectEqual(canUseInterCtaBarrier(restricted.cu_mask_restricted), restricted.barrier_safe);
+}
+
+test "selectPersistentCopyWorkers scales cleanly across RDNA lineup from ArchCaps" {
+    const mk = struct {
+        fn caps(cu_count: u32, vram_gb: u64, l3_mb: u32, vgprs: u32, gran: u32, has_wmma: bool) ArchCaps {
+            return .{
+                .l3_infinity_cache_mb = l3_mb,
+                .cu_count = cu_count,
+                .vgprs_per_simd = vgprs,
+                .vgpr_granule = gran,
+                .has_wmma_i8 = has_wmma,
+                .has_dot4_i8 = true,
+                .l2_mb = 4,
+                .vram_bytes = vram_gb * 1024 * 1024 * 1024,
+                .max_waves_per_simd = 16,
+            };
+        }
+    }.caps;
+    const cases = [_]struct { caps: ArchCaps, want: u32 }{
+        .{ .caps = mk(20, 8, 16, 1024, 16, false), .want = 1 }, // small 20-CU RDNA2 GPU
+        .{ .caps = mk(32, 8, 32, 1024, 16, true), .want = 2 }, // 32-CU RDNA3 GPU (gfx1102)
+        .{ .caps = mk(40, 12, 96, 1024, 16, false), .want = 2 }, // RX 6700 XT / 6800M (40 CUs / 20 WGPs / 12 GB)
+        .{ .caps = mk(60, 16, 128, 1024, 16, false), .want = 3 }, // RX 6800 (60 CUs / 30 WGPs / 16 GB)
+        .{ .caps = mk(72, 32, 128, 1024, 16, false), .want = 4 }, // V620 / 6800 XT (72 CUs / 36 WGPs / 32 GB)
+        .{ .caps = mk(80, 16, 128, 1024, 16, false), .want = 5 }, // RX 6900 XT (80 CUs / 40 WGPs / 16 GB)
+        .{ .caps = mk(96, 24, 96, 1536, 24, true), .want = 6 }, // RX 7900 XTX (96 CUs / 48 WGPs / 24 GB)
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(c.want, selectPersistentCopyWorkers(c.caps, 44, 256, 32, 12));
+    }
+    // Zero and slot-clamping guards.
+    try std.testing.expectEqual(@as(u32, 0), selectPersistentCopyWorkers(cases[4].caps, 0, 256, 32, 12));
+    try std.testing.expectEqual(@as(u32, 0), selectPersistentCopyWorkers(mk(0, 32, 128, 1024, 4, false), 44, 256, 32, 12));
+    try std.testing.expectEqual(@as(u32, 3), selectPersistentCopyWorkers(cases[6].caps, 3, 256, 32, 12));
+    // Higher VGPR footprint reduces achievable occupancy and scales worker count down proportionally.
+    try std.testing.expectEqual(@as(u32, 2), selectPersistentCopyWorkers(cases[4].caps, 44, 256, 32, 128));
+    try std.testing.expectEqual(@as(u32, 3), selectPersistentCopyWorkers(cases[6].caps, 44, 256, 32, 160));
 }

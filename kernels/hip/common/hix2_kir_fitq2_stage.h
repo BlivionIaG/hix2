@@ -315,16 +315,23 @@ __device__ __forceinline__ void copy_fitq2_decode_page(const Hix2Ds41Fitq2Decode
     }
 }
 template <bool Pipelined, int Part = 0>
-__device__ __forceinline__ void copy_fitq2_loan(const Hix2Ds41Fitq2DecodeLoanArgs& args) {
-    const uint32_t slot = blockIdx.x;
+__device__ __forceinline__ void copy_fitq2_loan_slot(const Hix2Ds41Fitq2DecodeLoanArgs& args, uint32_t slot, uint32_t hot_count) {
     G_CPTR(uint32_t) copy_list = reinterpret_cast<G_CPTR(uint32_t)>(args.stage.copy_list_va);
     if (slot < args.stage.stage_slots) {
-        if (slot < copy_list[0]) copy_fitq2_decode_page<Pipelined, Part>(args.stage, copy_list[1 + slot], slot);
+        if (slot < hot_count) copy_fitq2_decode_page<Pipelined, Part>(args.stage, copy_list[1 + slot], slot);
     } else {
         const uint32_t expert = copy_list[1 + slot];
         if (expert != HIX2_MOE_SKIP_EID) {
             copy_fitq2_decode_page<Pipelined, Part>(args.stage, expert, args.slot_base + slot - args.stage.stage_slots);
         }
+    }
+}
+template <bool Pipelined, int Part = 0>
+__device__ __forceinline__ void copy_fitq2_loan(const Hix2Ds41Fitq2DecodeLoanArgs& args) {
+    const uint32_t total = args.stage.stage_slots + args.hot_slots;
+    const uint32_t hot_count = reinterpret_cast<G_CPTR(uint32_t)>(args.stage.copy_list_va)[0];
+    for (uint32_t slot = blockIdx.x; slot < total; slot += gridDim.x) {
+        copy_fitq2_loan_slot<Pipelined, Part>(args, slot, hot_count);
     }
 }
 
@@ -374,16 +381,20 @@ __device__ __forceinline__ void group24_fitq2_routes(const Hix2Qwen4MoeGroupSmal
 
 template <int Part = 0>
 __device__ __forceinline__ void copy_fitq2_kv_loan(const Hix2Ds41Fitq2KvLoanArgs& args) {
-    const uint32_t slot = blockIdx.x;
     const uint32_t bank = args.loan.stage.stage_slots + args.loan.hot_slots;
-    if (slot < bank) {
-        copy_fitq2_loan<false, Part>(args.loan);
-        return;
+    const uint32_t total = bank + HIX2_DS41_FITQ2_KV_LOAN_SLOTS;
+    G_CPTR(uint32_t) copy_list = reinterpret_cast<G_CPTR(uint32_t)>(args.loan.stage.copy_list_va);
+    const uint32_t hot_count = copy_list[0];
+    for (uint32_t slot = blockIdx.x; slot < total; slot += gridDim.x) {
+        if (slot < bank) {
+            copy_fitq2_loan_slot<false, Part>(args.loan, slot, hot_count);
+            continue;
+        }
+        const uint32_t expert = copy_list[1 + slot];
+        if (expert == HIX2_MOE_SKIP_EID) continue;
+        const uint64_t dest = kv_loan_page(args, slot - bank, args.loan.stage.slot_bytes);
+        if (dest != 0) copy_fitq2_decode_page<false, Part>(args.loan.stage, expert, 0, dest);
     }
-    const uint32_t expert = reinterpret_cast<G_CPTR(uint32_t)>(args.loan.stage.copy_list_va)[1 + slot];
-    if (expert == HIX2_MOE_SKIP_EID) return;
-    const uint64_t dest = kv_loan_page(args, slot - bank, args.loan.stage.slot_bytes);
-    if (dest != 0) copy_fitq2_decode_page<false, Part>(args.loan.stage, expert, 0, dest);
 }
 
 } // namespace hix2_kir

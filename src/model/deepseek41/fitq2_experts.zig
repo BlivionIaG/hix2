@@ -1225,12 +1225,17 @@ pub const DecodeStage = struct {
                 if (profile) |p| try device.submitBarrierEx(q, &.{}, p.copy_start, .{ .flush_doorbell = false });
                 split = options.gate_first and fences != null;
                 if (split) {
-                    const gate_blocks: u32 = if (!options.verify_pipe) blocks else if (options.limit_gate) 4 else 16;
-                    try device.submitKernelEx(q, kv.gate_copy, .{ slots, gate_blocks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kv_args), null, opts);
+                    const gx: u32 = if (options.arch_caps) |caps| hal.arch_policy.selectPersistentCopyWorkers(caps, slots, 256, 32, 12) else slots;
+                    const down_gx: u32 = if (options.arch_caps) |caps| hal.arch_policy.selectPersistentCopyWorkers(caps, slots, 256, 32, 14) else slots;
+                    const gy: u32 = if (options.arch_caps != null) 1 else if (!options.verify_pipe) blocks else if (options.limit_gate) 4 else 16;
+                    const down_gy: u32 = if (options.arch_caps != null) 1 else blocks;
+                    try device.submitKernelEx(q, kv.gate_copy, .{ gx, gy, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kv_args), null, opts);
                     try device.submitBarrier(q, &.{}, &fences.?.gate_ready);
-                    try device.submitKernelEx(q, kv.down_copy, .{ slots, blocks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kv_args), null, opts);
+                    try device.submitKernelEx(q, kv.down_copy, .{ down_gx, down_gy, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kv_args), null, opts);
                 } else {
-                    try device.submitKernelEx(q, kv.copy, .{ slots, blocks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kv_args), null, opts);
+                    const gx: u32 = if (options.arch_caps) |caps| hal.arch_policy.selectPersistentCopyWorkers(caps, slots, 256, 32, 12) else slots;
+                    const gy: u32 = if (options.arch_caps != null) 1 else blocks;
+                    try device.submitKernelEx(q, kv.copy, .{ gx, gy, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&kv_args), null, opts);
                 }
                 return self.stagedBank(bank, split, options.verify_pipe, fences);
             }
@@ -1246,14 +1251,20 @@ pub const DecodeStage = struct {
             if (split) {
                 const gate = cache.gate_copy orelse return error.MissingFitq2Kernels;
                 const down = cache.down_copy orelse return error.MissingFitq2Kernels;
-                // In the deferred TP4 path vary only gate parallelism, preserving
-                // the slot map, data, down transfer width and both queue fences.
-                const gate_blocks: u32 = if (!options.verify_pipe) blocks else if (options.limit_gate) 4 else 16;
-                try device.submitKernelEx(q, gate, .{ args.stage_slots + n_hot, gate_blocks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
+                const slots = args.stage_slots + n_hot;
+                const gx: u32 = if (options.arch_caps) |caps| hal.arch_policy.selectPersistentCopyWorkers(caps, slots, 256, 32, 12) else slots;
+                const down_gx: u32 = if (options.arch_caps) |caps| hal.arch_policy.selectPersistentCopyWorkers(caps, slots, 256, 32, 14) else slots;
+                const gy: u32 = if (options.arch_caps != null) 1 else if (!options.verify_pipe) blocks else if (options.limit_gate) 4 else 16;
+                const down_gy: u32 = if (options.arch_caps != null) 1 else blocks;
+                try device.submitKernelEx(q, gate, .{ gx, gy, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
                 try device.submitBarrier(q, &.{}, &fences.?.gate_ready);
-                try device.submitKernelEx(q, down, .{ args.stage_slots + n_hot, blocks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
+                try device.submitKernelEx(q, down, .{ down_gx, down_gy, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
             } else {
-                try device.submitKernelEx(q, copy_kernel, .{ args.stage_slots + n_hot, blocks, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
+                const slots = args.stage_slots + n_hot;
+                const copy_vgprs: u32 = if (options.pipelined_copy or (!options.gate_first and blocks < 16)) 21 else 12;
+                const gx: u32 = if (options.arch_caps) |caps| hal.arch_policy.selectPersistentCopyWorkers(caps, slots, 256, 32, copy_vgprs) else slots;
+                const gy: u32 = if (options.arch_caps != null) 1 else blocks;
+                try device.submitKernelEx(q, copy_kernel, .{ gx, gy, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&cache_args), null, opts);
             }
         } else {
             try device.submitKernelEx(q, self.prepare_kernel, .{ 1, 1, 1 }, .{ max_pairs, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
@@ -1364,6 +1375,7 @@ pub const DecodeStageOverlap = struct {
         preserve_hot: bool = false,
         frequency: bool = false,
         kv_pages: ?DecodeStage.KvPages = null,
+        arch_caps: ?hal.arch_policy.ArchCaps = null,
     };
     const Fences = struct { routes_ready: hal.Signal, gate_ready: hal.Signal, weights_ready: hal.Signal };
     const LayerProfile = struct {

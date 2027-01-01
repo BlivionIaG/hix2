@@ -11428,6 +11428,17 @@ pub const Runner = struct {
                                             .adaptive_loan = self.fitq2_adaptive_loan,
                                             .preserve_hot = preserve,
                                             .kv_pages = self.kvPages(ri, li),
+                                            .arch_caps = .{
+                                                .l3_infinity_cache_mb = rk.arch_spec_v.l3_infinity_cache_mb,
+                                                .cu_count = rk.live_cus,
+                                                .vgprs_per_simd = rk.arch_spec_v.vgprs_per_simd,
+                                                .vgpr_granule = rk.arch_spec_v.vgpr_granule,
+                                                .has_wmma_i8 = rk.arch_spec_v.has_wmma_i8,
+                                                .has_dot4_i8 = rk.arch_spec_v.has_dot4_i8,
+                                                .l2_mb = rk.arch_spec_v.l2_mb,
+                                                .vram_bytes = 0,
+                                                .max_waves_per_simd = rk.arch_spec_v.max_waves_per_simd,
+                                            },
                                             .frequency = self.fitq2_frequency and self.fitq2_adaptive_loan and self.ranks.len == 4 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"),
                                         }, 0, 1, ev_delta);
                                         staged_banks[ri] = try overlap.beginWithOptions(self.device, rk.q, li, rk.fitq2_decode_stage.?, bank, loan, routes_va, pairs, stage_opts);
