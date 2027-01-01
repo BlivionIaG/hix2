@@ -3888,7 +3888,13 @@ fn submitRoutedMoeHi2V7Grouped(
         const k_w13 = if (w13_f32_ok) kv7.moe_gemv_pair_f32.? else k_gemv;
         try self.device.submitKernelEx(rk.q, k_w13, .{ (2 * inter) / 16, pairs, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w13_args), null, q_pipe);
     } else if (p3tri_gemv_w13_ok) {
-        try self.device.submitKernelEx(rk.q, kv7.moe_gemv_pair_sk4_p3tri.?, .{ (2 * inter) / 16, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_args), null, q_pipe);
+        const gi = self.device.gpuInfo(rk.dev_idx);
+        const cu_count: u32 = if (gi.simd_count > 0) @max(@as(u32, 1), gi.simd_count / @max(@as(u32, 1), gi.simd_per_cu)) else 72;
+        const w13_grid_x: u32 = (2 * inter) / 16;
+        const use_sk1 = (kv7.moe_gemv_pair_sk1_p3tri != null) and (w13_grid_x * pairs >= cu_count * 16);
+        const k_w13_p3 = if (use_sk1) kv7.moe_gemv_pair_sk1_p3tri.? else kv7.moe_gemv_pair_sk4_p3tri.?;
+        const w13_blk_x: u32 = if (use_sk1) 32 else 128;
+        try self.device.submitKernelEx(rk.q, k_w13_p3, .{ w13_grid_x, pairs, 1 }, .{ w13_blk_x, 1, 1 }, 0, std.mem.asBytes(&w13_args), null, q_pipe);
     } else if (kv7.moe_gemv_pair_sk4) |k_sk4| {
         try self.device.submitKernelEx(rk.q, k_sk4, .{ (2 * inter) / 16, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_args), null, q_pipe);
     } else {
@@ -3977,9 +3983,13 @@ fn submitRoutedMoeHi2V7Grouped(
         .flags = abi.HIX2_HI2V7_USE_SLC_BIT,
         .pad0 = 0,
     };
-    const k_w2_gemv = if (p3tri_gemv_w2_ok) kv7.moe_gemv_pair_unrot128_p3tri.? else k_gemv_ur;
-    const w2_block_x: u32 = if (rk.k.is_metal) 512 else 1024;
-    try self.device.submitKernelEx(rk.q, k_w2_gemv, .{ H / 128, pairs, 1 }, .{ w2_block_x, 1, 1 }, 0, std.mem.asBytes(&w2_args), null, q_pipe);
+    const w2_grid_x: u32 = H / 128;
+    const w2_gi = self.device.gpuInfo(rk.dev_idx);
+    const w2_cu_count: u32 = if (w2_gi.simd_count > 0) @max(@as(u32, 1), w2_gi.simd_count / @max(@as(u32, 1), w2_gi.simd_per_cu)) else 72;
+    const w2_use_sk1 = p3tri_gemv_w2_ok and (kv7.moe_gemv_pair_unrot128_p3tri_sk1 != null) and (w2_grid_x * pairs >= w2_cu_count * 16);
+    const k_w2_gemv = if (w2_use_sk1) kv7.moe_gemv_pair_unrot128_p3tri_sk1.? else if (p3tri_gemv_w2_ok) kv7.moe_gemv_pair_unrot128_p3tri.? else k_gemv_ur;
+    const w2_block_x: u32 = if (rk.k.is_metal) 512 else if (w2_use_sk1) 256 else 1024;
+    try self.device.submitKernelEx(rk.q, k_w2_gemv, .{ w2_grid_x, pairs, 1 }, .{ w2_block_x, 1, 1 }, 0, std.mem.asBytes(&w2_args), null, q_pipe);
     if (sh_state) |ss| {
         if (ss.* != .done and ss.* != .gate_up_mm_main) {
             try advanceSharedExpert(self, rk, ss, lw.moe, m_tokens, q_par);
