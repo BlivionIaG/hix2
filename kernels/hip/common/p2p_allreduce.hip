@@ -22,7 +22,7 @@ __device__ __forceinline__ uint32_t p2p_active_blocks(uint32_t sg, uint32_t g_al
 
 __device__ __forceinline__ void p2p_barrier_cache_inv() {
 #if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
-    asm volatile("buffer_gl1_inv\n\tbuffer_gl0_inv\n\ts_dcache_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+    asm volatile("buffer_gl1_inv\n\tbuffer_gl0_inv\n\ts_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
 #else
     asm volatile("buffer_gl0_inv\n\ts_waitcnt vmcnt(0)" ::: "memory");
 #endif
