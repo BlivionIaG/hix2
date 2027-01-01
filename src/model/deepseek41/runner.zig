@@ -35,6 +35,8 @@ const engram_mod = @import("engram.zig");
 const fitq2_projection = @import("fitq2_projection.zig");
 const fitq2_twopass = @import("../fitq2_twopass.zig");
 const fitq2_experts = @import("fitq2_experts.zig");
+const d7_chain = @import("d7_chain.zig");
+const d7_mod = @import("d7.zig");
 pub const megakernel = @import("megakernel.zig");
 const mla_kvstream = @import("mla_kvstream.zig");
 const mtp_mod = @import("mtp.zig");
@@ -1100,6 +1102,10 @@ const DecodePatch = struct {
         kv_quant_i8_dst,
         kv_quant_rkv_dst,
         kv_idx_wk_out,
+        kv_fitq2_wk_quant_x,
+        kv_fitq2_wk_gemv_out,
+        kv_fitq2_wk_gemm_out,
+        kv_fitq2_wk_unrot_y,
         kv_i8_blk_wk_out,
         kv_i8_blk_pf_wk_out,
         kv_dense_wk,
@@ -1151,15 +1157,62 @@ const SteerGraphPatch = struct {
     is_act_prog: bool,
 };
 
+const D7TapPatch = struct {
+    ka_off: u32,
+    base_va: u64,
+    stride: u32,
+    index: u4,
+    slot: u8,
+};
+
+const Fitq2GraphKey = struct {
+    valid: bool = false,
+    ordered_verify: bool = false,
+    reference_split: bool = false,
+    gate_first: bool = false,
+    limit_gate: bool = false,
+    mask_copy: bool = false,
+    pipelined_copy: bool = false,
+    adaptive_loan: bool = false,
+    frequency: bool = false,
+    resident_first: bool = false,
+    copy_blocks: u8 = 0,
+    min_uses: u8 = 0,
+    kv_loan_active: bool = false,
+    d7_active: bool = false,
+    d7_slot: u8 = 0,
+    preserve_hot_mask: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0),
+
+    fn eql(self: Fitq2GraphKey, other: Fitq2GraphKey) bool {
+        return std.meta.eql(self, other);
+    }
+};
+
 const RankDecodeGraph = struct {
     segs: [3]?aql_graph.AqlGraph = .{ null, null, null },
+    transfer_seg: ?aql_graph.AqlGraph = null,
+    transfer_q_masked: bool = false,
+    transfer_sig: ?hal.Signal = null,
     seg_slot_masks: [3]u32 = .{ 0, 0, 0 },
     seg_count: u8 = 0,
     patches: std.ArrayList(DecodePatch) = std.ArrayList(DecodePatch).empty,
     ring_items: std.ArrayList(RingResolvePatch) = std.ArrayList(RingResolvePatch).empty,
     steer_patches: std.ArrayList(SteerGraphPatch) = std.ArrayList(SteerGraphPatch).empty,
+    fitq2_stage_patches: std.ArrayList(fitq2_experts.StageGraphPatch) = std.ArrayList(fitq2_experts.StageGraphPatch).empty,
+    d7_tap_patches: std.ArrayList(D7TapPatch) = std.ArrayList(D7TapPatch).empty,
 
     fn deinit(self: *RankDecodeGraph, allocator: std.mem.Allocator) void {
+        if (self.transfer_sig) |sig| {
+            if (self.transfer_seg) |*tg| {
+                tg.device.freeSignal(tg.dev_idx, sig);
+            }
+            self.transfer_sig = null;
+        }
+        if (self.transfer_seg) |*tg| {
+            tg.deinit();
+            self.transfer_seg = null;
+        }
+        self.transfer_q_masked = false;
         for (&self.segs) |*sg| {
             if (sg.*) |*g| g.deinit();
             sg.* = null;
@@ -1172,6 +1225,10 @@ const RankDecodeGraph = struct {
         self.ring_items = std.ArrayList(RingResolvePatch).empty;
         self.steer_patches.deinit(allocator);
         self.steer_patches = std.ArrayList(SteerGraphPatch).empty;
+        self.fitq2_stage_patches.deinit(allocator);
+        self.fitq2_stage_patches = std.ArrayList(fitq2_experts.StageGraphPatch).empty;
+        self.d7_tap_patches.deinit(allocator);
+        self.d7_tap_patches = std.ArrayList(D7TapPatch).empty;
     }
 };
 
@@ -1232,10 +1289,12 @@ const PrefetchEngramState = struct {
 const DecodeParityGraph = struct {
     ranks: [abi.HIX2_TP_MAX_WORLD]RankDecodeGraph = @splat(.{}),
     n_ranks: usize = 0,
+    fitq2_key: Fitq2GraphKey = .{},
 
     fn deinit(self: *DecodeParityGraph, allocator: std.mem.Allocator) void {
         for (0..self.n_ranks) |ri| self.ranks[ri].deinit(allocator);
         self.n_ranks = 0;
+        self.fitq2_key = .{};
     }
 };
 
@@ -1251,7 +1310,7 @@ const KvDecodeGraphSet = struct {
 
 const KvVerifyGraphSet = struct {
     kv_window_va: u64 = 0,
-    by_m: [mtp_mod.MAX_DRAFT_BLOCK + 2][2]DecodeParityGraph = @splat(.{ .{}, .{} }),
+    by_m: [d7_chain.MAX_CHAIN_VERIFY_ROWS + 1][2]DecodeParityGraph = @splat(.{ .{}, .{} }),
 
     fn deinit(self: *KvVerifyGraphSet, allocator: std.mem.Allocator) void {
         for (&self.by_m) |*pair| {
@@ -4967,7 +5026,7 @@ pub const Runner = struct {
         try self.device.waitSignal(rk.q, rk.sig_ptr, 65_000_000_000);
     }
 
-    fn d7RowsBatch(self: *Runner, bs_opt: ?[]const BatchSlotRef, name: []const u8, layer: usize, pos: usize, rows: usize, stride: usize, buf: hal.GpuBuf, va: u64) !void {
+    fn d7RowsBatch(self: *Runner, bs_opt: ?[]const BatchSlotRef, name: []const u8, layer: usize, pos: usize, rows: usize, stride: usize, buf: hal.GpuBuf, va: u64, parity_graph: ?*DecodeParityGraph) !void {
         const native = self.d7_native orelse return;
         if (bs_opt) |bs| {
             for (bs, 0..) |bref, si| {
@@ -4980,10 +5039,10 @@ pub const Runner = struct {
             }
             return;
         }
-        return self.d7Rows(self.d7_active_slot, name, layer, pos, rows, stride, buf, va);
+        return self.d7Rows(self.d7_active_slot, name, layer, pos, rows, stride, buf, va, parity_graph);
     }
 
-    fn d7Rows(self: *Runner, slot_idx: usize, name: []const u8, layer: usize, pos: usize, rows: usize, stride: usize, buf: hal.GpuBuf, va: u64) !void {
+    fn d7Rows(self: *Runner, slot_idx: usize, name: []const u8, layer: usize, pos: usize, rows: usize, stride: usize, buf: hal.GpuBuf, va: u64, parity_graph: ?*DecodeParityGraph) !void {
         const native = self.d7_native orelse return;
         if (self.d7_prompt == 0) return;
         const win_base = native.slotWindowBase(slot_idx);
@@ -4992,8 +5051,19 @@ pub const Runner = struct {
         const row_cnt = pos + rows - first;
         const amount = row_cnt * stride;
         const ptr = va + (first - pos) * stride;
-        if (first + row_cnt > win_base + @import("d7.zig").CAPTURED_SLOTS or ptr < buf.va or ptr - buf.va + amount > buf.size) return error.InvalidArgs;
-        return native.captureSlot(slot_idx, self.ranks[0].q, name, layer, first, ptr, amount, stride);
+        if (first + row_cnt > win_base + d7_mod.CAPTURED_SLOTS or ptr < buf.va or ptr - buf.va + amount > buf.size) return error.InvalidArgs;
+        try native.captureSlot(slot_idx, self.ranks[0].q, name, layer, first, ptr, amount, stride);
+        if (parity_graph) |pg| {
+            const g = pg.ranks[0].segs[0] orelse return;
+            const info = try native.slotTapInfo(slot_idx, name, layer, stride);
+            try pg.ranks[0].d7_tap_patches.append(g.allocator, .{
+                .ka_off = g.last_ka_off,
+                .base_va = info.base_va,
+                .stride = @intCast(stride),
+                .index = info.index,
+                .slot = @intCast(slot_idx),
+            });
+        }
     }
 
     pub fn d7Draft(self: *Runner, kv: *KvState, pos: usize, anchor: u32) ![7]u32 {
@@ -7104,6 +7174,29 @@ pub const Runner = struct {
                     const dst_va = rkv.index_k_vas[p.owner] + @as(u64, row_start) * idx_dim * 2;
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2V5GemvA8Args, "out_va"), u64, dst_va);
                 },
+                .kv_fitq2_wk_quant_x => {
+                    const row_start: u32 = start_pos / p.ratio;
+                    const src_va = if (rkv.usesMainKvStage())
+                        rk.comp_kv_stage_va
+                    else
+                        rkv.main_kv_vas[p.owner] + @as(u64, row_start) * head_dim * 2;
+                    writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2FitqQuantA8Blk128Args, "x_va"), u64, src_va);
+                },
+                .kv_fitq2_wk_gemv_out => {
+                    const row_start: u32 = start_pos / p.ratio;
+                    const dst_va = rkv.index_k_vas[p.owner] + @as(u64, row_start + p.row_delta) * idx_dim * 2;
+                    writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2FitqGemvA8Args, "out_va"), u64, dst_va);
+                },
+                .kv_fitq2_wk_gemm_out => {
+                    const row_start: u32 = start_pos / p.ratio;
+                    const dst_va = rkv.index_k_vas[p.owner] + @as(u64, row_start) * idx_dim * 2;
+                    writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2FitqGemmA8Args, "out_va"), u64, dst_va);
+                },
+                .kv_fitq2_wk_unrot_y => {
+                    const row_start: u32 = start_pos / p.ratio;
+                    const dst_va = rkv.index_k_vas[p.owner] + @as(u64, row_start) * idx_dim * 2;
+                    writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2FitqUnrotOutArgs, "y_va"), u64, dst_va);
+                },
                 .kv_i8_blk_wk_out => {
                     const row_start: u32 = start_pos / p.ratio;
                     const dst_va = rkv.index_k_vas[p.owner] + @as(u64, row_start) * idx_dim * 2;
@@ -7267,6 +7360,244 @@ pub const Runner = struct {
                 .win_store_pos => writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41KvWindowStoreArgs, "start_pos"), u32, start_pos),
             }
         }
+    }
+
+    fn submitFitq2WkPatched(
+        self: *const Runner,
+        rk: *const RankState,
+        fm: fitq2_projection.Projection,
+        x_va: u64,
+        tokens: u32,
+        out_va: u64,
+        owner: usize,
+        ratio: u32,
+        patches_out: ?*std.ArrayList(DecodePatch),
+        active_graph: *const ?aql_graph.AqlGraph,
+    ) !void {
+        const st = if (rk.dense_fitq2) |*s| s else return error.MissingFitq2Kernels;
+        const k = fm.desc.k_cols;
+        const n = fm.desc.r_total;
+        if (tokens == 0) return;
+        const qargs = abi.Hix2FitqQuantA8Blk128Args{
+            .x_va = x_va,
+            .sign_in_va = fm.desc.sign_in_va,
+            .out_i8_va = st.scratch.activation.va,
+            .out_sc_va = st.scratch.scales.va,
+            .out_sum_va = st.scratch.sums.va,
+            .n_rows = tokens,
+            .k_cols = k,
+            .rot_in = fm.desc.rot_in,
+            .x_stride = k,
+            .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
+            ._pad = 0,
+        };
+        const ql = st.kernels.selectQuantA8Blk128(tokens, k, fm.desc.rot_in);
+        try self.device.submitKernelEx(rk.q, ql.kd, ql.grid, ql.block, ql.lds, std.mem.asBytes(&qargs), null, .{ .barrier = true });
+        try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_fitq2_wk_quant_x, .owner = @intCast(owner), .ratio = ratio });
+
+        const matmul = st.kernels.forCode(fm.desc.code);
+        const tile_enabled = if (fm.desc.code == abi.HIX2_FITQ_CODE_V2_PLAIN8)
+            self.fitq2_plain8 and self.ranks.len == 4
+        else
+            self.fitq2_tile_verify;
+        const tile = fitq2_projection.verifyTile(matmul, tokens, k, n, tile_enabled and (tokens == 4 or self.ranks.len == 4) and (tokens <= 8 or self.fitq2_joint16));
+        const multi = fitq2_projection.multiRowGemv(matmul, tokens, self.fitq2_dense_verify);
+        const dispatch = if (self.fitq2_row_select and tile != null)
+            fitq2_projection.RowDispatch.select(true, self.ranks.len, !self.is_metal and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"), self.fitq2_byte_cache, fm.desc.code, tokens, k, n)
+        else
+            fitq2_projection.RowDispatch.unchanged;
+        if (!dispatch.useWide(matmul) and (tokens <= 4 or multi != null or tile != null)) {
+            const byte_va = if (tokens >= 4 and tile != null and self.ranks.len == 4 and self.fitq2_byte_cache) rk.fitq2_bytes.get(fm.desc_va) else null;
+            const args = abi.Hix2FitqGemvA8Args{
+                .x_i8_va = st.scratch.activation.va,
+                .x_sc_va = st.scratch.scales.va,
+                .x_sum_va = st.scratch.sums.va,
+                .desc_va = byte_va orelse fm.desc_va,
+                .router_ids_va = 0,
+                .out_va = out_va,
+                .m_tokens = tokens,
+                .out_stride = n,
+                .expert_mod = 1,
+                .x_src_div = 1,
+                .out_f32 = 0,
+                .use_slc = 0,
+            };
+            if (tile) |op| {
+                const reuse = fitq2_projection.reuseEnabled(self.fitq2_reuse8 or dispatch == .reuse8, self.ranks.len, byte_va != null);
+                const grid = fitq2_projection.useGrid24(self.fitq2_grid24, self.ranks.len, tokens, byte_va != null, reuse);
+                const HookCtx = struct {
+                    patches_out: ?*std.ArrayList(DecodePatch),
+                    active_graph: *const ?aql_graph.AqlGraph,
+                    owner: u8,
+                    ratio: u32,
+                    fn onTile(ctx: *anyopaque, row_off: u32) anyerror!void {
+                        const c: *@This() = @ptrCast(@alignCast(ctx));
+                        try recordPatch(c.patches_out, c.active_graph, .{
+                            .ka_off = 0,
+                            .kind = .kv_fitq2_wk_gemv_out,
+                            .owner = c.owner,
+                            .ratio = c.ratio,
+                            .row_delta = @intCast(row_off),
+                        });
+                    }
+                };
+                var hctx = HookCtx{ .patches_out = patches_out, .active_graph = active_graph, .owner = @intCast(owner), .ratio = ratio };
+                try fitq2_projection.submitTilesWithHook(self.device, rk.q, if (byte_va != null) matmul.verify_bytes.? else op, args, n, k, byte_va != null, if (reuse) matmul.verify_reuse8 else null, fm.desc.code == abi.HIX2_FITQ_CODE_V2_PLAIN8, if (grid) matmul.verify_grid24 else null, .{ .barrier = true }, .{ .ctx = &hctx, .on_tile = HookCtx.onTile });
+            } else {
+                try self.sub(rk, multi orelse matmul.gemv_a8, .{ (n + 63) / 64, if (multi != null) 1 else tokens, 1 }, .{ 64, 1, 1 }, args);
+                try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_fitq2_wk_gemv_out, .owner = @intCast(owner), .ratio = ratio });
+            }
+        } else {
+            const cfg = if (dispatch.useWide(matmul)) fitq2_projection.RowDispatch.launchWide(matmul, n) else self.fitq2_prefill_tile.launch(matmul, tokens, k, n);
+            try self.sub(rk, cfg.kernel, cfg.grid, cfg.block, abi.Hix2FitqGemmA8Args{
+                .x_i8_va = st.scratch.activation.va,
+                .x_sc_va = st.scratch.scales.va,
+                .x_sum_va = st.scratch.sums.va,
+                .sorted_ids_va = 0,
+                .cta_info_va = 0,
+                .num_ctas_va = 0,
+                .descs_va = fm.desc_va,
+                .out_va = out_va,
+                .pairs = tokens,
+                .x_src_div = 1,
+                .out_stride = n,
+                .expert_mod = 1,
+                .out_f32 = 0,
+                .split_k = 0,
+            });
+            try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_fitq2_wk_gemm_out, .owner = @intCast(owner), .ratio = ratio });
+        }
+        if (fm.desc.rot_out > 1) {
+            const rargs = abi.Hix2FitqUnrotOutArgs{
+                .y_va = out_va,
+                .out_signs_va = fm.desc.out_signs_va,
+                .descs_va = 0,
+                .eids_va = 0,
+                .n_rows = tokens,
+                .n_cols = n,
+                .rot_out = fm.desc.rot_out,
+                .out_stride = n,
+                .expert_mod = 0,
+                .is_f32 = 0,
+            };
+            try self.device.submitKernelEx(rk.q, st.kernels.unrot_out, .{ (n + 511) / 512, tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rargs), null, .{ .barrier = true });
+            try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_fitq2_wk_unrot_y, .owner = @intCast(owner), .ratio = ratio });
+        }
+    }
+
+    fn buildFitq2GraphKey(self: *const Runner, kv: *const KvState) Fitq2GraphKey {
+        const rk0 = &self.ranks[0];
+        if (rk0.w.quant_mode != .fitq2) return .{ .valid = false };
+        var key: Fitq2GraphKey = .{
+            .valid = true,
+            .ordered_verify = self.fitq2_ordered_verify,
+            .reference_split = self.fitq2_reference_split,
+            .gate_first = self.fitq2_gate_first,
+            .limit_gate = self.fitq2_limit_gate,
+            .mask_copy = self.fitq2_mask_copy,
+            .pipelined_copy = self.fitq2_pipelined_copy,
+            .adaptive_loan = self.fitq2_adaptive_loan,
+            .frequency = self.fitq2_frequency,
+            .resident_first = self.fitq2_resident_first,
+            .copy_blocks = self.fitq2_copy_blocks,
+            .min_uses = self.fitq2_stage_min_uses,
+            .kv_loan_active = self.kvPages(0, 0) != null,
+            .d7_active = self.d7_prompt != 0 and self.d7_native != null,
+            .d7_slot = @intCast(self.d7_active_slot),
+            .preserve_hot_mask = @splat(0),
+        };
+        @memcpy(key.preserve_hot_mask[0..self.fitq2_preserved.len], &self.fitq2_preserved);
+        _ = kv;
+        if (self.fitq2_preserve_hot and self.ranks.len == 4 and self.device.gfxTarget(rk0.dev_idx) == hal.parseGfxTarget("gfx1030") and self.fitq2_adaptive_loan and !self.fitq2_frequency) {
+            for (self.ranks, 0..) |*rk, ri| {
+                const pager = rk.w.fitq2_pager orelse continue;
+                const loan = pager.idlePrefillBank() orelse continue;
+                var mask: u64 = 0;
+                for (rk.w.layers, 0..) |*lay, li| {
+                    if (lay.experts != .fitq2) continue;
+                    const bank = lay.experts.fitq2;
+                    if (bank.packed_loan != null and bank.packed_loan.?.untouched(loan.slot_bytes, bank.n_experts_local)) {
+                        mask |= @as(u64, 1) << @intCast(li);
+                    }
+                }
+                key.preserve_hot_mask[ri] = mask;
+            }
+        }
+        return key;
+    }
+
+    fn canGraphD7Step(self: *const Runner, start_pos: u32, m_tokens: usize) bool {
+        if (self.d7_prompt == 0 or self.d7_native == null) return true;
+        const win_base = self.d7_native.?.slotWindowBase(self.d7_active_slot);
+        return start_pos >= win_base and start_pos + m_tokens <= win_base + d7_mod.CAPTURED_SLOTS;
+    }
+
+    fn patchFitq2StageForReplay(self: *const Runner, dg: *DecodeParityGraph) void {
+        for (0..self.ranks.len) |ri| {
+            const rk = &self.ranks[ri];
+            const tg = &(dg.ranks[ri].transfer_seg orelse continue);
+            const hp = tg.kernarg_buf.host_ptr orelse continue;
+            const pager = rk.w.fitq2_pager orelse continue;
+            const loan = pager.idlePrefillBank() orelse continue;
+            for (dg.ranks[ri].fitq2_stage_patches.items) |p| {
+                fitq2_experts.patchStageGraphArgs(hp, p, loan.generation, self.kvPages(ri, p.layer));
+            }
+        }
+    }
+
+    fn patchD7TapsForReplay(self: *Runner, dg: *DecodeParityGraph, start_pos: u32, m_tokens: usize) !void {
+        if (self.d7_prompt == 0 or self.d7_native == null) return;
+        const native = self.d7_native.?;
+        const g0 = &(dg.ranks[0].segs[0] orelse return);
+        const hp = g0.kernarg_buf.host_ptr orelse return;
+        for (dg.ranks[0].d7_tap_patches.items) |p| {
+            const win_base = native.slotWindowBase(p.slot);
+            const off = @as(u64, start_pos - win_base);
+            writeScalar(hp, p.ka_off, u64, p.base_va + off * p.stride);
+            try native.markSlotFilled(p.slot, start_pos, m_tokens, p.index);
+        }
+    }
+
+    fn replayMultiRankPairedGraphs(self: *Runner, dg: *DecodeParityGraph) !void {
+        // Re-arm ALL internal cross-queue signals across ALL ranks BEFORE ringing
+        // ANY doorbell, preventing waiter/signaler races between compute and copy queues.
+        var sig_graphs: [abi.HIX2_TP_MAX_WORLD * 2]*const aql_graph.AqlGraph = undefined;
+        var sig_n: usize = 0;
+        var g_ptrs: [abi.HIX2_TP_MAX_WORLD]*const aql_graph.AqlGraph = undefined;
+        for (0..self.ranks.len) |ri| {
+            const cg = &(dg.ranks[ri].segs[0].?);
+            g_ptrs[ri] = cg;
+            sig_graphs[sig_n] = cg;
+            sig_n += 1;
+            if (dg.ranks[ri].transfer_seg) |*tg| {
+                sig_graphs[sig_n] = tg;
+                sig_n += 1;
+            }
+        }
+        try aql_graph.validateMultiRankGraphsNonEmpty(g_ptrs[0..self.ranks.len], self.rcfg.enforce_zero_eager_decode);
+        aql_graph.AqlGraph.resetInternalSignalsMany(sig_graphs[0..sig_n]);
+        for (self.ranks, 0..) |*rk, ri| {
+            if (dg.ranks[ri].transfer_seg) |*tg| {
+                const overlap = rk.fitq2_stage_overlap.?;
+                const tq = if (dg.ranks[ri].transfer_q_masked) overlap.masked_queue orelse overlap.queue else overlap.queue;
+                const tsig = if (dg.ranks[ri].transfer_sig) |*s| s else null;
+                try self.device.replayGraph(tq, tg, tsig);
+                self.device.flushQueue(tq);
+            }
+        }
+        for (self.ranks, 0..) |*rk, ri| {
+            try self.device.replayGraph(rk.q, g_ptrs[ri], rk.sig_ptr);
+            self.device.flushQueue(rk.q);
+        }
+        for (self.ranks, 0..) |*rk, ri| {
+            try self.device.waitSignal(rk.q, rk.sig_ptr, 60_000_000_000);
+            if (dg.ranks[ri].transfer_sig) |*tsig| {
+                const overlap = rk.fitq2_stage_overlap.?;
+                const tq = if (dg.ranks[ri].transfer_q_masked) overlap.masked_queue orelse overlap.queue else overlap.queue;
+                try self.device.waitSignal(tq, tsig, 60_000_000_000);
+            }
+        }
+        if (self.tp_group) |*tp| try tp.checkAbort();
     }
 
     fn prepareRingResolveForReplay(self: *Runner, dg: *const DecodeParityGraph, kv: *KvState, start_pos: u32) !void {
@@ -8283,21 +8614,24 @@ pub const Runner = struct {
                     .ratio = ratio,
                 });
             }
-            try self.submitMat(rk, idxr.wk.?, main_dst_va, rk.x_i8_va, rk.x_sc_va, new_rows, idx_dst_va);
-            if (can_record_patch) {
-                switch (idxr.wk.?) {
-                    // FITQ2 dense runs uncaptured until it has its own patch kinds (HANDOFF 18:45Z, item c).
-                    .fitq2 => return error.Fitq2GraphPatchUnsupported, // graphs are off while dense_fitq2 is set
-                    .hi2v6 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_idx_wk_out, .owner = @intCast(owner), .ratio = ratio }),
-                    .i8_blk => try recordPatch(patches_out, active_graph, .{
-                        .ka_off = 0,
-                        .kind = if (new_rows <= 8) .kv_i8_blk_wk_out else .kv_i8_blk_pf_wk_out,
-                        .owner = @intCast(owner),
-                        .ratio = ratio,
-                    }),
-                    .mxfp4 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_mxfp4_wk, .owner = @intCast(owner), .ratio = ratio }),
-                    .mxfp8 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_mxfp8_wk, .owner = @intCast(owner), .ratio = ratio }),
-                    .f16_or_bf16 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_dense_wk, .owner = @intCast(owner), .ratio = ratio }),
+            if (can_record_patch and idxr.wk.? == .fitq2) {
+                try self.submitFitq2WkPatched(rk, idxr.wk.?.fitq2, main_dst_va, new_rows, idx_dst_va, owner, ratio, patches_out, active_graph);
+            } else {
+                try self.submitMat(rk, idxr.wk.?, main_dst_va, rk.x_i8_va, rk.x_sc_va, new_rows, idx_dst_va);
+                if (can_record_patch) {
+                    switch (idxr.wk.?) {
+                        .fitq2 => unreachable,
+                        .hi2v6 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_idx_wk_out, .owner = @intCast(owner), .ratio = ratio }),
+                        .i8_blk => try recordPatch(patches_out, active_graph, .{
+                            .ka_off = 0,
+                            .kind = if (new_rows <= 8) .kv_i8_blk_wk_out else .kv_i8_blk_pf_wk_out,
+                            .owner = @intCast(owner),
+                            .ratio = ratio,
+                        }),
+                        .mxfp4 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_mxfp4_wk, .owner = @intCast(owner), .ratio = ratio }),
+                        .mxfp8 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_mxfp8_wk, .owner = @intCast(owner), .ratio = ratio }),
+                        .f16_or_bf16 => try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .kv_dense_wk, .owner = @intCast(owner), .ratio = ratio }),
+                    }
                 }
             }
             try self.sub(rk, rk.k.rmsnorm, .{ new_rows, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41RmsNormArgs{
@@ -10807,7 +11141,7 @@ pub const Runner = struct {
                     const cur_gates_va = cur_gates_vas[ri];
                     const cur_prev_gates_va = cur_prev_gates_vas[ri];
                     if (ri == 0 and (self.d7_prompt != 0 or batch_slots_opt != null) and self.d7_native != null and (li == 21 or li >= 37))
-                        try self.d7RowsBatch(batch_slots_opt, "pre", li, start_pos, m_tokens, 81920, rk.scratch_arena.buf, rk.res_va);
+                        try self.d7RowsBatch(batch_slots_opt, "pre", li, start_pos, m_tokens, 81920, rk.scratch_arena.buf, rk.res_va, parity_graph);
                     if (capture_dspark_taps and self.rank_dspark_taps_va[ri] != 0) {
                         if (ds41_cfg.dsparkTargetSlotForLayer(mc, l_u32)) |tap_idx| {
                             const tap_rows: u32 = if (tail_step == null) m_tokens else 256;
@@ -11680,8 +12014,8 @@ pub const Runner = struct {
                     const mtl = rk.k.metal;
 
                     if (ri == 0 and (self.d7_prompt != 0 or batch_slots_opt != null) and self.d7_native != null) {
-                        if (li >= 37) try self.d7RowsBatch(batch_slots_opt, "kv", li, start_pos, m_tokens, head_dim * 2, rk.scratch_arena.buf, rk.kv_va);
-                        if (li == 32 or li == 36) try self.d7RowsBatch(batch_slots_opt, "picks", li, start_pos, m_tokens, idx_topk * 4, rk.scratch_arena.buf, rk.selected_slots[lay.index_source_slot.?]);
+                        if (li >= 37) try self.d7RowsBatch(batch_slots_opt, "kv", li, start_pos, m_tokens, head_dim * 2, rk.scratch_arena.buf, rk.kv_va, parity_graph);
+                        if (li == 32 or li == 36) try self.d7RowsBatch(batch_slots_opt, "picks", li, start_pos, m_tokens, idx_topk * 4, rk.scratch_arena.buf, rk.selected_slots[lay.index_source_slot.?], parity_graph);
                     }
                     // 5. Sparse MLA + SWA window store + inverse RoPE + grouped wo_a -> wo_b
                     if (batch_slots_opt) |bs| {
@@ -12381,7 +12715,7 @@ pub const Runner = struct {
                         lay.experts == .fitq2 and m_tokens >= 1 and m_tokens <= 8 and pairs <= 48 and
                         (h % cold_expert_v7.FITQ2_A8_BLOCK_SIZE) == 0 and
                         (self.ranks[0].w.tp_plan.moe_inter_local % cold_expert_v7.FITQ2_A8_BLOCK_SIZE) == 0);
-                    if (!fitq2_stage and !cpu_tail_eligible and parity_graph == null and self.fitq2_stage_min_uses != 0 and m_tokens >= 2 and (m_tokens <= 8 or self.fitq2_joint16 or (util.env.fitq2_preset.active == .off and m_tokens <= 21)) and
+                    if (!fitq2_stage and !cpu_tail_eligible and (parity_graph == null or parity_graph.?.ranks[ri].transfer_seg != null) and self.fitq2_stage_min_uses != 0 and m_tokens >= 2 and (m_tokens <= 8 or self.fitq2_joint16 or (util.env.fitq2_preset.active == .off and m_tokens <= 21)) and
                         (pairs <= fitq2_experts.DecodeStage.max_pairs or (self.fitq2_joint16 and pairs <= 144)) and lay.experts == .fitq2)
                     {
                         const bank = lay.experts.fitq2;
@@ -12393,9 +12727,18 @@ pub const Runner = struct {
                                         try self.filterExpertParallelRoutes(rk, pairs, ne, bank.ep_rank, bank.ep_world)
                                     else
                                         rk.eids_va;
+                                    const stage_cap: ?fitq2_experts.StageGraphCapture = if (parity_graph) |pg| blk_cap: {
+                                        if (pg.ranks[ri].transfer_seg) |*tg| {
+                                            break :blk_cap .{
+                                                .transfer_graph = tg,
+                                                .patches = &pg.ranks[ri].fitq2_stage_patches,
+                                            };
+                                        }
+                                        break :blk_cap null;
+                                    } else null;
                                     if (util.env.fitq2_preset.active == .off) {
                                         const stage = rk.fitq2_decode_stage.?;
-                                        staged_banks[ri] = try overlap.begin(self.device, rk.q, li, stage, bank, loan, routes_va, pairs);
+                                        staged_banks[ri] = try overlap.beginWithOptions(self.device, rk.q, li, stage, bank, loan, routes_va, pairs, .{ .capture = stage_cap });
                                         if (stage.wouldClobberLoanCache(pairs, loan.slots, bank.loan_cache_layer)) {
                                             pager.invalidatePrefillBankLoanCache();
                                         }
@@ -12426,6 +12769,7 @@ pub const Runner = struct {
                                             .preserve_hot = preserve,
                                             .kv_pages = self.kvPages(ri, li),
                                             .frequency = self.fitq2_frequency and self.fitq2_adaptive_loan and self.ranks.len == 4 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"),
+                                            .capture = stage_cap,
                                         }, 0, 1, ev_delta);
                                         staged_banks[ri] = try overlap.beginWithOptions(self.device, rk.q, li, rk.fitq2_decode_stage.?, bank, loan, routes_va, pairs, stage_opts);
                                         // Grouped GEMV writes only its selected pair positions. Keep the
@@ -13670,8 +14014,8 @@ pub const Runner = struct {
             }
             if ((self.d7_prompt != 0 or batch_slots_opt != null) and self.d7_native != null and li == 39) {
                 const src = &self.ranks[0];
-                try self.d7RowsBatch(batch_slots_opt, "post", li, start_pos, m_tokens, 81920, src.scratch_arena.buf, src.res_va);
-                try self.d7RowsBatch(batch_slots_opt, "gates", li, start_pos, m_tokens, 96, src.scratch_arena.buf, cur_prev_gates_vas[0]);
+                try self.d7RowsBatch(batch_slots_opt, "post", li, start_pos, m_tokens, 81920, src.scratch_arena.buf, src.res_va, parity_graph);
+                try self.d7RowsBatch(batch_slots_opt, "gates", li, start_pos, m_tokens, 96, src.scratch_arena.buf, cur_prev_gates_vas[0], parity_graph);
             }
             if (capture_resid) {
                 if (self.resid_capture) |*rc| {
@@ -14678,13 +15022,15 @@ pub const Runner = struct {
     ) !u32 {
         if (tokens.len == 0 or tokens.len > self.rcfg.max_chunk) return error.InvalidArgs;
         const rk0 = &self.ranks[0];
-        // FITQ2 dense and staged decode loans run eager until graph replay refreshes their dynamic state.
+        const fitq2_graph_ok = !self.is_metal and rk0.w.quant_mode == .fitq2 and rk0.w.expert_pager == null and
+            self.pollFitq2EvDelta() == 0 and (self.fitq2_cpu_tail == null or self.fitq2_cpu_tail.?.auto_disabled);
         const do_cap_resid = capture_resid and (self.resid_capture != null);
-        const allow_graph = !do_cap_resid and (self.spotlight == null) and !self.prof_phases and self.expert_profile_sampler == null and !rk0.w.has_offloaded_moe and
+        const allow_graph = !do_cap_resid and (self.spotlight == null) and !self.prof_phases and self.expert_profile_sampler == null and
+            (!rk0.w.has_offloaded_moe or fitq2_graph_ok) and
             (rk0.w.expert_pager == null) and (!self.is_metal or self.ranks.len == 1) and
-            rk0.dense_fitq2 == null and rk0.fitq2_decode_stage == null;
+            ((rk0.dense_fitq2 == null and rk0.fitq2_decode_stage == null) or fitq2_graph_ok);
         const graph_taps = (self.dspark_taps_va != 0);
-        const use_graph = (allow_graph and tokens.len == 1 and start_pos >= 2 and capture_dspark_taps == graph_taps);
+        const use_graph = (allow_graph and tokens.len == 1 and start_pos >= 2 and capture_dspark_taps == graph_taps and self.canGraphD7Step(start_pos, tokens.len));
         const can_async_engram = (!rk0.w.has_offloaded_moe and !self.prof_phases and !self.rcfg.allow_no_engram and rk0.w.engram != null and (tokens.len >= 16 or ((tokens.len >= 2 or use_graph) and self.ranks.len == 1)));
         var active_buf: u1 = 0;
         var has_async = false;
@@ -14746,6 +15092,10 @@ pub const Runner = struct {
             self.last_step_path = .graph;
             const gs = self.getOrInitKvGraphSet(kv);
             const dg = &gs.parity[start_pos & 1];
+            const want_key = self.buildFitq2GraphKey(kv);
+            if (dg.n_ranks != 0 and !dg.fitq2_key.eql(want_key)) {
+                dg.deinit(self.allocator);
+            }
             if (dg.n_ranks == 0) {
                 var cap_ranks: usize = 0;
                 errdefer {
@@ -14761,6 +15111,7 @@ pub const Runner = struct {
                     try self.device.beginGraphCapture(rk.q, &(dg.ranks[ri].segs[0].?));
                     cap_ranks += 1;
                 }
+                dg.fitq2_key = want_key;
                 try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, false, false, 0, null, !can_async_engram, null, null, false, false, null, steer_ctx, false);
                 for (0..cap_ranks) |ri| {
                     try self.device.endGraphCapture(self.ranks[ri].q);
@@ -14771,6 +15122,7 @@ pub const Runner = struct {
                     patchDecodeGraphRank(&dg.ranks[ri], &self.ranks[ri], &kv.ranks[ri], start_pos, &rk0.w.mc);
                 }
                 self.patchDecodeGraphSteer(dg, start_pos, steer_ctx);
+                try self.patchD7TapsForReplay(dg, start_pos, tokens.len);
                 try self.prepareRingResolveForReplay(dg, kv, start_pos);
             }
             const ktrace_graph = self.prof_session != null;
@@ -15507,7 +15859,14 @@ pub const Runner = struct {
             kv.kv_mode == .fp16 and !kv.kv_ring_active and self.device.gfxTarget(rk0.dev_idx) == hal.parseGfxTarget("gfx1030") and
             (self.fitq2_solo9 or self.d7_prompt != 0 or util.env.parseBoolTrue(util.env.getSlice(util.env.Names.ds41_fitq2_reference_split) orelse "0"));
         self.cancelPrefetchEngram();
-        const use_graph = (!self.prof_phases and self.expert_profile_sampler == null and !rk0.w.has_offloaded_moe and (rk0.w.expert_pager == null) and rk0.dense_fitq2 == null and rk0.fitq2_decode_stage == null and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap);
+        const fitq2_graph_ok = !self.is_metal and rk0.w.quant_mode == .fitq2 and rk0.w.expert_pager == null and
+            self.pollFitq2EvDelta() == 0 and (self.fitq2_cpu_tail == null or self.fitq2_cpu_tail.?.auto_disabled);
+        const use_graph = (!self.prof_phases and self.expert_profile_sampler == null and
+            (!rk0.w.has_offloaded_moe or fitq2_graph_ok) and
+            (rk0.w.expert_pager == null) and
+            ((rk0.dense_fitq2 == null and rk0.fitq2_decode_stage == null) or fitq2_graph_ok) and
+            start_pos >= 2 and tokens.len <= d7_chain.MAX_CHAIN_VERIFY_ROWS and tokens.len <= kv.window_cap and
+            self.canGraphD7Step(start_pos, tokens.len));
         const can_async_engram_v = (use_graph and self.ranks.len == 1 and !self.rcfg.allow_no_engram and rk0.w.engram != null);
         var has_async = false;
         var async_ptr: ?*AsyncEngramState = null;
@@ -15519,7 +15878,7 @@ pub const Runner = struct {
             try self.prepareEngram(tokens, start_pos, ngram_opt, null);
         }
         if (self.rcfg.enforce_zero_eager_decode and self.expert_profile_sampler == null and !self.is_metal and !use_graph and
-            start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap and
+            start_pos >= 2 and tokens.len <= d7_chain.MAX_CHAIN_VERIFY_ROWS and tokens.len <= kv.window_cap and
             !(self.isMegaEnabled(kv) and tokens.len <= 8))
         {
             return error.EagerDecodeForbidden;
@@ -15578,10 +15937,20 @@ pub const Runner = struct {
         if (use_graph) {
             const vgs = self.getOrInitKvVerifyGraphSet(kv);
             const dg = &vgs.by_m[tokens.len][start_pos & 1];
+            const want_key = self.buildFitq2GraphKey(kv);
+            if (dg.n_ranks != 0 and !dg.fitq2_key.eql(want_key)) {
+                dg.deinit(self.allocator);
+            }
             if (dg.n_ranks == 0) {
                 var cap_ranks: usize = 0;
+                var cap_tx: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
                 errdefer {
                     for (0..cap_ranks) |ri| {
+                        if (cap_tx[ri]) {
+                            const overlap = self.ranks[ri].fitq2_stage_overlap.?;
+                            const tq = if (dg.ranks[ri].transfer_q_masked) overlap.masked_queue orelse overlap.queue else overlap.queue;
+                            self.device.endGraphCapture(tq) catch {};
+                        }
                         self.device.endGraphCapture(self.ranks[ri].q) catch {};
                     }
                     dg.deinit(self.allocator);
@@ -15592,9 +15961,26 @@ pub const Runner = struct {
                     dg.n_ranks += 1;
                     try self.device.beginGraphCapture(rk.q, &(dg.ranks[ri].segs[0].?));
                     cap_ranks += 1;
+                    if (rk.fitq2_decode_stage != null and rk.fitq2_stage_overlap != null and self.fitq2_stage_min_uses != 0) {
+                        const overlap = rk.fitq2_stage_overlap.?;
+                        const masked = self.fitq2_mask_copy and util.env.fitq2_preset.active != .off;
+                        const tq = if (masked) overlap.masked_queue orelse overlap.queue else overlap.queue;
+                        dg.ranks[ri].transfer_seg = try aql_graph.AqlGraph.init(self.allocator, self.device, rk.dev_idx, 128 * 1024);
+                        dg.ranks[ri].transfer_sig = try self.device.allocSignal(rk.dev_idx);
+                        dg.ranks[ri].transfer_q_masked = masked;
+                        try self.device.beginGraphCapture(tq, &(dg.ranks[ri].transfer_seg.?));
+                        cap_tx[ri] = true;
+                    }
                 }
+                dg.fitq2_key = want_key;
                 try self.runForwardImpl(kv, tokens, start_pos, dg, graph_taps, true, true, 0, null, !can_async_engram_v, null, null, false, false, null, steer_ctx, false);
                 for (0..cap_ranks) |ri| {
+                    if (cap_tx[ri]) {
+                        const overlap = self.ranks[ri].fitq2_stage_overlap.?;
+                        const tq = if (dg.ranks[ri].transfer_q_masked) overlap.masked_queue orelse overlap.queue else overlap.queue;
+                        try self.device.endGraphCapture(tq);
+                        cap_tx[ri] = false;
+                    }
                     try self.device.endGraphCapture(self.ranks[ri].q);
                 }
                 cap_ranks = 0;
@@ -15602,38 +15988,30 @@ pub const Runner = struct {
                 for (0..self.ranks.len) |ri| {
                     patchDecodeGraphRank(&dg.ranks[ri], &self.ranks[ri], &kv.ranks[ri], start_pos, &rk0.w.mc);
                 }
+                self.patchFitq2StageForReplay(dg);
                 self.patchDecodeGraphSteer(dg, start_pos, steer_ctx);
+                try self.patchD7TapsForReplay(dg, start_pos, tokens.len);
                 try self.prepareRingResolveForReplay(dg, kv, start_pos);
             }
             const ktrace_vg = self.prof_session != null;
             var ktrace_vg_done = false;
             if (ktrace_vg) self.prof_session.?.beginKernelTraceStep();
             errdefer if (ktrace_vg and !ktrace_vg_done) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
-            if (self.ranks.len == 1) {
+            if (self.ranks.len == 1 and dg.ranks[0].transfer_seg == null) {
                 try self.replaySegmentedGraphRank(rk0, &dg.ranks[0], async_ptr);
                 if (has_async) {
                     if (async_ptr) |ap| ap.join();
                     has_async = false;
                 }
             } else {
-                var g_ptrs: [abi.HIX2_TP_MAX_WORLD]*const aql_graph.AqlGraph = undefined;
-                for (0..self.ranks.len) |ri| g_ptrs[ri] = &(dg.ranks[ri].segs[0].?);
-                try aql_graph.validateMultiRankGraphsNonEmpty(g_ptrs[0..self.ranks.len], self.rcfg.enforce_zero_eager_decode);
-                for (self.ranks, 0..) |*rk, ri| {
-                    try self.device.replayGraph(rk.q, g_ptrs[ri], rk.sig_ptr);
-                    self.device.flushQueue(rk.q);
-                }
-                for (self.ranks) |*rk| {
-                    try self.device.waitSignal(rk.q, rk.sig_ptr, 60_000_000_000);
-                }
-                if (self.tp_group) |*tp| try tp.checkAbort();
+                try self.replayMultiRankPairedGraphs(dg);
             }
             if (ktrace_vg) {
                 self.prof_session.?.endKernelTraceStep(rk0.dev_idx, true);
                 ktrace_vg_done = true;
             }
         } else {
-            if (self.rcfg.enforce_zero_eager_decode and self.expert_profile_sampler == null and !self.is_metal and start_pos >= 2 and tokens.len <= mtp_mod.MAX_DRAFT_BLOCK + 1 and tokens.len <= kv.window_cap) {
+            if (self.rcfg.enforce_zero_eager_decode and self.expert_profile_sampler == null and !self.is_metal and start_pos >= 2 and tokens.len <= d7_chain.MAX_CHAIN_VERIFY_ROWS and tokens.len <= kv.window_cap) {
                 return error.EagerDecodeForbidden;
             }
             const ktrace_ve = self.prof_session != null;
@@ -18284,4 +18662,55 @@ test "allowSoloVerifyRows keeps m<=8/9 defaults and unlocks m<=16 with wide_m16_
     try t.expect(!allowSoloVerifyRows(16, false, false, true));
     try t.expect(allowSoloVerifyRows(16, true, false, true));
     try t.expect(!allowSoloVerifyRows(17, true, true, true));
+}
+
+test "deepseek41 Fitq2GraphKey, KvVerifyGraphSet m<=16, and patchStageGraphArgs" {
+    const t = std.testing;
+    // Verify graph cache supports m = 1..16 (DSpine2 + suffix chain).
+    const vgs: KvVerifyGraphSet = .{};
+    try t.expect(vgs.by_m.len > d7_chain.MAX_CHAIN_VERIFY_ROWS);
+
+    // Fitq2GraphKey detects option/loan/d7 transitions accurately.
+    const a: Fitq2GraphKey = .{
+        .valid = true,
+        .ordered_verify = true,
+        .gate_first = true,
+        .copy_blocks = 8,
+        .min_uses = 1,
+        .kv_loan_active = true,
+    };
+    var b = a;
+    try t.expect(a.eql(b));
+    b.kv_loan_active = false;
+    try t.expect(!a.eql(b));
+    b = a;
+    b.preserve_hot_mask[0] = 0b101;
+    try t.expect(!a.eql(b));
+
+    // patchStageGraphArgs updates generation and optional KV-loan fields in place.
+    var kv_args: abi.Hix2Ds41Fitq2KvLoanArgs = std.mem.zeroes(abi.Hix2Ds41Fitq2KvLoanArgs);
+    const kp: fitq2_experts.DecodeStage.KvPages = .{
+        .va = .{ 0x1000, 0x2000, 0, 0x4000 },
+        .generation = .{ 11, 22, 0, 44 },
+        .pages = 4,
+    };
+    fitq2_experts.patchStageGraphArgs(std.mem.asBytes(&kv_args).ptr, .{
+        .ka_off = 0,
+        .layer = 3,
+        .has_kv_loan = true,
+        .preserve_hot = false,
+    }, 99, kp);
+    try t.expectEqual(@as(u64, 99), kv_args.loan.generation);
+    try t.expectEqualSlices(u64, &kp.va, &kv_args.kv_va);
+    try t.expectEqualSlices(u64, &kp.generation, &kv_args.kv_generation);
+    try t.expectEqual(@as(u32, 4), kv_args.kv_pages);
+
+    // preserve_hot encodes the dedicated (1 << 45) tag namespace.
+    fitq2_experts.patchStageGraphArgs(std.mem.asBytes(&kv_args).ptr, .{
+        .ka_off = 0,
+        .layer = 3,
+        .has_kv_loan = true,
+        .preserve_hot = true,
+    }, 99, kp);
+    try t.expectEqual(@as(u64, 1) << 45, kv_args.loan.generation);
 }
