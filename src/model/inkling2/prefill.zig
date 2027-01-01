@@ -97,8 +97,10 @@ pub const Phase3Kernels = struct {
     kv_state_commit: hal.KernelDesc,
     attn_tiled_fp16: hal.KernelDesc,
     attn_tiled_i8: hal.KernelDesc,
+    attn_tiled_i8_sdot4: ?hal.KernelDesc = null,
     attn_l3_split_fp16: hal.KernelDesc,
     attn_l3_split_i8: hal.KernelDesc,
+    attn_l3_split_i8_sdot4: ?hal.KernelDesc = null,
     attn_l3_combine: hal.KernelDesc,
     embed_norm: hal.KernelDesc,
     attn_res: hal.KernelDesc,
@@ -152,6 +154,22 @@ pub const Phase3Kernels = struct {
     rkv_batched_kv_prep: ?hal.KernelDesc = null,
     rkv_batched_attn: [5]?hal.KernelDesc = .{ null, null, null, null, null },
 };
+
+pub fn selectPrefillAttnTiledKernel(k: Phase3Kernels, kv_mode: PagerMod.KvCacheMode) hal.KernelDesc {
+    if (kv_mode == .fp16) return k.attn_tiled_fp16;
+    if (kv_mode == .int8_per32) {
+        if (k.attn_tiled_i8_sdot4) |sk| return sk;
+    }
+    return k.attn_tiled_i8;
+}
+
+pub fn selectPrefillAttnSplitKernel(k: Phase3Kernels, kv_mode: PagerMod.KvCacheMode) hal.KernelDesc {
+    if (kv_mode == .fp16) return k.attn_l3_split_fp16;
+    if (kv_mode == .int8_per32) {
+        if (k.attn_l3_split_i8_sdot4) |sk| return sk;
+    }
+    return k.attn_l3_split_i8;
+}
 
 pub fn rkvModeIdx(kv_mode: PagerMod.KvCacheMode) usize {
     return switch (kv_mode) {
@@ -251,8 +269,10 @@ pub fn loadPhase3KernelsForDev(
         .kv_state_commit = try device.getKernel(pattn_mod, "hix2_prefill_kv_state_commit"),
         .attn_tiled_fp16 = try device.getKernel(pattn_mod, "hix2_prefill_attn_tiled_fp16"),
         .attn_tiled_i8 = try device.getKernel(pattn_mod, "hix2_prefill_attn_tiled_i8"),
+        .attn_tiled_i8_sdot4 = if (!is_metal) (device.getKernel(pattn_mod, "hix2_prefill_attn_tiled_i8_sdot4") catch null) else null,
         .attn_l3_split_fp16 = try device.getKernel(pattn_mod, "hix2_prefill_attn_l3_split_fp16"),
         .attn_l3_split_i8 = try device.getKernel(pattn_mod, "hix2_prefill_attn_l3_split_i8"),
+        .attn_l3_split_i8_sdot4 = if (!is_metal) (device.getKernel(pattn_mod, "hix2_prefill_attn_l3_split_i8_sdot4") catch null) else null,
         .attn_l3_combine = try device.getKernel(pattn_mod, "hix2_prefill_attn_l3_combine"),
         .embed_norm = try device.getKernel(pglue_mod, "hix2_embed_norm_prefill"),
         .attn_res = try device.getKernel(pglue_mod, "hix2_attn_res_prefill"),
@@ -1673,7 +1693,7 @@ fn submitVisitPreD1(
             .out_stride = q_ch,
             .pad = 0,
         };
-        const attn_k = if (kv_mode == .fp16) k.attn_tiled_fp16 else k.attn_tiled_i8;
+        const attn_k = selectPrefillAttnTiledKernel(k, kv_mode);
         try submitPosPatched(m.device, q, cap_g, attn_k, .{ q_tiles, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at_args), null, q_pipe, @offsetOf(abi.Hix2PrefillAttnArgs, "seq_pos_start"));
     } else {
         const sp_args = abi.Hix2PrefillAttnSplitArgs{
@@ -1709,7 +1729,7 @@ fn submitVisitPreD1(
             .tiles_per_split = l3_cfg.tiles_per_split,
             .pad = 0,
         };
-        const split_k = if (kv_mode == .fp16) k.attn_l3_split_fp16 else k.attn_l3_split_i8;
+        const split_k = selectPrefillAttnSplitKernel(k, kv_mode);
         try submitPosPatched(m.device, q, cap_g, split_k, .{ q_tiles, nkv, l3_cfg.num_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_args), null, q_pipe, @offsetOf(abi.Hix2PrefillAttnSplitArgs, "seq_pos_start"));
 
         const cb_args = abi.Hix2PrefillAttnCombineArgs{
@@ -4822,7 +4842,7 @@ pub fn runRaggedStep48VisitTp(
                     .out_stride = q_ch,
                     .pad = 0,
                 };
-                const attn_k = if (kv_mode == .fp16) k.attn_tiled_fp16 else k.attn_tiled_i8;
+                const attn_k = selectPrefillAttnTiledKernel(k, kv_mode);
                 try m.device.submitKernelEx(queues[r], attn_k, .{ q_tiles, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at_args), null, q_par);
             } else {
                 const sp_args = abi.Hix2PrefillAttnSplitArgs{
@@ -4858,7 +4878,7 @@ pub fn runRaggedStep48VisitTp(
                     .tiles_per_split = l3_cfg.tiles_per_split,
                     .pad = 0,
                 };
-                const split_k = if (kv_mode == .fp16) k.attn_l3_split_fp16 else k.attn_l3_split_i8;
+                const split_k = selectPrefillAttnSplitKernel(k, kv_mode);
                 try m.device.submitKernelEx(queues[r], split_k, .{ q_tiles, nkv, l3_cfg.num_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_args), null, q_par);
             }
 
