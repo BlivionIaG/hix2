@@ -84,7 +84,7 @@ inline constexpr ArchSpec kTargetArch = kArch_gfx1010;
 inline constexpr ArchSpec kTargetArch = kArch_gfx1011;
 #elif defined(__HIPCC__) && (defined(__gfx1012__))
 inline constexpr ArchSpec kTargetArch = kArch_gfx1012;
-#elif defined(__HIPCC__) && (defined(__gfx1030__) || defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__))
+#elif defined(__HIPCC__) && (defined(__gfx1030__) || defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__))
 inline constexpr ArchSpec kTargetArch = kArch_gfx1030;
 #elif defined(__HIPCC__) && (defined(__gfx1031__))
 inline constexpr ArchSpec kTargetArch = kArch_gfx1031;

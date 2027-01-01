@@ -165,7 +165,7 @@ pub fn emitArchSpecH(allocator: std.mem.Allocator) ![]u8 {
     for (targets.ALL_TARGETS, 0..) |t, idx| {
         const kw: []const u8 = if (idx == 0) "#if" else "#elif";
         const extra: []const u8 = if (t.id == .gfx1030)
-            " || defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__)"
+            " || defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__)"
         else
             "";
         try appendFmt(&buf, allocator, "{s} defined(__HIPCC__) && (defined(__{s}__){s})\n", .{ kw, t.name(), extra });
