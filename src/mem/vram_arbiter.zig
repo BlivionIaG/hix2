@@ -191,6 +191,33 @@ pub const VramBudgetArbiter = struct {
         };
     }
 
+    /// Computes a dynamic KFD safety reserve from live `total_vram_bytes` without
+    /// hardcoding card sizes: `max(min_reserve_bytes, total * dynamic_bps / 10_000)`,
+    /// clamped strictly below `total_vram_bytes` (`0` if `total_vram_bytes == 0`).
+    pub fn computeSafetyReserveBytes(
+        total_vram_bytes: u64,
+        min_reserve_bytes: u64,
+        dynamic_bps: u32,
+    ) u64 {
+        if (total_vram_bytes == 0) return 0;
+        const pct_bytes: u128 = (@as(u128, total_vram_bytes) * @as(u128, @min(dynamic_bps, 10_000))) / 10_000;
+        const clamped_pct: u64 = @intCast(@min(pct_bytes, @as(u128, std.math.maxInt(u64))));
+        const raw = @max(min_reserve_bytes, clamped_pct);
+        return @min(raw, total_vram_bytes - 1);
+    }
+
+    /// Initializes an arbiter using `computeSafetyReserveBytes`.
+    pub fn initWithDynamicReserve(
+        total_vram_bytes: u64,
+        min_reserve_bytes: u64,
+        dynamic_bps: u32,
+    ) !VramBudgetArbiter {
+        return init(
+            total_vram_bytes,
+            computeSafetyReserveBytes(total_vram_bytes, min_reserve_bytes, dynamic_bps),
+        );
+    }
+
     /// Maximum bytes allocatable without entering the KFD safety reserve.
     pub fn usableBytes(self: *const VramBudgetArbiter) u64 {
         return self.total_vram_bytes -| self.kfd_safety_reserve_bytes;
@@ -829,4 +856,22 @@ test "SdmaPriorityArbiter WorkloadPhase matches pcie_pacer and Tideway/DirectKV 
     try std.testing.expectEqual(@as(u64, 2), vram.direct_kv_stats.staged_ops);
     try std.testing.expectEqual(@as(u64, 1), vram.direct_kv_stats.l3_gated_stages);
     try std.testing.expectEqual(@as(u64, 1), vram.direct_kv_stats.ineligible_ops);
+}
+
+test "VramBudgetArbiter.computeSafetyReserveBytes scales dynamically without hardcoding" {
+    const t = std.testing;
+    const GiB: u64 = 1024 * 1024 * 1024;
+    const min_res: u64 = 512 * 1024 * 1024;
+    // 8 GiB at 5% = 409.6 MiB -> floor kicks in at 512 MiB.
+    try t.expectEqual(min_res, VramBudgetArbiter.computeSafetyReserveBytes(8 * GiB, min_res, 500));
+    // 32 GiB at 5% = 1.6 GiB -> percentage dominates.
+    try t.expectEqual((32 * GiB * 500) / 10_000, VramBudgetArbiter.computeSafetyReserveBytes(32 * GiB, min_res, 500));
+    // 96 GiB at 5% = 4.8 GiB -> scales proportionally.
+    try t.expectEqual((96 * GiB * 500) / 10_000, VramBudgetArbiter.computeSafetyReserveBytes(96 * GiB, min_res, 500));
+    // Edge cases: zero VRAM & reserve exceeding total clamp strictly below total.
+    try t.expectEqual(@as(u64, 0), VramBudgetArbiter.computeSafetyReserveBytes(0, min_res, 500));
+    try t.expectEqual(@as(u64, 99), VramBudgetArbiter.computeSafetyReserveBytes(100, 500, 10_000));
+    const dyn_arb = try VramBudgetArbiter.initWithDynamicReserve(32 * GiB, min_res, 500);
+    try t.expect(dyn_arb.invariantHolds());
+    try t.expect(dyn_arb.usableBytes() < 32 * GiB);
 }
