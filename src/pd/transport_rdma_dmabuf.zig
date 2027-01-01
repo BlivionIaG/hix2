@@ -170,7 +170,11 @@ pub const RdmaDmabufTransport = if (builtin.os.tag == .linux) struct {
         var total: u64 = 0;
         for (segs) |s| total += s.nbytes;
         const handle = try self.inflight.alloc(total);
-        errdefer self.inflight.mark(handle, .failed);
+        errdefer self.inflight.release(handle);
+        const last_nz = common.lastNonZeroSeg(segs) orelse {
+            self.inflight.mark(handle, .done);
+            return handle;
+        };
         for (segs, 0..) |seg, idx| {
             if (seg.nbytes == 0) continue;
             if (seg.nbytes > std.math.maxInt(u32)) return error.PdTransportFailed;
@@ -181,7 +185,7 @@ pub const RdmaDmabufTransport = if (builtin.os.tag == .linux) struct {
                 .sg_list = @ptrCast(&sge),
                 .num_sge = 1,
                 .opcode = IBV_WR_RDMA_WRITE,
-                .send_flags = if (idx + 1 == segs.len) IBV_SEND_SIGNALED else 0,
+                .send_flags = if (idx == last_nz) IBV_SEND_SIGNALED else 0,
                 .wr_rdma = .{ .remote_addr = seg.dst_va, .rkey = self.rkey },
             };
             var bad: ?*IbvSendWr = null;

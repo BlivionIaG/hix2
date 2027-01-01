@@ -6,6 +6,10 @@ const common = @import("transport_common.zig");
 
 /// Upstream HomaModule `struct homa_sendmsg_args` / `struct homa_recvmsg_args` ABI
 /// for `IPPROTO_HOMA` (`146`).
+/// TODO(Phase B): verify exact `HOMA_MAX_BPAGES` / `sizeof(homa_recvmsg_args)`
+/// against the target node's `HomaModule/homa.h` before wiring `recvmsg`.
+pub const HOMA_MAX_BPAGES: usize = 64;
+
 pub const HomaSendmsgArgs = extern struct {
     id: u64 = 0,
     completion_cookie: u64 = 0,
@@ -16,14 +20,13 @@ pub const HomaRecvmsgArgs = extern struct {
     completion_cookie: u64 = 0,
     flags: c_int = 0,
     num_bpages: u32 = 0,
-    __pad: u32 = 0,
-    bpage_offsets: [16]u32 = @splat(0),
+    bpage_offsets: [HOMA_MAX_BPAGES]u32 = @splat(0),
 };
 
 comptime {
     if (@sizeOf(HomaSendmsgArgs) != 16) @compileError("HomaSendmsgArgs must be 16 bytes");
-    if (@sizeOf(HomaRecvmsgArgs) != 92 and @sizeOf(HomaRecvmsgArgs) != 96) {
-        @compileError("HomaRecvmsgArgs unexpected size");
+    if (@sizeOf(HomaRecvmsgArgs) != 280) {
+        @compileError("HomaRecvmsgArgs must be 280 bytes for HOMA_MAX_BPAGES=64");
     }
 }
 
@@ -69,13 +72,18 @@ pub const HomaTransport = if (builtin.os.tag == .linux) struct {
         var total: u64 = 0;
         for (segs) |s| total += s.nbytes;
         const handle = try self.inflight.alloc(total);
-        errdefer self.inflight.mark(handle, .failed);
+        errdefer self.inflight.release(handle);
+
+        const last_nz = common.lastNonZeroSeg(segs) orelse {
+            self.inflight.mark(handle, .done);
+            return handle;
+        };
 
         for (segs, 0..) |seg, idx| {
             if (seg.nbytes == 0) continue;
             if (seg.nbytes > common.MAX_FRAME_BYTES) return error.PdTransportFailed;
             const hdr = common.FrameHeader{
-                .flags = if (idx + 1 == segs.len) common.FRAME_FLAG_LAST else 0,
+                .flags = if (idx == last_nz) common.FRAME_FLAG_LAST else 0,
                 .transfer_id = handle,
                 .dst_va = seg.dst_va,
                 .nbytes = seg.nbytes,

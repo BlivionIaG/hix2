@@ -56,6 +56,17 @@ comptime {
     if (@sizeOf(FrameHeader) != 32) @compileError("FrameHeader must be 32 bytes");
 }
 
+/// Returns the index of the last non-zero-byte segment in `segs`, or `null` if
+/// `segs` is empty or contains only zero-length segments.
+pub fn lastNonZeroSeg(segs: []const transport.PdSegment) ?usize {
+    var i: usize = segs.len;
+    while (i > 0) {
+        i -= 1;
+        if (segs[i].nbytes > 0) return i;
+    }
+    return null;
+}
+
 /// Shared bounded in-flight transfer tracker used by all network transports.
 pub const MAX_IN_FLIGHT: usize = 64;
 
@@ -165,6 +176,18 @@ test "InFlightTable handles alloc, cancel, complete, and slot reuse" {
     try std.testing.expectEqual(transport.TransferState.cancelled, try tbl.poll(h2));
     tbl.release(h2);
     try std.testing.expectError(error.PdTransportInvalidHandle, tbl.poll(h2));
+}
+
+test "lastNonZeroSeg handles empty, all-zero, and trailing zero-byte segments" {
+    try std.testing.expectEqual(@as(?usize, null), lastNonZeroSeg(&.{}));
+    try std.testing.expectEqual(@as(?usize, null), lastNonZeroSeg(&.{
+        .{ .dst_va = 0, .src_va = 0, .nbytes = 0 },
+    }));
+    try std.testing.expectEqual(@as(?usize, 1), lastNonZeroSeg(&.{
+        .{ .dst_va = 0x1000, .src_va = 0x2000, .nbytes = 64 },
+        .{ .dst_va = 0x3000, .src_va = 0x4000, .nbytes = 128 },
+        .{ .dst_va = 0x5000, .src_va = 0x6000, .nbytes = 0 },
+    }));
 }
 
 test "warnExperimental emits banner for network modes only" {

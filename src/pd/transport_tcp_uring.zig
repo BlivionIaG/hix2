@@ -53,8 +53,14 @@ pub const TcpUringTransport = if (builtin.os.tag == .linux) struct {
             const cqe = self.ring.copy_cqe() catch return error.PdTransportFailed;
             if (self.use_send_zc and (cqe.flags & linux.IORING_CQE_F_MORE) != 0) {
                 // Drain trailing IORING_CQE_F_NOTIF before reusing/freeing buffer.
-                _ = self.ring.submit_and_wait(1) catch {};
-                _ = self.ring.copy_cqe() catch {};
+                while (true) {
+                    _ = self.ring.submit_and_wait(1) catch |err| switch (err) {
+                        error.SignalInterrupt => continue,
+                        else => return error.PdTransportFailed,
+                    };
+                    const ncqe = self.ring.copy_cqe() catch return error.PdTransportFailed;
+                    if ((ncqe.flags & linux.IORING_CQE_F_NOTIF) != 0) break;
+                }
             }
             if (cqe.res < 0) {
                 const err_no = linux.errno(@as(usize, @bitCast(@as(isize, cqe.res))));
@@ -94,13 +100,18 @@ pub const TcpUringTransport = if (builtin.os.tag == .linux) struct {
         var total: u64 = 0;
         for (segs) |s| total += s.nbytes;
         const handle = try self.inflight.alloc(total);
-        errdefer self.inflight.mark(handle, .failed);
+        errdefer self.inflight.release(handle);
+
+        const last_nz = common.lastNonZeroSeg(segs) orelse {
+            self.inflight.mark(handle, .done);
+            return handle;
+        };
 
         for (segs, 0..) |seg, idx| {
             if (seg.nbytes == 0) continue;
             if (seg.nbytes > common.MAX_FRAME_BYTES) return error.PdTransportFailed;
             const hdr = common.FrameHeader{
-                .flags = if (idx + 1 == segs.len) common.FRAME_FLAG_LAST else 0,
+                .flags = if (idx == last_nz) common.FRAME_FLAG_LAST else 0,
                 .transfer_id = handle,
                 .dst_va = seg.dst_va,
                 .nbytes = seg.nbytes,
