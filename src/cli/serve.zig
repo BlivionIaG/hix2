@@ -4251,6 +4251,7 @@ fn runLfm3ServeImpl(opts: Lfm3ServeOpts, out: anytype) !void {
             .tp_world = 1,
             .avail_scratch_vram = lfm3_rem,
             .scratch_bytes_per_tok = lfm3_per_tok,
+            .min_chunk = if (lfm3_cu_count <= 40) 1024 else 256,
             .cu_tok_mult = if (lfm3_cu_count <= 40) 28 else 8,
         });
         while (ecfg.max_chunk > 256 and lfm3_engine.estimateVramBytes(ecfg) > budget) ecfg.max_chunk -= 64;
