@@ -10851,7 +10851,7 @@ pub const Runner = struct {
                         var q_proj = ref;
                         q_proj.prefill = self.fitq2_prefill;
                         try q_proj.submitQuant(self.device, rk.q, &st.kernels, st.scratch, rk.norm_out_va, ref.desc.k_cols, m_tokens, .{ .flush_doorbell = false });
-                        const overlap_dense = (m_tokens <= 4);
+                        const overlap_dense = (m_tokens < fitq2_twopass.DEFAULT_MIN_M or !st.kernels.has_twopass or st.twopass_va == 0);
                         var fused_unrot_flags: [6]bool = @splat(false);
                         for (shared_buf[0..shared_n], 0..) |item, idx| {
                             const p = self.configureFitq2Proj(rk, item.proj);
@@ -10862,7 +10862,7 @@ pub const Runner = struct {
                             if (item.proj.desc.rot_out <= 1 or fused_unrot_flags[idx]) continue;
                             var p = item.proj;
                             p.prefill = self.fitq2_prefill;
-                            try p.submitUnrot(self.device, rk.q, &st.kernels, item.out_va, p.desc.r_total, m_tokens, .{ .flush_doorbell = false, .barrier = (first_u or !overlap_dense) });
+                            try p.submitUnrot(self.device, rk.q, &st.kernels, item.out_va, p.desc.r_total, m_tokens, .{ .flush_doorbell = false, .barrier = first_u });
                             first_u = false;
                         }
                         for (extra_buf[0..extra_n]) |item| {
