@@ -221,15 +221,17 @@ __device__ __forceinline__ float dsv41_spot_dot_hi2_8b_l2(
     G_CPTR(uint8_t) k_rec = reinterpret_cast<G_CPTR(uint8_t)>(k_rec_va);
     const uint32_t c_grp = nope_dim >> 5;
     float acc = 0.0f;
+    #pragma unroll 1
     for (uint32_t g = 0u; g < c_grp; ++g) {
         const float y_hat = rkv_decode_group32(lane, g, nope_dim, HIX2_KV_MODE_HI2_8B, k_rec);
         const float k_val = rkv_fwht32_inv(y_hat, lane, g);
         const float q_val = hix2_h_bits2f(q_ptr[g * 32u + lane]);
         acc = fmaf(q_val, k_val, acc);
     }
-    const uint32_t k_pe_off = (rkv_record_bytes(HIX2_KV_MODE_HI2_8B, nope_dim) + 15u) & ~15u;
+    const uint32_t k_pe_off = (nope_dim + (nope_dim >> 4) + 15u) & ~15u;
     const uint32_t rope_dim = head_dim - nope_dim;
     G_CPTR(uint16_t) k_pe = reinterpret_cast<G_CPTR(uint16_t)>(k_rec + k_pe_off);
+    #pragma unroll 1
     for (uint32_t d = lane; d < rope_dim; d += 32u) {
         const float q_val = hix2_h_bits2f(q_ptr[nope_dim + d]);
         const float k_val = hix2_h_bits2f(k_pe[d]);
@@ -359,13 +361,8 @@ __device__ __forceinline__ void dsv41_spot_accum_body(const Hix2Ds41SpotlightMla
     if (!weighted && h_single >= DSV41_SPOT_KA(n_heads)) return;
 
     const uint32_t k_pos = DSV41_SPOT_KA(ctx_start) + kp;
-    const uint64_t swa_k_va = dsv41_spot_resolve_swa_row(k_pos);
-    const float attn_scale_l2 = dsv41_spot_attn_scale(a) * kLog2e;
     const uint32_t h0 = weighted ? 0u : h_single;
     const uint32_t h1 = weighted ? DSV41_SPOT_KA(n_heads) : (h_single + 1u);
-
-    uint64_t comp_k_va = 0ull;
-    bool comp_resolved = false;
 
     float acc = 0.0f;
     for (uint32_t qi = 0u; qi < DSV41_SPOT_KA(q_m); ++qi) {
@@ -373,7 +370,10 @@ __device__ __forceinline__ void dsv41_spot_accum_body(const Hix2Ds41SpotlightMla
         if (k_pos > q_pos) continue;
 
         const uint32_t swa_n = dsv41_spot_swa_count(q_pos, DSV41_SPOT_KA(window_cap));
-        const bool in_swa = (swa_n > 0u) && (swa_k_va != 0ull) && (k_pos >= (q_pos + 1u - swa_n));
+        const uint64_t swa_k_va = (swa_n > 0u && k_pos >= (q_pos + 1u - swa_n))
+            ? dsv41_spot_resolve_swa_row(k_pos)
+            : 0ull;
+        const bool in_swa = (swa_k_va != 0ull);
 
         const uint32_t ratio = DSV41_SPOT_KA(ratio);
         const int32_t crow = (ratio > 0u) ? static_cast<int32_t>(k_pos / ratio) : -1;
@@ -381,41 +381,36 @@ __device__ __forceinline__ void dsv41_spot_accum_body(const Hix2Ds41SpotlightMla
         const uint32_t sel_n = dsv41_spot_sel_count(
             q_pos, ratio, DSV41_SPOT_KA(selected_k), DSV41_SPOT_KA(selected_va), DSV41_SPOT_KA(main_kv_va));
         if (sel_n > 0u && static_cast<uint32_t>(crow) < ((q_pos + 1u) / ratio)) {
-            if (!comp_resolved) {
-                comp_k_va = dsv41_spot_resolve_comp_row(crow);
-                comp_resolved = true;
-            }
-            if (comp_k_va != 0ull) {
+            if (dsv41_spot_resolve_comp_row(crow) != 0ull) {
                 comp_matches = dsv41_spot_count_selected(
                     DSV41_SPOT_KA(selected_va), DSV41_SPOT_KA(selected_stride), qi, sel_n, crow, lane);
             }
         }
         if (!in_swa && comp_matches == 0) continue;
 
-        const uint32_t head_dim = DSV41_SPOT_KA(head_dim);
-        const uint32_t nope_dim = head_dim - DSV41_SPOT_KA(rope_dim);
-        const uint32_t kv_mode = DSV41_SPOT_KA(kv_mode);
-        const uint32_t n_heads = DSV41_SPOT_KA(n_heads);
         const float comp_mult = (comp_matches > 0)
             ? (static_cast<float>(comp_matches) / static_cast<float>(ratio))
             : 0.0f;
-        const uint64_t q_tok_va = DSV41_SPOT_KA(q_va) + static_cast<uint64_t>(qi) * n_heads * head_dim * 2ull;
-        const uint64_t lse_row_off = static_cast<uint64_t>(qi) * n_heads;
 
         for (uint32_t h = h0; h < h1; ++h) {
             const float w = weighted
                 ? reinterpret_cast<G_CPTR(float)>(DSV41_SPOT_KA(head_weights_va))[h]
                 : 1.0f;
             if (w == 0.0f) continue;
-            const float lse_val = reinterpret_cast<G_CPTR(float)>(DSV41_SPOT_KA(lse_l2_va))[lse_row_off + h];
+            const uint32_t n_heads = DSV41_SPOT_KA(n_heads);
+            const float lse_val = reinterpret_cast<G_CPTR(float)>(DSV41_SPOT_KA(lse_l2_va))[
+                static_cast<uint64_t>(qi) * n_heads + h];
             if (lse_val <= -1.0e29f) continue;
 
             const uint64_t inv_t_va = DSV41_SPOT_KA(head_inv_temps_va);
             const float inv_temp = (inv_t_va != 0ull)
                 ? reinterpret_cast<G_CPTR(float)>(inv_t_va)[h]
                 : 1.0f;
-            const float eff_scale_l2 = attn_scale_l2 * inv_temp;
-            const uint64_t q_row_va = q_tok_va + static_cast<uint64_t>(h) * head_dim * 2ull;
+            const float eff_scale_l2 = dsv41_spot_attn_scale(a) * kLog2e * inv_temp;
+            const uint32_t head_dim = DSV41_SPOT_KA(head_dim);
+            const uint32_t nope_dim = head_dim - DSV41_SPOT_KA(rope_dim);
+            const uint64_t q_row_va = DSV41_SPOT_KA(q_va) +
+                (static_cast<uint64_t>(qi) * n_heads + h) * head_dim * 2ull;
 
             float mass = 0.0f;
             if (in_swa) {
@@ -426,8 +421,9 @@ __device__ __forceinline__ void dsv41_spot_accum_body(const Hix2Ds41SpotlightMla
                 }
             }
             if (comp_matches > 0) {
+                const uint64_t comp_k_va = dsv41_spot_resolve_comp_row(crow);
                 const float score_l2 = dsv41_spot_dot_comp_l2(
-                    q_row_va, comp_k_va, head_dim, nope_dim, kv_mode, lane, eff_scale_l2);
+                    q_row_va, comp_k_va, head_dim, nope_dim, DSV41_SPOT_KA(kv_mode), lane, eff_scale_l2);
                 if (lane == 0u) {
                     mass += hw_exp2_f32(score_l2 - lse_val) * comp_mult;
                 }
