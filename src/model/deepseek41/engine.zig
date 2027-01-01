@@ -78,6 +78,67 @@ pub fn computeMinVerifyLogitsCap(
     return 1;
 }
 
+/// Computes the lossless `DSpine2` continuation cap using the live-calibrated
+/// `ColdCostEstimator` and shortlist probabilities from `draft`. Leaves uncalibrated
+/// and unscored drafts completely untouched (returning `max_k_avail`). When the
+/// optimal draft hits `MAX_DRAFT_TOKENS`, preserves `max_k_avail` so unambiguous
+/// `d7_chain` suffix extensions remain eligible.
+pub fn selectD7ColdCostCap(
+    est: *const spec.adaptive_cost.ColdCostEstimator,
+    draft: d7mod.Draft,
+    emp_rate: f64,
+    max_k_avail: usize,
+) usize {
+    if (max_k_avail == 0 or !draft.has_probs or !est.isCalibrated()) return max_k_avail;
+    const base_max: u32 = @intCast(@min(max_k_avail, d7mod.MAX_DRAFT_TOKENS));
+    const cap = spec.adaptive_cost.selectColdCostCap(
+        est,
+        &draft.probabilities,
+        emp_rate,
+        emp_rate,
+        .{
+            .min_k = 1,
+            .max_k = base_max,
+            .cold_pool_n = 0,
+        },
+    );
+    if (cap >= d7mod.MAX_DRAFT_TOKENS) return max_k_avail;
+    return @min(max_k_avail, cap);
+}
+
+test "selectD7ColdCostCap stays neutral uncalibrated/unscored and trims weak cold tails" {
+    const t = std.testing;
+    var est: spec.adaptive_cost.ColdCostEstimator = .{ .ewma_alpha = 1.0 };
+    const weak_pkt: d7mod.Packet = .{
+        .ids = .{ 1, 2, 3, 4, 5, 6, 7 },
+        .probabilities = .{ 62000, 60000, 6000, 50000, 50000, 50000 },
+    };
+    const scored_weak = weak_pkt.draft(true, 1);
+    const unscored = weak_pkt.draft(false, 0);
+
+    // Uncalibrated or unscored: never alters draft length or blocks suffix chain.
+    try t.expectEqual(@as(usize, 15), selectD7ColdCostCap(&est, scored_weak, 0.8, 15));
+    try t.expectEqual(@as(usize, 15), selectD7ColdCostCap(&est, unscored, 0.8, 15));
+
+    // Calibrate with steep marginal row cost (e.g. cold-expert dominated step).
+    est.observeStep(1, 8.0, 0, 0.0);
+    est.observeStep(5, 32.0, 0, 0.0);
+    try t.expectEqual(@as(usize, 15), selectD7ColdCostCap(&est, unscored, 0.8, 15));
+    const trimmed = selectD7ColdCostCap(&est, scored_weak, 0.8, 15);
+    try t.expect(trimmed >= 1 and trimmed <= 3);
+
+    // Strong draft on low marginal cost keeps full max_k_avail for suffix chaining.
+    var warm: spec.adaptive_cost.ColdCostEstimator = .{ .ewma_alpha = 1.0 };
+    warm.observeStep(1, 10.2, 0, 0.0);
+    warm.observeStep(5, 11.0, 0, 0.0);
+    const strong_pkt: d7mod.Packet = .{
+        .ids = .{ 1, 2, 3, 4, 5, 6, 7 },
+        .probabilities = .{ 62000, 60000, 58000, 55000, 52000, 50000 },
+    };
+    try t.expectEqual(@as(usize, 15), selectD7ColdCostCap(&warm, strong_pkt.draft(true, 1), 0.9, 15));
+    try t.expectEqual(@as(usize, 0), selectD7ColdCostCap(&warm, strong_pkt.draft(true, 1), 0.9, 0));
+}
+
 test "computeMinVerifyLogitsCap preserves defaults and enables 16 for d7_wide_m16" {
     const t = std.testing;
     try t.expectEqual(@as(u32, 24), computeMinVerifyLogitsCap(false, 4, 2, false, false, false, false));
@@ -1387,6 +1448,7 @@ test "FITQ2 mixed prompt always leaves a full suffix and makes progress" {
 const d7mod = @import("d7.zig");
 pub const DeepSeek41Engine = struct {
     d7_slots: [4]?d7mod.Probe = @splat(null),
+    d7_cold_cost: spec.adaptive_cost.ColdCostEstimator = .{},
     allocator: std.mem.Allocator,
     device: hal.DeviceHAL,
     cfg: EngineConfig,
@@ -3400,7 +3462,7 @@ pub const DeepSeek41Engine = struct {
                     .rem_gen_avail = rem_gen -| 1,
                     .rem_ctx_avail = rem_ctx -| 1,
                     .ordered_verify = self.rn.fitq2_greedy_order,
-                    .cold_cost_cap = max_k_avail,
+                    .cold_cost_cap = selectD7ColdCostCap(&self.d7_cold_cost, draft, sl.spec_sched.ema_accept, max_k_avail),
                 },
                 &chain_ids,
             );
@@ -3498,6 +3560,8 @@ pub const DeepSeek41Engine = struct {
                 );
             }
             const t_d2 = std.Io.Timestamp.now(self.rn.io, .awake);
+            const v_ms = @as(f64, @floatFromInt(t_d1.durationTo(t_d2).nanoseconds)) / 1.0e6;
+            self.d7_cold_cost.observeStep(@intCast(m_ver), v_ms, 0, 0.0);
 
             const vr = spec.driver.verifyGreedyPreds(ids[0..eff_k], verify_argmax[0..m_ver]);
             const n_acc = vr.n_accepted;
@@ -3515,7 +3579,6 @@ pub const DeepSeek41Engine = struct {
             }
             if (self.rn.prof_phases or self.mtp_prof) {
                 const d_ms = @as(f64, @floatFromInt(t_d0.durationTo(t_d1).nanoseconds)) / 1.0e6;
-                const v_ms = @as(f64, @floatFromInt(t_d1.durationTo(t_d2).nanoseconds)) / 1.0e6;
                 if (chain_plan.used_suffix_ext) {
                     std.debug.print("[D7-PROF step] draft={d:.2}ms verify={d:.2}ms sum={d:.2}ms acc={d}/{d} ext={d}\n", .{ d_ms, v_ms, d_ms + v_ms, keep_acc, eff_k, chain_plan.ext_len });
                 } else {
