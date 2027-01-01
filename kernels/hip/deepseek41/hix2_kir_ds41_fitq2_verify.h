@@ -133,6 +133,7 @@ __device__ __forceinline__ void ds41_verify_groups_lo(const Hix2FitqGemvA8Groupe
         G_CPTR(Hix2MoeUniqueGroup) group = reinterpret_cast<G_CPTR(Hix2MoeUniqueGroup)>(args.groups_va) + g;
         const uint32_t eid = hix2_readfirst_u32(group->eid);
         const uint32_t entries = hix2_readfirst_u32(group->count);
+        // Hix2MoeUniqueGroup ABI is fixed at 24B (xrow[8], out_pid[8]); larger m splits across groups.
         if (static_cast<int32_t>(eid) < 0 || !entries || entries > 8u) continue;
         G_CPTR(Hix2FitqDesc) d = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(args.desc_va) + eid;
         const uint32_t code = hix2_readfirst_u32(d->code);
