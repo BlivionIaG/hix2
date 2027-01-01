@@ -4943,6 +4943,33 @@ pub const Runner = struct {
             return @fromBackingInt(@intCast(@as(u8, @intCast(code - abi.HIX2_FITQ_CODE_V2_BASE))));
         }
 
+        fn rangeInSlab(slab_len: usize, rel: u64, len: usize) bool {
+            const off = std.math.cast(usize, rel) orelse return false;
+            return off <= slab_len and len <= slab_len - off;
+        }
+
+        fn sliceMetaInBounds(slab_len: usize, m: anytype, code: cold_expert_v7.Fitq2Code, rows: usize, cols: usize) bool {
+            const codes_bytes: usize = if (code == .plain8)
+                std.math.mul(usize, rows, cols) catch return false
+            else blk: {
+                if ((rows % cold_expert_v7.TILE_H) != 0 or (cols % cold_expert_v7.TILE_W) != 0) return false;
+                const n_rt = rows / cold_expert_v7.TILE_H;
+                const n_kt = cols / cold_expert_v7.TILE_W;
+                const tiles = std.math.mul(usize, n_rt, n_kt) catch return false;
+                break :blk std.math.mul(usize, tiles, @as(usize, code.spec().W) * 4) catch return false;
+            };
+            if (!rangeInSlab(slab_len, m.codes_rel, codes_bytes)) return false;
+            const rs_bytes = std.math.mul(usize, rows, @sizeOf(f32)) catch return false;
+            if ((m.row_scale_rel & 3) != 0 or !rangeInSlab(slab_len, m.row_scale_rel, rs_bytes)) return false;
+            if (m.fitq_sign_in_copy_len > 0) {
+                if ((m.fitq_sign_in_rel & 3) != 0 or !rangeInSlab(slab_len, m.fitq_sign_in_rel, m.fitq_sign_in_copy_len)) return false;
+            }
+            if (m.fitq_out_signs_copy_len > 0) {
+                if ((m.fitq_out_signs_rel & 3) != 0 or !rangeInSlab(slab_len, m.fitq_out_signs_rel, m.fitq_out_signs_copy_len)) return false;
+            }
+            return true;
+        }
+
         fn init(allocator: std.mem.Allocator, hidden: usize, inter: usize, top_k: usize, n_ranks: usize) !?*Fitq2CpuTailState {
             _ = top_k;
             const cfg = cpu_tail_mod.Hix2CpuTailConfig.fromEnv(@intCast(n_ranks));
@@ -5144,13 +5171,13 @@ pub const Runner = struct {
                     st.skip_code += 1;
                     continue;
                 };
-                _ = c13;
-                _ = c2;
                 if (meta.w13.rot_in > 128 or meta.w13.rot_out > 128 or meta.w2.rot_in > 128 or meta.w2.rot_out > 128) {
                     st.skip_rot += 1;
                     continue;
                 }
-                if (meta.w13.row_scale_rel >= slab.len or meta.w2.row_scale_rel >= slab.len) {
+                if (!Fitq2CpuTailState.sliceMetaInBounds(slab.len, meta.w13, c13, 2 * st.inter, st.hidden) or
+                    !Fitq2CpuTailState.sliceMetaInBounds(slab.len, meta.w2, c2, st.hidden, st.inter))
+                {
                     st.skip_bounds += 1;
                     continue;
                 }

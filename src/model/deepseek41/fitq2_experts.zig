@@ -890,8 +890,7 @@ pub const Bank = struct {
 
 /// Reuses existing `HIX2_CPU_TAIL` knob (zero new env vars). Opt-in default OFF until qualified.
 pub fn cpuTailEnabled() bool {
-    const raw = util.env.getSlice("HIX2_CPU_TAIL") orelse return false;
-    return std.mem.eql(u8, raw, "1") or std.ascii.eqlIgnoreCase(raw, "true");
+    return util.env.parseBoolTrue(util.env.getSlice("HIX2_CPU_TAIL") orelse "0");
 }
 
 fn useGroupedPrefill(value: ?[]const u8, world: usize, all_gfx1030: bool) bool {
