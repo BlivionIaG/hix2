@@ -18881,7 +18881,7 @@ test "deepseek41 Fitq2GraphKey, KvVerifyGraphSet m<=16, and patchStageGraphArgs"
     const kp: fitq2_experts.DecodeStage.KvPages = .{
         .va = .{ 0x1000, 0x2000, 0, 0x4000 },
         .generation = .{ 11, 22, 0, 44 },
-        .pages = 4,
+        .pages = .{ 4, 4, 0, 4 },
     };
     fitq2_experts.patchStageGraphArgs(std.mem.asBytes(&kv_args).ptr, .{
         .ka_off = 0,
@@ -18892,7 +18892,7 @@ test "deepseek41 Fitq2GraphKey, KvVerifyGraphSet m<=16, and patchStageGraphArgs"
     try t.expectEqual(@as(u64, 99), kv_args.loan.generation);
     try t.expectEqualSlices(u64, &kp.va, &kv_args.kv_va);
     try t.expectEqualSlices(u64, &kp.generation, &kv_args.kv_generation);
-    try t.expectEqual(@as(u32, 4), kv_args.kv_pages);
+    try t.expectEqualSlices(u8, &kp.pages, &kv_args.kv_pages);
 
     // preserve_hot encodes the dedicated (1 << 45) tag namespace.
     fitq2_experts.patchStageGraphArgs(std.mem.asBytes(&kv_args).ptr, .{
@@ -18913,5 +18913,5 @@ test "deepseek41 Fitq2GraphKey, KvVerifyGraphSet m<=16, and patchStageGraphArgs"
     try t.expectEqual(@as(u64, 100), kv_args.loan.generation);
     try t.expectEqualSlices(u64, &.{ 0, 0, 0, 0 }, &kv_args.kv_va);
     try t.expectEqualSlices(u64, &.{ 0, 0, 0, 0 }, &kv_args.kv_generation);
-    try t.expectEqual(@as(u32, 0), kv_args.kv_pages);
+    try t.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, &kv_args.kv_pages);
 }
