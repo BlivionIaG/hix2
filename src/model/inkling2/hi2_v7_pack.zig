@@ -58,9 +58,20 @@ pub fn isV7ExpertOwned(eid: usize, tp_world: u32, tp_rank: u32) bool {
     return (eid % @as(usize, tp_world)) == @as(usize, tp_rank);
 }
 
+/// Parses the routed expert index `e` from `L{l}.moe.e{e}.*` HI2-v7 entries.
+pub fn parseV7MoeExpertIdx(name: []const u8) ?usize {
+    if (!std.mem.startsWith(u8, name, "L")) return null;
+    const marker = ".moe.e";
+    const pos = std.mem.indexOf(u8, name, marker) orelse return null;
+    const rest = name[pos + marker.len ..];
+    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse rest.len;
+    if (dot == 0) return null;
+    return std.fmt.parseInt(usize, rest[0..dot], 10) catch null;
+}
+
 /// Returns true iff `name` refers to a routed-expert HI2-v7 pack entry or sidecar.
 pub fn isV7MoeEntry(name: []const u8) bool {
-    return std.mem.startsWith(u8, name, "L") and std.mem.indexOf(u8, name, ".moe.e") != null;
+    return parseV7MoeExpertIdx(name) != null;
 }
 
 /// Returns the MoE intermediate width allocated and dispatched per rank.
@@ -2593,6 +2604,9 @@ test "inkling2 hi2_v7_pack diagnostics, EP ownership partitioning, and zero-guar
 
     try std.testing.expect(isV7MoeEntry("L0.moe.e0.w13.hi2v7blob"));
     try std.testing.expect(isV7MoeEntry("L15.moe.e127.w2.hi2v7_scale_mult"));
+    try std.testing.expectEqual(@as(?usize, 0), parseV7MoeExpertIdx("L0.moe.e0.w13.hi2v7blob"));
+    try std.testing.expectEqual(@as(?usize, 127), parseV7MoeExpertIdx("L15.moe.e127.w2.hi2v7_scale_mult"));
+    try std.testing.expectEqual(@as(?usize, null), parseV7MoeExpertIdx("L0.moe.e.w13.hi2v7blob"));
     try std.testing.expect(!isV7MoeEntry("model.llm.unembed.hi2v7blob"));
     try std.testing.expect(!isV7MoeEntry("L0.w1.hi2blob"));
 

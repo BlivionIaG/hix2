@@ -6492,7 +6492,10 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
                 const is_embed_blob = std.mem.eql(u8, ent.name, "model.llm.embed.hi2v7blob") or
                     std.mem.eql(u8, ent.name, "embed_tokens.hi2v7blob");
                 if (inkling2_hi2_v7_pack.denseHi2V7DecodedBytes(&stream, &ent)) |dec| {
-                    if (!is_embed_blob) pack.dense_i8_bytes += dec.i8_bytes;
+                    const w_u64: u64 = @max(@as(u64, 1), c.tp_world);
+                    const per_rank_raw: u64 = (ent.byte_len + w_u64 - 1) / w_u64;
+                    const fp16_extra: u64 = @as(u64, dec.fp16_bytes) -| per_rank_raw;
+                    pack.dense_i8_bytes += fp16_extra + (if (is_embed_blob) @as(u64, 0) else @as(u64, dec.i8_bytes));
                 } else |_| {}
             } else {
                 const is_sharded_dense =

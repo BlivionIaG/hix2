@@ -1623,9 +1623,9 @@ pub const MegaModel = struct {
                     static_bytes += std.mem.alignForward(usize, scaled, 64);
                 }
             } else if (std.mem.endsWith(u8, e.name, ".hi2v7blob")) {
-                if (hi2_v7_pack.isV7MoeEntry(e.name)) {
-                    if (!offload_moe) {
-                        static_bytes += std.mem.alignForward(usize, (raw_len + tp_world - 1) / tp_world + 1024, 256);
+                if (hi2_v7_pack.parseV7MoeExpertIdx(e.name)) |eid| {
+                    if (!offload_moe and hi2_v7_pack.isV7ExpertOwned(eid, tp_world, 0)) {
+                        static_bytes += std.mem.alignForward(usize, raw_len + 1024, 256);
                     }
                 } else {
                     // Size decoded FP16 (+ sym-I8 shadow) from exact HI2BLOB7 header dimensions.
@@ -1638,8 +1638,9 @@ pub const MegaModel = struct {
                     }
                 }
             } else if (is_v7 and hi2_v7_pack.isV7MoeEntry(e.name)) {
-                if (!offload_moe) {
-                    static_bytes += std.mem.alignForward(usize, (raw_len + tp_world - 1) / tp_world, 64) + 128;
+                const eid = hi2_v7_pack.parseV7MoeExpertIdx(e.name).?;
+                if (!offload_moe and hi2_v7_pack.isV7ExpertOwned(eid, tp_world, 0)) {
+                    static_bytes += std.mem.alignForward(usize, raw_len, 64) + 128;
                 }
             } else if (is_sharded_dense or std.mem.endsWith(u8, e.name, ".q_scale") or std.mem.endsWith(u8, e.name, ".rel_scale") or std.mem.endsWith(u8, e.name, ".k_conv_w") or std.mem.endsWith(u8, e.name, ".v_conv_w")) {
                 static_bytes += std.mem.alignForward(usize, (raw_len + tp_world - 1) / tp_world + 8192, 64);
@@ -3751,6 +3752,8 @@ test "computePackLlmArenaBytes scales HI2-v7 EP MoE entries by tp_world" {
         .{ .name = "L0.moe.e0.w13.hi2v7_scale_mult", .dtype = .u8, .shape = &.{sc_bytes}, .byte_len = sc_bytes },
         .{ .name = "L0.moe.e1.w13.hi2v7blob", .dtype = .u8, .shape = &.{moe_bytes}, .byte_len = moe_bytes },
         .{ .name = "L0.moe.e1.w13.hi2v7_scale_mult", .dtype = .u8, .shape = &.{sc_bytes}, .byte_len = sc_bytes },
+        .{ .name = "L0.moe.e2.w13.hi2v7blob", .dtype = .u8, .shape = &.{moe_bytes}, .byte_len = moe_bytes },
+        .{ .name = "L0.moe.e2.w13.hi2v7_scale_mult", .dtype = .u8, .shape = &.{sc_bytes}, .byte_len = sc_bytes },
     };
     const meta = hix2pack.ModelMeta{
         .tp_world = 1,
@@ -3758,7 +3761,7 @@ test "computePackLlmArenaBytes scales HI2-v7 EP MoE entries by tp_world" {
         .hidden_size = cfg.hidden_size,
         .num_layers = 1,
         .vocab_size = cfg.vocab_size,
-        .n_experts = 2,
+        .n_experts = 3,
         .intermediate_size = 1152,
         .flags = hix2pack.PACK_FLAG_SINGLE_COPY_MOE | hix2pack.PACK_FLAG_HI2_V7,
     };
@@ -3770,6 +3773,8 @@ test "computePackLlmArenaBytes scales HI2-v7 EP MoE entries by tp_world" {
     try sw.writeNextEntry("L0.moe.e0.w13.hi2v7_scale_mult", payload[0..sc_bytes]);
     try sw.writeNextEntry("L0.moe.e1.w13.hi2v7blob", payload);
     try sw.writeNextEntry("L0.moe.e1.w13.hi2v7_scale_mult", payload[0..sc_bytes]);
+    try sw.writeNextEntry("L0.moe.e2.w13.hi2v7blob", payload);
+    try sw.writeNextEntry("L0.moe.e2.w13.hi2v7_scale_mult", payload[0..sc_bytes]);
     _ = try sw.finish();
     sw.deinit();
 
@@ -3777,7 +3782,8 @@ test "computePackLlmArenaBytes scales HI2-v7 EP MoE entries by tp_world" {
     defer stream.deinit();
     const tp1 = try MegaModel.computePackLlmArenaBytes(&stream, .fp16, 1, 16, 1024, cfg.vocab_size, 1, 1152, cfg.vocab_size, cfg.num_key_value_heads, false, false, false);
     const tp2 = try MegaModel.computePackLlmArenaBytes(&stream, .fp16, 1, 16, 1024, cfg.vocab_size, 2, 576, cfg.vocab_size, cfg.num_key_value_heads, false, false, false);
-    const expected_saved = 2 * (moe_bytes / 2 + sc_bytes / 2);
+    // With n_exp=3 and tp_world=2, rank 0 owns e0 and e2 (2 experts), saving exactly e1.
+    const expected_saved = (moe_bytes + 1024) + (sc_bytes + 128);
     try std.testing.expectEqual(expected_saved, tp1 - tp2);
 }
 
