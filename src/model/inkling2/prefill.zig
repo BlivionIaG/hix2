@@ -141,6 +141,8 @@ pub const Phase3Kernels = struct {
     softcap_swiglu: ?hal.KernelDesc = null,
     build_moe_groups: ?hal.KernelDesc = null,
     moe_sort_tiles_1cta: ?hal.KernelDesc = null,
+    moe_sort_hist: ?hal.KernelDesc = null,
+    moe_sort_scatter: ?hal.KernelDesc = null,
     hi2_v7: ?hi2_v7_loader.Hi2V7Kernels = null,
     rkv_prefill_kv_prep: ?hal.KernelDesc = null,
     rkv_prefill_attn: [5]?hal.KernelDesc = .{ null, null, null, null, null },
@@ -189,6 +191,9 @@ pub fn loadPhase3KernelsForDev(
     const softcap_swiglu_k: ?hal.KernelDesc = if (moe_ops_mod) |mm| (device.getKernel(mm, "hix2_softcapped_swiglu_f16") catch null) else null;
     const build_moe_groups_k: ?hal.KernelDesc = if (moe_ops_mod) |mm| (device.getKernel(mm, "hix2_build_moe_unique_groups") catch null) else null;
     const moe_sort_tiles_1cta_k: ?hal.KernelDesc = if (moe_ops_mod) |mm| (device.getKernel(mm, "hix2_inkling2_moe_sort_tiles_1cta") catch null) else null;
+    const qwen4_moe_mod: ?hal.ModuleHandle = if (!is_metal) (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_moe.hsaco") catch null) else null;
+    const moe_sort_hist_k: ?hal.KernelDesc = if (qwen4_moe_mod) |qm| (device.getKernel(qm, "hix2_qwen4_moe_sort_hist") catch null) else null;
+    const moe_sort_scatter_k: ?hal.KernelDesc = if (qwen4_moe_mod) |qm| (device.getKernel(qm, "hix2_qwen4_moe_sort_scatter") catch null) else null;
     const rkv_mod = device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "inkling2_rkv_attn.hsaco") catch null;
     const rkv_prefill_kv_prep_k: ?hal.KernelDesc = if (rkv_mod) |rm| (device.getKernel(rm, "hix2_inkling2_prefill_kv_prep_rkv") catch null) else null;
     const rkv_batched_kv_prep_k: ?hal.KernelDesc = if (rkv_mod) |rm| (device.getKernel(rm, "hix2_inkling2_batched_kv_prep_rkv") catch null) else null;
@@ -283,6 +288,8 @@ pub fn loadPhase3KernelsForDev(
         .softcap_swiglu = softcap_swiglu_k,
         .build_moe_groups = build_moe_groups_k,
         .moe_sort_tiles_1cta = moe_sort_tiles_1cta_k,
+        .moe_sort_hist = moe_sort_hist_k,
+        .moe_sort_scatter = moe_sort_scatter_k,
         .hi2_v7 = hi2_v7_loader.loadOptionalKernelsOnDevice(allocator, io, device, dev_idx, hsaco_dir),
         .rkv_prefill_kv_prep = rkv_prefill_kv_prep_k,
         .rkv_prefill_attn = rkv_prefill_attn_k,
@@ -408,6 +415,12 @@ fn submitPosPatched(
     if (cap_g) |g| try g.recordPatch(0, pos_field_off, .pos_u32);
 }
 
+pub fn cuCountForDevice(device: hal.DeviceHAL, dev_idx: u32) u32 {
+    const gpu = device.gpuInfo(dev_idx);
+    const arch = arch_spec.specForGfxTarget(gpu.gfx_target);
+    return if (gpu.simd_count > 0) @max(@as(u32, 1), gpu.simd_count / @max(@as(u32, 1), gpu.simd_per_cu)) else arch.default_cus;
+}
+
 fn computeVerifyGraphKey(
     m: *const decode.MegaModel,
     kv_mode: PagerMod.KvCacheMode,
@@ -423,7 +436,7 @@ fn computeVerifyGraphKey(
 ) VerifyGraphKey {
     const gpu = m.device.gpuInfo(m.dev_idx);
     const arch = arch_spec.specForGfxTarget(gpu.gfx_target);
-    const cu_count: u32 = if (gpu.simd_count > 0) @max(@as(u32, 1), gpu.simd_count / @max(@as(u32, 1), gpu.simd_per_cu)) else arch.default_cus;
+    const cu_count: u32 = cuCountForDevice(m.device, m.dev_idx);
     const full_l3 = computePrefillL3SplitsForArch(arch, pos_u32, cur_m_u32, 0, m.num_kv_heads, m.mega_ctas, kv_mode);
     const win_l3 = computePrefillL3SplitsForArch(arch, pos_u32, cur_m_u32, cfg.sliding_window_size, m.num_kv_heads, m.mega_ctas, kv_mode);
     return .{
@@ -1784,6 +1797,12 @@ fn tryDispatchGroupedMoeV7(
             .num_ctas_va = ws.num_ctas_s.va,
             .sorted_ids_bytes = ws.sorted_ids_s.size,
             .cta_info_bytes = ws.cta_info_s.size,
+            .gu_bytes = ws.gu_s.size,
+            .moe_sort_hist_k = k.moe_sort_hist,
+            .moe_sort_scatter_k = k.moe_sort_scatter,
+            .tp_world = m.tp_world,
+            .tp_rank = m.tp_rank,
+            .cu_count = cuCountForDevice(m.device, m.dev_idx),
         },
         first_opts,
     );

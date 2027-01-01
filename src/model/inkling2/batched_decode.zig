@@ -1571,6 +1571,9 @@ fn submitVisitD2ToMoE(
                                     .x_i8_va = xi8.va,
                                     .x_sc_va = xsc.va,
                                     .swiglu_f16_va = ws.x_rot_s.va,
+                                    .tp_world = m.tp_world,
+                                    .tp_rank = m.tp_rank,
+                                    .cu_count = prefill.cuCountForDevice(m.device, m.dev_idx),
                                 },
                                 .{ .barrier = true },
                             );

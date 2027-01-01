@@ -346,7 +346,168 @@ pub const GroupedV7Scratch = struct {
     num_ctas_va: u64 = 0,
     sorted_ids_bytes: usize = 0,
     cta_info_bytes: usize = 0,
+    gu_bytes: usize = 0,
+    moe_sort_hist_k: ?hal.KernelDesc = null,
+    moe_sort_scatter_k: ?hal.KernelDesc = null,
+    tp_world: u32 = 1,
+    tp_rank: u32 = 0,
+    cu_count: u32 = 0,
 };
+
+pub fn moeMaxCtas(pairs: u32, n_exp: u32, bm: u32) u32 {
+    const nonempty: u64 = @min(pairs, n_exp);
+    return @intCast((@as(u64, pairs) + (@as(u64, bm) - 1) * nonempty) / bm);
+}
+
+pub fn moeSortedW13Flags(ep_bits: u32, w13_has_k_out: bool, top_k: u32) u32 {
+    if (!w13_has_k_out or top_k <= 1) return ep_bits;
+    std.debug.assert(top_k <= abi.HIX2_HI2V7_X_RAW_DIV_MASK);
+    return ep_bits | (top_k << abi.HIX2_HI2V7_X_RAW_DIV_SHIFT);
+}
+
+pub fn hipSortedEpBits(tp_world: u32, tp_rank: u32) u32 {
+    if (tp_world <= 1) return 0;
+    return (tp_world << 8) | (tp_rank << 16);
+}
+
+pub fn hipSortedSortCtas(pairs: u32, eff_exp: u32, cu_count: u32, gu_bytes: usize) u32 {
+    if (eff_exp == 0 or pairs == 0) return 0;
+    const max_g_mem: u32 = @intCast(@min(@as(usize, 32), gu_bytes / (@as(usize, eff_exp) * @sizeOf(u32))));
+    if (max_g_mem == 0) return 0;
+    const pairs_ctas: u32 = (pairs + 255) / 256;
+    const eff_cu: u32 = if (cu_count > 0) cu_count else pairs_ctas;
+    return @max(@as(u32, 1), @min(pairs_ctas, @min(eff_cu, max_g_mem)));
+}
+
+pub const HipSortedMoePlan = struct {
+    tile_bm: u32,
+    use_wmma: bool,
+    p3tri_w13_ok: bool,
+    p3tri_w2_ok: bool,
+    w13_has_k_out: bool,
+    ref_rot_in: u16,
+    ref_col_seed: u32,
+    ref_col_off: u32,
+    eff_exp: u32,
+    ep_bits: u32,
+    g_sort_par: u32,
+    moe_grid_y: u32,
+};
+
+fn isP3TriCodec(cid: u8) bool {
+    return cid == 5 or cid == 6 or cid == 9 or cid == 10 or cid == 17 or cid == 18 or cid == 38 or cid == abi.HIX2_HI2V7_CID_PLAIN8;
+}
+
+pub fn planHipSortedMoeV7(
+    k: hi2_v7_loader.Hi2V7Kernels,
+    w13_mats: []const hi2_v7_loader.Hi2V7Mat,
+    w2_mats: []const hi2_v7_loader.Hi2V7Mat,
+    m_tokens: u32,
+    top_k: u32,
+    hidden_size: u32,
+    inter_size: u32,
+    sc: GroupedV7Scratch,
+) ?HipSortedMoePlan {
+    if (k.is_metal) return null;
+    if (sc.moe_sort_hist_k == null or sc.moe_sort_scatter_k == null) return null;
+    const n_exp: u32 = @intCast(w13_mats.len);
+    const pairs: u32 = m_tokens * top_k;
+    if (m_tokens < 16 or pairs < 64 or n_exp == 0 or n_exp != w2_mats.len or n_exp > 512) return null;
+    if (((2 * inter_size) % 128) != 0 or (hidden_size % 128) != 0) return null;
+    if (sc.sorted_ids_va == 0 or sc.cta_info_va == 0 or sc.num_ctas_va == 0) return null;
+    if (sc.sorted_ids_bytes < @as(usize, pairs) * @sizeOf(i32)) return null;
+
+    if (sc.tp_world > 1) {
+        if (sc.tp_world > 255 or sc.tp_rank >= sc.tp_world or (n_exp % sc.tp_world) != 0) return null;
+    }
+    const eff_exp: u32 = if (sc.tp_world > 1) (n_exp / sc.tp_world) else n_exp;
+    if (eff_exp == 0 or eff_exp > 512) return null;
+
+    const want_wmma = k.is_rdna3 and
+        k.moe_gemm_sorted_wmma_bm32 != null and
+        k.moe_gemm_sorted_wmma_bm64 != null and
+        k.moe_gemm_sorted_wmma_bm32_unrot128 != null and
+        k.moe_gemm_sorted_wmma_bm64_unrot128 != null;
+    const want_sdot4 = k.moe_gemm_sorted_sdot4_bm32 != null and k.moe_gemm_sorted_sdot4_bm32_unrot128 != null;
+    if (!want_wmma and !want_sdot4) return null;
+
+    var bm128_codecs_ok = true;
+    var p3tri_w13_ok = true;
+    var p3tri_w2_ok = true;
+    var uniform_w13_fwht = true;
+    var ref_rot_in: u16 = 0;
+    var ref_col_seed: u32 = 0;
+    var ref_col_off: u32 = 0;
+    var has_ref = false;
+    var w13_has_k_out = false;
+    var owned_w13: usize = 0;
+    var owned_w2: usize = 0;
+
+    for (w13_mats) |m13| {
+        if (m13.desc_va == 0) continue;
+        owned_w13 += 1;
+        if (m13.k_out > 0) w13_has_k_out = true;
+        if (m13.uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID or (m13.blk_k != 0 and m13.exp_u4_va != 0)) return null;
+        if (!isP3TriCodec(m13.uniform_cid)) {
+            p3tri_w13_ok = false;
+            bm128_codecs_ok = false;
+        }
+        if (m13.inv_col_scale_va != 0) {
+            uniform_w13_fwht = false;
+        } else if (!has_ref) {
+            ref_rot_in = m13.rot_in;
+            ref_col_seed = m13.col_seed;
+            ref_col_off = m13.col_off;
+            has_ref = true;
+        } else if (m13.rot_in != ref_rot_in or m13.col_seed != ref_col_seed or m13.col_off != ref_col_off) {
+            uniform_w13_fwht = false;
+        }
+    }
+    for (w2_mats) |m2| {
+        if (m2.desc_va == 0) continue;
+        owned_w2 += 1;
+        if (m2.uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID or m2.rot_out != 128 or (m2.blk_k != 0 and m2.exp_u4_va != 0)) return null;
+        if (!isP3TriCodec(m2.uniform_cid)) {
+            p3tri_w2_ok = false;
+            bm128_codecs_ok = false;
+        }
+    }
+    if (owned_w13 == 0 or owned_w2 == 0) return null;
+    if (w13_has_k_out and top_k > abi.HIX2_HI2V7_X_RAW_DIV_MASK) return null;
+    if (!w13_has_k_out and (!uniform_w13_fwht or !has_ref or ref_rot_in == 0 or (hidden_size % ref_rot_in) != 0)) return null;
+
+    const can_bm128 = want_wmma and bm128_codecs_ok and pairs >= 24576 and
+        k.moe_gemm_sorted_wmma_bm128 != null and k.moe_gemm_sorted_wmma_bm128_unrot128 != null;
+    const can_sdot4_bm64 = !want_wmma and p3tri_w13_ok and p3tri_w2_ok and
+        @as(u64, pairs) >= @as(u64, eff_exp) * 24 and
+        k.moe_gemm_sorted_sdot4_bm64_p3tri != null and k.moe_gemm_sorted_sdot4_bm64_unrot128_p3tri != null;
+    const tile_bm: u32 = if (want_wmma)
+        (if (can_bm128) 128 else if (pairs >= 12288) 64 else 32)
+    else if (can_sdot4_bm64)
+        64
+    else
+        32;
+
+    const moe_grid_y = moeMaxCtas(pairs, eff_exp, tile_bm);
+    if (sc.cta_info_bytes < @as(usize, moe_grid_y) * @sizeOf(abi.Hix2MoeCtaInfo)) return null;
+    const g_sort_par = hipSortedSortCtas(pairs, eff_exp, sc.cu_count, sc.gu_bytes);
+    if (g_sort_par == 0) return null;
+
+    return .{
+        .tile_bm = tile_bm,
+        .use_wmma = want_wmma,
+        .p3tri_w13_ok = p3tri_w13_ok,
+        .p3tri_w2_ok = p3tri_w2_ok,
+        .w13_has_k_out = w13_has_k_out,
+        .ref_rot_in = ref_rot_in,
+        .ref_col_seed = ref_col_seed,
+        .ref_col_off = ref_col_off,
+        .eff_exp = eff_exp,
+        .ep_bits = hipSortedEpBits(sc.tp_world, sc.tp_rank),
+        .g_sort_par = g_sort_par,
+        .moe_grid_y = moe_grid_y,
+    };
+}
 
 /// Dispatches an entire routed-expert MoE layer on Metal 4 or HIP using the shared
 /// model-agnostic grouped `hi2_v7` kernels with ZERO host round-trips:
@@ -440,23 +601,105 @@ pub fn dispatchMoeExpertsV7Grouped(
     const pairs: u32 = m_tokens * top_k;
     if (pairs == 0 or n_exp == 0) return;
     const pipe_opts = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
+    const par_opts = hal.DispatchOpts{ .barrier = false, .flush_doorbell = false };
     const k_fwht = k.moe_fwht_i8 orelse return error.MissingHi2V7Kernels;
 
-    // 1. Batched w13 FWHT + int8 quant (swiglu_mode = 0).
-    const fw13 = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
-        .x_va = ln2_va,
-        .expert_tbl_va = w13_tbl_va,
-        .router_ids_va = sc.rids_va,
-        .out_i8_va = sc.x_i8_va,
-        .out_sc_va = sc.x_sc_va,
-        .pairs = pairs,
-        .x_src_div = top_k,
-        .x_stride = hidden_size,
-        .k_cols = hidden_size,
-        .expert_mod = n_exp,
-        .swiglu_mode = 0,
-    };
-    try device.submitKernelEx(q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13), null, first_opts);
+    const hip_sorted_opt = planHipSortedMoeV7(k, w13_mats, w2_mats, m_tokens, top_k, hidden_size, inter_size, sc);
+    if (hip_sorted_opt) |hp| {
+        const spa = abi.Hix2Qwen4MoeSortParArgs{
+            .router_ids_va = sc.rids_va,
+            .sorted_ids_va = sc.sorted_ids_va,
+            .cta_info_va = sc.cta_info_va,
+            .num_ctas_va = sc.num_ctas_va,
+            .cta_hist_va = gu_va,
+            .m_tokens = m_tokens,
+            .top_k = top_k,
+            .expert_mod = n_exp,
+            .tile_bm = hp.tile_bm,
+            .num_ctas_sort = hp.g_sort_par,
+            .pad = hp.ep_bits,
+        };
+        try device.submitKernelEx(q, sc.moe_sort_hist_k.?, .{ hp.g_sort_par, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, first_opts);
+        try device.submitKernelEx(q, sc.moe_sort_scatter_k.?, .{ hp.g_sort_par, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, pipe_opts);
+
+        if (hp.w13_has_k_out) {
+            const fw13 = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
+                .x_va = ln2_va,
+                .expert_tbl_va = w13_tbl_va,
+                .router_ids_va = sc.rids_va,
+                .out_i8_va = sc.x_i8_va,
+                .out_sc_va = sc.x_sc_va,
+                .pairs = pairs,
+                .x_src_div = top_k,
+                .x_stride = hidden_size,
+                .k_cols = hidden_size,
+                .expert_mod = n_exp,
+                .swiglu_mode = 0,
+            };
+            try device.submitKernelEx(q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13), null, par_opts);
+        } else {
+            try hi2_v7_loader.launchFwhtQuantI8WithColOff(
+                device,
+                q,
+                k,
+                ln2_va,
+                0,
+                sc.x_i8_va,
+                sc.x_sc_va,
+                m_tokens,
+                hidden_size,
+                hp.ref_rot_in,
+                hp.ref_col_off,
+                hp.ref_col_seed,
+                par_opts,
+            );
+        }
+
+        const k_w13_sorted = if (hp.use_wmma)
+            (if (hp.tile_bm == 128) k.moe_gemm_sorted_wmma_bm128.? else if (hp.tile_bm == 64) k.moe_gemm_sorted_wmma_bm64.? else k.moe_gemm_sorted_wmma_bm32.?)
+        else if (hp.tile_bm == 64)
+            k.moe_gemm_sorted_sdot4_bm64_p3tri.?
+        else if (hp.p3tri_w13_ok and k.moe_gemm_sorted_sdot4_bm32_p3tri != null)
+            k.moe_gemm_sorted_sdot4_bm32_p3tri.?
+        else
+            k.moe_gemm_sorted_sdot4_bm32.?;
+        const block_t: u32 = if (hp.use_wmma and hp.tile_bm >= 64) 512 else 256;
+        const w13_mm = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeGemmArgs{
+            .x_i8_va = sc.x_i8_va,
+            .x_sc_va = sc.x_sc_va,
+            .x_raw_va = ln2_va,
+            .expert_tbl_va = w13_tbl_va,
+            .sorted_ids_va = sc.sorted_ids_va,
+            .cta_info_va = sc.cta_info_va,
+            .num_ctas_va = sc.num_ctas_va,
+            .out_va = gu_va,
+            .pairs = pairs,
+            .x_src_div = if (hp.w13_has_k_out) 1 else top_k,
+            .out_stride = 2 * inter_size,
+            .x_stride = hidden_size,
+            .x_raw_stride = hidden_size,
+            .expert_mod = n_exp,
+            .flags = moeSortedW13Flags(hp.ep_bits, hp.w13_has_k_out, top_k),
+            .r_total = 2 * inter_size,
+        };
+        try device.submitKernelEx(q, k_w13_sorted, .{ (2 * inter_size) / 128, hp.moe_grid_y, 1 }, .{ block_t, 1, 1 }, 0, std.mem.asBytes(&w13_mm), null, pipe_opts);
+    } else {
+        // 1. Batched w13 FWHT + int8 quant (swiglu_mode = 0).
+        const fw13 = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
+            .x_va = ln2_va,
+            .expert_tbl_va = w13_tbl_va,
+            .router_ids_va = sc.rids_va,
+            .out_i8_va = sc.x_i8_va,
+            .out_sc_va = sc.x_sc_va,
+            .pairs = pairs,
+            .x_src_div = top_k,
+            .x_stride = hidden_size,
+            .k_cols = hidden_size,
+            .expert_mod = n_exp,
+            .swiglu_mode = 0,
+        };
+        try device.submitKernelEx(q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13), null, first_opts);
+    }
 
     const nax_codecs_ok: bool = blk: {
         if (!k.is_metal) break :blk false;
@@ -479,7 +722,9 @@ pub fn dispatchMoeExpertsV7Grouped(
         sc.sorted_ids_bytes >= @as(usize, pairs) * @sizeOf(i32) and
         sc.cta_info_bytes >= @as(usize, max_tiles) * @sizeOf(abi.Hix2MoeCtaInfo);
 
-    if (use_nax_prefill) {
+    if (hip_sorted_opt != null) {
+        // w13 sorted GEMM already submitted above.
+    } else if (use_nax_prefill) {
         const sa = abi.Hix2MoeSortTilesArgs{
             .router_ids_va = sc.rids_va,
             .sorted_ids_va = sc.sorted_ids_va,
@@ -607,7 +852,36 @@ pub fn dispatchMoeExpertsV7Grouped(
     try device.submitKernelEx(q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null, pipe_opts);
 
     // 4. Batched w2 GEMM/GEMV + fused in-register FWHT-128 unrotation.
-    if (use_nax_prefill) {
+    if (hip_sorted_opt) |hp| {
+        const k_w2_sorted = if (hp.use_wmma)
+            (if (hp.tile_bm == 128) k.moe_gemm_sorted_wmma_bm128_unrot128.? else if (hp.tile_bm == 64) k.moe_gemm_sorted_wmma_bm64_unrot128.? else k.moe_gemm_sorted_wmma_bm32_unrot128.?)
+        else if (hp.tile_bm == 64)
+            k.moe_gemm_sorted_sdot4_bm64_unrot128_p3tri.?
+        else if (hp.p3tri_w2_ok and k.moe_gemm_sorted_sdot4_bm32_unrot128_p3tri != null)
+            k.moe_gemm_sorted_sdot4_bm32_unrot128_p3tri.?
+        else
+            k.moe_gemm_sorted_sdot4_bm32_unrot128.?;
+        const block_t: u32 = if (hp.use_wmma and hp.tile_bm >= 64) 512 else 256;
+        const w2_mm = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeGemmArgs{
+            .x_i8_va = sc.x_i8_va,
+            .x_sc_va = sc.x_sc_va,
+            .x_raw_va = 0,
+            .expert_tbl_va = w2_tbl_va,
+            .sorted_ids_va = sc.sorted_ids_va,
+            .cta_info_va = sc.cta_info_va,
+            .num_ctas_va = sc.num_ctas_va,
+            .out_va = exp_outs_va,
+            .pairs = pairs,
+            .x_src_div = 1,
+            .out_stride = hidden_size,
+            .x_stride = inter_size,
+            .x_raw_stride = 0,
+            .expert_mod = n_exp,
+            .flags = hp.ep_bits,
+            .r_total = hidden_size,
+        };
+        try device.submitKernelEx(q, k_w2_sorted, .{ hidden_size / 128, hp.moe_grid_y, 1 }, .{ block_t, 1, 1 }, 0, std.mem.asBytes(&w2_mm), null, pipe_opts);
+    } else if (use_nax_prefill) {
         const w2_nax = hi2_v7_loader.Hix2Qwen4Hi2V7MoeSortedArgs{
             .x_i8_va = sc.x_i8_va,
             .x_sc_va = sc.x_sc_va,
@@ -2794,4 +3068,89 @@ test "inkling2 hi2_v7_pack diagnostics, EP ownership partitioning, and zero-guar
     try std.testing.expectEqual(@as(usize, 0), mock.other_calls);
     try std.testing.expect(mock.first_barrier);
     try std.testing.expectEqual(@as(u32, (2 * 128 * 2) / 4), mock.last_zero_words);
+}
+
+test "planHipSortedMoeV7 handles EP, k_out, dynamic CU sort CTAs, and rejects invalid shapes" {
+    var k = std.mem.zeroes(hi2_v7_loader.Hi2V7Kernels);
+    k.is_metal = false;
+    k.moe_fwht_i8 = std.mem.zeroes(hal.KernelDesc);
+    k.moe_gemv_pair = std.mem.zeroes(hal.KernelDesc);
+    k.moe_gemv_pair_unrot128 = std.mem.zeroes(hal.KernelDesc);
+    k.moe_gemm_sorted_sdot4_bm32 = std.mem.zeroes(hal.KernelDesc);
+    k.moe_gemm_sorted_sdot4_bm32_unrot128 = std.mem.zeroes(hal.KernelDesc);
+    k.moe_gemm_sorted_sdot4_bm32_p3tri = std.mem.zeroes(hal.KernelDesc);
+    k.moe_gemm_sorted_sdot4_bm32_unrot128_p3tri = std.mem.zeroes(hal.KernelDesc);
+    k.moe_gemm_sorted_sdot4_bm64_p3tri = std.mem.zeroes(hal.KernelDesc);
+    k.moe_gemm_sorted_sdot4_bm64_unrot128_p3tri = std.mem.zeroes(hal.KernelDesc);
+
+    var w13: [128]hi2_v7_loader.Hi2V7Mat = undefined;
+    var w2: [128]hi2_v7_loader.Hi2V7Mat = undefined;
+    for (0..128) |e| {
+        const owned = (e % 2) == 1;
+        w13[e] = std.mem.zeroes(hi2_v7_loader.Hi2V7Mat);
+        w13[e].desc_va = if (owned) 0x10000 + e else 0;
+        w13[e].uniform_cid = 17;
+        w13[e].rot_in = 128;
+        w13[e].rot_out = 1;
+        w13[e].k_out = if (owned) 4 else 0;
+        w13[e].col_seed = 0x1234;
+        w2[e] = std.mem.zeroes(hi2_v7_loader.Hi2V7Mat);
+        w2[e].desc_va = if (owned) 0x20000 + e else 0;
+        w2[e].uniform_cid = 38;
+        w2[e].rot_in = 128;
+        w2[e].rot_out = 128;
+        w2[e].k_out = 0;
+        w2[e].col_seed = 0x5678;
+    }
+
+    const fake_kd = std.mem.zeroes(hal.KernelDesc);
+    const sc = GroupedV7Scratch{
+        .rids_va = 0x1000,
+        .x_i8_va = 0x2000,
+        .x_sc_va = 0x3000,
+        .swiglu_f16_va = 0x4000,
+        .sorted_ids_va = 0x5000,
+        .cta_info_va = 0x6000,
+        .num_ctas_va = 0x7000,
+        .sorted_ids_bytes = 6144 * @sizeOf(i32),
+        .cta_info_bytes = 1024 * @sizeOf(abi.Hix2MoeCtaInfo),
+        .gu_bytes = 6144 * 2304 * 2,
+        .moe_sort_hist_k = fake_kd,
+        .moe_sort_scatter_k = fake_kd,
+        .tp_world = 2,
+        .tp_rank = 1,
+        .cu_count = 72,
+    };
+
+    const plan = planHipSortedMoeV7(k, &w13, &w2, 768, 8, 2304, 1152, sc) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 64), plan.tile_bm);
+    try std.testing.expect(!plan.use_wmma);
+    try std.testing.expect(plan.p3tri_w13_ok);
+    try std.testing.expect(plan.p3tri_w2_ok);
+    try std.testing.expect(plan.w13_has_k_out);
+    try std.testing.expectEqual(@as(u32, 64), plan.eff_exp);
+    try std.testing.expectEqual(@as(u32, (2 << 8) | (1 << 16)), plan.ep_bits);
+    try std.testing.expectEqual(@as(u32, 24), plan.g_sort_par);
+    try std.testing.expectEqual(moeMaxCtas(6144, 64, 64), plan.moe_grid_y);
+    try std.testing.expectEqual(plan.ep_bits | (8 << abi.HIX2_HI2V7_X_RAW_DIV_SHIFT), moeSortedW13Flags(plan.ep_bits, plan.w13_has_k_out, 8));
+
+    // Dynamic CU cap clamps g_sort_par cleanly on smaller GPUs.
+    var sc_small = sc;
+    sc_small.cu_count = 16;
+    const plan_small = planHipSortedMoeV7(k, &w13, &w2, 768, 8, 2304, 1152, sc_small) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 16), plan_small.g_sort_par);
+
+    // Small DSpark verify / decode stays on GEMV path (m_tokens < 16).
+    try std.testing.expect(planHipSortedMoeV7(k, &w13, &w2, 7, 8, 2304, 1152, sc) == null);
+
+    // Metal stays on NAX path.
+    var km = k;
+    km.is_metal = true;
+    try std.testing.expect(planHipSortedMoeV7(km, &w13, &w2, 768, 8, 2304, 1152, sc) == null);
+
+    // blk_k != 0 with exp_u4_va != 0 safely bails to GEMV.
+    var w13_u4 = w13;
+    w13_u4[1].blk_k = 16;
+    w13_u4[1].exp_u4_va = 0x9999;
+    try std.testing.expect(planHipSortedMoeV7(k, &w13_u4, &w2, 768, 8, 2304, 1152, sc) == null);
 }
