@@ -84,7 +84,7 @@ __device__ __forceinline__ void kir_quantize_blk128_wave32(
     uint32_t k_cols,
     uint32_t lane) {
     float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-    amax = wave_max_f32<true>(amax);
+    amax = wave_max_f32_dpp_asm(amax);
 
     const float sc = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
     const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
