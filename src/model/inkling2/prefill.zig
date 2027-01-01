@@ -347,6 +347,7 @@ pub fn canUseVerifyGraph(
     cur_m: usize,
     has_pager: bool,
     any_steer: bool,
+    any_spotlight: bool,
     vis_count: u32,
     verify_all_logits: bool,
     capture_last: bool,
@@ -356,10 +357,38 @@ pub fn canUseVerifyGraph(
     v7_grouped_ok: bool,
 ) bool {
     if (!enable_graphs or cur_m == 0 or cur_m > 8) return false;
-    if (has_pager or any_steer or vis_count > 0 or want_phases) return false;
+    if (has_pager or any_steer or any_spotlight or vis_count > 0 or want_phases) return false;
     if (is_v7 and !v7_grouped_ok) return false;
     if (sampling_temp > 0.0) return false;
     return verify_all_logits or !capture_last;
+}
+
+pub fn checkModelsV7GroupedOk(
+    models: []const *decode.MegaModel,
+    kernels: []const Phase3Kernels,
+    hidden_size: u32,
+) struct { any_v7: bool, all_v7_grouped: bool } {
+    var any_v7 = false;
+    var all_v7_grouped = true;
+    for (models, kernels) |m, k| {
+        if (m.expert_format == .hi2blob7_v7) {
+            any_v7 = true;
+            const v7k_opt = m.hi2_v7_k;
+            const sw_opt = k.softcap_swiglu;
+            if (v7k_opt == null or sw_opt == null or !hi2_v7_pack.canUseGroupedMoeV7AllLayers(
+                v7k_opt.?,
+                &m.hi2_v7_w13,
+                &m.hi2_v7_w2,
+                &m.hi2_v7_w13_tbl_va,
+                &m.hi2_v7_w2_tbl_va,
+                hidden_size,
+                m.inter_moe,
+            )) {
+                all_v7_grouped = false;
+            }
+        }
+    }
+    return .{ .any_v7 = any_v7, .all_v7_grouped = all_v7_grouped };
 }
 
 fn submitPosPatched(
@@ -2422,41 +2451,27 @@ fn runPrefillChunkMulti(
     const want_phases = if (prof_opt) |p| p.wantPhases() else false;
     var any_pager = false;
     var any_steer = false;
-    var any_v7 = false;
-    var all_v7_grouped = true;
+    var any_spotlight = false;
     for (0..w) |r| {
         if (models[r].hasExpertPager()) any_pager = true;
         if (workspaces[r].active_steer != null) any_steer = true;
-        if (models[r].expert_format == .hi2blob7_v7) {
-            any_v7 = true;
-            const v7k_opt = models[r].hi2_v7_k;
-            const sw_opt = kernels[r].softcap_swiglu;
-            if (v7k_opt == null or sw_opt == null or !hi2_v7_pack.canUseGroupedMoeV7AllLayers(
-                v7k_opt.?,
-                &models[r].hi2_v7_w13,
-                &models[r].hi2_v7_w2,
-                &models[r].hi2_v7_w13_tbl_va,
-                &models[r].hi2_v7_w2_tbl_va,
-                H,
-                models[r].inter_moe,
-            )) {
-                all_v7_grouped = false;
-            }
-        }
+        if (workspaces[r].spotlight != null) any_spotlight = true;
     }
+    const v7_status = checkModelsV7GroupedOk(models[0..w], kernels[0..w], H);
     const strict_zero_eager = workspaces[0].enforce_zero_eager_decode and verify_all_logits;
     const use_verify_graph = canUseVerifyGraph(
         workspaces[0].enable_graphs,
         cur_m,
         any_pager,
         any_steer,
+        any_spotlight,
         vis_count,
         verify_all_logits,
         capture_last,
         sampling.temperature,
         want_phases,
-        any_v7,
-        all_v7_grouped,
+        v7_status.any_v7,
+        v7_status.all_v7_grouped,
     );
     if (strict_zero_eager and !use_verify_graph) return error.EagerDecodeForbidden;
     var v_entries: [abi.HIX2_TP_MAX_WORLD]*VerifyGraphCache.Entry = undefined;
@@ -5218,17 +5233,18 @@ test "shouldUsePrefillBm16 bounds by routed pairs per expert" {
 
 test "canUseVerifyGraph gates verifier and commit paths cleanly" {
     // DSpark greedy verify (m=2..7) and commit (m=1..6, capture_last=false) capture for both legacy and grouped v7.
-    try std.testing.expect(canUseVerifyGraph(true, 7, false, false, 0, true, false, 0.0, false, false, false));
-    try std.testing.expect(canUseVerifyGraph(true, 7, false, false, 0, true, false, 0.0, false, true, true));
-    try std.testing.expect(canUseVerifyGraph(true, 3, false, false, 0, false, false, 0.0, false, true, true));
-    // Reject ungrouped v7, offloaded pager, steer, vision, stochastic, profiling phases, m=0/m>8, and prompt prefill.
-    try std.testing.expect(!canUseVerifyGraph(true, 7, false, false, 0, true, false, 0.0, false, true, false));
-    try std.testing.expect(!canUseVerifyGraph(true, 7, true, false, 0, true, false, 0.0, false, false, false));
-    try std.testing.expect(!canUseVerifyGraph(true, 7, false, true, 0, true, false, 0.0, false, false, false));
-    try std.testing.expect(!canUseVerifyGraph(true, 7, false, false, 4, true, false, 0.0, false, false, false));
-    try std.testing.expect(!canUseVerifyGraph(true, 7, false, false, 0, true, false, 0.7, false, false, false));
-    try std.testing.expect(!canUseVerifyGraph(true, 7, false, false, 0, true, false, 0.0, true, false, false));
-    try std.testing.expect(!canUseVerifyGraph(true, 9, false, false, 0, true, false, 0.0, false, false, false));
-    try std.testing.expect(!canUseVerifyGraph(true, 4, false, false, 0, false, true, 0.0, false, false, false));
-    try std.testing.expect(!canUseVerifyGraph(false, 7, false, false, 0, true, false, 0.0, false, false, false));
+    try std.testing.expect(canUseVerifyGraph(true, 7, false, false, false, 0, true, false, 0.0, false, false, false));
+    try std.testing.expect(canUseVerifyGraph(true, 7, false, false, false, 0, true, false, 0.0, false, true, true));
+    try std.testing.expect(canUseVerifyGraph(true, 3, false, false, false, 0, false, false, 0.0, false, true, true));
+    // Reject ungrouped v7, offloaded pager, steer, spotlight, vision, stochastic, profiling phases, m=0/m>8, and prompt prefill.
+    try std.testing.expect(!canUseVerifyGraph(true, 7, false, false, false, 0, true, false, 0.0, false, true, false));
+    try std.testing.expect(!canUseVerifyGraph(true, 7, true, false, false, 0, true, false, 0.0, false, false, false));
+    try std.testing.expect(!canUseVerifyGraph(true, 7, false, true, false, 0, true, false, 0.0, false, false, false));
+    try std.testing.expect(!canUseVerifyGraph(true, 7, false, false, true, 0, true, false, 0.0, false, false, false));
+    try std.testing.expect(!canUseVerifyGraph(true, 7, false, false, false, 4, true, false, 0.0, false, false, false));
+    try std.testing.expect(!canUseVerifyGraph(true, 7, false, false, false, 0, true, false, 0.7, false, false, false));
+    try std.testing.expect(!canUseVerifyGraph(true, 7, false, false, false, 0, true, false, 0.0, true, false, false));
+    try std.testing.expect(!canUseVerifyGraph(true, 9, false, false, false, 0, true, false, 0.0, false, false, false));
+    try std.testing.expect(!canUseVerifyGraph(true, 4, false, false, false, 0, false, true, 0.0, false, false, false));
+    try std.testing.expect(!canUseVerifyGraph(false, 7, false, false, false, 0, true, false, 0.0, false, false, false));
 }
