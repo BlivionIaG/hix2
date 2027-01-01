@@ -34,6 +34,29 @@ const qsa_kvstream = @import("../qwen4/qsa_kvstream.zig");
 
 const SPOTLIGHT_MLA_KV_FP16: u32 = 0;
 const SPOTLIGHT_MLA_KV_INT8_G32: u32 = 1;
+const SPOTLIGHT_MLA_KV_HI2_8B: u32 = 2;
+
+pub fn spotlightKernelKvMode(kv_mode: kv_pager.KvCacheMode) ?u32 {
+    return switch (kv_mode) {
+        .fp16 => SPOTLIGHT_MLA_KV_FP16,
+        .int8_per32 => SPOTLIGHT_MLA_KV_INT8_G32,
+        .hi2_8b => SPOTLIGHT_MLA_KV_HI2_8B,
+        else => null,
+    };
+}
+
+pub fn spotlightKvModeSupported(kv_mode: kv_pager.KvCacheMode, head_dim: u32, rope_dim: u32) bool {
+    if (head_dim == 0 or head_dim > 512 or (head_dim & 3) != 0 or rope_dim > head_dim) return false;
+    return switch (kv_mode) {
+        .fp16 => true,
+        .int8_per32 => (head_dim & 31) == 0,
+        .hi2_8b => blk: {
+            const nope_dim = head_dim - rope_dim;
+            break :blk nope_dim > 0 and (nope_dim & 63) == 0 and (rope_dim & 31) == 0;
+        },
+        else => false,
+    };
+}
 
 pub const DEFAULT_PREFIX_SNAPSHOT_MIN_TOKENS: usize = 256;
 pub const DEFAULT_PREFIX_CHECKPOINT_INTERVAL: usize = 4096;
@@ -5175,10 +5198,9 @@ pub const DeepSeek41Engine = struct {
         const n_q = self.numQHeads();
         if (n_layers == 0 or n_q == 0) return false;
         const hd = self.w.mc.head_dim;
-        if (hd == 0 or hd > 512 or (hd & 3) != 0) return false;
-        if (self.w.mc.qk_rope_head_dim > hd) return false;
-        if (self.slots.len > 0 and (self.slots[0].kv.main_kv_is_i8 or self.slots[0].kv.main_kv_is_rkv) and (hd & 31) != 0) return false;
-        if (self.slots.len > 0 and self.slots[0].kv.main_kv_is_rkv) return false;
+        const rd = self.w.mc.qk_rope_head_dim;
+        if (hd == 0 or hd > 512 or (hd & 3) != 0 or rd > hd) return false;
+        if (self.slots.len > 0 and !spotlightKvModeSupported(self.slots[0].kv.kv_mode, hd, rd)) return false;
         for (0..self.rn.ranks.len) |ri| {
             if (self.spotlight_k[ri] == null) return false;
         }
@@ -5406,10 +5428,7 @@ pub const DeepSeek41Engine = struct {
                 .selected_stride = args.selected_stride,
                 .n_rows = args.n_rows,
                 .n_slots = args.n_slots,
-                .kv_mode = if (args.main_kv_is_i8)
-                    SPOTLIGHT_MLA_KV_INT8_G32
-                else
-                    SPOTLIGHT_MLA_KV_FP16,
+                .kv_mode = spotlightKernelKvMode(args.kv_mode) orelse return error.SpotlightNotSupported,
                 .q_m = args.q_m,
                 .q_pos_start = args.q_pos_start,
                 .recent_pos_start = args.recent_pos_start,
@@ -6505,6 +6524,22 @@ test "deepseek41 HostPrefixCache byteBalanceHolds detects drift and enforces max
     try t.expect(!cache.byteBalanceHolds());
     cache.pending_ckpt_bytes = 4096;
     try t.expect(cache.byteBalanceHolds());
+}
+
+test "deepseek41 Spotlight supports fp16, int8_per32, and hi2_8b geometries" {
+    const t = std.testing;
+    try t.expectEqual(@as(?u32, SPOTLIGHT_MLA_KV_FP16), spotlightKernelKvMode(.fp16));
+    try t.expectEqual(@as(?u32, SPOTLIGHT_MLA_KV_INT8_G32), spotlightKernelKvMode(.int8_per32));
+    try t.expectEqual(@as(?u32, SPOTLIGHT_MLA_KV_HI2_8B), spotlightKernelKvMode(.hi2_8b));
+    try t.expectEqual(@as(?u32, null), spotlightKernelKvMode(.hi2_6b));
+    try t.expectEqual(@as(?u32, null), spotlightKernelKvMode(.hi2_4b));
+
+    try t.expect(spotlightKvModeSupported(.fp16, 512, 64));
+    try t.expect(spotlightKvModeSupported(.int8_per32, 512, 64));
+    try t.expect(spotlightKvModeSupported(.hi2_8b, 512, 64));
+    try t.expect(!spotlightKvModeSupported(.hi2_8b, 512, 512));
+    try t.expect(!spotlightKvModeSupported(.hi2_8b, 512, 32)); // nope=480 not multiple of 64
+    try t.expect(!spotlightKvModeSupported(.hi2_6b, 512, 64));
 }
 
 test "deepseek41 hasColdMoeExperts distinguishes resident vs cold FITQ2 banks" {

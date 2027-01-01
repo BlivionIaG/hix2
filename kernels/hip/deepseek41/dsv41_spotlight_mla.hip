@@ -16,12 +16,14 @@
 #include "hix2_kir_math.h"
 #include "hix2_kir_mma.h"
 #include "hix2_kir_reduce.h"
+#include "hix2_kir_rkv.h"
 
 namespace hix2_kir {
 
 /* Compressed main KV quantization modes matching DeepSeek-V4.1 runtime. */
 static constexpr uint32_t HIX2_DS41_SPOTLIGHT_MLA_KV_FP16 = 0u;
 static constexpr uint32_t HIX2_DS41_SPOTLIGHT_MLA_KV_INT8_G32 = 1u;
+static constexpr uint32_t HIX2_DS41_SPOTLIGHT_MLA_KV_HI2_8B = 2u;
 
 template <typename T>
 __device__ __forceinline__ T dsv41_spot_ka_load(size_t off) {
@@ -39,8 +41,12 @@ __device__ __forceinline__ bool dsv41_spot_valid_common(const Hix2Ds41SpotlightM
     if (a.q_m == 0u || a.n_heads == 0u) return false;
     if (a.head_dim == 0u || a.head_dim > 512u || (a.head_dim & 3u) != 0u) return false;
     if (a.rope_dim > a.head_dim) return false;
-    if (a.kv_mode > HIX2_DS41_SPOTLIGHT_MLA_KV_INT8_G32) return false;
+    if (a.kv_mode > HIX2_DS41_SPOTLIGHT_MLA_KV_HI2_8B) return false;
     if (a.kv_mode == HIX2_DS41_SPOTLIGHT_MLA_KV_INT8_G32 && (a.head_dim & 31u) != 0u) return false;
+    if (a.kv_mode == HIX2_DS41_SPOTLIGHT_MLA_KV_HI2_8B) {
+        const uint32_t nope_dim = a.head_dim - a.rope_dim;
+        if (nope_dim == 0u || (nope_dim & 63u) != 0u || (a.rope_dim & 31u) != 0u) return false;
+    }
     if (a.q_va == 0ull || a.lse_l2_va == 0ull) return false;
     if (a.window_cap > 0u && a.window_va == 0ull && a.recent_kv_va == 0ull) return false;
     if (a.selected_va != 0ull && a.ratio > 0u && a.selected_stride < a.selected_k) return false;
@@ -101,10 +107,16 @@ __device__ __forceinline__ uint64_t dsv41_spot_resolve_comp_row(int32_t crow) {
         eff_row = static_cast<uint32_t>(slot);
     }
     const uint32_t head_dim = DSV41_SPOT_KA(head_dim);
-    const bool is_i8 = (DSV41_SPOT_KA(kv_mode) == HIX2_DS41_SPOTLIGHT_MLA_KV_INT8_G32);
-    const uint64_t row_bytes = is_i8
-        ? (static_cast<uint64_t>(head_dim) + static_cast<uint64_t>(head_dim >> 5) * 4ull)
-        : (static_cast<uint64_t>(head_dim) * 2ull);
+    const uint32_t kv_mode = DSV41_SPOT_KA(kv_mode);
+    uint64_t row_bytes = static_cast<uint64_t>(head_dim) * 2ull;
+    if (kv_mode == HIX2_DS41_SPOTLIGHT_MLA_KV_INT8_G32) {
+        row_bytes = static_cast<uint64_t>(head_dim) + static_cast<uint64_t>(head_dim >> 5) * 4ull;
+    } else if (kv_mode == HIX2_DS41_SPOTLIGHT_MLA_KV_HI2_8B) {
+        const uint32_t rope_dim = DSV41_SPOT_KA(rope_dim);
+        const uint32_t nope_dim = head_dim - rope_dim;
+        const uint32_t k_pe_off = (rkv_record_bytes(HIX2_KV_MODE_HI2_8B, nope_dim) + 15u) & ~15u;
+        row_bytes = static_cast<uint64_t>(k_pe_off) + static_cast<uint64_t>(rope_dim) * 2ull;
+    }
     return main_va + static_cast<uint64_t>(eff_row) * row_bytes;
 }
 
@@ -195,6 +207,37 @@ __device__ __forceinline__ float dsv41_spot_dot_i8_g32_l2(
     return wave_sum_f32_dpp(dot_nope + dot_pe) * eff_scale_l2;
 }
 
+// Computes (q_nope . c_kv + q_pe . k_pe) for HI2-8B (`lb12`) row k_rec_va
+// (FWHT-32 rotated c_kv + exact FP16 k_pe tail) against FP16 row q_va.
+// Reuses hix2_kir::rkv_decode_group32, rkv_fwht32_inv, and rkv_record_bytes.
+__device__ __forceinline__ float dsv41_spot_dot_hi2_8b_l2(
+    uint64_t q_row_va,
+    uint64_t k_rec_va,
+    uint32_t head_dim,
+    uint32_t nope_dim,
+    uint32_t lane,
+    float eff_scale_l2) {
+    G_CPTR(uint16_t) q_ptr = reinterpret_cast<G_CPTR(uint16_t)>(q_row_va);
+    G_CPTR(uint8_t) k_rec = reinterpret_cast<G_CPTR(uint8_t)>(k_rec_va);
+    const uint32_t c_grp = nope_dim >> 5;
+    float acc = 0.0f;
+    for (uint32_t g = 0u; g < c_grp; ++g) {
+        const float y_hat = rkv_decode_group32(lane, g, nope_dim, HIX2_KV_MODE_HI2_8B, k_rec);
+        const float k_val = rkv_fwht32_inv(y_hat, lane, g);
+        const float q_val = hix2_h_bits2f(q_ptr[g * 32u + lane]);
+        acc = fmaf(q_val, k_val, acc);
+    }
+    const uint32_t k_pe_off = (rkv_record_bytes(HIX2_KV_MODE_HI2_8B, nope_dim) + 15u) & ~15u;
+    const uint32_t rope_dim = head_dim - nope_dim;
+    G_CPTR(uint16_t) k_pe = reinterpret_cast<G_CPTR(uint16_t)>(k_rec + k_pe_off);
+    for (uint32_t d = lane; d < rope_dim; d += 32u) {
+        const float q_val = hix2_h_bits2f(q_ptr[nope_dim + d]);
+        const float k_val = hix2_h_bits2f(k_pe[d]);
+        acc = fmaf(q_val, k_val, acc);
+    }
+    return wave_sum_f32_dpp(acc) * eff_scale_l2;
+}
+
 __device__ __forceinline__ float dsv41_spot_dot_comp_l2(
     uint64_t q_row_va,
     uint64_t k_comp_va,
@@ -203,6 +246,9 @@ __device__ __forceinline__ float dsv41_spot_dot_comp_l2(
     uint32_t kv_mode,
     uint32_t lane,
     float eff_scale_l2) {
+    if (kv_mode == HIX2_DS41_SPOTLIGHT_MLA_KV_HI2_8B) {
+        return dsv41_spot_dot_hi2_8b_l2(q_row_va, k_comp_va, head_dim, nope_dim, lane, eff_scale_l2);
+    }
     if (kv_mode == HIX2_DS41_SPOTLIGHT_MLA_KV_INT8_G32) {
         return dsv41_spot_dot_i8_g32_l2(q_row_va, k_comp_va, head_dim, nope_dim, lane, eff_scale_l2);
     }
