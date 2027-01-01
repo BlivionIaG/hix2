@@ -60,6 +60,7 @@ pub const RunnerConfig = struct {
     enforce_zero_eager_decode: bool = false,
     min_verify_logits_cap: u32 = 1,
     fitq2_index_scratch: bool = false,
+    allow_tail_borrow: bool = true,
 };
 
 // The i8 scorer consumes persistent quantized keys and f32 scales. Only
@@ -89,6 +90,18 @@ pub fn resolveIndexerSubChunk(
     max_chunk: u32,
 ) u32 {
     return mla_kvstream.deriveIndexerSubChunk(spec, Runner.maxCompressedLen(mc, max_seq_len), max_chunk, 0);
+}
+
+pub fn allowTailBorrow(
+    max_active_seqs: usize,
+    tp_world: usize,
+    max_chunk: u32,
+    is_kfd_fitq2: bool,
+    prompt_tail_enabled: bool,
+    tail_cone_enabled: bool,
+) bool {
+    return max_active_seqs >= 2 and tp_world == 4 and max_chunk == 4096 and
+        is_kfd_fitq2 and prompt_tail_enabled and tail_cone_enabled;
 }
 
 /// Whether `forwardSharedTails` / `pairedPrefixes` borrow `cand_mask_va + 320 MiB` (`704 MiB`).
@@ -3007,7 +3020,7 @@ pub const Runner = struct {
                     o_tot_loc * (o_grp_in_sz + h) + (o_groups_loc + 2) * 512;
                 tot += per_layer * mc.num_hidden_layers;
             }
-            tot += fitq2_experts.Forward.scratchBytes(m, @intCast(tk), @intCast(h), mc.intermediate_size);
+            tot += fitq2_experts.Forward.scratchBytes(m, @intCast(tk), @intCast(h), @intCast(inter_loc));
             tot += denseFitq2ScratchBytes(m, @intCast(@max(max_k, o_grp_in)));
             if (!is_metal) tot += 12 * 1024 * 1024 + 256; // dense FITQ2 two-pass decoded int8 weight buffer
             if (has_engram) tot += denseFitq2ScratchBytes(m, mc.engram_head_dim * mc.engram_n_heads * (@max(mc.engram_max_ngram_size, 2) - 1));
@@ -3192,13 +3205,16 @@ pub const Runner = struct {
                 cand_idx_cap_u32 > 0 and
                 k.indexer_topk_radix != null and
                 k.indexer_score_i8_compact != null;
-            const cand_mask_bytes = candMaskAllocBytes(
-                is_metal,
-                cand_mask_compact_only,
-                rcfg.max_seq_len,
-                m,
-                max_comp_len,
-            );
+            const cand_mask_bytes = if (!rcfg.allow_tail_borrow and cand_mask_compact_only)
+                0
+            else
+                candMaskAllocBytes(
+                    is_metal,
+                    cand_mask_compact_only,
+                    rcfg.max_seq_len,
+                    m,
+                    max_comp_len,
+                );
             const scratch_bytes = estimateScratchBytesForInit(
                 &w_r.mc,
                 rcfg,
@@ -3225,7 +3241,7 @@ pub const Runner = struct {
             var arena = try VramArena.init(device, dev_i, scratch_bytes, mem_kind);
             errdefer arena.deinit(device);
             const fitq2_expert_forward = if (needs_fitq2_experts)
-                try fitq2_experts.Forward.init(&arena, fitq2_kernels.?, @intCast(m), @intCast(tk), @intCast(h), @intCast(inter))
+                try fitq2_experts.Forward.init(&arena, fitq2_kernels.?, @intCast(m), @intCast(tk), @intCast(h), @intCast(inter_loc))
             else
                 null;
             const fitq2_decode_stage = if (fitq2_decode_enabled)
@@ -9859,6 +9875,7 @@ pub const Runner = struct {
                     for (inputs) |item| if (item.kv.ranks[ri].index_k_i8_vas[k] == 0) return false;
                 }
             }
+            if (rk.cand_mask_va == 0) return false;
         }
         // At 262K capacity we have a 1024 MiB dense candidate mask.
         // The 73,728-position guard limits writes to its first 288 MiB.
@@ -9974,7 +9991,7 @@ pub const Runner = struct {
         for (self.ranks, 0..) |*rk, ri| {
             if (rk.rank != ri or self.device.gfxTarget(rk.dev_idx) != hal.parseGfxTarget("gfx1030") or
                 rk.w.quant_mode != .fitq2 or rk.engram_arena == null or rk.w.fitq2_pager == null or
-                !rk.w.fitq2_pager.?.canUsePrefillDualStage()) return false;
+                !rk.w.fitq2_pager.?.canUsePrefillDualStage() or rk.cand_mask_va == 0) return false;
             var owner: ?usize = null;
             for (rk.w.layers[0..21]) |lay| {
                 if (lay.is_index_source) owner = lay.index_source_slot;
@@ -17913,6 +17930,24 @@ test "deepseek41 candMaskAllocBytes drops 1M-2M dense scratch on compact RDNA pa
     const compact = Runner.estimateScratchBytesForInit(&mc, rcfg1m, 4, 0, false, false, false, .fitq2, 0);
     try t.expectEqual(m2k * Runner.maxCompressedLen(&mc, 1_048_576) + 256, full - compact);
     try t.expect(full - compact >= 2 * 1024 * 1024 * 1024);
+
+    // 262K m=4096: allowTailBorrow=false gates off the 1024 MiB tail borrow region,
+    // and Forward.scratchBytes uses moe_inter_local instead of full intermediate_size.
+    try t.expect(!allowTailBorrow(1, 4, 4096, true, true, true));
+    try t.expect(!allowTailBorrow(4, 4, 4096, true, false, true));
+    try t.expect(!allowTailBorrow(4, 4, 4096, true, true, false));
+    try t.expect(allowTailBorrow(4, 4, 4096, true, true, true));
+    var mc262 = mc;
+    mc262.candidate_topk_blocks = 2048;
+    mc262.candidate_block_size = 8;
+    mc262.num_experts_per_tok = 6;
+    const rcfg4k: RunnerConfig = .{ .max_seq_len = 262_144, .max_chunk = 4096, .allow_tail_borrow = false };
+    const full4k = Runner.estimateScratchBytesForInit(&mc262, rcfg4k, 4, 0, false, false, false, .fitq2, null);
+    const compact4k = Runner.estimateScratchBytesForInit(&mc262, rcfg4k, 4, 0, false, false, false, .fitq2, 0);
+    try t.expectEqual(m4k * Runner.maxCompressedLen(&mc262, 262_144) + 256, full4k - compact4k);
+    try t.expect(full4k - compact4k > 1024 * 1024 * 1024);
+    try t.expect(fitq2_experts.Forward.scratchBytes(4096, 6, 5120, 2304) -
+        fitq2_experts.Forward.scratchBytes(4096, 6, 5120, 1152) > 64 * 1024 * 1024);
 }
 
 test "computeRankSkewSummary identifies straggling MoE rank and ar2 wait spread" {
