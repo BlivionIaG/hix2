@@ -357,24 +357,27 @@ test "AdaptiveSpecTokens adapts depth up for high acceptance and respects min_to
     try std.testing.expect(stop_ctrl.findSlot(303) == null);
 }
 
-/// Zero-allocation, zero-hardcoded-constant online EWMA cost estimator for
+/// Zero-allocation, zero-hardcoded-constant online cost estimator for
 /// cold-expert-aware speculative continuation capping.
 ///
-/// Learns `base_step_ms`, marginal `row_ms`, per-miss DMA cost `miss_ms`, and
-/// `miss_per_row` purely from probed step telemetry. Remains neutral (returns
-/// `max_k`) until calibrated with at least `min_observations` valid steps and
-/// positive latency slope.
+/// Aggregates step latencies into unbiased per-row-count EWMA bins and fits
+/// `base_step_ms + rows * row_ms` via weighted OLS across populated bins —
+/// never dropping negative consecutive deltas under noisy MoE-offload jitter.
+/// Remains neutral (returns `max_k`) until calibrated with at least
+/// `min_observations` valid steps across at least two distinct row counts.
 pub const ColdCostEstimator = struct {
-    ewma_alpha: f64 = 0.20,
+    pub const MAX_ROW_BINS: usize = 32;
+
+    ewma_alpha: f64 = 0.15,
     min_observations: u32 = 2,
     base_step_ms: f64 = 0.0,
     row_ms: f64 = 0.0,
     miss_ms: f64 = 0.0,
     miss_per_row: f64 = 0.0,
-    prev_rows: u32 = 0,
-    prev_step_ms: f64 = 0.0,
     has_slope: bool = false,
     observations: u32 = 0,
+    bin_ms: [MAX_ROW_BINS + 1]f64 = @splat(0.0),
+    bin_count: [MAX_ROW_BINS + 1]u32 = @splat(0),
 
     pub fn isCalibrated(self: *const ColdCostEstimator) bool {
         return self.observations >= self.min_observations and
@@ -391,29 +394,63 @@ pub const ColdCostEstimator = struct {
         cold_misses: u32,
         h2d_ms: f64,
     ) void {
-        if (rows == 0 or !std.math.isFinite(step_ms) or step_ms <= 0.0) return;
+        if (rows == 0 or rows > MAX_ROW_BINS or !std.math.isFinite(step_ms) or step_ms <= 0.0) return;
         const a = std.math.clamp(self.ewma_alpha, 0.01, 1.0);
         const r_f: f64 = @floatFromInt(rows);
 
-        if (self.prev_rows > 0 and self.prev_rows != rows and self.prev_step_ms > 0.0) {
-            const dr: f64 = @floatFromInt(@as(i64, rows) - @as(i64, self.prev_rows));
-            const raw_slope = (step_ms - self.prev_step_ms) / dr;
-            if (std.math.isFinite(raw_slope) and raw_slope >= 0.0) {
-                const max_slope = step_ms / r_f;
-                const slope = @min(raw_slope, max_slope);
-                const raw_base = @max(0.0, step_ms - slope * r_f);
-                if (!self.has_slope) {
+        const n_prev = self.bin_count[rows];
+        if (n_prev == 0) {
+            self.bin_ms[rows] = step_ms;
+        } else {
+            // Exact running mean while 1/(n+1) > ewma_alpha, then unbiased EWMA.
+            const eff_a = @max(a, 1.0 / @as(f64, @floatFromInt(@as(u64, n_prev) + 1)));
+            self.bin_ms[rows] = (1.0 - eff_a) * self.bin_ms[rows] + eff_a * step_ms;
+        }
+        self.bin_count[rows] +|= 1;
+
+        const max_bin_w: f64 = 1.0 / a;
+        var sw: f64 = 0.0;
+        var swx: f64 = 0.0;
+        var swy: f64 = 0.0;
+        var n_bins: u32 = 0;
+        for (1..MAX_ROW_BINS + 1) |ri| {
+            if (self.bin_count[ri] == 0) continue;
+            const w: f64 = @min(@as(f64, @floatFromInt(self.bin_count[ri])), max_bin_w);
+            sw += w;
+            swx += w * @as(f64, @floatFromInt(ri));
+            swy += w * self.bin_ms[ri];
+            n_bins += 1;
+        }
+        if (n_bins >= 2 and sw > 0.0) {
+            const mx = swx / sw;
+            const my = swy / sw;
+            var sxx: f64 = 0.0;
+            var sxy: f64 = 0.0;
+            for (1..MAX_ROW_BINS + 1) |ri| {
+                if (self.bin_count[ri] == 0) continue;
+                const w: f64 = @min(@as(f64, @floatFromInt(self.bin_count[ri])), max_bin_w);
+                const dx = @as(f64, @floatFromInt(ri)) - mx;
+                const dy = self.bin_ms[ri] - my;
+                sxx += w * dx * dx;
+                sxy += w * dx * dy;
+            }
+            if (sxx > 0.0) {
+                const raw_slope = sxy / sxx;
+                // Keep all raw bin statistics unbiased; clamp only the fitted
+                // prediction parameters to [0, my/mx] so intercept >= 0.
+                const max_slope = if (mx > 0.0 and my > 0.0) my / mx else 0.0;
+                const slope = if (std.math.isFinite(raw_slope) and raw_slope > 0.0)
+                    @min(raw_slope, max_slope)
+                else
+                    0.0;
+                const intercept = @max(0.0, my - slope * mx);
+                if (std.math.isFinite(intercept)) {
                     self.row_ms = slope;
-                    self.base_step_ms = raw_base;
+                    self.base_step_ms = intercept;
                     self.has_slope = true;
-                } else {
-                    self.row_ms = (1.0 - a) * self.row_ms + a * slope;
-                    self.base_step_ms = (1.0 - a) * self.base_step_ms + a * raw_base;
                 }
             }
         }
-        self.prev_rows = rows;
-        self.prev_step_ms = step_ms;
 
         const mpr = @as(f64, @floatFromInt(cold_misses)) / r_f;
         if (self.observations == 0) {
@@ -585,4 +622,26 @@ test "selectColdCostCap shortens weak speculative tails under high cold DMA and 
     const occ_ms = cold_est.expectedStepMs(6, 16).?;
     try std.testing.expect(occ_ms < lin_ms);
     try std.testing.expect(occ_ms >= cold_est.expectedStepMs(0, 16).?);
+}
+
+test "ColdCostEstimator stays unbiased under noisy MoE jitter with negative consecutive deltas" {
+    // True curve: total step_ms = 80.0 + 3.0 * rows (incl. draft_ms), plus symmetric
+    // +-20ms zero-mean jitter that produces frequent negative consecutive slopes.
+    var est: ColdCostEstimator = .{ .ewma_alpha = 0.05 };
+    const rows_seq = [_]u32{ 8, 4, 7, 3, 8, 5, 6, 2 };
+    const jitter = [_]f64{ 20.0, -20.0, -20.0, 20.0, -20.0, 20.0, 20.0, -20.0 };
+    for (0..80) |step| {
+        const r = rows_seq[step % rows_seq.len];
+        const j = jitter[(step + (step / rows_seq.len)) % jitter.len];
+        const y = 80.0 + 3.0 * @as(f64, @floatFromInt(r)) + j;
+        est.observeStep(r, y, 0, 0.0);
+    }
+    try std.testing.expect(est.isCalibrated());
+    // Old one-sided positive-slope filter inflated row_ms toward 12-18ms and crushed base_step_ms toward 0.
+    try std.testing.expectApproxEqAbs(@as(f64, 80.0), est.base_step_ms, 5.0);
+    try std.testing.expectApproxEqAbs(@as(f64, 3.0), est.row_ms, 1.0);
+
+    // High-confidence draft must not be prematurely truncated under noisy variance.
+    const strong = [_]u32{ 62000, 60000, 58000, 55000, 52000, 50000 };
+    try std.testing.expectEqual(@as(u32, 7), selectColdCostCap(&est, &strong, 0.90, 0.85, .{ .min_k = 1, .max_k = 7 }));
 }
