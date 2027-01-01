@@ -362,18 +362,24 @@ __device__ __forceinline__ constexpr uint32_t rkv_gqa_rec_bytes_d128() {
     return (Bits == 8u) ? 136u : (Bits == 6u) ? 104u : (Bits == 5u) ? 88u : 72u;
 }
 
-template <uint32_t Bits>
+template <uint32_t Bits, bool PlainInt8Per32 = false>
 struct RkvGqaPackedG32 {
     uint4 lo;
     uint4 hi;
     uint2 hi6;
     uint16_t sc_h;
+    uint32_t meta;
 };
 
-template <uint32_t Bits>
-__device__ __forceinline__ RkvGqaPackedG32<Bits> rkv_gqa_load_g32_packed_d128(G_CPTR(uint8_t) rec, uint32_t g) {
-    RkvGqaPackedG32<Bits> p{};
-    if constexpr (Bits == 8u) {
+template <uint32_t Bits, bool PlainInt8Per32 = false>
+__device__ __forceinline__ RkvGqaPackedG32<Bits, PlainInt8Per32> rkv_gqa_load_g32_packed_d128(G_CPTR(uint8_t) rec, uint32_t g) {
+    RkvGqaPackedG32<Bits, PlainInt8Per32> p{};
+    if constexpr (PlainInt8Per32) {
+        G_CPTR(uint4) r4 = reinterpret_cast<G_CPTR(uint4)>(rec + g * 32u);
+        p.lo = r4[0];
+        p.hi = r4[1];
+        p.meta = reinterpret_cast<G_CPTR(uint32_t)>(rec + 128u)[g];
+    } else if constexpr (Bits == 8u) {
         G_CPTR(uint4) r4 = reinterpret_cast<G_CPTR(uint4)>(rec + g * 32u);
         p.lo = r4[0];
         p.hi = r4[1];
@@ -389,10 +395,16 @@ __device__ __forceinline__ RkvGqaPackedG32<Bits> rkv_gqa_load_g32_packed_d128(G_
     return p;
 }
 
-template <uint32_t Bits>
+template <uint32_t Bits, bool PlainInt8Per32 = false>
 __device__ __forceinline__ void rkv_gqa_unpack_g32_i8_d128(
-    const RkvGqaPackedG32<Bits>& p,
+    const RkvGqaPackedG32<Bits, PlainInt8Per32>& p,
     uint4& out0, uint4& out1, uint32_t& out_meta) {
+    if constexpr (PlainInt8Per32) {
+        out0 = p.lo;
+        out1 = p.hi;
+        out_meta = p.meta; // packed (f16 sc, f16 zp) for int8_per32
+        return;
+    }
     if constexpr (Bits == 8u) {
         out0 = p.lo;
         out1 = p.hi;
@@ -457,6 +469,7 @@ template <
     uint32_t VBits,
     bool IsSplit,
     bool HasRelBias,
+    bool PlainInt8Per32 = false,
     typename LoadQFn,
     typename ResolveKvFn,
     typename RelBiasFn,
@@ -509,7 +522,9 @@ __device__ __forceinline__ void rkv_gqa_prefill_d128_sdot4_impl(
             if (rr < active_rows) {
                 load_q_fn(tq, g, kg, grp, half16, rr, qf);
             }
-            rkv_gqa_fwht32_fwd_half16(qf, grp, half16);
+            if constexpr (!PlainInt8Per32) {
+                rkv_gqa_fwht32_fwd_half16(qf, grp, half16);
+            }
             float qs_16 = 0.0f;
             float q_max_16 = 0.0f;
             #pragma unroll
@@ -558,7 +573,7 @@ __device__ __forceinline__ void rkv_gqa_prefill_d128_sdot4_impl(
         const uint32_t tile_n = (rem < kRkvGqaPfBC) ? rem : kRkvGqaPfBC;
 
         // 2. Load K (+ unpack to sK_i8) AND prefetch packed V into registers (1:1 tid -> (key, seg)).
-        RkvGqaPackedG32<VBits> v_pref{};
+        RkvGqaPackedG32<VBits, PlainInt8Per32> v_pref{};
         bool v_valid = false;
         {
             const uint32_t key = tid >> 2;
@@ -569,9 +584,9 @@ __device__ __forceinline__ void rkv_gqa_prefill_d128_sdot4_impl(
                 resolve_kv_fn(n0 + key, k_rec, v_rec);
                 uint4 k0, k1;
                 uint32_t km = 0u;
-                rkv_gqa_unpack_g32_i8_d128<KBits>(
-                    rkv_gqa_load_g32_packed_d128<KBits>(k_rec, seg), k0, k1, km);
-                v_pref = rkv_gqa_load_g32_packed_d128<VBits>(v_rec, seg);
+                rkv_gqa_unpack_g32_i8_d128<KBits, PlainInt8Per32>(
+                    rkv_gqa_load_g32_packed_d128<KBits, PlainInt8Per32>(k_rec, seg), k0, k1, km);
+                v_pref = rkv_gqa_load_g32_packed_d128<VBits, PlainInt8Per32>(v_rec, seg);
                 v_valid = true;
                 reinterpret_cast<uint4*>(&s_lds.sKV.sK_i8[key * kRkvGqaPfKI8StrideU32 + seg * 8u])[0] = k0;
                 reinterpret_cast<uint4*>(&s_lds.sKV.sK_i8[key * kRkvGqaPfKI8StrideU32 + seg * 8u])[1] = k1;
@@ -748,7 +763,7 @@ __device__ __forceinline__ void rkv_gqa_prefill_d128_sdot4_impl(
             uint4 v_my1 = make_uint4(0u, 0u, 0u, 0u);
             uint32_t v_meta_val = 0u;
             if (v_valid) {
-                rkv_gqa_unpack_g32_i8_d128<VBits>(v_pref, v_my0, v_my1, v_meta_val);
+                rkv_gqa_unpack_g32_i8_d128<VBits, PlainInt8Per32>(v_pref, v_my0, v_my1, v_meta_val);
             }
             const uint32_t vw[8] = {
                 v_my0.x, v_my0.y, v_my0.z, v_my0.w,
@@ -945,7 +960,9 @@ __device__ __forceinline__ void rkv_gqa_prefill_d128_sdot4_impl(
                 float of[16];
                 #pragma unroll
                 for (int i = 0; i < 16; ++i) of[i] = o_acc[p][i];
-                rkv_gqa_fwht32_inv_half16(of, grp_e, half16_e);
+                if constexpr (!PlainInt8Per32) {
+                    rkv_gqa_fwht32_inv_half16(of, grp_e, half16_e);
+                }
                 if (rr >= active_rows) continue;
                 const uint32_t pk = (tqg_packed >> (p * 10u)) & 1023u;
                 const uint32_t tq = pk >> 4;
