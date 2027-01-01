@@ -801,78 +801,147 @@ __device__ __forceinline__ void rkv_gqa_prefill_d128_sdot4_impl(
                 float p_dn_mine = 0.0f;
                 uint32_t p0_i8[8];
                 if (rr_p < active_rows) {
-                    float zp_a = 0.0f;
-                    float zp_b = 0.0f;
-                    float max_p = 0.0f;
-                    uint32_t p_h2[16];
-                    #pragma unroll
-                    for (uint32_t qp = 0u; qp < 4u; ++qp) {
-                        const uint32_t q0 = qp * 2u;
-                        const uint32_t q1 = q0 + 1u;
-                        const float4 pv4_0 = *reinterpret_cast<const float4*>(&s_lds.sP_f32[rr_p][q0 * 4u]);
-                        const uint4 mv4_0 = *reinterpret_cast<const uint4*>(&s_lds.sKV.s_v_meta_i8[grp_p][q0 * 4u]);
-                        float sc0, zp0, sc1, zp1, sc2, zp2, sc3, zp3;
-                        hix2_unpack_h2_word(mv4_0.x, sc0, zp0);
-                        hix2_unpack_h2_word(mv4_0.y, sc1, zp1);
-                        hix2_unpack_h2_word(mv4_0.z, sc2, zp2);
-                        hix2_unpack_h2_word(mv4_0.w, sc3, zp3);
-                        zp_a = fmaf(pv4_0.x, zp0, zp_a);
-                        zp_a = fmaf(pv4_0.y, zp1, zp_a);
-                        zp_a = fmaf(pv4_0.z, zp2, zp_a);
-                        zp_a = fmaf(pv4_0.w, zp3, zp_a);
-                        const float ps0_0 = pv4_0.x * sc0;
-                        const float ps1_0 = pv4_0.y * sc1;
-                        const float ps2_0 = pv4_0.z * sc2;
-                        const float ps3_0 = pv4_0.w * sc3;
-                        max_p = fmaxf(max_p, fabsf(ps0_0));
-                        max_p = fmaxf(max_p, fabsf(ps1_0));
-                        max_p = fmaxf(max_p, fabsf(ps2_0));
-                        max_p = fmaxf(max_p, fabsf(ps3_0));
-                        uint32_t w01_0 = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(ps0_0, ps1_0));
-                        uint32_t w23_0 = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(ps2_0, ps3_0));
-                        asm volatile("" : "+v"(w01_0), "+v"(w23_0), "+v"(max_p), "+v"(zp_a));
-                        p_h2[q0 * 2u] = w01_0;
-                        p_h2[q0 * 2u + 1u] = w23_0;
-                        __builtin_amdgcn_sched_barrier(0);
-
-                        const float4 pv4_1 = *reinterpret_cast<const float4*>(&s_lds.sP_f32[rr_p][q1 * 4u]);
-                        const uint4 mv4_1 = *reinterpret_cast<const uint4*>(&s_lds.sKV.s_v_meta_i8[grp_p][q1 * 4u]);
-                        hix2_unpack_h2_word(mv4_1.x, sc0, zp0);
-                        hix2_unpack_h2_word(mv4_1.y, sc1, zp1);
-                        hix2_unpack_h2_word(mv4_1.z, sc2, zp2);
-                        hix2_unpack_h2_word(mv4_1.w, sc3, zp3);
-                        zp_b = fmaf(pv4_1.x, zp0, zp_b);
-                        zp_b = fmaf(pv4_1.y, zp1, zp_b);
-                        zp_b = fmaf(pv4_1.z, zp2, zp_b);
-                        zp_b = fmaf(pv4_1.w, zp3, zp_b);
-                        const float ps0_1 = pv4_1.x * sc0;
-                        const float ps1_1 = pv4_1.y * sc1;
-                        const float ps2_1 = pv4_1.z * sc2;
-                        const float ps3_1 = pv4_1.w * sc3;
-                        max_p = fmaxf(max_p, fabsf(ps0_1));
-                        max_p = fmaxf(max_p, fabsf(ps1_1));
-                        max_p = fmaxf(max_p, fabsf(ps2_1));
-                        max_p = fmaxf(max_p, fabsf(ps3_1));
-                        uint32_t w01_1 = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(ps0_1, ps1_1));
-                        uint32_t w23_1 = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(ps2_1, ps3_1));
-                        asm volatile("" : "+v"(w01_1), "+v"(w23_1), "+v"(max_p), "+v"(zp_b));
-                        p_h2[q1 * 2u] = w01_1;
-                        p_h2[q1 * 2u + 1u] = w23_1;
-                        __builtin_amdgcn_sched_barrier(0);
-                    }
-                    zp_mine = zp_a + zp_b;
-                    if (max_p > 1.0e-30f) {
-                        p_dn_mine = max_p * (1.0f / 127.0f);
-                        const float inv_p = 126.9999f * __builtin_amdgcn_rcpf(max_p);
-                        #pragma unroll
-                        for (uint32_t q = 0u; q < 8u; ++q) {
-                            uint32_t pq = rkv_gqa_pack_i8x4_f16x2(p_h2[q * 2u], p_h2[q * 2u + 1u], inv_p);
-                            asm volatile("" : "+v"(pq));
-                            p0_i8[q] = pq;
+                    if constexpr (PlainInt8Per32) {
+                        // Keep P * V_scale in full FP32 until dynamic INT8 normalization so small
+                        // probabilities (e.g. ~4.4e-8) never flush to zero in FP16 before scaling.
+                        float zp_a = 0.0f;
+                        float zp_b = 0.0f;
+                        float max_p = 0.0f;
+                        {
+                            float4 pv4_cur = *reinterpret_cast<const float4*>(&s_lds.sP_f32[rr_p][0u]);
+                            uint4 mv4_cur = *reinterpret_cast<const uint4*>(&s_lds.sKV.s_v_meta_i8[grp_p][0u]);
+                            #pragma unroll
+                            for (uint32_t q = 0u; q < 8u; ++q) {
+                                float4 pv4_next = pv4_cur;
+                                uint4 mv4_next = mv4_cur;
+                                if (q + 1u < 8u) {
+                                    pv4_next = *reinterpret_cast<const float4*>(&s_lds.sP_f32[rr_p][(q + 1u) * 4u]);
+                                    mv4_next = *reinterpret_cast<const uint4*>(&s_lds.sKV.s_v_meta_i8[grp_p][(q + 1u) * 4u]);
+                                }
+                                float sc0, zp0, sc1, zp1, sc2, zp2, sc3, zp3;
+                                hix2_unpack_h2_word(mv4_cur.x, sc0, zp0);
+                                hix2_unpack_h2_word(mv4_cur.y, sc1, zp1);
+                                hix2_unpack_h2_word(mv4_cur.z, sc2, zp2);
+                                hix2_unpack_h2_word(mv4_cur.w, sc3, zp3);
+                                zp_a = fmaf(pv4_cur.x, zp0, zp_a);
+                                zp_b = fmaf(pv4_cur.y, zp1, zp_b);
+                                zp_a = fmaf(pv4_cur.z, zp2, zp_a);
+                                zp_b = fmaf(pv4_cur.w, zp3, zp_b);
+                                max_p = fmaxf(max_p, fabsf(pv4_cur.x * sc0));
+                                max_p = fmaxf(max_p, fabsf(pv4_cur.y * sc1));
+                                max_p = fmaxf(max_p, fabsf(pv4_cur.z * sc2));
+                                max_p = fmaxf(max_p, fabsf(pv4_cur.w * sc3));
+                                pv4_cur = pv4_next;
+                                mv4_cur = mv4_next;
+                                asm volatile("" : "+v"(zp_a), "+v"(zp_b), "+v"(max_p));
+                                __builtin_amdgcn_sched_barrier(0);
+                            }
+                        }
+                        zp_mine = zp_a + zp_b;
+                        if (max_p > 1.0e-38f) {
+                            p_dn_mine = max_p * (1.0f / 127.0f);
+                            const float inv_p = 126.9999f * __builtin_amdgcn_rcpf(max_p);
+                            float4 pv4_cur = *reinterpret_cast<const float4*>(&s_lds.sP_f32[rr_p][0u]);
+                            uint4 mv4_cur = *reinterpret_cast<const uint4*>(&s_lds.sKV.s_v_meta_i8[grp_p][0u]);
+                            #pragma unroll
+                            for (uint32_t q = 0u; q < 8u; ++q) {
+                                float4 pv4_next = pv4_cur;
+                                uint4 mv4_next = mv4_cur;
+                                if (q + 1u < 8u) {
+                                    pv4_next = *reinterpret_cast<const float4*>(&s_lds.sP_f32[rr_p][(q + 1u) * 4u]);
+                                    mv4_next = *reinterpret_cast<const uint4*>(&s_lds.sKV.s_v_meta_i8[grp_p][(q + 1u) * 4u]);
+                                }
+                                float sc0, zp0, sc1, zp1, sc2, zp2, sc3, zp3;
+                                hix2_unpack_h2_word(mv4_cur.x, sc0, zp0);
+                                hix2_unpack_h2_word(mv4_cur.y, sc1, zp1);
+                                hix2_unpack_h2_word(mv4_cur.z, sc2, zp2);
+                                hix2_unpack_h2_word(mv4_cur.w, sc3, zp3);
+                                uint32_t pq = hix2_pack_i8x4_from_f(
+                                    pv4_cur.x * sc0, pv4_cur.y * sc1, pv4_cur.z * sc2, pv4_cur.w * sc3, inv_p);
+                                pv4_cur = pv4_next;
+                                mv4_cur = mv4_next;
+                                asm volatile("" : "+v"(pq));
+                                p0_i8[q] = pq;
+                                __builtin_amdgcn_sched_barrier(0);
+                            }
+                        } else {
+                            #pragma unroll
+                            for (uint32_t q = 0u; q < 8u; ++q) p0_i8[q] = 0u;
                         }
                     } else {
+                        float zp_a = 0.0f;
+                        float zp_b = 0.0f;
+                        float max_p = 0.0f;
+                        uint32_t p_h2[16];
                         #pragma unroll
-                        for (uint32_t q = 0u; q < 8u; ++q) p0_i8[q] = 0u;
+                        for (uint32_t qp = 0u; qp < 4u; ++qp) {
+                            const uint32_t q0 = qp * 2u;
+                            const uint32_t q1 = q0 + 1u;
+                            const float4 pv4_0 = *reinterpret_cast<const float4*>(&s_lds.sP_f32[rr_p][q0 * 4u]);
+                            const uint4 mv4_0 = *reinterpret_cast<const uint4*>(&s_lds.sKV.s_v_meta_i8[grp_p][q0 * 4u]);
+                            float sc0, zp0, sc1, zp1, sc2, zp2, sc3, zp3;
+                            hix2_unpack_h2_word(mv4_0.x, sc0, zp0);
+                            hix2_unpack_h2_word(mv4_0.y, sc1, zp1);
+                            hix2_unpack_h2_word(mv4_0.z, sc2, zp2);
+                            hix2_unpack_h2_word(mv4_0.w, sc3, zp3);
+                            zp_a = fmaf(pv4_0.x, zp0, zp_a);
+                            zp_a = fmaf(pv4_0.y, zp1, zp_a);
+                            zp_a = fmaf(pv4_0.z, zp2, zp_a);
+                            zp_a = fmaf(pv4_0.w, zp3, zp_a);
+                            const float ps0_0 = pv4_0.x * sc0;
+                            const float ps1_0 = pv4_0.y * sc1;
+                            const float ps2_0 = pv4_0.z * sc2;
+                            const float ps3_0 = pv4_0.w * sc3;
+                            max_p = fmaxf(max_p, fabsf(ps0_0));
+                            max_p = fmaxf(max_p, fabsf(ps1_0));
+                            max_p = fmaxf(max_p, fabsf(ps2_0));
+                            max_p = fmaxf(max_p, fabsf(ps3_0));
+                            uint32_t w01_0 = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(ps0_0, ps1_0));
+                            uint32_t w23_0 = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(ps2_0, ps3_0));
+                            asm volatile("" : "+v"(w01_0), "+v"(w23_0), "+v"(max_p), "+v"(zp_a));
+                            p_h2[q0 * 2u] = w01_0;
+                            p_h2[q0 * 2u + 1u] = w23_0;
+                            __builtin_amdgcn_sched_barrier(0);
+
+                            const float4 pv4_1 = *reinterpret_cast<const float4*>(&s_lds.sP_f32[rr_p][q1 * 4u]);
+                            const uint4 mv4_1 = *reinterpret_cast<const uint4*>(&s_lds.sKV.s_v_meta_i8[grp_p][q1 * 4u]);
+                            hix2_unpack_h2_word(mv4_1.x, sc0, zp0);
+                            hix2_unpack_h2_word(mv4_1.y, sc1, zp1);
+                            hix2_unpack_h2_word(mv4_1.z, sc2, zp2);
+                            hix2_unpack_h2_word(mv4_1.w, sc3, zp3);
+                            zp_b = fmaf(pv4_1.x, zp0, zp_b);
+                            zp_b = fmaf(pv4_1.y, zp1, zp_b);
+                            zp_b = fmaf(pv4_1.z, zp2, zp_b);
+                            zp_b = fmaf(pv4_1.w, zp3, zp_b);
+                            const float ps0_1 = pv4_1.x * sc0;
+                            const float ps1_1 = pv4_1.y * sc1;
+                            const float ps2_1 = pv4_1.z * sc2;
+                            const float ps3_1 = pv4_1.w * sc3;
+                            max_p = fmaxf(max_p, fabsf(ps0_1));
+                            max_p = fmaxf(max_p, fabsf(ps1_1));
+                            max_p = fmaxf(max_p, fabsf(ps2_1));
+                            max_p = fmaxf(max_p, fabsf(ps3_1));
+                            uint32_t w01_1 = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(ps0_1, ps1_1));
+                            uint32_t w23_1 = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(ps2_1, ps3_1));
+                            asm volatile("" : "+v"(w01_1), "+v"(w23_1), "+v"(max_p), "+v"(zp_b));
+                            p_h2[q1 * 2u] = w01_1;
+                            p_h2[q1 * 2u + 1u] = w23_1;
+                            __builtin_amdgcn_sched_barrier(0);
+                        }
+                        zp_mine = zp_a + zp_b;
+                        if (max_p > 1.0e-30f) {
+                            p_dn_mine = max_p * (1.0f / 127.0f);
+                            const float inv_p = 126.9999f * __builtin_amdgcn_rcpf(max_p);
+                            #pragma unroll
+                            for (uint32_t q = 0u; q < 8u; ++q) {
+                                uint32_t pq = rkv_gqa_pack_i8x4_f16x2(p_h2[q * 2u], p_h2[q * 2u + 1u], inv_p);
+                                asm volatile("" : "+v"(pq));
+                                p0_i8[q] = pq;
+                            }
+                        } else {
+                            #pragma unroll
+                            for (uint32_t q = 0u; q < 8u; ++q) p0_i8[q] = 0u;
+                        }
                     }
                 } else {
                     #pragma unroll

@@ -1900,15 +1900,36 @@ pub const Runner = struct {
         };
     }
 
-    fn canUseI8Sdot4Prefill(self: *const Runner, m_tokens: u32, head_group: u32, hd: u32) bool {
-        return self.kv_mode == .int8_per32 and
-            !self.wmma_enabled and
+    fn i8Sdot4PrefillEligible(
+        kv_mode: kv_pager.KvMode,
+        wmma_enabled: bool,
+        m_tokens: u32,
+        head_group: u32,
+        hd: u32,
+        has_unsplit: bool,
+        has_split: bool,
+    ) bool {
+        return kv_mode == .int8_per32 and
+            !wmma_enabled and
             m_tokens >= 16 and
             hd == 128 and
             head_group > 0 and
             head_group <= 16 and
             (32 % head_group) == 0 and
-            self.k.attn_prefill_i8_sdot4 != null;
+            has_unsplit and
+            has_split;
+    }
+
+    fn canUseI8Sdot4Prefill(self: *const Runner, m_tokens: u32, head_group: u32, hd: u32) bool {
+        return i8Sdot4PrefillEligible(
+            self.kv_mode,
+            self.wmma_enabled,
+            m_tokens,
+            head_group,
+            hd,
+            self.k.attn_prefill_i8_sdot4 != null,
+            self.k.attn_prefill_split_i8_sdot4 != null,
+        );
     }
 
     fn computeGlimmerAttnSplits(self: *const Runner, m_tokens: u32, kv_len_hint: u32, is_batched: bool) u32 {
@@ -5334,4 +5355,14 @@ test "Metal GPU parity: Glimmer ops, HI2 v7 (cid 40/41/43), and FITQ 2.0" {
         try dev.copyD2H(std.mem.sliceAsBytes(&d_sc_got), arena.buf, d_sc.offset);
         for (d_sc_got) |s| try std.testing.expect(s > 0.0 and std.math.isFinite(s));
     }
+}
+
+test "glimmer i8 sdot4 prefill eligibility requires both unsplit and split symbols" {
+    try std.testing.expect(Runner.i8Sdot4PrefillEligible(.int8_per32, false, 16, 8, 128, true, true));
+    // Unsplit-only or split-only must fall back to tiled attention so split planning matches dispatch.
+    try std.testing.expect(!Runner.i8Sdot4PrefillEligible(.int8_per32, false, 16, 8, 128, true, false));
+    try std.testing.expect(!Runner.i8Sdot4PrefillEligible(.int8_per32, false, 16, 8, 128, false, true));
+    try std.testing.expect(!Runner.i8Sdot4PrefillEligible(.fp16, false, 16, 8, 128, true, true));
+    try std.testing.expect(!Runner.i8Sdot4PrefillEligible(.int8_per32, true, 16, 8, 128, true, true));
+    try std.testing.expect(!Runner.i8Sdot4PrefillEligible(.int8_per32, false, 15, 8, 128, true, true));
 }
