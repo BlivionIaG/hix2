@@ -1684,6 +1684,9 @@ void hix2_ds41_sparse_mla_rkv_8b_pf_sdot4(Hix2Ds41SparseMlaRkvArgs a) {
             }
             hix2_kir::kir_lds_barrier();
         }
+    } else {
+        // Ensure every wave's s_p2.s_high/s_denom write is visible before cross-wave epilogue reads.
+        hix2_kir::kir_lds_barrier();
     }
 
     #pragma unroll
