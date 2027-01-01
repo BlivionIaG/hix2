@@ -2366,7 +2366,7 @@ extern "C" __global__ __launch_bounds__(1024, 2) void hix2_qwen4_hi2v7_moe_gemv_
     v7_moe_gemv_pair_unrot128_p3tri_run<4u>(args);
 }
 
-extern "C" __global__ __launch_bounds__(256) void hix2_qwen4_hi2v7_moe_gemv_pair_unrot128_p3tri_sk1(
+extern "C" __global__ __launch_bounds__(256, 4) void hix2_qwen4_hi2v7_moe_gemv_pair_unrot128_p3tri_sk1(
     Hix2Qwen4Hi2V7MoeGemvArgs args) {
     v7_moe_gemv_pair_unrot128_p3tri_run<1u>(args);
 }
