@@ -4794,7 +4794,9 @@ fn runGlimmerPipelineServe(opts: GlimmerServeOpts, pfp: []const u8, out: anytype
             var local_ids: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
             for (0..tp_w) |ri| local_ids[ri] = @intCast(ri);
             try s_eng.attachTpPeers(c.io, sub_topo, local_ids[0..tp_w], pfp, kv_global_blocks);
-            s_eng.setPpChannelsTp(mesh.stageInChannels(@intCast(si)), mesh.stageOutChannels(@intCast(si)));
+            const in_ch = mesh.stageInChannels(@intCast(si));
+            const out_ch = mesh.stageOutChannels(@intCast(si));
+            s_eng.setPpChannelsTp(&in_ch, &out_ch);
         } else {
             s_eng.setPpChannels(mesh.stageInChannels(@intCast(si))[0], mesh.stageOutChannels(@intCast(si))[0]);
         }
