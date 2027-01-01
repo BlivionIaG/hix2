@@ -181,20 +181,13 @@ __device__ __forceinline__ float wave_sum_f32_dpp(float v) {
     //   3) row_half_mirror     -> 8-lane sum
     //   4) row_mirror          -> 16-lane sum
     //   5) v_permlanex16_b32   -> 32-lane sum on all lanes
-    int b = __builtin_bit_cast(int, v);
-    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-        b, b, dpp_ctrl::kQuadPerm1032, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false));
-    b = __builtin_bit_cast(int, v);
-    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-        b, b, dpp_ctrl::kQuadPerm2301, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false));
-    b = __builtin_bit_cast(int, v);
-    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-        b, b, dpp_ctrl::kRowHalfMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false));
-    b = __builtin_bit_cast(int, v);
-    v += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-        b, b, dpp_ctrl::kRowMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false));
-    v += shfl_xor16_f32_permlane(v);
-    return v;
+    // Direct DPP16 ALU asm avoids clang lowering update_dpp to v_mov_b32 + v_mov_b32_dpp + v_add_f32.
+    float t0, t1, t2, t3;
+    asm("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t0) : "v"(v));
+    asm("v_add_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(t1) : "v"(t0));
+    asm("v_add_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t2) : "v"(t1));
+    asm("v_add_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(t3) : "v"(t2));
+    return t3 + shfl_xor16_f32_permlane(t3);
 #else
     return wave_sum_f32_swz(v);
 #endif
@@ -222,16 +215,12 @@ template <bool UseDpp = true>
 __device__ __forceinline__ int32_t wave_sum_i32(int32_t v) {
 #if defined(HIX2_RDNA)
     if constexpr (UseDpp) {
-        v += __builtin_amdgcn_update_dpp(
-            v, v, dpp_ctrl::kQuadPerm1032, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false);
-        v += __builtin_amdgcn_update_dpp(
-            v, v, dpp_ctrl::kQuadPerm2301, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false);
-        v += __builtin_amdgcn_update_dpp(
-            v, v, dpp_ctrl::kRowHalfMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false);
-        v += __builtin_amdgcn_update_dpp(
-            v, v, dpp_ctrl::kRowMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false);
-        v += shfl_xor16_i32_permlane(v);
-        return v;
+        int32_t t0, t1, t2, t3;
+        asm("v_add_nc_u32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t0) : "v"(v));
+        asm("v_add_nc_u32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(t1) : "v"(t0));
+        asm("v_add_nc_u32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t2) : "v"(t1));
+        asm("v_add_nc_u32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(t3) : "v"(t2));
+        return t3 + shfl_xor16_i32_permlane(t3);
     }
 #endif
     return wave_sum_i32_swz(v);
@@ -262,20 +251,12 @@ __device__ __forceinline__ float wave_max_f32_swz(float v) {
 
 __device__ __forceinline__ float wave_max_f32_dpp(float v) {
 #if defined(HIX2_RDNA)
-    int b = __builtin_bit_cast(int, v);
-    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-        b, b, dpp_ctrl::kQuadPerm1032, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false)));
-    b = __builtin_bit_cast(int, v);
-    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-        b, b, dpp_ctrl::kQuadPerm2301, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false)));
-    b = __builtin_bit_cast(int, v);
-    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-        b, b, dpp_ctrl::kRowHalfMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false)));
-    b = __builtin_bit_cast(int, v);
-    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
-        b, b, dpp_ctrl::kRowMirror, dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false)));
-    v = fmaxf(v, shfl_xor16_f32_permlane(v));
-    return v;
+    float t0, t1, t2, t3;
+    asm("v_max_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf" : "=v"(t0) : "v"(v));
+    asm("v_max_f32_dpp %0, %1, %1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf" : "=v"(t1) : "v"(t0));
+    asm("v_max_f32_dpp %0, %1, %1 row_half_mirror row_mask:0xf bank_mask:0xf" : "=v"(t2) : "v"(t1));
+    asm("v_max_f32_dpp %0, %1, %1 row_mirror row_mask:0xf bank_mask:0xf" : "=v"(t3) : "v"(t2));
+    return fmaxf(t3, shfl_xor16_f32_permlane(t3));
 #else
     return wave_max_f32_swz(v);
 #endif
