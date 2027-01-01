@@ -7,17 +7,21 @@
 
 namespace hix2_kir {
 
+// Reconstruct a uniform read-only AMDGPU constant-space pointer (s_load_* via K$).
+// Caller guarantees `addr` is uniform across all 32 lanes of the Wave32 and read-only.
+template <typename T>
+__device__ __forceinline__ const T __attribute__((address_space(4)))* ds41_uniform_cptr(uint64_t addr) {
+    const uint32_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(addr)));
+    const uint32_t hi = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(addr >> 32)));
+    return reinterpret_cast<const T __attribute__((address_space(4)))*>(
+        (static_cast<uint64_t>(hi) << 32) | lo);
+}
+
 // Load a 16-byte activation tile through AMDGPU scalar cache (s_load_dwordx4 / s_load_b128).
 // Caller guarantees `base + idx` is uniform across all 32 lanes of the Wave32 and read-only.
 __device__ __forceinline__ uint4 ds41_sload_u4(
     const uint4 __attribute__((address_space(4)))* base, uint64_t idx) {
-    const uint64_t addr = reinterpret_cast<uint64_t>(base + idx);
-    const uint32_t lo = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(addr));
-    const uint32_t hi = __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(addr >> 32));
-    const uint4 __attribute__((address_space(4)))* p =
-        reinterpret_cast<const uint4 __attribute__((address_space(4)))*>(
-            (static_cast<uint64_t>(hi) << 32) | lo);
-    return *p;
+    return *ds41_uniform_cptr<uint4>(reinterpret_cast<uint64_t>(base + idx));
 }
 
 // The one-token CTA-SK4 kernel accumulates blocks 0,4,8,... into
@@ -105,11 +109,15 @@ __device__ __forceinline__ void ds41_verify_tile(const Hix2FitqGemvA8Args& args)
                 dots[m][slot][lane] = dot[m];
         }
         __syncthreads();
+        const uint32_t __attribute__((address_space(4)))* sc_p =
+            ds41_uniform_cptr<uint32_t>(reinterpret_cast<uint64_t>(scales + start));
+        const uint32_t __attribute__((address_space(4)))* sm_p =
+            ds41_uniform_cptr<uint32_t>(reinterpret_cast<uint64_t>(sums + start));
         #pragma unroll
         for (uint32_t i = 0; i < blocks; ++i) {
             if (i < count)
                 acc.add(i, fitq2_blk_contrib<CodeId>(dots[wave][i][lane], unit,
-                                                scales[start+i], sums[start+i]));
+                                                __uint_as_float(sc_p[i]), static_cast<int32_t>(sm_p[i])));
         }
     }
     if (row >= args.m_tokens) return;
