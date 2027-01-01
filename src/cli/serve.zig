@@ -1795,17 +1795,18 @@ fn runQwen4PdLocalServe(opts: Qwen4ServeOpts, pfp: []const u8, out: anytype) !vo
             }).host_headroom_bytes;
             const moe_host_est: u64 = full_moe_bytes * 2;
             const ple_ram_est: u64 = qwen4_runner.weights.estimateAutoPleRamBytes(pack_info.ple_ngram_bytes, full_moe_bytes);
+            const ss_1 = computeQwen4StreamSizingEx(&pack_info.mc, q4_max_seq, eff_kv_mode, tp_w, false, false, auto_res, c.kv_host_tokens, 1) orelse ss;
             const host_fit = resolveQwen4StreamHostFit(
                 mem_avail,
                 ple_ram_est,
                 emb_free,
                 moe_host_est,
                 c.kv_host_tokens,
-                ss.host_mirror_bytes,
+                ss_1.host_mirror_bytes *| @as(u64, tp_w),
                 stream_headroom,
                 dec_max_seqs,
             );
-            if (host_fit.allow and stream_state_bytes +| (64 * 1024 * 1024) < dec_resident_state_total) {
+            if (host_fit.allow and host_fit.max_slots >= dec_max_seqs and stream_state_bytes +| (64 * 1024 * 1024) < dec_resident_state_total) {
                 dec_kv_res_tokens = auto_res;
                 dec_state_bytes = stream_state_bytes;
                 try out.print("[hix2-pd-local] auto-enabled qsa_kvstream on decode (resident={d}tok kv_cache={s} ctx={d} TP={d} saved_mb={d})\n", .{
