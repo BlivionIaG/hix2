@@ -181,8 +181,6 @@ pub const Hi2V7Kernels = struct {
     gemv_p3tri_c6_sk16_m1_rpt2: ?hal.KernelDesc = null,
     gemv_p3tri_c17_sk16_m1_rpt2: ?hal.KernelDesc = null,
     gemv_p3tri_c18_sk16_m1_rpt2: ?hal.KernelDesc = null,
-    gemv_p3tri_exp64_c6_sk16_m1_rpt4: ?hal.KernelDesc = null,
-    gemv_p3tri_exp64_c6_sk16_m1_rpt2: ?hal.KernelDesc = null,
     gemv_p3tri_exp64_c17_sk16_m1_rpt2: ?hal.KernelDesc = null,
     gemv_plain8_dual_sk8_m1: ?hal.KernelDesc = null,
     gemm_w4nl_perm_wmma: ?hal.KernelDesc = null,
@@ -299,8 +297,6 @@ pub const Hi2V7Kernels = struct {
         const gemv_p3tri_c6_sk16_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_c6_sk16_m1_rpt2") catch null else null;
         const gemv_p3tri_c17_sk16_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_c17_sk16_m1_rpt2") catch null else null;
         const gemv_p3tri_c18_sk16_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_c18_sk16_m1_rpt2") catch null else null;
-        const gemv_p3tri_exp64_c6_sk16_m1_rpt4 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_exp64_c6_sk16_m1_rpt4") catch null else null;
-        const gemv_p3tri_exp64_c6_sk16_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_exp64_c6_sk16_m1_rpt2") catch null else null;
         const gemv_p3tri_exp64_c17_sk16_m1_rpt2 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_p3tri_exp64_c17_sk16_m1_rpt2") catch null else null;
         const gemv_plain8_dual_sk8_m1 = if (!is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_plain8_dual_sk8_m1") catch null else null;
         const moe_fwht_i8 = device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_fwht_i8") catch null;
@@ -451,8 +447,6 @@ pub const Hi2V7Kernels = struct {
             .gemv_p3tri_c6_sk16_m1_rpt2 = gemv_p3tri_c6_sk16_m1_rpt2,
             .gemv_p3tri_c17_sk16_m1_rpt2 = gemv_p3tri_c17_sk16_m1_rpt2,
             .gemv_p3tri_c18_sk16_m1_rpt2 = gemv_p3tri_c18_sk16_m1_rpt2,
-            .gemv_p3tri_exp64_c6_sk16_m1_rpt4 = gemv_p3tri_exp64_c6_sk16_m1_rpt4,
-            .gemv_p3tri_exp64_c6_sk16_m1_rpt2 = gemv_p3tri_exp64_c6_sk16_m1_rpt2,
             .gemv_p3tri_exp64_c17_sk16_m1_rpt2 = gemv_p3tri_exp64_c17_sk16_m1_rpt2,
             .gemv_plain8_dual_sk8_m1 = gemv_plain8_dual_sk8_m1,
             .moe_fwht_i8 = moe_fwht_i8,
@@ -1501,23 +1495,18 @@ pub fn launchMatmulWithScratch(
             const grid_x: u32 = mat.rows / 16;
             const prefer_sk8 = (grid_x >= cu_count * 10);
             const rpt2_ok = !is_soa and (mat.rows % 32) == 0;
-            const rpt4_ok = !is_soa and (mat.rows % 64) == 0;
             // Derive SK=16 threshold from detected CU count (zero hardcoded GPU constants).
-            const prefer_sk16_rpt4 = rpt4_ok and ((mat.rows / 64) >= cu_count);
             const prefer_sk16_rpt2 = rpt2_ok and ((mat.rows / 32) >= cu_count * 2);
-            const w3_opt: ?struct { kd: hal.KernelDesc, blk: u32, rpt: u32 } = if (prefer_sk16_rpt4 and mat.blk_k == 64 and mat.uniform_cid == 6 and k.gemv_p3tri_exp64_c6_sk16_m1_rpt4 != null)
-                .{ .kd = k.gemv_p3tri_exp64_c6_sk16_m1_rpt4.?, .blk = 512, .rpt = 4 }
-            else if (prefer_sk16_rpt2 and mat.blk_k == 0) switch (mat.uniform_cid) {
+            const w3_opt: ?struct { kd: hal.KernelDesc, blk: u32, rpt: u32 } = if (prefer_sk16_rpt2 and mat.blk_k == 0) switch (mat.uniform_cid) {
                 5 => if (k.gemv_p3tri_c5_sk16_m1_rpt2) |wk| .{ .kd = wk, .blk = 512, .rpt = 2 } else null,
                 6 => if (k.gemv_p3tri_c6_sk16_m1_rpt2) |wk| .{ .kd = wk, .blk = 512, .rpt = 2 } else null,
                 17 => if (k.gemv_p3tri_c17_sk16_m1_rpt2) |wk| .{ .kd = wk, .blk = 512, .rpt = 2 } else null,
                 18 => if (k.gemv_p3tri_c18_sk16_m1_rpt2) |wk| .{ .kd = wk, .blk = 512, .rpt = 2 } else null,
                 else => null,
-            } else if (prefer_sk16_rpt2 and mat.blk_k == 64) switch (mat.uniform_cid) {
-                6 => if (k.gemv_p3tri_exp64_c6_sk16_m1_rpt2) |wk| .{ .kd = wk, .blk = 512, .rpt = 2 } else null,
-                17 => if (k.gemv_p3tri_exp64_c17_sk16_m1_rpt2) |wk| .{ .kd = wk, .blk = 512, .rpt = 2 } else null,
-                else => null,
-            } else null;
+            } else if (prefer_sk16_rpt2 and mat.blk_k == 64 and mat.uniform_cid == 17 and k.gemv_p3tri_exp64_c17_sk16_m1_rpt2 != null)
+                .{ .kd = k.gemv_p3tri_exp64_c17_sk16_m1_rpt2.?, .blk = 512, .rpt = 2 }
+            else
+                null;
             const rpt2_opt: ?hal.KernelDesc = if (rpt2_ok and mat.blk_k == 0) switch (mat.uniform_cid) {
                 5 => k.gemv_p3tri_c5_sk8_m1_rpt2,
                 6 => k.gemv_p3tri_c6_sk8_m1_rpt2,
