@@ -2306,7 +2306,7 @@ pub const KfdAql = struct {
         };
     }
 
-    fn allocGttBuf(self: *KfdAql, dev: u32, bytes: usize, gpu_cached: bool) hal.Error!hal.GpuBuf {
+    fn allocGttBuf(self: *KfdAql, dev: u32, bytes: usize, gpu_cached: bool, map_host: bool, kind: hal.MemKind) hal.Error!hal.GpuBuf {
         if (dev >= self.num_devs) return error.InvalidGpu;
         const aligned = (@max(bytes, 4096) + 0xfff) & ~@as(usize, 0xfff);
         const va = try reserveAlignedVa2M(self.devs[dev].ap, aligned);
@@ -2315,10 +2315,11 @@ pub const KfdAql = struct {
             KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE |
             KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE |
             (if (!gpu_cached) (KFD_IOC_ALLOC_MEM_FLAGS_COHERENT | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED) else 0);
-        const kind: hal.MemKind = if (gpu_cached) .host_gpu_cached else .host_pinned;
         // Map gpu_cached GTT BOs read-only on host so immutable weights remain CPU-readable
         // without risking non-coherent CPU writes; copyH2D routes gpu_cached via GPU blit.
-        return self.allocKfdGpuBuf(dev, va, aligned, flags, 0, true, !gpu_cached, kind, false, gpu_cached);
+        // APU `.device_cached` passes map_host=false so callers expecting discrete-VRAM semantics
+        // (host_ptr == null -> GPU blit) never @memset/@memcpy a PROT_READ mapping.
+        return self.allocKfdGpuBuf(dev, va, aligned, flags, 0, map_host, map_host and !gpu_cached, kind, false, gpu_cached);
     }
 
     fn allocMemInternal(self: *KfdAql, dev: u32, bytes: usize, kind: hal.MemKind) hal.Error!hal.GpuBuf {
@@ -2327,15 +2328,17 @@ pub const KfdAql = struct {
         const aligned = (@max(bytes, 4096) + 0xfff) & ~@as(usize, 0xfff);
 
         if (kind == .host_pinned or kind == .host_gpu_cached) {
-            return self.allocGttBuf(dev, bytes, kind == .host_gpu_cached);
+            return self.allocGttBuf(dev, bytes, kind == .host_gpu_cached, true, kind);
         }
 
         // Unified-GTT APUs expose a tiny carveout (`mem_info_vram_total << gtt_total`).
         // Route device allocations straight into GTT so models larger than the carveout
-        // fit natively. Keep `.device_cached` read-only on host (H2D routes via blit) and
-        // `.host_vram_bar` / `.device_uncached` host-RW coherent (so module load writes work).
+        // fit natively. Leave `.device_cached` unmapped on host (host_ptr=null, H2D/D2H
+        // via blit, matching discrete VRAM) and map `.host_vram_bar` / `.device_uncached`
+        // host-RW coherent (so module load writes and host-mapped ring buffers work).
         if (d.topo.is_apu) {
-            return self.allocGttBuf(dev, bytes, kind == .device_cached);
+            const gpu_cached = kind == .device_cached;
+            return self.allocGttBuf(dev, bytes, gpu_cached, !gpu_cached, kind);
         }
 
         // VRAM allocation (device_cached, device_uncached, or host_vram_bar)
