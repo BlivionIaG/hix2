@@ -1676,8 +1676,10 @@ __device__ __forceinline__ void lfm3_mega_b1_gemv_f16(
 } // namespace
 
 // Persistent B=1 Decode Megakernel: grid=(mega_ctas, 1, 1), block=(256, 1, 1).
-extern "C" __global__ __launch_bounds__(256)
-void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
+// LowCuWpr1=true uses 1 wave/row (zero per-row CTA barriers) for out_proj, qkv+gate, o_proj, w2
+// when mega_ctas * 64 <= hidden (every wave gets >= 8 full rows).
+template <bool LowCuWpr1>
+__device__ __forceinline__ void lfm3_decode_mega_b1_f16_impl(Hix2Lfm3DecodeMegaArgs a) {
     G_CPTR(Hix2Lfm3MegaState) st = reinterpret_cast<G_CPTR(Hix2Lfm3MegaState)>(hix2_uniform_u64<false>(a.state_va));
     G_CPTR(Hix2Lfm3MegaLayerDesc) layers = reinterpret_cast<G_CPTR(Hix2Lfm3MegaLayerDesc)>(st->layers_va);
     G_CPTR(Hix2Lfm3SeqDesc) dsc = reinterpret_cast<G_CPTR(Hix2Lfm3SeqDesc)>(a.seq_desc_va);
@@ -1760,7 +1762,11 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
                 if (tid < nv4_h) s_x[tid] = t4[tid];
                 hix2_kir::kir_lds_barrier();
             }
-            lfm3_mega_b1_gemv_f16<8u>(s_x, l.out_proj, st->ao_va, hidden, hidden, cta, mega_ctas, wave, lane, s_red);
+            if constexpr (LowCuWpr1) {
+                lfm3_mega_b1_gemv_f16<1u>(s_x, l.out_proj, st->ao_va, hidden, hidden, cta, mega_ctas, wave, lane, s_red);
+            } else {
+                lfm3_mega_b1_gemv_f16<8u>(s_x, l.out_proj, st->ao_va, hidden, hidden, cta, mega_ctas, wave, lane, s_red);
+            }
             mega_sync();
             if (hix2_mega_sync_aborted(s_gen)) return;
 
@@ -1777,8 +1783,39 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
             const uint32_t qd = st->n_q * st->head_dim;
             const uint32_t kd = st->n_kv * st->head_dim;
             const uint32_t tot_rows = qd + 2u * kd + st->n_q;
-            // Use 4 waves per row (2 rows/CTA) with uniform CTA loop bounds for barrier safety
-            {
+            if constexpr (LowCuWpr1) {
+                for (uint32_t r = global_wave; r < tot_rows; r += total_waves) {
+                    uint64_t w_base = l.q_proj;
+                    uint64_t o_base = st->qb_va;
+                    uint32_t rr = r;
+                    if (rr >= qd + 2u * kd) {
+                        w_base = l.gate_proj;
+                        o_base = st->gate_va;
+                        rr -= (qd + 2u * kd);
+                    } else if (rr >= qd + kd) {
+                        w_base = l.v_proj;
+                        o_base = st->vb_va;
+                        rr -= (qd + kd);
+                    } else if (rr >= qd) {
+                        w_base = l.k_proj;
+                        o_base = st->kb_va;
+                        rr -= qd;
+                    }
+                    G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(w_base) + static_cast<uint64_t>(rr) * nv4_h;
+                    float s0 = 0.0f, s1 = 0.0f;
+                    uint32_t p = 0u;
+                    for (; p + 64u <= nv4_h; p += 64u) {
+                        const uint4 wv0 = lfm3_mega_load_u4_slc(&w4[p + lane]);
+                        const uint4 wv1 = lfm3_mega_load_u4_slc(&w4[p + lane + 32u]);
+                        hix2_dot_u4_pair_f16(s_x[p + lane], wv0, s0, s_x[p + lane + 32u], wv1, s1);
+                    }
+                    for (; p + lane < nv4_h; p += 32u) {
+                        s0 = lfm3_mega_dot_u4(s_x[p + lane], lfm3_mega_load_u4_slc(&w4[p + lane]), s0);
+                    }
+                    const float tot = hix2_wave_sum_f32(s0 + s1);
+                    if (lane == 0u) reinterpret_cast<G_PTR(uint16_t)>(o_base)[rr] = hix2_f2h_bits(tot);
+                }
+            } else {
                 const uint32_t half_cta = wave >> 2;
                 const uint32_t w_in = wave & 3u;
                 const uint32_t th = mega_ctas * 2u;
@@ -1904,7 +1941,11 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
                 if (tid < nv4_h) s_x[tid] = a4[tid];
                 hix2_kir::kir_lds_barrier();
             }
-            lfm3_mega_b1_gemv_f16<8u>(s_x, l.o_proj, st->t1_va, hidden, hidden, cta, mega_ctas, wave, lane, s_red);
+            if constexpr (LowCuWpr1) {
+                lfm3_mega_b1_gemv_f16<1u>(s_x, l.o_proj, st->t1_va, hidden, hidden, cta, mega_ctas, wave, lane, s_red);
+            } else {
+                lfm3_mega_b1_gemv_f16<8u>(s_x, l.o_proj, st->t1_va, hidden, hidden, cta, mega_ctas, wave, lane, s_red);
+            }
             mega_sync();
             if (hix2_mega_sync_aborted(s_gen)) return;
 
@@ -1955,7 +1996,11 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
             for (uint32_t i = tid; i < nv4_i; i += 256u) s_x[i] = ms4[i];
             hix2_kir::kir_lds_barrier();
         }
-        lfm3_mega_b1_gemv_f16<8u>(s_x, l.w2, st->t1_va, hidden, inter, cta, mega_ctas, wave, lane, s_red);
+        if constexpr (LowCuWpr1) {
+            lfm3_mega_b1_gemv_f16<1u>(s_x, l.w2, st->t1_va, hidden, inter, cta, mega_ctas, wave, lane, s_red);
+        } else {
+            lfm3_mega_b1_gemv_f16<8u>(s_x, l.w2, st->t1_va, hidden, inter, cta, mega_ctas, wave, lane, s_red);
+        }
         mega_sync();
         if (hix2_mega_sync_aborted(s_gen)) return;
 
@@ -2061,6 +2106,16 @@ void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
             reinterpret_cast<G_PTR(uint32_t)>(st->out_tok_va)[0] = gi;
         }
     }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_lfm3_decode_mega_b1_f16(Hix2Lfm3DecodeMegaArgs a) {
+    lfm3_decode_mega_b1_f16_impl<false>(a);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_lfm3_decode_mega_b1_wpr1_f16(Hix2Lfm3DecodeMegaArgs a) {
+    lfm3_decode_mega_b1_f16_impl<true>(a);
 }
 
 // Persistent Batched Decode Megakernel (B = 2..16): grid=(mega_ctas, 1, 1), block=(256, 1, 1).

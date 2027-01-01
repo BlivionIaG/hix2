@@ -183,6 +183,7 @@ pub const Kernels = struct {
     attn_d1_split: ?hal.KernelDesc = null,
     mlp_swiglu_gemm: ?hal.KernelDesc,
     decode_mega_b1: ?hal.KernelDesc,
+    decode_mega_b1_wpr1: ?hal.KernelDesc = null,
     decode_mega_b1_hi4v2: ?hal.KernelDesc = null,
     quant_rows_i8: ?hal.KernelDesc = null,
     decode_mega_b4: ?hal.KernelDesc,
@@ -259,6 +260,7 @@ pub fn loadKernels(allocator: std.mem.Allocator, io: std.Io, device: hal.DeviceH
         .attn_d1_split = "hix2_lfm3_attn_d1_split_f16",
         .mlp_swiglu_gemm = "hix2_lfm3_mlp_swiglu_gemm_64x64",
         .decode_mega_b1 = "hix2_lfm3_decode_mega_b1_f16",
+        .decode_mega_b1_wpr1 = "hix2_lfm3_decode_mega_b1_wpr1_f16",
         .decode_mega_b1_hi4v2 = "hix2_lfm3_decode_mega_b1_hi4v2",
         .quant_rows_i8 = "hix2_lfm3_quant_rows_i8",
         .decode_mega_b4 = "hix2_lfm3_decode_mega_b4_f16",
@@ -1302,7 +1304,11 @@ pub const Runner = struct {
             r.is_rdna3 = hal.isRdna3PlusGfxTarget(gpu.gfx_target);
             const simd_per_cu = @max(@as(u32, 1), gpu.simd_per_cu);
             const cu_count = @max(@as(u32, 1), gpu.simd_count / simd_per_cu);
-            const res_b1 = maxResidentCtasWithSgpr(gpu, 256, 0, k.decode_mega_b1.?);
+            const b1_res_kern = if (cu_count * 2 * 64 <= C.hidden and k.decode_mega_b1_wpr1 != null)
+                k.decode_mega_b1_wpr1.?
+            else
+                k.decode_mega_b1.?;
+            const res_b1 = maxResidentCtasWithSgpr(gpu, 256, 0, b1_res_kern);
             const res_b4 = maxResidentCtasWithSgpr(gpu, 256, 0, k.decode_mega_b4.?);
             const res_batch = maxResidentCtasWithSgpr(gpu, 256, 0, k.decode_mega_batch.?);
             var ctas_b1 = @min(@min(cu_count * 2, res_b1), mega_max_ctas);
@@ -3030,8 +3036,11 @@ pub const Runner = struct {
             args.start_pos[i] = r.start_pos;
             if (i < in_toks.len) args.in_tok[i] = in_toks[i];
         }
+        const use_wpr1 = (refs.len == 1 and !use_hi4_mega and self.mega_ctas_b1 * 64 <= C.hidden and self.k.decode_mega_b1_wpr1 != null);
         const kern = if (use_hi4_mega)
             self.k.decode_mega_b1_hi4v2.?
+        else if (use_wpr1)
+            self.k.decode_mega_b1_wpr1.?
         else
             (if (refs.len == 1) self.k.decode_mega_b1 else if (refs.len <= 4) self.k.decode_mega_b4 else self.k.decode_mega_batch).?;
         const ctas = if (use_hi4_mega)
