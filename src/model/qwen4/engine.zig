@@ -4186,7 +4186,12 @@ pub const Qwen4Engine = struct {
                         .sampling = sl.sampling,
                     };
                 }
+                const sync_t0 = monotonicNsNow();
                 try mt.syncBatchStep(self, mtp_cands[0..inf.n_cands]);
+                if (inf.pf_toks_this_step == 0 and inf.n_decode >= 2 and step_ns > 0) {
+                    const ar_total_ns = step_ns + @max(@as(i128, 0), monotonicNsNow() - sync_t0);
+                    mt.batch_cost_guard.observeArAndLog(inf.n_decode, ar_total_ns, inf.n_decode);
+                }
             }
         }
         self.finishStepTelemetry();

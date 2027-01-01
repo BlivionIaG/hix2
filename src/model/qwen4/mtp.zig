@@ -867,6 +867,7 @@ pub const MtpRuntime = struct {
     mega_eligible: bool = false,
     force_k0_verify: bool = false,
     batch_spec_enabled: bool = true,
+    batch_cost_guard: mtp_core.BatchSpecCostGuard = .{},
     max_draft_cap: u32 = MAX_MTP_DRAFT,
     max_verify_rows_cap: usize = MAX_VERIFY_ROWS,
     bank_sync: spec.driver.BankSyncState = .{},
@@ -5425,7 +5426,11 @@ pub const MtpRuntime = struct {
         if (cands.len >= 3 and engine.rankAt(0).k.is_metal) {
             return false;
         }
+        if (self.batch_cost_guard.shouldBypass(cands.len)) {
+            return false;
+        }
         try self.drainAsyncPrefill(engine);
+        const spec_t0_ns: i128 = @intCast(util.common.nowNs());
         const B: usize = cands.len;
         const w: usize = @intCast(engine.tp_world);
         const mc = &engine.w.mc;
@@ -6016,6 +6021,7 @@ pub const MtpRuntime = struct {
                 try spec.driver.maybeCaptureRadixSnapshot(engine, bw.sl, bw.pos_before, bw.sl.processed_pos);
             }
         }
+        self.batch_cost_guard.observeSpecAndLog(B, @as(i128, @intCast(util.common.nowNs())) - spec_t0_ns, total_commit_toks);
         return true;
     }
 };
