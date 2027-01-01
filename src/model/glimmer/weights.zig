@@ -611,12 +611,12 @@ fn loadHi2V7FromSafetensorsDir(
         },
     }
 
-    return try hi2_v7_loader.uploadHi2V7Blob(device, arena, blob_buf, .{
+    return try hi2_v7_loader.uploadHi2V7BlobEx(device, arena, blob_buf, .{
         .qad_scale_mult = sm_slice,
         .draft_scale = ds_slice,
         .draft_zp = dz_slice,
         .inv_col_scale = ics_slice,
-    }, out_rows, out_cols);
+    }, out_rows, out_cols, shard == .col);
 }
 
 fn loadStMat(

@@ -368,6 +368,10 @@ pub const OutlierStrip = struct {
     scale: []const u16, // f16 bits per row
 
     pub fn validate(self: OutlierStrip, rows: u32, cols: u32) !void {
+        return self.validateEx(rows, cols, false);
+    }
+
+    pub fn validateEx(self: OutlierStrip, rows: u32, cols: u32, allow_dup_zero_w: bool) !void {
         try validateKOut(self.k_out, cols);
         if (self.k_out == 0) {
             if (self.idx.len != 0 or self.w.len != 0 or self.scale.len != 0) {
@@ -381,9 +385,20 @@ pub const OutlierStrip = struct {
         {
             return error.InvalidOutlierStripShape;
         }
+        var seen_pad = false;
         for (self.idx, 0..) |col, i| {
             if (col >= cols) return error.InvalidOutlierStripIndex;
-            if (i > 0 and col <= self.idx[i - 1]) return error.InvalidOutlierStripIndex;
+            if (i > 0) {
+                if (col <= self.idx[i - 1]) {
+                    if (!allow_dup_zero_w or col != self.idx[0]) return error.InvalidOutlierStripIndex;
+                    for (0..rows) |r| {
+                        if (self.w[r * self.k_out + i] != 0) return error.InvalidOutlierStripIndex;
+                    }
+                    seen_pad = true;
+                } else if (seen_pad) {
+                    return error.InvalidOutlierStripIndex;
+                }
+            }
         }
         for (self.w) |qv| {
             if (qv == -128) return error.InvalidPlain8Sentinel;
@@ -990,7 +1005,7 @@ fn sliceHi2V7BlobKShardImpl(
         }
     }
 
-    _ = try parseBlob(out.buf);
+    _ = try parseBlobEx(out.buf, pad_outliers);
     return out.buf;
 }
 
@@ -1146,6 +1161,12 @@ const SectionTracker = struct {
 
 /// Parses and validates a complete 64-byte-aligned `HI2BLOB7` buffer.
 pub fn parseBlob(buf: []const u8) !Hi2V7BlobView {
+    return parseBlobEx(buf, false);
+}
+
+/// Like `parseBlob`, optionally permitting trailing zero-weight duplicate `out_idx[0]`
+/// padding slots produced by `sliceHi2V7BlobKShardPadded`.
+pub fn parseBlobEx(buf: []const u8, allow_dup_zero_w: bool) !Hi2V7BlobView {
     if (buf.len < @sizeOf(Hi2V7BlobHeader)) return error.TruncatedHi2V7Blob;
     if ((@intFromPtr(buf.ptr) & 7) != 0) return error.UnalignedBlobBase;
     var hdr: Hi2V7BlobHeader = undefined;
@@ -1193,7 +1214,7 @@ pub fn parseBlob(buf: []const u8) !Hi2V7BlobView {
             .w = out_w,
             .scale = out_scale,
         };
-        try full_strip.validate(@intCast(total_rows), hdr.k_pad);
+        try full_strip.validateEx(@intCast(total_rows), hdr.k_pad, allow_dup_zero_w);
     }
 
     var cb3_words: ?[4]u32 = null;
@@ -2420,8 +2441,9 @@ test "HI2BLOB7 k_shard rejects invalid remaining outlier strip width and odd rot
     defer allocator.free(kp0);
     const kp1 = try sliceHi2V7BlobKShardPadded(allocator, blob_p, 128, 128);
     defer allocator.free(kp1);
-    const kp0_v = try parseBlob(kp0);
-    const kp1_v = try parseBlob(kp1);
+    const kp0_v = try parseBlobEx(kp0, true);
+    const kp1_v = try parseBlobEx(kp1, true);
+    try std.testing.expectError(error.InvalidOutlierStripIndex, parseBlob(kp0));
     try std.testing.expectEqual(@as(u16, 4), kp0_v.hdr.k_out);
     try std.testing.expectEqualSlices(u16, &.{ 5, 19, 63, 5 }, kp0_v.out_idx);
     try std.testing.expectEqual(@as(i8, 0), kp0_v.out_w[3]);
