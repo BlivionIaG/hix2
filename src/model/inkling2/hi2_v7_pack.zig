@@ -348,13 +348,16 @@ pub const GroupedV7Scratch = struct {
     cta_info_bytes: usize = 0,
 };
 
-/// Dispatches an entire routed-expert MoE layer on Metal 4 using the shared
-/// model-agnostic grouped `hi2_v7.metal` kernels with ZERO host round-trips:
-/// - Prefill (`pairs >= 64`): `moe_fwht_i8` -> `moe_sort_tiles_1cta` -> NAX `bm64` (or `bm16`) `w13`
+/// Dispatches an entire routed-expert MoE layer on Metal 4 or HIP using the shared
+/// model-agnostic grouped `hi2_v7` kernels with ZERO host round-trips:
+/// - Metal Prefill (`pairs >= 64`): `moe_fwht_i8` -> `moe_sort_tiles_1cta` -> NAX `bm64` (or `bm16`) `w13`
 ///   -> `softcapped_swiglu_f16` -> `moe_fwht_i8` -> NAX `bm64` (or `bm16`) `w2_unrot128`.
-/// - Decode (`pairs < 64`): `moe_fwht_i8` -> `moe_gemv_pair[_f32]`
-///   -> `softcapped_swiglu_f16` -> `moe_fwht_i8` -> `moe_gemv_pair_unrot128`.
-pub fn canUseGroupedMoeV7Metal(
+/// - Metal Decode (`pairs < 64`): `moe_fwht_i8` -> `moe_gemv_pair[_f32]`
+///   -> `softcapped_swiglu_f16` -> `moe_fwht_i8` -> `moe_gemv_pair_unrot128` (`block=512`).
+/// - HIP (EP-safe, skips `desc_va == 0` by zeroing `out_va` in-kernel):
+///   `moe_fwht_i8` -> `moe_gemv_pair[_sk4[_p3tri]]` -> `softcapped_swiglu_f16`
+///   -> `moe_fwht_i8` -> `moe_gemv_pair_unrot128[_p3tri]` (`block=1024`).
+pub fn canUseGroupedMoeV7(
     k: hi2_v7_loader.Hi2V7Kernels,
     w13_mats: []const hi2_v7_loader.Hi2V7Mat,
     w2_mats: []const hi2_v7_loader.Hi2V7Mat,
@@ -363,25 +366,55 @@ pub fn canUseGroupedMoeV7Metal(
     hidden_size: u32,
     inter_size: u32,
 ) bool {
-    if (!k.is_metal or w13_tbl_va == 0 or w2_tbl_va == 0) return false;
+    if (w13_tbl_va == 0 or w2_tbl_va == 0) return false;
     if (k.moe_fwht_i8 == null or k.moe_gemv_pair == null or k.moe_gemv_pair_unrot128 == null) return false;
     if (w13_mats.len == 0 or w13_mats.len != w2_mats.len or w13_mats.len > 512) return false;
     if ((hidden_size & 127) != 0 or (inter_size & 127) != 0) return false;
+    var owned_w13: usize = 0;
     for (w13_mats) |m| {
-        if (m.desc_va == 0 or !hi2_v7_loader.isGpuDirectCodec(m.uniform_cid)) return false;
+        if (m.desc_va == 0) {
+            // Metal shaders do not skip zeroed EP entries yet; HIP kernels zero out_va and return.
+            if (k.is_metal) return false;
+            continue;
+        }
+        owned_w13 += 1;
+        if (!hi2_v7_loader.isGpuDirectCodec(m.uniform_cid)) return false;
         if ((m.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0 or m.col_off != 0) return false;
         if (m.rot_in > 128 or m.rot_out != 1 or m.blk_k != 0) return false;
     }
+    var owned_w2: usize = 0;
     for (w2_mats) |m| {
-        if (m.desc_va == 0 or !hi2_v7_loader.isGpuDirectCodec(m.uniform_cid)) return false;
+        if (m.desc_va == 0) {
+            if (k.is_metal) return false;
+            continue;
+        }
+        owned_w2 += 1;
+        if (!hi2_v7_loader.isGpuDirectCodec(m.uniform_cid)) return false;
         if ((m.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0 or m.col_off != 0) return false;
         if (m.rot_in > 128 or m.rot_out != 128 or m.blk_k != 0 or m.k_out != 0) return false;
         if ((m.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0 and m.post_unrot_scale_va == 0) return false;
     }
+    return owned_w13 > 0 and owned_w2 > 0;
+}
+
+pub fn canUseGroupedMoeV7AllLayers(
+    k: hi2_v7_loader.Hi2V7Kernels,
+    w13_layers: anytype,
+    w2_layers: anytype,
+    w13_tbl_vas: []const u64,
+    w2_tbl_vas: []const u64,
+    hidden_size: u32,
+    inter_size: u32,
+) bool {
+    if (w13_layers.len == 0 or w13_layers.len != w2_layers.len or
+        w13_layers.len != w13_tbl_vas.len or w13_layers.len != w2_tbl_vas.len) return false;
+    for (w13_layers, w2_layers, w13_tbl_vas, w2_tbl_vas) |w13, w2, t13, t2| {
+        if (!canUseGroupedMoeV7(k, w13, w2, t13, t2, hidden_size, inter_size)) return false;
+    }
     return true;
 }
 
-pub fn dispatchMoeExpertsV7GroupedMetal(
+pub fn dispatchMoeExpertsV7Grouped(
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
     k: hi2_v7_loader.Hi2V7Kernels,
@@ -426,6 +459,7 @@ pub fn dispatchMoeExpertsV7GroupedMetal(
     try device.submitKernelEx(q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13), null, first_opts);
 
     const nax_codecs_ok: bool = blk: {
+        if (!k.is_metal) break :blk false;
         for (w13_mats) |m| {
             if (m.uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID) break :blk false;
         }
@@ -503,16 +537,35 @@ pub fn dispatchMoeExpertsV7GroupedMetal(
             .pad0 = 0,
         };
         const w13_f32_ok: bool = blk: {
-            if (k.moe_gemv_pair_f32 == null) break :blk false;
+            if (!k.is_metal or k.moe_gemv_pair_f32 == null) break :blk false;
             for (w13_mats) |m13| {
+                if (m13.desc_va == 0) continue;
                 if ((m13.flags & abi.HIX2_HI2V7_FLAG_SOA) != 0 or m13.blk_k != 0) break :blk false;
                 const c = m13.uniform_cid;
                 if (!(c == 9 or c == 10 or c == 17 or c == 18 or c == 38 or c == abi.HIX2_HI2V7_CID_PLAIN8)) break :blk false;
             }
             break :blk true;
         };
-        if (w13_f32_ok) {
-            try device.submitKernelEx(q, k.moe_gemv_pair_f32.?, .{ (2 * inter_size) / 16, pairs, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w13_gv), null, pipe_opts);
+        const p3tri_gemv_w13_ok: bool = blk: {
+            if (k.is_metal or k.moe_gemv_pair_sk4_p3tri == null) break :blk false;
+            for (w13_mats) |m13| {
+                if (m13.desc_va == 0) continue;
+                if (m13.blk_k != 0 and m13.exp_u4_va != 0) break :blk false;
+                const c = m13.uniform_cid;
+                if (!(c == 5 or c == 6 or c == 9 or c == 10 or c == 17 or c == 18 or c == 38 or c == abi.HIX2_HI2V7_CID_PLAIN8)) break :blk false;
+            }
+            break :blk true;
+        };
+        if (k.is_metal) {
+            if (w13_f32_ok) {
+                try device.submitKernelEx(q, k.moe_gemv_pair_f32.?, .{ (2 * inter_size) / 16, pairs, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&w13_gv), null, pipe_opts);
+            } else {
+                try device.submitKernelEx(q, k.moe_gemv_pair.?, .{ (2 * inter_size) / 64, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_gv), null, pipe_opts);
+            }
+        } else if (p3tri_gemv_w13_ok) {
+            try device.submitKernelEx(q, k.moe_gemv_pair_sk4_p3tri.?, .{ (2 * inter_size) / 16, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_gv), null, pipe_opts);
+        } else if (k.moe_gemv_pair_sk4) |k_sk4| {
+            try device.submitKernelEx(q, k_sk4, .{ (2 * inter_size) / 16, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_gv), null, pipe_opts);
         } else {
             try device.submitKernelEx(q, k.moe_gemv_pair.?, .{ (2 * inter_size) / 64, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_gv), null, pipe_opts);
         }
@@ -594,8 +647,20 @@ pub fn dispatchMoeExpertsV7GroupedMetal(
             .pad0 = 0,
         };
         // hix2_qwen4_hi2v7_moe_gemv_pair_unrot128 requires block = 8 * sk * 32 (sk >= 1 => >= 256);
-        // block=512 (sk=2) covers all 8 rt_local tiles AND enables the Metal FP32-FMA fast path.
-        try device.submitKernelEx(q, k.moe_gemv_pair_unrot128.?, .{ hidden_size / 128, pairs, 1 }, .{ 512, 1, 1 }, 0, std.mem.asBytes(&w2_gv), null, pipe_opts);
+        // Metal uses block=512 (sk=2), HIP uses block=1024 (sk=4) matching qwen4.
+        const p3tri_gemv_w2_ok: bool = blk: {
+            if (k.is_metal or k.moe_gemv_pair_unrot128_p3tri == null) break :blk false;
+            for (w2_mats) |m2| {
+                if (m2.desc_va == 0) continue;
+                if (m2.blk_k != 0 and m2.exp_u4_va != 0) break :blk false;
+                const c = m2.uniform_cid;
+                if (!(c == 5 or c == 6 or c == 9 or c == 10 or c == 17 or c == 18 or c == 38 or c == abi.HIX2_HI2V7_CID_PLAIN8)) break :blk false;
+            }
+            break :blk true;
+        };
+        const w2_kern = if (p3tri_gemv_w2_ok) k.moe_gemv_pair_unrot128_p3tri.? else k.moe_gemv_pair_unrot128.?;
+        const w2_block_x: u32 = if (k.is_metal) 512 else 1024;
+        try device.submitKernelEx(q, w2_kern, .{ hidden_size / 128, pairs, 1 }, .{ w2_block_x, 1, 1 }, 0, std.mem.asBytes(&w2_gv), null, pipe_opts);
     }
 }
 
@@ -2637,7 +2702,7 @@ test "inkling2 hi2_v7_pack diagnostics, EP ownership partitioning, and zero-guar
         }
     }
 
-    // canUseGroupedMoeV7Metal rejects zeroed (unowned EP) descriptor entries.
+    // canUseGroupedMoeV7 rejects zeroed EP entries on Metal, accepts partial EP on HIP, and rejects all-zero.
     var fake_k = std.mem.zeroes(hi2_v7_loader.Hi2V7Kernels);
     fake_k.is_metal = true;
     fake_k.moe_fwht_i8 = std.mem.zeroes(hal.KernelDesc);
@@ -2663,8 +2728,12 @@ test "inkling2 hi2_v7_pack diagnostics, EP ownership partitioning, and zero-guar
     valid_w2.rot_out = 128;
     var unowned = valid_mat;
     unowned.desc_va = 0;
-    try std.testing.expect(canUseGroupedMoeV7Metal(fake_k, &.{valid_mat}, &.{valid_w2}, 0x4000, 0x5000, 128, 128));
-    try std.testing.expect(!canUseGroupedMoeV7Metal(fake_k, &.{unowned}, &.{valid_w2}, 0x4000, 0x5000, 128, 128));
+    try std.testing.expect(canUseGroupedMoeV7(fake_k, &.{valid_mat}, &.{valid_w2}, 0x4000, 0x5000, 128, 128));
+    try std.testing.expect(!canUseGroupedMoeV7(fake_k, &.{unowned}, &.{valid_w2}, 0x4000, 0x5000, 128, 128));
+    var hip_k = fake_k;
+    hip_k.is_metal = false;
+    try std.testing.expect(canUseGroupedMoeV7(hip_k, &.{ valid_mat, unowned }, &.{ valid_w2, unowned }, 0x4000, 0x5000, 128, 128));
+    try std.testing.expect(!canUseGroupedMoeV7(hip_k, &.{unowned}, &.{unowned}, 0x4000, 0x5000, 128, 128));
 
     // dispatchMoeExpertsV7 under TP=2 zeros exp_outs_va once with first_opts even when rank owns 0 pairs.
     const MockHal = struct {

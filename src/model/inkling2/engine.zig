@@ -639,6 +639,8 @@ pub const ContinuousBatchEngine = struct {
         }
 
         var p_ws = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m);
+        p_ws.enable_graphs = ec.enable_graphs;
+        p_ws.enforce_zero_eager_decode = ec.enforce_zero_eager_decode;
         errdefer p_ws.deinit(device);
 
         var b_ws = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &m, ec.max_active_seqs);
@@ -1232,6 +1234,8 @@ pub const ContinuousBatchEngine = struct {
         }
 
         var p_ws = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m);
+        p_ws.enable_graphs = ec.enable_graphs;
+        p_ws.enforce_zero_eager_decode = ec.enforce_zero_eager_decode;
         errdefer p_ws.deinit(device);
 
         var b_ws = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &m, ec.max_active_seqs);
@@ -1339,6 +1343,8 @@ pub const ContinuousBatchEngine = struct {
         }
 
         var p_ws0 = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m0);
+        p_ws0.enable_graphs = ec.enable_graphs;
+        p_ws0.enforce_zero_eager_decode = ec.enforce_zero_eager_decode;
         errdefer p_ws0.deinit(device);
 
         var b_ws0 = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &m0, ec.max_active_seqs);
@@ -1403,6 +1409,8 @@ pub const ContinuousBatchEngine = struct {
             try attachHi2V7Runtime(&tp.models[r], tp.kernels[r], tp.group.zero_u32[r]);
 
             tp.workspaces[r] = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &tp.models[r]);
+            tp.workspaces[r].enable_graphs = ec.enable_graphs;
+            tp.workspaces[r].enforce_zero_eager_decode = ec.enforce_zero_eager_decode;
             ws_init = r + 1;
 
             tp.b_workspaces[r] = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &tp.models[r], ec.max_active_seqs);
@@ -4112,7 +4120,14 @@ pub const ContinuousBatchEngine = struct {
             try self.syncAllPagerTables();
             var h = try self.gatherExecHandles(false);
 
-            var all_can_spec = self.enable_dspark and !self.b_ws.enforce_zero_eager_decode and
+            var any_pager = self.m.hasExpertPager();
+            if (self.tp) |tp_rt| {
+                for (1..tp_rt.world) |r| {
+                    if (tp_rt.models[r].hasExpertPager()) any_pager = true;
+                }
+            }
+            var all_can_spec = self.enable_dspark and
+                (!self.b_ws.enforce_zero_eager_decode or (!any_pager and self.p_ws.enable_graphs)) and
                 (n_dec <= 3) and (self.dm != null) and (self.dk != null) and
                 (self.p3_k.batch_copy_u32 != null);
             if (all_can_spec and n_dec == 1) {

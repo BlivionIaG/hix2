@@ -6280,8 +6280,9 @@ pub fn validateInkling2SpeculatorMode(mode: continuous_batch.SpeculatorMode) !vo
 pub fn resolveInkling2ServeSpeculatorMode(
     requested: continuous_batch.SpeculatorMode,
     enforce_zero_eager_decode: bool,
+    has_verifier_graphs: bool,
 ) continuous_batch.SpeculatorMode {
-    if (enforce_zero_eager_decode) return .none;
+    if (enforce_zero_eager_decode and !has_verifier_graphs) return .none;
     return requested;
 }
 
@@ -6716,7 +6717,7 @@ fn runInkling2ServeOrLoopbackImpl(opts: Inkling2ServeOpts, out: anytype) !void {
         try out.print("Error: --speculator {s} is not yet supported on Inkling-2-Mini (use auto, dspark, or none)\n", .{@tagName(c.speculator_mode)});
         return error.UnsupportedSpeculator;
     };
-    const effective_spec_mode = resolveInkling2ServeSpeculatorMode(c.speculator_mode, true);
+    const effective_spec_mode = resolveInkling2ServeSpeculatorMode(c.speculator_mode, c.topo.backend != .metal, c.topo.backend != .metal);
     if (c.speculator_mode == .solospec) {
         const ss_dir = c.solospec_adapter_spec orelse {
             try out.print("Error: --speculator solospec requires --solospec-adapter <dir>\n", .{});
@@ -6906,8 +6907,8 @@ fn runInkling2ServeOrLoopbackImpl(opts: Inkling2ServeOpts, out: anytype) !void {
         .speculator_mode = effective_spec_mode,
         .vcn_mode = .auto,
         .enable_megakernel = (c.steer_file == null and c.topo.backend != .metal and !is_v7_pack),
-        .enable_graphs = (c.topo.backend != .metal and !is_v7_pack),
-        .enforce_zero_eager_decode = (c.topo.backend != .metal and !is_v7_pack),
+        .enable_graphs = (c.topo.backend != .metal),
+        .enforce_zero_eager_decode = (c.topo.backend != .metal),
         .max_active_seqs = c.max_active_seqs,
         .max_snapshots = if (avail_budget <= 12 * @as(u64, 1024 * 1024 * 1024)) 4 else continuous_batch.DEFAULT_MAX_SNAPSHOTS,
         .prefill_chunk = ink_prefill_chunk,
@@ -8675,9 +8676,12 @@ test "resolveInkling2PlacementPlan fits 8GiB TP=4 resident and TP=2 offload with
     const occ_zero = resolveInkling2PlacementPlanWithBudget(pack, mc, 4, 32 * gib, 0.94, 0, .int8_per32, .none, 8, null, true, null, null, 0);
     try std.testing.expect(!occ_zero.offload.can_fit);
 
-    try std.testing.expectEqual(continuous_batch.SpeculatorMode.none, resolveInkling2ServeSpeculatorMode(.auto, true));
-    try std.testing.expectEqual(continuous_batch.SpeculatorMode.none, resolveInkling2ServeSpeculatorMode(.dspark, true));
-    try std.testing.expectEqual(continuous_batch.SpeculatorMode.auto, resolveInkling2ServeSpeculatorMode(.auto, false));
+    try std.testing.expectEqual(continuous_batch.SpeculatorMode.auto, resolveInkling2ServeSpeculatorMode(.auto, true, true));
+    try std.testing.expectEqual(continuous_batch.SpeculatorMode.dspark, resolveInkling2ServeSpeculatorMode(.dspark, true, true));
+    try std.testing.expectEqual(continuous_batch.SpeculatorMode.none, resolveInkling2ServeSpeculatorMode(.none, true, true));
+    try std.testing.expectEqual(continuous_batch.SpeculatorMode.none, resolveInkling2ServeSpeculatorMode(.auto, true, false));
+    try std.testing.expectEqual(continuous_batch.SpeculatorMode.none, resolveInkling2ServeSpeculatorMode(.dspark, true, false));
+    try std.testing.expectEqual(continuous_batch.SpeculatorMode.auto, resolveInkling2ServeSpeculatorMode(.auto, false, false));
     try validateInkling2SpeculatorMode(.auto);
     try validateInkling2SpeculatorMode(.dspark);
     try validateInkling2SpeculatorMode(.none);
