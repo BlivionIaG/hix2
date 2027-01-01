@@ -99,7 +99,7 @@ fn testSwiglu(c: Ctx, out: anytype) !void {
     const a_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(a), 128);
     const b_d = try c.arena.allocUpload(c.device, std.mem.sliceAsBytes(b), 128);
     const o_d = try c.arena.alloc(n * 2, 128);
-    try launch(c, c.k.swiglu, .{ (n + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Lfm3SwigluArgs{
+    try launch(c, c.k.swiglu, .{ (n + 2047) / 2048, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Lfm3SwigluArgs{
         .a_va = a_d.va,
         .b_va = b_d.va,
         .out_va = o_d.va,
