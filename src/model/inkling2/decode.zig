@@ -1574,6 +1574,7 @@ pub const MegaModel = struct {
         max_seq_len: usize,
         vocab_size: u32,
         tp_world: u32,
+        tp_rank: u32,
         tp_k_pad: u32,
         vocab_local: u32,
         nkv_loc: usize,
@@ -1624,7 +1625,7 @@ pub const MegaModel = struct {
                 }
             } else if (std.mem.endsWith(u8, e.name, ".hi2v7blob")) {
                 if (hi2_v7_pack.parseV7MoeExpertIdx(e.name)) |eid| {
-                    if (!offload_moe and hi2_v7_pack.isV7ExpertOwned(eid, tp_world, 0)) {
+                    if (!offload_moe and hi2_v7_pack.isV7ExpertOwned(eid, tp_world, tp_rank)) {
                         static_bytes += std.mem.alignForward(usize, raw_len + 1024, 256);
                     }
                 } else {
@@ -1639,7 +1640,7 @@ pub const MegaModel = struct {
                 }
             } else if (is_v7 and hi2_v7_pack.isV7MoeEntry(e.name)) {
                 const eid = hi2_v7_pack.parseV7MoeExpertIdx(e.name).?;
-                if (!offload_moe and hi2_v7_pack.isV7ExpertOwned(eid, tp_world, 0)) {
+                if (!offload_moe and hi2_v7_pack.isV7ExpertOwned(eid, tp_world, tp_rank)) {
                     static_bytes += std.mem.alignForward(usize, raw_len, 64) + 128;
                 }
             } else if (is_sharded_dense or std.mem.endsWith(u8, e.name, ".q_scale") or std.mem.endsWith(u8, e.name, ".rel_scale") or std.mem.endsWith(u8, e.name, ".k_conv_w") or std.mem.endsWith(u8, e.name, ".v_conv_w")) {
@@ -1933,7 +1934,7 @@ pub const MegaModel = struct {
         const vocab_start: u32 = sh_plan.vocabStart();
         const vocab_local: u32 = sh_plan.vocabLocal();
 
-        const arena_bytes = try computePackLlmArenaBytes(&stream, kv_mode, num_seqs, blocks_per_visit, max_seq_len, vocab_size, tp_world, tp_p.k_pad, vocab_local, nkv, !pack_single_copy, moe_offload != null, host_embed);
+        const arena_bytes = try computePackLlmArenaBytes(&stream, kv_mode, num_seqs, blocks_per_visit, max_seq_len, vocab_size, tp_world, tp_rank, tp_p.k_pad, vocab_local, nkv, !pack_single_copy, moe_offload != null, host_embed);
         var arena = try ArenaMod.VramArena.init(device, dev_idx, arena_bytes, kind);
         errdefer arena.deinit(device);
 
@@ -3745,14 +3746,16 @@ test "computePackLlmArenaBytes scales HI2-v7 EP MoE entries by tp_world" {
     defer alloc.free(pz);
     @memcpy(pz, pack_path);
 
-    const moe_bytes = 256 * 1024;
+    const e0_bytes = 64 * 1024;
+    const e1_bytes = 512 * 1024;
+    const e2_bytes = 128 * 1024;
     const sc_bytes = 4 * 1024;
     const items = [_]hix2pack.PackPlanItem{
-        .{ .name = "L0.moe.e0.w13.hi2v7blob", .dtype = .u8, .shape = &.{moe_bytes}, .byte_len = moe_bytes },
+        .{ .name = "L0.moe.e0.w13.hi2v7blob", .dtype = .u8, .shape = &.{e0_bytes}, .byte_len = e0_bytes },
         .{ .name = "L0.moe.e0.w13.hi2v7_scale_mult", .dtype = .u8, .shape = &.{sc_bytes}, .byte_len = sc_bytes },
-        .{ .name = "L0.moe.e1.w13.hi2v7blob", .dtype = .u8, .shape = &.{moe_bytes}, .byte_len = moe_bytes },
+        .{ .name = "L0.moe.e1.w13.hi2v7blob", .dtype = .u8, .shape = &.{e1_bytes}, .byte_len = e1_bytes },
         .{ .name = "L0.moe.e1.w13.hi2v7_scale_mult", .dtype = .u8, .shape = &.{sc_bytes}, .byte_len = sc_bytes },
-        .{ .name = "L0.moe.e2.w13.hi2v7blob", .dtype = .u8, .shape = &.{moe_bytes}, .byte_len = moe_bytes },
+        .{ .name = "L0.moe.e2.w13.hi2v7blob", .dtype = .u8, .shape = &.{e2_bytes}, .byte_len = e2_bytes },
         .{ .name = "L0.moe.e2.w13.hi2v7_scale_mult", .dtype = .u8, .shape = &.{sc_bytes}, .byte_len = sc_bytes },
     };
     const meta = hix2pack.ModelMeta{
@@ -3766,25 +3769,29 @@ test "computePackLlmArenaBytes scales HI2-v7 EP MoE entries by tp_world" {
         .flags = hix2pack.PACK_FLAG_SINGLE_COPY_MOE | hix2pack.PACK_FLAG_HI2_V7,
     };
     var sw = try hix2pack.PackStreamWriter.begin(alloc, pz, meta, &items);
-    const payload = try alloc.alloc(u8, moe_bytes);
+    const payload = try alloc.alloc(u8, e1_bytes);
     defer alloc.free(payload);
     @memset(payload, 0);
-    try sw.writeNextEntry("L0.moe.e0.w13.hi2v7blob", payload);
+    try sw.writeNextEntry("L0.moe.e0.w13.hi2v7blob", payload[0..e0_bytes]);
     try sw.writeNextEntry("L0.moe.e0.w13.hi2v7_scale_mult", payload[0..sc_bytes]);
-    try sw.writeNextEntry("L0.moe.e1.w13.hi2v7blob", payload);
+    try sw.writeNextEntry("L0.moe.e1.w13.hi2v7blob", payload[0..e1_bytes]);
     try sw.writeNextEntry("L0.moe.e1.w13.hi2v7_scale_mult", payload[0..sc_bytes]);
-    try sw.writeNextEntry("L0.moe.e2.w13.hi2v7blob", payload);
+    try sw.writeNextEntry("L0.moe.e2.w13.hi2v7blob", payload[0..e2_bytes]);
     try sw.writeNextEntry("L0.moe.e2.w13.hi2v7_scale_mult", payload[0..sc_bytes]);
     _ = try sw.finish();
     sw.deinit();
 
     var stream = try hix2pack.Hix2PackStream.open(alloc, pack_path, false, false);
     defer stream.deinit();
-    const tp1 = try MegaModel.computePackLlmArenaBytes(&stream, .fp16, 1, 16, 1024, cfg.vocab_size, 1, 1152, cfg.vocab_size, cfg.num_key_value_heads, false, false, false);
-    const tp2 = try MegaModel.computePackLlmArenaBytes(&stream, .fp16, 1, 16, 1024, cfg.vocab_size, 2, 576, cfg.vocab_size, cfg.num_key_value_heads, false, false, false);
-    // With n_exp=3 and tp_world=2, rank 0 owns e0 and e2 (2 experts), saving exactly e1.
-    const expected_saved = (moe_bytes + 1024) + (sc_bytes + 128);
-    try std.testing.expectEqual(expected_saved, tp1 - tp2);
+    const tp1 = try MegaModel.computePackLlmArenaBytes(&stream, .fp16, 1, 16, 1024, cfg.vocab_size, 1, 0, 1152, cfg.vocab_size, cfg.num_key_value_heads, false, false, false);
+    const tp2_r0 = try MegaModel.computePackLlmArenaBytes(&stream, .fp16, 1, 16, 1024, cfg.vocab_size, 2, 0, 576, cfg.vocab_size, cfg.num_key_value_heads, false, false, false);
+    const tp2_r1 = try MegaModel.computePackLlmArenaBytes(&stream, .fp16, 1, 16, 1024, cfg.vocab_size, 2, 1, 576, cfg.vocab_size, cfg.num_key_value_heads, false, false, false);
+    // Heterogeneous codecs: rank 0 owns e0+e2 (saves e1); rank 1 owns e1 (saves e0+e2).
+    const r0_saved = (e1_bytes + 1024) + (sc_bytes + 128);
+    const r1_saved = (e0_bytes + 1024) + (e2_bytes + 1024) + 2 * (sc_bytes + 128);
+    try std.testing.expectEqual(r0_saved, tp1 - tp2_r0);
+    try std.testing.expectEqual(r1_saved, tp1 - tp2_r1);
+    try std.testing.expect(tp2_r1 > tp2_r0);
 }
 
 test {
