@@ -1884,6 +1884,36 @@ __device__ __forceinline__ int32_t v7_dot_p3tri_loop_sk_impl(
         return acc_i;
     }
 
+    if constexpr (SK == 1u) {
+        uint32_t wc0 = load_ptr(w_ptr);
+        uint32_t whc0 = IS_C10 ? load_ptr(wh_ptr) : 0u;
+        uint2 xc0 = x_ptr[0];
+        w_ptr += kt_step1;
+        wh_ptr += kt_step1;
+        x_ptr += (SK * 2u);
+        #pragma unroll 1
+        for (; kt + SK < n_kt; kt += SK) {
+            const uint32_t wn0 = load_ptr(w_ptr);
+            const uint32_t whn0 = IS_C10 ? load_ptr(wh_ptr) : 0u;
+            const uint2 xn0 = x_ptr[0];
+            w_ptr += kt_step1;
+            wh_ptr += kt_step1;
+            x_ptr += (SK * 2u);
+            uint32_t q03 = 0u, q47 = 0u;
+            decode_one(wc0, whc0, q03, q47);
+            acc_i = hix2_kir::kir_dot4_i8(q03, xc0.x, acc_i);
+            acc_i = hix2_kir::kir_dot4_i8(q47, xc0.y, acc_i);
+            wc0 = wn0;
+            whc0 = whn0;
+            xc0 = xn0;
+        }
+        uint32_t q03 = 0u, q47 = 0u;
+        decode_one(wc0, whc0, q03, q47);
+        acc_i = hix2_kir::kir_dot4_i8(q03, xc0.x, acc_i);
+        acc_i = hix2_kir::kir_dot4_i8(q47, xc0.y, acc_i);
+        return acc_i;
+    }
+
     uint32_t wc0 = load_ptr(w_ptr);
     uint32_t wc1 = load_ptr(w_ptr + kt_step1);
     uint32_t whc0 = IS_C10 ? load_ptr(wh_ptr) : 0u;
@@ -1959,6 +1989,26 @@ __device__ __forceinline__ int32_t v7_dot_p3tri_loop_sk4_impl(
     return v7_dot_p3tri_loop_sk_impl<CID, IS_SOA, 4u>(codes, view, use_slc, x_u32, n_words, n_kt, rt, n_rt, k_wave, khalf, lane);
 }
 
+template <int CID, uint32_t SK>
+__device__ __forceinline__ int32_t v7_dot_p3tri_loop_sk(
+    G_CPTR(uint32_t) codes,
+    const hix2_kir::KirRawBufferView& view,
+    bool is_soa,
+    uint32_t use_slc,
+    G_CPTR(uint32_t) x_u32,
+    uint32_t n_words,
+    uint32_t n_kt,
+    uint32_t rt,
+    uint32_t n_rt,
+    uint32_t k_wave,
+    uint32_t khalf,
+    uint32_t lane) {
+    if (is_soa) {
+        return v7_dot_p3tri_loop_sk_impl<CID, true, SK>(codes, view, use_slc, x_u32, n_words, n_kt, rt, n_rt, k_wave, khalf, lane);
+    }
+    return v7_dot_p3tri_loop_sk_impl<CID, false, SK>(codes, view, use_slc, x_u32, n_words, n_kt, rt, n_rt, k_wave, khalf, lane);
+}
+
 template <int CID>
 __device__ __forceinline__ int32_t v7_dot_p3tri_loop_sk4(
     G_CPTR(uint32_t) codes,
@@ -1973,10 +2023,7 @@ __device__ __forceinline__ int32_t v7_dot_p3tri_loop_sk4(
     uint32_t k_wave,
     uint32_t khalf,
     uint32_t lane) {
-    if (is_soa) {
-        return v7_dot_p3tri_loop_sk4_impl<CID, true>(codes, view, use_slc, x_u32, n_words, n_kt, rt, n_rt, k_wave, khalf, lane);
-    }
-    return v7_dot_p3tri_loop_sk4_impl<CID, false>(codes, view, use_slc, x_u32, n_words, n_kt, rt, n_rt, k_wave, khalf, lane);
+    return v7_dot_p3tri_loop_sk<CID, 4u>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, k_wave, khalf, lane);
 }
 
 // Grid: (r_total / 128, pairs, 1), Block: (8 * sk * 32, 1, 1) (sk in {1, 2, 4}, 2 KiB LDS)
@@ -2202,7 +2249,8 @@ extern "C" __global__ __launch_bounds__(1024) void hix2_qwen4_hi2v7_moe_gemv_pai
 
 // Specialized p3tri + plain8 split-K4 unrot128 GEMV (rot_out == 128, no exp_u4).
 // Cuts VGPRs 79/81 -> 63/64 and LDS 4096 -> 2048 B (2 CTAs/WGP = 64 waves/WGP on RDNA1/2).
-extern "C" __global__ __launch_bounds__(1024, 2) void hix2_qwen4_hi2v7_moe_gemv_pair_unrot128_p3tri(
+template <uint32_t SK>
+__device__ __forceinline__ void v7_moe_gemv_pair_unrot128_p3tri_run(
     Hix2Qwen4Hi2V7MoeGemvArgs args) {
     const uint32_t blk_r = blockIdx.x;
     const uint32_t pid = blockIdx.y;
@@ -2240,7 +2288,7 @@ extern "C" __global__ __launch_bounds__(1024, 2) void hix2_qwen4_hi2v7_moe_gemv_
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t r_wave = wave & 7u;
-    const uint32_t k_wave = wave >> 3;
+    const uint32_t k_wave = (SK == 1u) ? 0u : (wave >> 3);
     const uint32_t rt = (blk_r << 3) + r_wave;
     const uint32_t n_rt = r_total >> 4;
     const uint32_t n_kt = k_cols >> 4;
@@ -2258,7 +2306,8 @@ extern "C" __global__ __launch_bounds__(1024, 2) void hix2_qwen4_hi2v7_moe_gemv_
     int32_t acc_i = 0;
     if (rt < n_rt && k_wave < n_kt) {
         if (cid == HIX2_HI2V7_CID_PLAIN8) {
-            for (uint32_t kt = k_wave; kt < n_kt; kt += 4u) {
+            #pragma unroll 1
+            for (uint32_t kt = k_wave; kt < n_kt; kt += SK) {
                 uint32_t q03 = 0u, q47 = 0u;
                 v7_load_plain8_pair(codes, view, is_soa, use_slc, kt, rt, n_rt, lane, q03, q47);
                 const uint32_t xc = (kt << 2) + (khalf << 1);
@@ -2266,39 +2315,51 @@ extern "C" __global__ __launch_bounds__(1024, 2) void hix2_qwen4_hi2v7_moe_gemv_
                 acc_i = hix2_kir::kir_dot4_i8(q47, x_u32[xc + 1u], acc_i);
             }
         } else if (cid == 17u) {
-            acc_i = v7_dot_p3tri_loop_sk4<17>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, k_wave, khalf, lane);
+            acc_i = v7_dot_p3tri_loop_sk<17, SK>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, k_wave, khalf, lane);
         } else if (cid == 18u) {
-            acc_i = v7_dot_p3tri_loop_sk4<18>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, k_wave, khalf, lane);
+            acc_i = v7_dot_p3tri_loop_sk<18, SK>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, k_wave, khalf, lane);
         } else if (cid == 38u) {
-            acc_i = v7_dot_p3tri_loop_sk4<38>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, k_wave, khalf, lane);
+            acc_i = v7_dot_p3tri_loop_sk<38, SK>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, k_wave, khalf, lane);
         } else if (cid == 9u) {
-            acc_i = v7_dot_p3tri_loop_sk4<9>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, k_wave, khalf, lane);
+            acc_i = v7_dot_p3tri_loop_sk<9, SK>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, k_wave, khalf, lane);
         } else if (cid == 10u) {
-            acc_i = v7_dot_p3tri_loop_sk4<10>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, k_wave, khalf, lane);
+            acc_i = v7_dot_p3tri_loop_sk<10, SK>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, k_wave, khalf, lane);
         } else if (cid == 2u || cid == 5u || cid == 6u) {
-            uint32_t wc = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, k_wave, rt, n_rt, lane);
-            uint32_t kt = k_wave;
-            #pragma unroll 1
-            for (; kt + 4u < n_kt; kt += 4u) {
-                const uint32_t ktn = kt + 4u;
-                const uint32_t wn = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, ktn, rt, n_rt, lane);
+            if constexpr (SK == 1u) {
+                #pragma unroll 1
+                for (uint32_t kt = k_wave; kt < n_kt; kt += SK) {
+                    const uint32_t wc = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt, rt, n_rt, lane);
+                    const uint32_t xc = (kt << 2) + (khalf << 1);
+                    uint32_t q03 = 0u, q47 = 0u;
+                    v7_decode_v6_tri_from_w(cid, lane, wc, 0u, q03, q47);
+                    acc_i = hix2_kir::kir_dot4_i8(q03, x_u32[xc + 0u], acc_i);
+                    acc_i = hix2_kir::kir_dot4_i8(q47, x_u32[xc + 1u], acc_i);
+                }
+            } else {
+                uint32_t wc = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, k_wave, rt, n_rt, lane);
+                uint32_t kt = k_wave;
+                #pragma unroll 1
+                for (; kt + SK < n_kt; kt += SK) {
+                    const uint32_t ktn = kt + SK;
+                    const uint32_t wn = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, ktn, rt, n_rt, lane);
+                    const uint32_t xc = (kt << 2) + (khalf << 1);
+                    uint32_t q03 = 0u, q47 = 0u;
+                    v7_decode_v6_tri_from_w(cid, lane, wc, 0u, q03, q47);
+                    acc_i = hix2_kir::kir_dot4_i8(q03, x_u32[xc + 0u], acc_i);
+                    acc_i = hix2_kir::kir_dot4_i8(q47, x_u32[xc + 1u], acc_i);
+                    wc = wn;
+                }
                 const uint32_t xc = (kt << 2) + (khalf << 1);
                 uint32_t q03 = 0u, q47 = 0u;
                 v7_decode_v6_tri_from_w(cid, lane, wc, 0u, q03, q47);
                 acc_i = hix2_kir::kir_dot4_i8(q03, x_u32[xc + 0u], acc_i);
                 acc_i = hix2_kir::kir_dot4_i8(q47, x_u32[xc + 1u], acc_i);
-                wc = wn;
             }
-            const uint32_t xc = (kt << 2) + (khalf << 1);
-            uint32_t q03 = 0u, q47 = 0u;
-            v7_decode_v6_tri_from_w(cid, lane, wc, 0u, q03, q47);
-            acc_i = hix2_kir::kir_dot4_i8(q03, x_u32[xc + 0u], acc_i);
-            acc_i = hix2_kir::kir_dot4_i8(q47, x_u32[xc + 1u], acc_i);
         }
     }
     float acc = hix2_dpp_add_step<1>(static_cast<float>(acc_i));
 
-    __shared__ float s_buf[4][128];
+    __shared__ float s_buf[SK][128];
     const uint32_t slot = (r_wave << 4) + row_in;
     if (khalf == 0u) {
         s_buf[k_wave][slot] = (r < r_total) ? acc : 0.0f;
@@ -2315,8 +2376,9 @@ extern "C" __global__ __launch_bounds__(1024, 2) void hix2_qwen4_hi2v7_moe_gemv_
         #pragma unroll
         for (uint32_t q = 0u; q < 4u; ++q) {
             const uint32_t idx = i0 + q;
-            float sum = s_buf[0][idx] + s_buf[1][idx];
-            sum += s_buf[2][idx] + s_buf[3][idx];
+            float sum = s_buf[0][idx];
+            #pragma unroll
+            for (uint32_t s = 1u; s < SK; ++s) sum += s_buf[s][idx];
             float val = sum * xs;
             if (!outer_svh) {
                 const uint32_t c = col0 + idx;
@@ -2340,6 +2402,16 @@ extern "C" __global__ __launch_bounds__(1024, 2) void hix2_qwen4_hi2v7_moe_gemv_
             }
         }
     }
+}
+
+extern "C" __global__ __launch_bounds__(1024, 2) void hix2_qwen4_hi2v7_moe_gemv_pair_unrot128_p3tri(
+    Hix2Qwen4Hi2V7MoeGemvArgs args) {
+    v7_moe_gemv_pair_unrot128_p3tri_run<4u>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256, 8) void hix2_qwen4_hi2v7_moe_gemv_pair_unrot128_p3tri_sk1(
+    Hix2Qwen4Hi2V7MoeGemvArgs args) {
+    v7_moe_gemv_pair_unrot128_p3tri_run<1u>(args);
 }
 
 // ---------------------------------------------------------------------------
@@ -2492,7 +2564,7 @@ __device__ __forceinline__ void v7_gemv_plain8_sk_run(Hix2Hi2V7MatmulArgs args) 
     }
 }
 
-template <typename Policy, bool HasExp>
+template <typename Policy, bool HasExp, uint32_t SK = 4u>
 __device__ __forceinline__ float v7_moe_gemv_sk4_dot_policy(
     G_CPTR(Hix2Hi2V7Desc) desc,
     G_CPTR(uint32_t) codes,
@@ -2517,11 +2589,11 @@ __device__ __forceinline__ float v7_moe_gemv_sk4_dot_policy(
     policy.init(desc, lane);
     if constexpr (!HasExp) {
         if (n_words <= 34u) {
-            if (cid == 17u) return static_cast<float>(v7_dot_p3tri_loop_sk4<17>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, wave, khalf, lane));
-            if (cid == 18u) return static_cast<float>(v7_dot_p3tri_loop_sk4<18>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, wave, khalf, lane));
-            if (cid == 38u) return static_cast<float>(v7_dot_p3tri_loop_sk4<38>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, wave, khalf, lane));
-            if (cid == 9u)  return static_cast<float>(v7_dot_p3tri_loop_sk4<9>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, wave, khalf, lane));
-            if (cid == 10u) return static_cast<float>(v7_dot_p3tri_loop_sk4<10>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, wave, khalf, lane));
+            if (cid == 17u) return static_cast<float>(v7_dot_p3tri_loop_sk<17, SK>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, wave, khalf, lane));
+            if (cid == 18u) return static_cast<float>(v7_dot_p3tri_loop_sk<18, SK>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, wave, khalf, lane));
+            if (cid == 38u) return static_cast<float>(v7_dot_p3tri_loop_sk<38, SK>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, wave, khalf, lane));
+            if (cid == 9u)  return static_cast<float>(v7_dot_p3tri_loop_sk<9, SK>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, wave, khalf, lane));
+            if (cid == 10u) return static_cast<float>(v7_dot_p3tri_loop_sk<10, SK>(codes, view, is_soa, use_slc, x_u32, n_words, n_kt, rt, n_rt, wave, khalf, lane));
         }
         int32_t acc_i = 0;
         if ((cid == 2u || cid == 5u || cid == 6u) && n_words <= 34u) {
@@ -2532,9 +2604,9 @@ __device__ __forceinline__ float v7_moe_gemv_sk4_dot_policy(
                 uint32_t x1c = x_u32[xc + 1u];
                 uint32_t kt = wave;
                 #pragma unroll 1
-                for (; kt + 4u < n_kt; kt += 4u) {
-                    const uint32_t wn = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt + 4u, rt, n_rt, lane);
-                    const uint32_t xn = ((kt + 4u) << 2) + (khalf << 1);
+                for (; kt + SK < n_kt; kt += SK) {
+                    const uint32_t wn = v7_load_tile_word_lo_var(codes, view, is_soa, use_slc, n_words, kt + SK, rt, n_rt, lane);
+                    const uint32_t xn = ((kt + SK) << 2) + (khalf << 1);
                     const uint32_t x0n = x_u32[xn + 0u];
                     const uint32_t x1n = x_u32[xn + 1u];
                     uint32_t q03 = 0u, q47 = 0u;
@@ -2550,7 +2622,7 @@ __device__ __forceinline__ float v7_moe_gemv_sk4_dot_policy(
             }
             return static_cast<float>(acc_i);
         }
-        for (uint32_t kt = wave; kt < n_kt; kt += 4u) {
+        for (uint32_t kt = wave; kt < n_kt; kt += SK) {
             uint32_t q03 = 0u, q47 = 0u;
             policy.decode(codes, view, is_soa, aligned_aos, use_slc, cid, n_words, kt, rt, n_rt, lane, q03, q47);
             const uint32_t x_col = (kt << 2) + (khalf << 1);
@@ -2560,7 +2632,7 @@ __device__ __forceinline__ float v7_moe_gemv_sk4_dot_policy(
         return static_cast<float>(acc_i);
     }
     float acc = 0.0f;
-    for (uint32_t kt = wave; kt < n_kt; kt += 4u) {
+    for (uint32_t kt = wave; kt < n_kt; kt += SK) {
         uint32_t q03 = 0u, q47 = 0u;
         policy.decode(codes, view, is_soa, aligned_aos, use_slc, cid, n_words, kt, rt, n_rt, lane, q03, q47);
         const uint32_t x_col = (kt << 2) + (khalf << 1);
@@ -2571,7 +2643,7 @@ __device__ __forceinline__ float v7_moe_gemv_sk4_dot_policy(
     return acc;
 }
 
-template <bool HasExp, bool P3TriOnly = false>
+template <bool HasExp, bool P3TriOnly = false, uint32_t SK = 4u>
 __device__ __forceinline__ float v7_moe_gemv_sk4_dot_dispatch(
     G_CPTR(Hix2Hi2V7Desc) desc,
     G_CPTR(uint32_t) codes,
@@ -2599,7 +2671,7 @@ __device__ __forceinline__ float v7_moe_gemv_sk4_dot_dispatch(
         const uint32_t h16 = lane >> 4;
         const size_t tile_stride_u4 = static_cast<size_t>(n_rt) * 16u;
         int32_t acc_i = 0;
-        for (uint32_t kt = (wave << 1) + h16; kt < n_kt; kt += 8u) {
+        for (uint32_t kt = (wave << 1) + h16; kt < n_kt; kt += (SK << 1)) {
             const hix2_kir::kir_u32x4 wv = hix2_kir::kir_load_u4_nt_view(
                 codes_u4 + static_cast<size_t>(kt) * tile_stride_u4 + static_cast<size_t>(rt) * 16u + row_in,
                 view, use_slc);
@@ -2613,17 +2685,17 @@ __device__ __forceinline__ float v7_moe_gemv_sk4_dot_dispatch(
         return static_cast<float>(acc_i);
     }
     if (cid == 2u || cid == 5u || cid == 6u || cid == 9u || cid == 10u) {
-        return v7_moe_gemv_sk4_dot_policy<V7V6Policy<0>, HasExp>(
+        return v7_moe_gemv_sk4_dot_policy<V7V6Policy<0>, HasExp, SK>(
             desc, codes, view, is_soa, false, use_slc, exp_u4, x_u32,
             cid, n_words, n_kt, rt, n_rt, r, k_cols, blk_k, wave, khalf, lane);
     }
     if (cid == 17u || cid == 18u || cid == 38u) {
-        return v7_moe_gemv_sk4_dot_policy<V7V6Policy<1>, HasExp>(
+        return v7_moe_gemv_sk4_dot_policy<V7V6Policy<1>, HasExp, SK>(
             desc, codes, view, is_soa, false, use_slc, exp_u4, x_u32,
             cid, n_words, n_kt, rt, n_rt, r, k_cols, blk_k, wave, khalf, lane);
     }
     if (cid == HIX2_HI2V7_CID_PLAIN8) {
-        return v7_moe_gemv_sk4_dot_policy<V7V6Policy<2>, HasExp>(
+        return v7_moe_gemv_sk4_dot_policy<V7V6Policy<2>, HasExp, SK>(
             desc, codes, view, is_soa, false, use_slc, exp_u4, x_u32,
             cid, 64u, n_kt, rt, n_rt, r, k_cols, blk_k, wave, khalf, lane);
     }
@@ -3755,10 +3827,10 @@ void hix2_v7_gemv_plain8_dual_sk8_m1(Hix2Hi2V7DualMatmulArgs args) {
 
 namespace {
 
-template <bool P3TriOnly>
+template <bool P3TriOnly, uint32_t SK = 4u>
 __device__ __forceinline__ void v7_moe_gemv_pair_sk4_run(Hix2Qwen4Hi2V7MoeGemvArgs args) {
     const uint32_t tid = threadIdx.x;
-    const uint32_t wave = tid >> 5;
+    const uint32_t wave = (SK == 1u) ? 0u : (tid >> 5);
     const uint32_t lane = tid & 31u;
     const uint32_t rt = blockIdx.x;
     const uint32_t pid = blockIdx.y;
@@ -3836,16 +3908,30 @@ __device__ __forceinline__ void v7_moe_gemv_pair_sk4_run(Hix2Qwen4Hi2V7MoeGemvAr
     const uint32_t r = (rt << 4) + row_in;
 
     float acc = has_exp
-        ? v7_moe_gemv_sk4_dot_dispatch<true, P3TriOnly>(desc, codes, view, is_soa, aligned_aos, use_slc, exp_u4, x_u32, cid, n_words, n_kt, rt, n_rt, r, k_cols, blk_k, wave, khalf, lane)
-        : v7_moe_gemv_sk4_dot_dispatch<false, P3TriOnly>(desc, codes, view, is_soa, aligned_aos, use_slc, exp_u4, x_u32, cid, n_words, n_kt, rt, n_rt, r, k_cols, blk_k, wave, khalf, lane);
+        ? v7_moe_gemv_sk4_dot_dispatch<true, P3TriOnly, SK>(desc, codes, view, is_soa, aligned_aos, use_slc, exp_u4, x_u32, cid, n_words, n_kt, rt, n_rt, r, k_cols, blk_k, wave, khalf, lane)
+        : v7_moe_gemv_sk4_dot_dispatch<false, P3TriOnly, SK>(desc, codes, view, is_soa, aligned_aos, use_slc, exp_u4, x_u32, cid, n_words, n_kt, rt, n_rt, r, k_cols, blk_k, wave, khalf, lane);
     if (!p8_fast) acc = hix2_dpp_add_step<1>(acc);
 
-    __shared__ float s_red[4][16];
+    if constexpr (SK == 1u) {
+        if (khalf == 0u && r < r_total) {
+            G_CPTR(float) x_sc = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
+            G_CPTR(float) row_sc = reinterpret_cast<G_CPTR(float)>(desc->row_scale_va);
+            const float rscale = ((row_sc != nullptr) ? row_sc[r] : 1.0f) * v7_qad_scale_mult(desc, r);
+            float val = acc * (x_sc[pid] * rscale);
+            val += v7_outlier_dot_f32(desc, args.x_raw_va, x_raw_row, r, x_raw_stride, x_raw_f32);
+            v7_store_out_elem(args.out_va, static_cast<size_t>(pid) * out_stride + r, val, out_f32);
+        }
+        return;
+    }
+
+    __shared__ float s_red[SK][16];
     if (khalf == 0u) s_red[wave][row_in] = acc;
     hix2_kir::kir_lds_barrier();
 
     if (wave == 0u && khalf == 0u && r < r_total) {
-        const float sum = s_red[0][row_in] + s_red[1][row_in] + s_red[2][row_in] + s_red[3][row_in];
+        float sum = s_red[0][row_in];
+        #pragma unroll
+        for (uint32_t s = 1u; s < SK; ++s) sum += s_red[s][row_in];
         G_CPTR(float) x_sc = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
         G_CPTR(float) row_sc = reinterpret_cast<G_CPTR(float)>(desc->row_scale_va);
         const float rscale = ((row_sc != nullptr) ? row_sc[r] : 1.0f) * v7_qad_scale_mult(desc, r);
@@ -3859,12 +3945,17 @@ __device__ __forceinline__ void v7_moe_gemv_pair_sk4_run(Hix2Qwen4Hi2V7MoeGemvAr
 
 extern "C" __global__ __launch_bounds__(128) void hix2_qwen4_hi2v7_moe_gemv_pair_sk4(
     Hix2Qwen4Hi2V7MoeGemvArgs args) {
-    v7_moe_gemv_pair_sk4_run<false>(args);
+    v7_moe_gemv_pair_sk4_run<false, 4u>(args);
 }
 
 extern "C" __global__ __launch_bounds__(128) void hix2_qwen4_hi2v7_moe_gemv_pair_sk4_p3tri(
     Hix2Qwen4Hi2V7MoeGemvArgs args) {
-    v7_moe_gemv_pair_sk4_run<true>(args);
+    v7_moe_gemv_pair_sk4_run<true, 4u>(args);
+}
+
+extern "C" __global__ __launch_bounds__(32) void hix2_qwen4_hi2v7_moe_gemv_pair_sk1_p3tri(
+    Hix2Qwen4Hi2V7MoeGemvArgs args) {
+    v7_moe_gemv_pair_sk4_run<true, 1u>(args);
 }
 
 // ---------------------------------------------------------------------------

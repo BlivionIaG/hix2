@@ -200,8 +200,10 @@ pub const Hi2V7Kernels = struct {
     moe_gemv_pair: ?hal.KernelDesc = null,
     moe_gemv_pair_sk4: ?hal.KernelDesc = null,
     moe_gemv_pair_sk4_p3tri: ?hal.KernelDesc = null,
+    moe_gemv_pair_sk1_p3tri: ?hal.KernelDesc = null,
     moe_gemv_pair_unrot128: ?hal.KernelDesc = null,
     moe_gemv_pair_unrot128_p3tri: ?hal.KernelDesc = null,
+    moe_gemv_pair_unrot128_p3tri_sk1: ?hal.KernelDesc = null,
     moe_gemv_pair_fwht_unrot128: ?hal.KernelDesc = null,
     moe_gemv_pair_f32: ?hal.KernelDesc = null,
     moe_gemm_sorted_sdot4_bm32: ?hal.KernelDesc = null,
@@ -311,8 +313,10 @@ pub const Hi2V7Kernels = struct {
         const moe_gemv_pair = device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair") catch null;
         const moe_gemv_pair_sk4 = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_sk4") catch null else null;
         const moe_gemv_pair_sk4_p3tri = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_sk4_p3tri") catch null else null;
+        const moe_gemv_pair_sk1_p3tri = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_sk1_p3tri") catch null else null;
         const moe_gemv_pair_unrot128 = device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_unrot128") catch null;
         const moe_gemv_pair_unrot128_p3tri = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_unrot128_p3tri") catch null else null;
+        const moe_gemv_pair_unrot128_p3tri_sk1 = if (!is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_unrot128_p3tri_sk1") catch null else null;
         const moe_gemv_pair_fwht_unrot128 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_fwht_unrot128") catch null else null;
         const moe_gemv_pair_f32 = if (is_metal) device.getKernel(v7_mod, "hix2_qwen4_hi2v7_moe_gemv_pair_f32") catch null else null;
         const gemv_plain8_m4_f32 = if (is_metal) device.getKernel(v7_mod, "hix2_v7_gemv_plain8_m4_f32") catch null else null;
@@ -465,8 +469,10 @@ pub const Hi2V7Kernels = struct {
             .moe_gemv_pair = moe_gemv_pair,
             .moe_gemv_pair_sk4 = moe_gemv_pair_sk4,
             .moe_gemv_pair_sk4_p3tri = moe_gemv_pair_sk4_p3tri,
+            .moe_gemv_pair_sk1_p3tri = moe_gemv_pair_sk1_p3tri,
             .moe_gemv_pair_unrot128 = moe_gemv_pair_unrot128,
             .moe_gemv_pair_unrot128_p3tri = moe_gemv_pair_unrot128_p3tri,
+            .moe_gemv_pair_unrot128_p3tri_sk1 = moe_gemv_pair_unrot128_p3tri_sk1,
             .moe_gemv_pair_fwht_unrot128 = moe_gemv_pair_fwht_unrot128,
             .moe_gemv_pair_f32 = moe_gemv_pair_f32,
             .moe_gemm_sorted_sdot4_bm32 = moe_gemm_sorted_sdot4_bm32,
@@ -660,7 +666,7 @@ pub fn buildBlobBytes(allocator: std.mem.Allocator, spec: BlobBuildSpec) ![]alig
         .n_words = code_spec.n_words,
         .flags = flags,
         .uniform_cid = spec.uniform_cid,
-        .tile_order = @intFromEnum(hi2_v7.TileOrder.input_major),
+        .tile_order = @backingInt(hi2_v7.TileOrder.input_major),
         .k_out = k_out,
         .rot_in = spec.rot_in,
         .rot_out = spec.rot_out,
@@ -1672,8 +1678,10 @@ pub fn launchMatmulWithScratch(
             const simd_per_cu: u32 = @max(@as(u32, 1), gpu.simd_per_cu);
             const cu_count: u32 = if (gpu.simd_count > 0) @max(@as(u32, 1), gpu.simd_count / simd_per_cu) else 72;
             const grid_x: u32 = mat.rows / 16;
+            const prefer_u4_m1 = (k.gemv_plain8_u4_m1 != null) and
+                (mat.rows >= 32768 or (mat.rows >= 512 and grid_x >= cu_count * 16));
             const prefer_sk4_m1 = (k.gemv_plain8_sk4_m1 != null) and (grid_x >= cu_count * 3);
-            if (mat.rows >= 32768 and k.gemv_plain8_u4_m1 != null) {
+            if (prefer_u4_m1) {
                 kd = k.gemv_plain8_u4_m1.?;
                 block = .{ 32, 1, 1 };
             } else if (prefer_sk4_m1) {
