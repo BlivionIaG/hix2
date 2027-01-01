@@ -1,4 +1,4 @@
-// Pure-Zig weightle.ss GLP (spec_version 1..4) steering loader & conformance validator.
+// Pure-Zig weightle.ss GLP (spec_version 1..7) steering loader & conformance validator.
 // Attribution: GLP (GGUF Layer Projection) specification & weightle.ss reference design by
 // Matthieu Suiche (@msuiche / Matt Suiche) — https://github.com/msuiche/weightless (v1–v3)
 // and Duncan Ogilvie (@mrexodia) — v4 RFC & merged revision (PR #38),
@@ -7,7 +7,7 @@
 
 const std = @import("std");
 
-pub const ATTRIBUTION = "weightle.ss GLP spec_version 1..5 by Matt Suiche (@msuiche) & Duncan Ogilvie (@mrexodia) - https://github.com/msuiche/weightless";
+pub const ATTRIBUTION = "weightle.ss GLP spec_version 1..7 by Matt Suiche (@msuiche) & Duncan Ogilvie (@mrexodia) - https://github.com/msuiche/weightless";
 pub const MAX_LAYERS: u32 = 128;
 pub const MAX_RANK: u32 = 64;
 
@@ -732,7 +732,7 @@ pub fn parseAndValidate(
                 },
                 .u64_t => blk: {
                     const v = try rd.readInt(u64);
-                    if (v > 5) return error.GlpUnsupportedSpecVersion;
+                    if (v > 7) return error.GlpUnsupportedSpecVersion;
                     break :blk @intCast(v);
                 },
                 else => return error.GlpUnsupportedSpecVersion,
@@ -842,8 +842,8 @@ pub fn parseAndValidate(
         return error.GlpUnsupportedMode;
     } else .add;
 
-    // spec_version 1..5 validation and feature gates
-    if (spec_version == 0 or spec_version > 5) return error.GlpUnsupportedSpecVersion;
+    // spec_version 1..7 validation and feature gates
+    if (spec_version == 0 or spec_version > 7) return error.GlpUnsupportedSpecVersion;
     const gate: Gate = if (gate_opt) |gs| try Gate.fromStr(gs) else .none;
     const gate_activation: GateActivation = if (gate_activation_opt) |gs|
         try GateActivation.fromStr(gs)
