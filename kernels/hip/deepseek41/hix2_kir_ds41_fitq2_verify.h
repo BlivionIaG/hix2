@@ -170,7 +170,7 @@ __device__ __forceinline__ void ds41_groups_lo_code(
             fitq2_v4_extract_coarse_aligned16(w.coarse0, plan, raw_arr);
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                q[p] = fitq_coarse_phase<ExactCode == HIX2_FITQ_CODE_FQ2>(raw_arr[p], p);
+                q[p] = fitq_coarse_phase<Fitq2CodeMeta<ExactCode>::fam == Fitq2Fam::Q2>(raw_arr[p], p);
             }
             if constexpr (ExactCode == HIX2_FITQ_CODE_FQ3) {
                 const uint32_t wf_a = fitq_shfl(w.fine, half | (r >> 1));
