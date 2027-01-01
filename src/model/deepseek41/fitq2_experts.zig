@@ -610,6 +610,26 @@ pub const KvLoan = struct {
             return false;
         }
 
+        pub fn isLent(self: *const Leases, context: usize) bool {
+            return context < max_contexts and self.base[context] != 0;
+        }
+
+        /// Returns the lowest lease slot that is free across every rank in `leases`.
+        pub fn findFree(leases: []const Leases) ?usize {
+            if (leases.len == 0) return null;
+            for (0..max_contexts) |slot| {
+                var free = true;
+                for (leases) |*ls| {
+                    if (ls.base[slot] != 0) {
+                        free = false;
+                        break;
+                    }
+                }
+                if (free) return slot;
+            }
+            return null;
+        }
+
         pub fn lend(self: *Leases, context: usize, va: u64) void {
             std.debug.assert(va != 0 and self.base[context] == 0);
             self.generation[context] += 1;
@@ -696,13 +716,24 @@ test "deepseek41 FITQ2 KV loan never reuses a generation after reclaiming" {
     const t = std.testing;
     var leases: KvLoan.Leases = .{};
     try t.expect(!leases.any());
+    try t.expect(!leases.isLent(2));
+    try t.expectEqual(@as(?usize, 0), KvLoan.Leases.findFree(&.{leases}));
     leases.lend(2, 4096);
     const first = leases.generation[2];
-    try t.expect(leases.any() and leases.base[0] == 0);
+    try t.expect(leases.any() and leases.isLent(2) and leases.base[0] == 0);
     leases.reclaim(2);
-    try t.expect(!leases.any());
+    try t.expect(!leases.any() and !leases.isLent(2));
     leases.lend(2, 4096);
     try t.expect(leases.generation[2] > first);
+    // All ranks must agree a slot is free.
+    var peer: KvLoan.Leases = .{};
+    peer.lend(0, 8192);
+    try t.expectEqual(@as(?usize, 1), KvLoan.Leases.findFree(&.{ leases, peer }));
+    leases.lend(1, 12288);
+    leases.lend(3, 16384);
+    try t.expectEqual(@as(?usize, null), KvLoan.Leases.findFree(&.{ leases, peer }));
+    leases.reclaim(3);
+    try t.expectEqual(@as(?usize, 3), KvLoan.Leases.findFree(&.{ leases, peer }));
     try t.expectEqual(@as(usize, 0), KvLoan.parse(null));
     try t.expectEqual(@as(usize, 3), KvLoan.parse("3"));
     for ([_][]const u8{ "4", "-1", "on", "" }) |bad| try t.expectEqual(@as(usize, 0), KvLoan.parse(bad));
