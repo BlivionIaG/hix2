@@ -859,6 +859,28 @@ pub fn sliceHi2V7BlobKShard(
     k0: u32,
     k_len: u32,
 ) ![]align(64) u8 {
+    return sliceHi2V7BlobKShardImpl(allocator, src_blob, k0, k_len, false);
+}
+
+/// Like `sliceHi2V7BlobKShard`, but when the filtered outlier count falls between
+/// valid widths (`0, 4, 8, 16`), pads the tail with an already-kept local outlier index
+/// and `out_w = 0` so column stripping remains harmless and K-sharded dots stay exact.
+pub fn sliceHi2V7BlobKShardPadded(
+    allocator: std.mem.Allocator,
+    src_blob: []const u8,
+    k0: u32,
+    k_len: u32,
+) ![]align(64) u8 {
+    return sliceHi2V7BlobKShardImpl(allocator, src_blob, k0, k_len, true);
+}
+
+fn sliceHi2V7BlobKShardImpl(
+    allocator: std.mem.Allocator,
+    src_blob: []const u8,
+    k0: u32,
+    k_len: u32,
+    pad_outliers: bool,
+) ![]align(64) u8 {
     const src = try parseBlob(src_blob);
     if (k_len == 0 or (k0 % src.hdr.rot_in) != 0 or (k_len % src.hdr.rot_in) != 0) {
         return error.UnsupportedHi2V7Rotation;
@@ -874,14 +896,24 @@ pub fn sliceHi2V7BlobKShard(
 
     var kept_pos: [16]usize = undefined;
     var kept_idx: [16]u16 = undefined;
+    var k_out_kept: u16 = 0;
     var k_out_new: u16 = 0;
     if (src.hdr.k_out > 0) {
         for (src.out_idx, 0..) |col, j| {
             if (col >= k0 and col < k_end) {
-                kept_pos[k_out_new] = j;
-                kept_idx[k_out_new] = @intCast(col - k0);
-                k_out_new += 1;
+                kept_pos[k_out_kept] = j;
+                kept_idx[k_out_kept] = @intCast(col - k0);
+                k_out_kept += 1;
             }
+        }
+        k_out_new = if (pad_outliers and k_out_kept > 0) blk_pad: {
+            if (k_out_kept <= 4) break :blk_pad 4;
+            if (k_out_kept <= 8) break :blk_pad 8;
+            break :blk_pad 16;
+        } else k_out_kept;
+        for (k_out_kept..k_out_new) |j| {
+            kept_pos[j] = kept_pos[0];
+            kept_idx[j] = kept_idx[0];
         }
         try validateKOut(k_out_new, k_len);
     }
@@ -949,8 +981,11 @@ pub fn sliceHi2V7BlobKShard(
         @memcpy(dst_os[0..total_rows], src.out_scale[0..total_rows]);
         const ko_src: usize = src.hdr.k_out;
         for (0..total_rows) |r| {
-            for (0..k_out_new) |j| {
+            for (0..k_out_kept) |j| {
                 dst_ow[r * k_out_new + j] = src.out_w[r * ko_src + kept_pos[j]];
+            }
+            for (k_out_kept..k_out_new) |j| {
+                dst_ow[r * k_out_new + j] = 0;
             }
         }
     }
@@ -2376,4 +2411,21 @@ test "HI2BLOB7 k_shard rejects invalid remaining outlier strip width and odd rot
     defer allocator.free(blob);
     try std.testing.expectError(error.InvalidOutlierStripWidth, sliceHi2V7BlobKShard(allocator, blob, 0, 128));
     try std.testing.expectError(error.UnsupportedHi2V7Rotation, sliceHi2V7BlobKShard(allocator, blob, 64, 128));
+
+    // Padded variant succeeds cleanly by repeating an already-kept local outlier with out_w=0.
+    const out_idx_3_1 = [_]u16{ 5, 19, 63, 200 };
+    const blob_p = try buildTestHi2V7MultiSliceBlob(allocator, 1, 32, 256, false, false, &out_idx_3_1, false, false);
+    defer allocator.free(blob_p);
+    const kp0 = try sliceHi2V7BlobKShardPadded(allocator, blob_p, 0, 128);
+    defer allocator.free(kp0);
+    const kp1 = try sliceHi2V7BlobKShardPadded(allocator, blob_p, 128, 128);
+    defer allocator.free(kp1);
+    const kp0_v = try parseBlob(kp0);
+    const kp1_v = try parseBlob(kp1);
+    try std.testing.expectEqual(@as(u16, 4), kp0_v.hdr.k_out);
+    try std.testing.expectEqualSlices(u16, &.{ 5, 19, 63, 5 }, kp0_v.out_idx);
+    try std.testing.expectEqual(@as(i8, 0), kp0_v.out_w[3]);
+    try std.testing.expectEqual(@as(u16, 4), kp1_v.hdr.k_out);
+    try std.testing.expectEqualSlices(u16, &.{ 72, 72, 72, 72 }, kp1_v.out_idx);
+    for (1..4) |j| try std.testing.expectEqual(@as(i8, 0), kp1_v.out_w[j]);
 }
