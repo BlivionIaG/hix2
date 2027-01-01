@@ -1119,6 +1119,7 @@ const DecodePatch = struct {
         idx_score,
         idx_score_i8,
         idx_score_i8_bn64,
+        idx_score_i8_narrow,
         idx_score_i8_compact,
         idx_score_nax,
         idx_score_i8_crows,
@@ -7133,8 +7134,9 @@ pub const Runner = struct {
                 },
                 .kv_rmsnorm => {
                     const row_start: u32 = start_pos / p.ratio;
+                    const idx_row_start: u32 = if (rkv.index_scratch_rows != 0) 0 else row_start;
                     const dst_va = if (p.owner & 0x80 != 0)
-                        rkv.index_k_vas[p.owner & 0x7F] + @as(u64, row_start) * idx_dim * 2
+                        rkv.index_k_vas[p.owner & 0x7F] + @as(u64, idx_row_start) * idx_dim * 2
                     else if (rkv.usesMainKvStage())
                         rk.comp_kv_stage_va
                     else
@@ -7170,7 +7172,7 @@ pub const Runner = struct {
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41KvQuantRkvArgs, "row_start"), u32, row_start);
                 },
                 .kv_idx_wk_out => {
-                    const row_start: u32 = start_pos / p.ratio;
+                    const row_start: u32 = if (rkv.index_scratch_rows != 0) 0 else start_pos / p.ratio;
                     const dst_va = rkv.index_k_vas[p.owner] + @as(u64, row_start) * idx_dim * 2;
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2V5GemvA8Args, "out_va"), u64, dst_va);
                 },
@@ -7183,63 +7185,67 @@ pub const Runner = struct {
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2FitqQuantA8Blk128Args, "x_va"), u64, src_va);
                 },
                 .kv_fitq2_wk_gemv_out => {
-                    const row_start: u32 = start_pos / p.ratio;
+                    const row_start: u32 = if (rkv.index_scratch_rows != 0) 0 else start_pos / p.ratio;
                     const dst_va = rkv.index_k_vas[p.owner] + @as(u64, row_start + p.row_delta) * idx_dim * 2;
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2FitqGemvA8Args, "out_va"), u64, dst_va);
                 },
                 .kv_fitq2_wk_gemm_out => {
-                    const row_start: u32 = start_pos / p.ratio;
+                    const row_start: u32 = if (rkv.index_scratch_rows != 0) 0 else start_pos / p.ratio;
                     const dst_va = rkv.index_k_vas[p.owner] + @as(u64, row_start) * idx_dim * 2;
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2FitqGemmA8Args, "out_va"), u64, dst_va);
                 },
                 .kv_fitq2_wk_unrot_y => {
-                    const row_start: u32 = start_pos / p.ratio;
+                    const row_start: u32 = if (rkv.index_scratch_rows != 0) 0 else start_pos / p.ratio;
                     const dst_va = rkv.index_k_vas[p.owner] + @as(u64, row_start) * idx_dim * 2;
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2FitqUnrotOutArgs, "y_va"), u64, dst_va);
                 },
                 .kv_i8_blk_wk_out => {
-                    const row_start: u32 = start_pos / p.ratio;
+                    const row_start: u32 = if (rkv.index_scratch_rows != 0) 0 else start_pos / p.ratio;
                     const dst_va = rkv.index_k_vas[p.owner] + @as(u64, row_start) * idx_dim * 2;
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41I8BlkGemvArgs, "out_va"), u64, dst_va);
                 },
                 .kv_i8_blk_pf_wk_out => {
-                    const row_start: u32 = start_pos / p.ratio;
+                    const row_start: u32 = if (rkv.index_scratch_rows != 0) 0 else start_pos / p.ratio;
                     const dst_va = rkv.index_k_vas[p.owner] + @as(u64, row_start) * idx_dim * 2;
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2V6PfDot4Args, "out_va"), u64, dst_va);
                 },
                 .kv_dense_wk => {
                     const row_start: u32 = start_pos / p.ratio;
+                    const idx_row_start: u32 = if (rkv.index_scratch_rows != 0) 0 else row_start;
                     const src_va = if (rkv.usesMainKvStage())
                         rk.comp_kv_stage_va
                     else
                         rkv.main_kv_vas[p.owner] + @as(u64, row_start) * head_dim * 2;
-                    const dst_va = rkv.index_k_vas[p.owner] + @as(u64, row_start) * idx_dim * 2;
+                    const dst_va = rkv.index_k_vas[p.owner] + @as(u64, idx_row_start) * idx_dim * 2;
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41Bf16GemvArgs, "x_va"), u64, src_va);
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41Bf16GemvArgs, "out_va"), u64, dst_va);
                 },
                 .kv_mxfp8_wk => {
                     const row_start: u32 = start_pos / p.ratio;
+                    const idx_row_start: u32 = if (rkv.index_scratch_rows != 0) 0 else row_start;
                     const src_va = if (rkv.usesMainKvStage())
                         rk.comp_kv_stage_va
                     else
                         rkv.main_kv_vas[p.owner] + @as(u64, row_start) * head_dim * 2;
-                    const dst_va = rkv.index_k_vas[p.owner] + @as(u64, row_start) * idx_dim * 2;
+                    const dst_va = rkv.index_k_vas[p.owner] + @as(u64, idx_row_start) * idx_dim * 2;
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Mxfp8GemmArgs, "a_va"), u64, src_va);
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Mxfp8GemmArgs, "c_va"), u64, dst_va);
                 },
                 .kv_mxfp4_wk => {
                     const row_start: u32 = start_pos / p.ratio;
+                    const idx_row_start: u32 = if (rkv.index_scratch_rows != 0) 0 else row_start;
                     const src_va = if (rkv.usesMainKvStage())
                         rk.comp_kv_stage_va
                     else
                         rkv.main_kv_vas[p.owner] + @as(u64, row_start) * head_dim * 2;
-                    const dst_va = rkv.index_k_vas[p.owner] + @as(u64, row_start) * idx_dim * 2;
+                    const dst_va = rkv.index_k_vas[p.owner] + @as(u64, idx_row_start) * idx_dim * 2;
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Mxfp4GemmArgs, "a_va"), u64, src_va);
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Mxfp4GemmArgs, "c_va"), u64, dst_va);
                 },
                 .kv_rope_idx => {
                     const row_start: u32 = start_pos / p.ratio;
-                    const dst_va = rkv.index_k_vas[p.owner] + @as(u64, row_start) * idx_dim * 2;
+                    const idx_row_start: u32 = if (rkv.index_scratch_rows != 0) 0 else row_start;
+                    const dst_va = rkv.index_k_vas[p.owner] + @as(u64, idx_row_start) * idx_dim * 2;
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41RopeArgs, "x_va"), u64, dst_va);
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41RopeArgs, "start_pos"), u32, row_start * p.ratio);
                 },
@@ -7254,7 +7260,8 @@ pub const Runner = struct {
                 },
                 .idx_quant_k_i8 => {
                     const row_start: u32 = start_pos / p.ratio;
-                    const src_va = rkv.index_k_vas[p.owner] + @as(u64, row_start) * idx_dim * 2;
+                    const idx_row_start: u32 = if (rkv.index_scratch_rows != 0) 0 else row_start;
+                    const src_va = rkv.index_k_vas[p.owner] + @as(u64, idx_row_start) * idx_dim * 2;
                     const dst_i8_va = rkv.index_k_i8_vas[p.owner] + @as(u64, row_start) * idx_dim;
                     const dst_sc_va = rkv.index_k_sc_vas[p.owner] + @as(u64, row_start) * 4;
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41IndexerQuantI8Args, "src_f16_va"), u64, src_va);
@@ -7263,7 +7270,8 @@ pub const Runner = struct {
                 },
                 .kv_idx_quant_i8 => {
                     const row_start: u32 = start_pos / p.ratio;
-                    const src_va = rkv.index_k_vas[p.owner] + @as(u64, row_start) * idx_dim * 2;
+                    const idx_row_start: u32 = if (rkv.index_scratch_rows != 0) 0 else row_start;
+                    const src_va = rkv.index_k_vas[p.owner] + @as(u64, idx_row_start) * idx_dim * 2;
                     const dst_i8 = rkv.index_k_i8_vas[p.owner] + @as(u64, row_start) * idx_dim;
                     const dst_sc = rkv.index_k_sc_vas[p.owner] + @as(u64, row_start) * 2;
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41Int8QuantizeArgs, "src_f16_va"), u64, src_va);
@@ -7294,9 +7302,13 @@ pub const Runner = struct {
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41IndexerScoreArgs, "max_kv_stride"), u32, max_c_rows);
                     writeScalar(hp, p.ka_off + @offsetOf(abi.Hix2Ds41IndexerScoreArgs, "start_pos"), u32, start_pos);
                 },
-                .idx_score_i8, .idx_score_i8_bn64 => {
+                .idx_score_i8, .idx_score_i8_bn64, .idx_score_i8_narrow => {
                     const max_c_rows: u32 = (start_pos + p.m_tokens) / p.ratio;
-                    const grid_x = if (p.kind == .idx_score_i8_bn64) (max_c_rows + 63) / 64 else (max_c_rows + 127) / 128;
+                    const grid_x = switch (p.kind) {
+                        .idx_score_i8_narrow => (max_c_rows + 255) / 256,
+                        .idx_score_i8_bn64 => (max_c_rows + 63) / 64,
+                        else => (max_c_rows + 127) / 128,
+                    };
                     if (g.packets.items.len > 0) {
                         const pkt = &g.packets.items[p.op_idx];
                         const wg_x = std.mem.readInt(u16, pkt[4..6], .little);
@@ -8585,7 +8597,7 @@ pub const Runner = struct {
         }
 
         if (new_rows > 0) {
-            if (rkv.index_scratch_rows != 0 and (can_record_patch or !rk.use_i8_idx or
+            if (rkv.index_scratch_rows != 0 and (!rk.use_i8_idx or
                 rkv.index_k_i8_vas[owner] == 0 or rkv.index_k_sc_vas[owner] == 0 or
                 rk.k.indexer_quant_i8 == null)) return error.InvalidArgs;
             const idx_dst_va = rkv.index_k_vas[owner] + try indexProjectionOffset(
@@ -8823,7 +8835,7 @@ pub const Runner = struct {
 
         const use_radix_topk = (!self.is_metal and rk.k.indexer_topk_radix != null);
         const use_compact_cand = use_radix_topk and (use_cand != 0) and (rk.cand_idx_cap > 0);
-        if (rkv.index_scratch_rows != 0 and (!use_i8_idx_now or can_record_patch)) return error.InvalidArgs;
+        if (rkv.index_scratch_rows != 0 and !use_i8_idx_now) return error.InvalidArgs;
         const use_compact_score = use_i8_idx_now and use_compact_cand and (rk.k.indexer_score_i8_compact != null);
         // The radix selector addresses its output mask using score_stride.
         // Keep the true causal length separate from the padded row pitch.
@@ -8986,11 +8998,13 @@ pub const Runner = struct {
                         sub_m == m_loc and max_c_rows >= 16384 and
                         useNarrowIndex(self.ranks.len, sub_m, idx_heads, idx_dim, idx_topk, use_cand != 0, can_record_patch);
                     if (narrow_index) {
-                        if (can_record_patch or use_cand != 0 or dense_stride != max_c_rows or sub_m != m_loc or idx_heads != 32 or idx_dim != 128) return error.InvalidArgs;
+                        if (use_cand != 0 or dense_stride != max_c_rows or sub_m != m_loc or idx_heads != 32 or idx_dim != 128) return error.InvalidArgs;
                         const kernel = rk.k.indexer_score_i8_narrow orelse return error.InvalidArgs;
                         try self.sub(rk, kernel, .{ (max_c_rows + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, idx_i8_args);
+                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8_narrow, .ratio = ratio, .m_tokens = sub_m });
                     } else if (narrow and dense_stride == max_c_rows and util.env.fitq2_preset.active == .off) {
                         try self.sub(rk, rk.k.indexer_score_i8_narrow.?, .{ (max_c_rows + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, idx_i8_args);
+                        if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8_narrow, .ratio = ratio, .m_tokens = sub_m });
                     } else if (rk.k.indexer_score_i8_bm64 != null) {
                         try self.sub(rk, rk.k.indexer_score_i8_bm64.?, .{ (max_c_rows + 127) / 128, (sub_m + 63) / 64, 1 }, .{ 256, 1, 1 }, idx_i8_args);
                         if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .idx_score_i8, .ratio = ratio, .m_tokens = sub_m });
