@@ -581,6 +581,7 @@ pub const GroupedV7Scratch = struct {
     moe_sort_hist_k: ?hal.KernelDesc = null,
     moe_sort_scatter_k: ?hal.KernelDesc = null,
     zero_u32_k: ?hal.KernelDesc = null,
+    softcap_swiglu_fwht_k: ?hal.KernelDesc = null,
     tp_world: u32 = 1,
     tp_rank: u32 = 0,
     cu_count: u32 = 0,
@@ -1053,40 +1054,73 @@ pub fn dispatchMoeExpertsV7Grouped(
         }
     }
 
-    // 2. Softcapped SwiGLU (Inkling-2 gate_cap=4, up_cap=25) -> [pairs, inter] FP16.
-    const sw_args = extern struct {
-        gate_up_va: u64,
-        out_va: u64,
-        n_rows: u32,
-        inter_size: u32,
-        gate_cap: f32,
-        up_cap: f32,
-    }{
-        .gate_up_va = gu_va,
-        .out_va = sc.swiglu_f16_va,
-        .n_rows = pairs,
-        .inter_size = inter_size,
-        .gate_cap = gate_cap,
-        .up_cap = up_cap,
-    };
-    const sw_elems: u64 = @as(u64, pairs) * @as(u64, inter_size);
-    try device.submitKernelEx(q, softcap_swiglu_k, .{ @intCast((sw_elems + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, pipe_opts);
+    // 2+3. Fused softcapped SwiGLU + optional inv_col_scale + FWHT-128 + int8 quant (zero DRAM round-trip).
+    // Fallback to separate softcapped_swiglu_f16 + moe_fwht_i8 when kernel unavailable or inter > 4096.
+    const can_fuse_sw_fw2: bool = !k.is_metal and
+        sc.softcap_swiglu_fwht_k != null and
+        inter_size > 0 and (inter_size & 127) == 0 and inter_size <= 4096;
+    if (can_fuse_sw_fw2) {
+        const swf_args = extern struct {
+            gate_up_va: u64,
+            expert_tbl_va: u64,
+            router_ids_va: u64,
+            out_i8_va: u64,
+            out_sc_va: u64,
+            n_rows: u32,
+            inter_size: u32,
+            expert_mod: u32,
+            gate_cap: f32,
+            up_cap: f32,
+            pad0: u32 = 0,
+        }{
+            .gate_up_va = gu_va,
+            .expert_tbl_va = w2_tbl_va,
+            .router_ids_va = sc.rids_va,
+            .out_i8_va = sc.x_i8_va,
+            .out_sc_va = sc.x_sc_va,
+            .n_rows = pairs,
+            .inter_size = inter_size,
+            .expert_mod = n_exp,
+            .gate_cap = gate_cap,
+            .up_cap = up_cap,
+        };
+        try device.submitKernelEx(q, sc.softcap_swiglu_fwht_k.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&swf_args), null, pipe_opts);
+    } else {
+        // 2. Softcapped SwiGLU (Inkling-2 gate_cap=4, up_cap=25) -> [pairs, inter] FP16.
+        const sw_args = extern struct {
+            gate_up_va: u64,
+            out_va: u64,
+            n_rows: u32,
+            inter_size: u32,
+            gate_cap: f32,
+            up_cap: f32,
+        }{
+            .gate_up_va = gu_va,
+            .out_va = sc.swiglu_f16_va,
+            .n_rows = pairs,
+            .inter_size = inter_size,
+            .gate_cap = gate_cap,
+            .up_cap = up_cap,
+        };
+        const sw_elems: u64 = @as(u64, pairs) * @as(u64, inter_size);
+        try device.submitKernelEx(q, softcap_swiglu_k, .{ @intCast((sw_elems + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, pipe_opts);
 
-    // 3. Batched w2 FWHT + int8 quant (swiglu_mode = 0 on softcapped output).
-    const fw2 = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
-        .x_va = sc.swiglu_f16_va,
-        .expert_tbl_va = w2_tbl_va,
-        .router_ids_va = sc.rids_va,
-        .out_i8_va = sc.x_i8_va,
-        .out_sc_va = sc.x_sc_va,
-        .pairs = pairs,
-        .x_src_div = 1,
-        .x_stride = inter_size,
-        .k_cols = inter_size,
-        .expert_mod = n_exp,
-        .swiglu_mode = 0,
-    };
-    try device.submitKernelEx(q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null, pipe_opts);
+        // 3. Batched w2 FWHT + int8 quant (swiglu_mode = 0 on softcapped output).
+        const fw2 = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
+            .x_va = sc.swiglu_f16_va,
+            .expert_tbl_va = w2_tbl_va,
+            .router_ids_va = sc.rids_va,
+            .out_i8_va = sc.x_i8_va,
+            .out_sc_va = sc.x_sc_va,
+            .pairs = pairs,
+            .x_src_div = 1,
+            .x_stride = inter_size,
+            .k_cols = inter_size,
+            .expert_mod = n_exp,
+            .swiglu_mode = 0,
+        };
+        try device.submitKernelEx(q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null, pipe_opts);
+    }
 
     // 4. Batched w2 GEMM/GEMV + fused in-register FWHT-128 unrotation.
     if (hip_sorted_opt) |hp| {

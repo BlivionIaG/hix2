@@ -139,6 +139,7 @@ pub const Phase3Kernels = struct {
     moe_router_select: ?hal.KernelDesc = null,
     fitq2: fitq_loader_common.Fitq2Kernels = .{},
     softcap_swiglu: ?hal.KernelDesc = null,
+    softcap_swiglu_fwht_i8: ?hal.KernelDesc = null,
     build_moe_groups: ?hal.KernelDesc = null,
     moe_sort_tiles_1cta: ?hal.KernelDesc = null,
     moe_sort_hist: ?hal.KernelDesc = null,
@@ -189,6 +190,7 @@ pub fn loadPhase3KernelsForDev(
     else
         return error.MissingKernelModule;
     const softcap_swiglu_k: ?hal.KernelDesc = if (moe_ops_mod) |mm| (device.getKernel(mm, "hix2_softcapped_swiglu_f16") catch null) else null;
+    const softcap_swiglu_fwht_i8_k: ?hal.KernelDesc = if (moe_ops_mod) |mm| (device.getKernel(mm, "hix2_softcapped_swiglu_fwht_i8") catch null) else null;
     const build_moe_groups_k: ?hal.KernelDesc = if (moe_ops_mod) |mm| (device.getKernel(mm, "hix2_build_moe_unique_groups") catch null) else null;
     const moe_sort_tiles_1cta_k: ?hal.KernelDesc = if (moe_ops_mod) |mm| (device.getKernel(mm, "hix2_inkling2_moe_sort_tiles_1cta") catch null) else null;
     const qwen4_moe_mod: ?hal.ModuleHandle = if (!is_metal) (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_moe.hsaco") catch null) else null;
@@ -286,6 +288,7 @@ pub fn loadPhase3KernelsForDev(
         .batched_softcap_argmax = try device.getKernel(common_mod, "hix2_batched_softcap_argmax"),
         .fitq2 = fitq2_k,
         .softcap_swiglu = softcap_swiglu_k,
+        .softcap_swiglu_fwht_i8 = softcap_swiglu_fwht_i8_k,
         .build_moe_groups = build_moe_groups_k,
         .moe_sort_tiles_1cta = moe_sort_tiles_1cta_k,
         .moe_sort_hist = moe_sort_hist_k,
@@ -1891,6 +1894,7 @@ fn tryDispatchGroupedMoeV7(
             .moe_sort_hist_k = k.moe_sort_hist,
             .moe_sort_scatter_k = k.moe_sort_scatter,
             .zero_u32_k = m.hi2_v7_zero_u32_k,
+            .softcap_swiglu_fwht_k = k.softcap_swiglu_fwht_i8,
             .tp_world = m.tp_world,
             .tp_rank = m.tp_rank,
             .cu_count = cuCountForDevice(m.device, m.dev_idx),
