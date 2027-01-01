@@ -160,6 +160,7 @@ __device__ __forceinline__ void ds41_gate_norm(
     G_CPTR(uint16_t) w = reinterpret_cast<G_CPTR(uint16_t)>(a.w_va);
     G_PTR(uint16_t) y = reinterpret_cast<G_PTR(uint16_t)>(a.out_va) + m * 5120u;
     if (a.in_is_f32 == 0u && a.out_is_f32 == 0u &&
+        ((a.in_stride & 3u) == 0u) && ((a.out_stride & 3u) == 0u) &&
         ((a.x_va & 7ull) == 0ull) && ((a.w_va & 7ull) == 0ull) && ((a.out_va & 7ull) == 0ull)) {
         ds41_rmsnorm_f16_5120(a, m, tid, scratch);
         return;

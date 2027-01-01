@@ -1136,7 +1136,7 @@ void hix2_ds41_mhc_combine(Hix2Ds41MhcCombineArgs a) {
     G_CPTR(uint16_t) del16 = reinterpret_cast<G_CPTR(uint16_t)>(a.delta_va) + row_d;
     G_CPTR(float) g = reinterpret_cast<G_CPTR(float)>(a.gates_va) + static_cast<uint64_t>(m) * 24u;
 
-    const bool res_aligned = res_f32 ? ((a.res_va & 15ull) == 0ull) : ((a.res_va & 15ull) == 0ull);
+    const bool res_aligned = (a.res_va & 15ull) == 0ull;
     const bool vec4_f32_ok = res_f32 && ((h & 3u) == 0u) && res_aligned && ((a.delta_va & 7ull) == 0ull) && ((a.gates_va & 15ull) == 0ull);
     const bool vec8_f16_ok = !res_f32 && ((h & 7u) == 0u) && res_aligned && ((a.delta_va & 15ull) == 0ull) && ((a.gates_va & 15ull) == 0ull);
     const bool res_aligned2 = res_f32 ? ((a.res_va & 7ull) == 0ull) : ((a.res_va & 3ull) == 0ull);
