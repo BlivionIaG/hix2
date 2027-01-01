@@ -639,6 +639,8 @@ pub const ContinuousBatchEngine = struct {
         }
 
         var p_ws = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m);
+        p_ws.enable_graphs = ec.enable_graphs;
+        p_ws.enforce_zero_eager_decode = ec.enforce_zero_eager_decode;
         errdefer p_ws.deinit(device);
 
         var b_ws = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &m, ec.max_active_seqs);
@@ -1232,6 +1234,8 @@ pub const ContinuousBatchEngine = struct {
         }
 
         var p_ws = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m);
+        p_ws.enable_graphs = ec.enable_graphs;
+        p_ws.enforce_zero_eager_decode = ec.enforce_zero_eager_decode;
         errdefer p_ws.deinit(device);
 
         var b_ws = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &m, ec.max_active_seqs);
@@ -1339,6 +1343,8 @@ pub const ContinuousBatchEngine = struct {
         }
 
         var p_ws0 = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &m0);
+        p_ws0.enable_graphs = ec.enable_graphs;
+        p_ws0.enforce_zero_eager_decode = ec.enforce_zero_eager_decode;
         errdefer p_ws0.deinit(device);
 
         var b_ws0 = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &m0, ec.max_active_seqs);
@@ -1403,6 +1409,8 @@ pub const ContinuousBatchEngine = struct {
             try attachHi2V7Runtime(&tp.models[r], tp.kernels[r], tp.group.zero_u32[r]);
 
             tp.workspaces[r] = try prefill.PrefillWorkspace.init(device, mem_kind, ec.prefill_chunk, &tp.models[r]);
+            tp.workspaces[r].enable_graphs = ec.enable_graphs;
+            tp.workspaces[r].enforce_zero_eager_decode = ec.enforce_zero_eager_decode;
             ws_init = r + 1;
 
             tp.b_workspaces[r] = try batched_decode.BatchedDecodeWorkspace.initWithMaxBatch(device, mem_kind, &tp.models[r], ec.max_active_seqs);
@@ -1459,6 +1467,20 @@ pub const ContinuousBatchEngine = struct {
             p.printSummaryDebug();
             p.deinit(true);
             self.prof = null;
+        }
+        if (self.p_ws.verify_graph_captures > 0 or self.p_ws.verify_graph_hits > 0 or self.p_ws.verify_eager_steps > 0 or
+            self.b_ws.graph_captures > 0 or self.b_ws.graph_hits > 0)
+        {
+            std.debug.print(
+                "[hix2-graphs] verify_hits={d} verify_captures={d} verify_eager={d} decode_hits={d} decode_captures={d}\n",
+                .{
+                    self.p_ws.verify_graph_hits,
+                    self.p_ws.verify_graph_captures,
+                    self.p_ws.verify_eager_steps,
+                    self.b_ws.graph_hits,
+                    self.b_ws.graph_captures,
+                },
+            );
         }
         self.clearRadixCache();
         if (self.spotlight_head) |*sh| {
@@ -4112,7 +4134,32 @@ pub const ContinuousBatchEngine = struct {
             try self.syncAllPagerTables();
             var h = try self.gatherExecHandles(false);
 
-            var all_can_spec = self.enable_dspark and !self.b_ws.enforce_zero_eager_decode and
+            var any_pager = false;
+            var any_steer = (self.steer != null);
+            var any_spotlight = false;
+            for (0..h.w) |r| {
+                if (h.m_ptrs[r].hasExpertPager()) any_pager = true;
+                if (h.p_ws_ptrs[r].active_steer != null) any_steer = true;
+                if (h.p_ws_ptrs[r].spotlight != null) any_spotlight = true;
+            }
+            const want_prof_phases = if (self.prof) |p| p.wantPhases() else false;
+            const v7_status = prefill.checkModelsV7GroupedOk(h.m_ptrs[0..h.w], h.kernels[0..h.w], H);
+            const strict_verify_graph_ok = prefill.canUseVerifyGraph(
+                self.p_ws.enable_graphs,
+                2,
+                any_pager,
+                any_steer,
+                any_spotlight,
+                0,
+                true,
+                false,
+                0.0,
+                want_prof_phases,
+                v7_status.any_v7,
+                v7_status.all_v7_grouped,
+            );
+            var all_can_spec = self.enable_dspark and
+                (!self.b_ws.enforce_zero_eager_decode or strict_verify_graph_ok) and
                 (n_dec <= 3) and (self.dm != null) and (self.dk != null) and
                 (self.p3_k.batch_copy_u32 != null);
             if (all_can_spec and n_dec == 1) {

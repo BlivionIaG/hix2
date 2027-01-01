@@ -9,6 +9,7 @@ const PagerMod = @import("kv_conv_pager.zig");
 const cfg = @import("config.zig").Inkling2Config;
 const spec = @import("../../spec/spec.zig");
 const decode = @import("decode.zig");
+const hi2_v7_pack = @import("hi2_v7_pack.zig");
 const prefill = @import("prefill.zig");
 
 pub const SEED_BASE: u64 = decode.SEED_BASE;
@@ -638,7 +639,17 @@ pub const DsparkModel = struct {
         var resolved_lm_head_va: u64 = target_lm_head_va;
         var lm_head_compacted: bool = false;
         {
-            const lm_bytes = try stream.readEntryAlloc(allocator, "lm_head.weight");
+            const is_v7 = hi2_v7_pack.hasHi2V7Experts(stream);
+            const lm_bytes = try hi2_v7_pack.readStaticAsF16(
+                allocator,
+                stream,
+                is_v7,
+                "lm_head.weight",
+                &.{"model.llm.unembed.weight"},
+                &.{ "model.llm.unembed.hi2v7blob", "lm_head.hi2v7blob" },
+                vocab_rows,
+                H,
+            );
             defer allocator.free(lm_bytes);
             const lm_f16 = std.mem.bytesAsSlice(u16, lm_bytes);
             const how_bytes = try stream.readEntryAlloc(allocator, "mtp.hidden_out_w");

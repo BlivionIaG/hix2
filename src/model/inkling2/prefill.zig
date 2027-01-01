@@ -10,6 +10,7 @@ const decode = @import("decode.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const fitq2_loader = @import("fitq2_loader.zig");
 const p2p_tp = @import("../../sched/p2p_tp.zig");
+const aql_graph = @import("../../hal/aql_graph.zig");
 const prof_mod = @import("../../sched/prof.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const visit_ops = @import("visit_ops.zig");
@@ -320,6 +321,150 @@ fn submitLmHeadGemv(
     );
 }
 
+pub const VerifyGraphKey = struct {
+    seq_idx: u32,
+    cur_m: u32,
+    kv_mode: PagerMod.KvCacheMode,
+    dense_mode: u32,
+    tp_world: u32,
+    verify_all_logits: bool,
+    verify_all_taps: bool,
+    capture_last: bool,
+    want_last_taps: bool,
+    stage_ring_wrap_mask: u64,
+    gfx_target: u32,
+    cu_count: u32,
+    full_num_splits: u32,
+    full_tiles_per_split: u32,
+    win_num_splits: u32,
+    win_tiles_per_split: u32,
+};
+
+pub const VerifyGraphCache = aql_graph.AqlGraphCache(VerifyGraphKey, 32, 512 * 1024);
+
+pub fn canUseVerifyGraph(
+    enable_graphs: bool,
+    cur_m: usize,
+    has_pager: bool,
+    any_steer: bool,
+    any_spotlight: bool,
+    vis_count: u32,
+    verify_all_logits: bool,
+    capture_last: bool,
+    sampling_temp: f32,
+    want_phases: bool,
+    is_v7: bool,
+    v7_grouped_ok: bool,
+) bool {
+    if (!enable_graphs or cur_m == 0 or cur_m > 8) return false;
+    if (has_pager or any_steer or any_spotlight or vis_count > 0 or want_phases) return false;
+    if (is_v7 and !v7_grouped_ok) return false;
+    if (sampling_temp > 0.0) return false;
+    return verify_all_logits or !capture_last;
+}
+
+pub fn checkModelsV7GroupedOk(
+    models: []const *decode.MegaModel,
+    kernels: []const Phase3Kernels,
+    hidden_size: u32,
+) struct { any_v7: bool, all_v7_grouped: bool } {
+    var any_v7 = false;
+    var all_v7_grouped = true;
+    for (models, kernels) |m, k| {
+        if (m.expert_format == .hi2blob7_v7) {
+            any_v7 = true;
+            const v7k_opt = m.hi2_v7_k;
+            const sw_opt = k.softcap_swiglu;
+            if (v7k_opt == null or sw_opt == null or !hi2_v7_pack.canUseGroupedMoeV7AllLayers(
+                v7k_opt.?,
+                &m.hi2_v7_w13,
+                &m.hi2_v7_w2,
+                &m.hi2_v7_w13_tbl_va,
+                &m.hi2_v7_w2_tbl_va,
+                hidden_size,
+                m.inter_moe,
+            )) {
+                all_v7_grouped = false;
+            }
+        }
+    }
+    return .{ .any_v7 = any_v7, .all_v7_grouped = all_v7_grouped };
+}
+
+fn submitPosPatched(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    cap_g: ?*aql_graph.AqlGraph,
+    kd: hal.KernelDesc,
+    grid: [3]u32,
+    block: [3]u32,
+    lds: u32,
+    args: []const u8,
+    sig: ?*hal.Signal,
+    opts: hal.DispatchOpts,
+    pos_field_off: usize,
+) !void {
+    try device.submitKernelEx(q, kd, grid, block, lds, args, sig, opts);
+    if (cap_g) |g| try g.recordPatch(0, pos_field_off, .pos_u32);
+}
+
+fn computeVerifyGraphKey(
+    m: *const decode.MegaModel,
+    kv_mode: PagerMod.KvCacheMode,
+    tp_world: usize,
+    seq_idx: usize,
+    pos_u32: u32,
+    cur_m_u32: u32,
+    capture_last: bool,
+    want_last_taps: bool,
+    verify_all_logits: bool,
+    verify_all_taps: bool,
+    ring_wrap_mask: u64,
+) VerifyGraphKey {
+    const gpu = m.device.gpuInfo(m.dev_idx);
+    const arch = arch_spec.specForGfxTarget(gpu.gfx_target);
+    const cu_count: u32 = if (gpu.simd_count > 0) @max(@as(u32, 1), gpu.simd_count / @max(@as(u32, 1), gpu.simd_per_cu)) else arch.default_cus;
+    const full_l3 = computePrefillL3SplitsForArch(arch, pos_u32, cur_m_u32, 0, m.num_kv_heads, m.mega_ctas, kv_mode);
+    const win_l3 = computePrefillL3SplitsForArch(arch, pos_u32, cur_m_u32, cfg.sliding_window_size, m.num_kv_heads, m.mega_ctas, kv_mode);
+    return .{
+        .seq_idx = @intCast(seq_idx),
+        .cur_m = cur_m_u32,
+        .kv_mode = kv_mode,
+        .dense_mode = 0,
+        .tp_world = @intCast(tp_world),
+        .verify_all_logits = verify_all_logits,
+        .verify_all_taps = verify_all_taps,
+        .capture_last = capture_last,
+        .want_last_taps = want_last_taps,
+        .stage_ring_wrap_mask = ring_wrap_mask,
+        .gfx_target = gpu.gfx_target,
+        .cu_count = cu_count,
+        .full_num_splits = full_l3.num_splits,
+        .full_tiles_per_split = full_l3.tiles_per_split,
+        .win_num_splits = win_l3.num_splits,
+        .win_tiles_per_split = win_l3.tiles_per_split,
+    };
+}
+
+fn computeStageRingWrapMask(
+    m: *const decode.MegaModel,
+    ws: *const PrefillWorkspace,
+    kv_mode: PagerMod.KvCacheMode,
+    pos_u32: u32,
+    cur_m_u32: u32,
+) u64 {
+    const is_metal = (m.device.gfxTarget(m.dev_idx) == hal.METAL_GFX_TARGET);
+    if (!is_metal or !PagerMod.isHi2Kv(kv_mode) or cur_m_u32 <= 1) return 0;
+    if (ws.split_o_s.size < @as(usize, cur_m_u32) * @as(usize, m.num_kv_heads) * 272) return 0;
+    var mask: u64 = 0;
+    for (PagerMod.VISIT_TABLE, 0..) |ve, v| {
+        if (ve.window > 0 and (@as(u64, pos_u32) + @as(u64, cur_m_u32) > @as(u64, ve.window))) {
+            mask |= (@as(u64, 1) << @intCast(v));
+        }
+    }
+    return mask;
+}
+
 pub const PrefillWorkspace = struct {
     arena: ArenaMod.VramArena,
     max_chunk: usize,
@@ -386,6 +531,12 @@ pub const PrefillWorkspace = struct {
     prof: ?*prof_mod.ProfSession = null,
     spotlight: ?SpotlightHook = null,
     active_steer: ?steer_mod.SteerStepBundle = null,
+    enable_graphs: bool = false,
+    enforce_zero_eager_decode: bool = false,
+    verify_graph_cache: VerifyGraphCache = .{},
+    verify_graph_hits: u64 = 0,
+    verify_graph_captures: u64 = 0,
+    verify_eager_steps: u64 = 0,
 
     pub fn init(device: hal.DeviceHAL, kind: hal.MemKind, max_chunk: usize, m: *const decode.MegaModel) !PrefillWorkspace {
         const H = cfg.hidden_size;
@@ -533,6 +684,7 @@ pub const PrefillWorkspace = struct {
     }
 
     pub fn deinit(self: *PrefillWorkspace, device: hal.DeviceHAL) void {
+        self.verify_graph_cache.deinit();
         self.arena.deinit(device);
     }
 };
@@ -1114,6 +1266,7 @@ fn submitVisitPreD1(
     m: *decode.MegaModel,
     ws: *PrefillWorkspace,
     q: hal.QueueHandle,
+    cap_g: ?*aql_graph.AqlGraph,
     k: Phase3Kernels,
     kv_mode: PagerMod.KvCacheMode,
     rank: usize,
@@ -1182,7 +1335,7 @@ fn submitVisitPreD1(
                 .side_sink_rows = 0,
                 .side_win_cap = 0,
             };
-            try m.device.submitKernelEx(q, prep_k, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp_stage_rkv), null, q_pipe);
+            try submitPosPatched(m.device, q, cap_g, prep_k, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp_stage_rkv), null, q_pipe, @offsetOf(abi.Hix2Inkling2PrefillKvPrepRkvArgs, "base") + @offsetOf(abi.Hix2PrefillKvPrepArgs, "seq_pos_start"));
         } else {
             const kp_rkv = abi.Hix2Inkling2PrefillKvPrepRkvArgs{
                 .base = kp,
@@ -1190,10 +1343,10 @@ fn submitVisitPreD1(
                 .side_sink_rows = PagerMod.rkvSinkRowsForVisit(v),
                 .side_win_cap = PagerMod.RKV_WIN_CAP,
             };
-            try m.device.submitKernelEx(q, prep_k, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp_rkv), null, q_pipe);
+            try submitPosPatched(m.device, q, cap_g, prep_k, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp_rkv), null, q_pipe, @offsetOf(abi.Hix2Inkling2PrefillKvPrepRkvArgs, "base") + @offsetOf(abi.Hix2PrefillKvPrepArgs, "seq_pos_start"));
         }
     } else {
-        try m.device.submitKernelEx(q, k.kv_prep_paged, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp), null, q_pipe);
+        try submitPosPatched(m.device, q, cap_g, k.kv_prep_paged, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp), null, q_pipe, @offsetOf(abi.Hix2PrefillKvPrepArgs, "seq_pos_start"));
     }
 
     const kvc = abi.Hix2PrefillKvStateCommitArgs{
@@ -1280,10 +1433,10 @@ fn submitVisitPreD1(
             rkv_pf.side_sink_rows = 0;
             rkv_pf.side_win_cap = 0;
             const q_tiles_rkv: u32 = (cur_m_u32 + 9) / 10;
-            try m.device.submitKernelEx(q, tk, .{ q_tiles_rkv, nkv, ns_rkv }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rkv_pf), null, q_pipe);
+            try submitPosPatched(m.device, q, cap_g, tk, .{ q_tiles_rkv, nkv, ns_rkv }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&rkv_pf), null, q_pipe, @offsetOf(abi.Hix2Inkling2PrefillAttnSplitRkvArgs, "base") + @offsetOf(abi.Hix2PrefillAttnSplitArgs, "seq_pos_start"));
         } else {
             const rkv_k = k.rkv_prefill_attn[mode_idx] orelse return error.MissingHi2KvKernels;
-            try m.device.submitKernelEx(q, rkv_k, .{ nkv, cur_m_u32, ns_rkv }, .{ 96, 1, 1 }, 0, std.mem.asBytes(&rkv_sp), null, q_pipe);
+            try submitPosPatched(m.device, q, cap_g, rkv_k, .{ nkv, cur_m_u32, ns_rkv }, .{ 96, 1, 1 }, 0, std.mem.asBytes(&rkv_sp), null, q_pipe, @offsetOf(abi.Hix2Inkling2PrefillAttnSplitRkvArgs, "base") + @offsetOf(abi.Hix2PrefillAttnSplitArgs, "seq_pos_start"));
         }
         if (stage_ring_wrap) {
             const prep_k = k.rkv_prefill_kv_prep orelse return error.MissingHi2KvKernels;
@@ -1293,7 +1446,7 @@ fn submitVisitPreD1(
                 .side_sink_rows = PagerMod.rkvSinkRowsForVisit(v),
                 .side_win_cap = PagerMod.RKV_WIN_CAP,
             };
-            try m.device.submitKernelEx(q, prep_k, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp_commit), null, q_pipe);
+            try submitPosPatched(m.device, q, cap_g, prep_k, .{ nkv, cur_m_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kp_commit), null, q_pipe, @offsetOf(abi.Hix2Inkling2PrefillKvPrepRkvArgs, "base") + @offsetOf(abi.Hix2PrefillKvPrepArgs, "seq_pos_start"));
             try m.device.submitKernelEx(q, k.kv_state_commit, .{ nkv, 1, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kvc), null, q_pipe);
         }
         if (ns_rkv > 1) {
@@ -1343,7 +1496,7 @@ fn submitVisitPreD1(
             .pad = 0,
         };
         const attn_k = if (kv_mode == .fp16) k.attn_tiled_fp16 else k.attn_tiled_i8;
-        try m.device.submitKernelEx(q, attn_k, .{ q_tiles, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at_args), null, q_pipe);
+        try submitPosPatched(m.device, q, cap_g, attn_k, .{ q_tiles, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at_args), null, q_pipe, @offsetOf(abi.Hix2PrefillAttnArgs, "seq_pos_start"));
     } else {
         const sp_args = abi.Hix2PrefillAttnSplitArgs{
             .q_raw_va = ws.q_raw_s.va,
@@ -1379,7 +1532,7 @@ fn submitVisitPreD1(
             .pad = 0,
         };
         const split_k = if (kv_mode == .fp16) k.attn_l3_split_fp16 else k.attn_l3_split_i8;
-        try m.device.submitKernelEx(q, split_k, .{ q_tiles, nkv, l3_cfg.num_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_args), null, q_pipe);
+        try submitPosPatched(m.device, q, cap_g, split_k, .{ q_tiles, nkv, l3_cfg.num_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_args), null, q_pipe, @offsetOf(abi.Hix2PrefillAttnSplitArgs, "seq_pos_start"));
 
         const cb_args = abi.Hix2PrefillAttnCombineArgs{
             .split_o_va = ws.split_o_s.va,
@@ -1418,6 +1571,7 @@ fn submitVisitD2ToRouter(
     m: *decode.MegaModel,
     ws: *PrefillWorkspace,
     q: hal.QueueHandle,
+    cap_g: ?*aql_graph.AqlGraph,
     k: Phase3Kernels,
     seq_idx: usize,
     v: usize,
@@ -1451,7 +1605,7 @@ fn submitVisitD2ToRouter(
         .n_blocks = lst.n_blocks,
         .block_stride_elems = bs_stride,
     };
-    try m.device.submitKernelEx(q, k.sconv_residual, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe);
+    try submitPosPatched(m.device, q, cap_g, k.sconv_residual, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe, @offsetOf(abi.Hix2PrefillSconvResArgs, "seq_pos_start"));
     const scom = SconvCommitArgs{ .src_va = ws.o_out_s.va, .state_f32_va = vis.attn_state_va, .m_tokens = cur_m_u32, .hidden_size = H };
     try m.device.submitKernelEx(q, k.sconv_state_commit_f16, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scom), null, q_pipe);
 
@@ -1515,6 +1669,7 @@ fn submitVisitD2ToE(
     m: *decode.MegaModel,
     ws: *PrefillWorkspace,
     q: hal.QueueHandle,
+    cap_g: ?*aql_graph.AqlGraph,
     sig: *hal.Signal,
     k: Phase3Kernels,
     seq_idx: usize,
@@ -1523,8 +1678,12 @@ fn submitVisitD2ToE(
     cur_m: usize,
     lst: *PrefillLoopState,
 ) !void {
-    try submitVisitD2ToRouter(m, ws, q, k, seq_idx, v, pos_u32, cur_m, lst);
-    try submitVisitMoEA8Prefill(m, ws, q, sig, k, v, 0, cur_m);
+    try submitVisitD2ToRouter(m, ws, q, cap_g, k, seq_idx, v, pos_u32, cur_m, lst);
+    if (cap_g != null) {
+        try submitVisitMoEA8PrefillExNoSync(m, ws, q, k, v, 0, cur_m, q_pipe);
+    } else {
+        try submitVisitMoEA8Prefill(m, ws, q, sig, k, v, 0, cur_m);
+    }
 }
 
 fn submitVisitD3AndRouter(
@@ -1571,6 +1730,86 @@ fn submitVisitMoEA8Prefill(
     return submitVisitMoEA8PrefillEx(m, ws, q, sig, k, v, row_offset, count, q_pipe);
 }
 
+fn tryDispatchGroupedMoeV7(
+    m: *decode.MegaModel,
+    ws: *PrefillWorkspace,
+    q: hal.QueueHandle,
+    k: Phase3Kernels,
+    v: usize,
+    row_offset: usize,
+    count: usize,
+    first_opts: hal.DispatchOpts,
+) !bool {
+    const v7k = m.hi2_v7_k orelse return false;
+    const sw_k = k.softcap_swiglu orelse return false;
+    const H = cfg.hidden_size;
+    const top_k = cfg.num_experts_per_tok;
+    const ve = PagerMod.VISIT_TABLE[v];
+    const w13_list = m.hi2_v7_w13[ve.layer_idx];
+    const w2_list = m.hi2_v7_w2[ve.layer_idx];
+    const tbl13_va = m.hi2_v7_w13_tbl_va[ve.layer_idx];
+    const tbl2_va = m.hi2_v7_w2_tbl_va[ve.layer_idx];
+    if (!hi2_v7_pack.canUseGroupedMoeV7(v7k, w13_list, w2_list, tbl13_va, tbl2_va, H, m.inter_moe)) {
+        return false;
+    }
+    const ln2_off_va = ws.ln2_s.va + @as(u64, row_offset) * H * @sizeOf(u16);
+    const exp_out_off_va = ws.expert_outs_s.va + @as(u64, row_offset) * top_k * H * @sizeOf(u16);
+    const rids_off_va = ws.router_ids_s.va + @as(u64, row_offset) * top_k * @sizeOf(u32);
+    try hi2_v7_pack.dispatchMoeExpertsV7Grouped(
+        m.device,
+        q,
+        v7k,
+        sw_k,
+        k.moe_sort_tiles_1cta,
+        w13_list,
+        w2_list,
+        tbl13_va,
+        tbl2_va,
+        @intCast(count),
+        top_k,
+        H,
+        m.inter_moe,
+        cfg.mlp_gate_softcap,
+        cfg.mlp_up_softcap,
+        ln2_off_va,
+        ws.gu_s.va,
+        exp_out_off_va,
+        .{
+            .rids_va = rids_off_va,
+            .x_i8_va = ws.x_i8_s.va,
+            .x_sc_va = ws.x_sc_s.va,
+            .swiglu_f16_va = ws.moe_x_f16_s.va,
+            .sorted_ids_va = ws.sorted_ids_s.va,
+            .cta_info_va = ws.cta_info_s.va,
+            .num_ctas_va = ws.num_ctas_s.va,
+            .sorted_ids_bytes = ws.sorted_ids_s.size,
+            .cta_info_bytes = ws.cta_info_s.size,
+        },
+        first_opts,
+    );
+    return true;
+}
+
+fn submitVisitMoEA8PrefillExNoSync(
+    m: *decode.MegaModel,
+    ws: *PrefillWorkspace,
+    q: hal.QueueHandle,
+    k: Phase3Kernels,
+    v: usize,
+    row_offset: usize,
+    count: usize,
+    first_opts: hal.DispatchOpts,
+) !void {
+    if (m.expert_format == .hi2blob7_v7) {
+        if (!try tryDispatchGroupedMoeV7(m, ws, q, k, v, row_offset, count, first_opts)) {
+            return error.EagerDecodeForbidden;
+        }
+        return;
+    }
+    if (m.hasExpertPager()) return error.EagerDecodeForbidden;
+    try submitVisitMoEA8PrefillCore(m, ws, q, k, v, row_offset, count, first_opts);
+}
+
 fn submitVisitMoEA8PrefillEx(
     m: *decode.MegaModel,
     ws: *PrefillWorkspace,
@@ -1583,55 +1822,12 @@ fn submitVisitMoEA8PrefillEx(
     first_opts: hal.DispatchOpts,
 ) !void {
     if (m.expert_format == .hi2blob7_v7) {
+        if (try tryDispatchGroupedMoeV7(m, ws, q, k, v, row_offset, count, first_opts)) return;
         const H = cfg.hidden_size;
         const top_k = cfg.num_experts_per_tok;
         const ve = PagerMod.VISIT_TABLE[v];
         const ln2_off_va = ws.ln2_s.va + @as(u64, row_offset) * H * @sizeOf(u16);
         const exp_out_off_va = ws.expert_outs_s.va + @as(u64, row_offset) * top_k * H * @sizeOf(u16);
-        if (m.hi2_v7_k) |v7k| {
-            if (k.softcap_swiglu) |sw_k| {
-                const w13_list = m.hi2_v7_w13[ve.layer_idx];
-                const w2_list = m.hi2_v7_w2[ve.layer_idx];
-                const tbl13_va = m.hi2_v7_w13_tbl_va[ve.layer_idx];
-                const tbl2_va = m.hi2_v7_w2_tbl_va[ve.layer_idx];
-                if (hi2_v7_pack.canUseGroupedMoeV7Metal(v7k, w13_list, w2_list, tbl13_va, tbl2_va, H, m.inter_moe)) {
-                    const rids_off_va = ws.router_ids_s.va + @as(u64, row_offset) * top_k * @sizeOf(u32);
-                    try hi2_v7_pack.dispatchMoeExpertsV7GroupedMetal(
-                        m.device,
-                        q,
-                        v7k,
-                        sw_k,
-                        k.moe_sort_tiles_1cta,
-                        w13_list,
-                        w2_list,
-                        tbl13_va,
-                        tbl2_va,
-                        @intCast(count),
-                        top_k,
-                        H,
-                        m.inter_moe,
-                        cfg.mlp_gate_softcap,
-                        cfg.mlp_up_softcap,
-                        ln2_off_va,
-                        ws.gu_s.va,
-                        exp_out_off_va,
-                        .{
-                            .rids_va = rids_off_va,
-                            .x_i8_va = ws.x_i8_s.va,
-                            .x_sc_va = ws.x_sc_s.va,
-                            .swiglu_f16_va = ws.moe_x_f16_s.va,
-                            .sorted_ids_va = ws.sorted_ids_s.va,
-                            .cta_info_va = ws.cta_info_s.va,
-                            .num_ctas_va = ws.num_ctas_s.va,
-                            .sorted_ids_bytes = ws.sorted_ids_s.size,
-                            .cta_info_bytes = ws.cta_info_s.size,
-                        },
-                        first_opts,
-                    );
-                    return;
-                }
-            }
-        }
         const tk_usize: usize = @intCast(top_k);
         const rids_len = count * tk_usize;
         const rids_buf = if (rids_len <= m.host_rids.len) m.host_rids[0..rids_len] else try m.allocator.alloc(u32, rids_len);
@@ -2253,6 +2449,102 @@ fn runPrefillChunkMulti(
     var lst: [abi.HIX2_TP_MAX_WORLD]PrefillLoopState = @splat(PrefillLoopState{});
     const prof_opt = workspaces[0].prof;
     const want_phases = if (prof_opt) |p| p.wantPhases() else false;
+    var any_pager = false;
+    var any_steer = false;
+    var any_spotlight = false;
+    for (0..w) |r| {
+        if (models[r].hasExpertPager()) any_pager = true;
+        if (workspaces[r].active_steer != null) any_steer = true;
+        if (workspaces[r].spotlight != null) any_spotlight = true;
+    }
+    const v7_status = checkModelsV7GroupedOk(models[0..w], kernels[0..w], H);
+    const strict_zero_eager = workspaces[0].enforce_zero_eager_decode and verify_all_logits;
+    const use_verify_graph = canUseVerifyGraph(
+        workspaces[0].enable_graphs,
+        cur_m,
+        any_pager,
+        any_steer,
+        any_spotlight,
+        vis_count,
+        verify_all_logits,
+        capture_last,
+        sampling.temperature,
+        want_phases,
+        v7_status.any_v7,
+        v7_status.all_v7_grouped,
+    );
+    if (strict_zero_eager and !use_verify_graph) return error.EagerDecodeForbidden;
+    var v_entries: [abi.HIX2_TP_MAX_WORLD]*VerifyGraphCache.Entry = undefined;
+    var v_graphs: [abi.HIX2_TP_MAX_WORLD]*aql_graph.AqlGraph = undefined;
+    var cap_graphs: [abi.HIX2_TP_MAX_WORLD]?*aql_graph.AqlGraph = @splat(null);
+    var v_capturing: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
+    var submitted_work: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
+    var v_all_hit = use_verify_graph;
+    var v_drain_ok = true;
+    if (use_verify_graph) {
+        const ring_mask = computeStageRingWrapMask(models[0], workspaces[0], kv_mode, pos_u32, cur_m_u32);
+        const v_key = computeVerifyGraphKey(models[0], kv_mode, w, seq_idx, pos_u32, cur_m_u32, capture_last, want_last_taps, verify_all_logits, verify_all_taps, ring_mask);
+        var v_hits: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
+        for (0..w) |r| {
+            v_entries[r] = try workspaces[r].verify_graph_cache.acquire(models[r].allocator, models[r].device, models[r].dev_idx, v_key, &v_hits[r]);
+            v_graphs[r] = &v_entries[r].graph;
+            if (!v_hits[r]) v_all_hit = false;
+        }
+        if (!v_all_hit) {
+            for (0..w) |r| {
+                try models[r].device.beginGraphCapture(queues[r], v_graphs[r]);
+                v_capturing[r] = true;
+                cap_graphs[r] = v_graphs[r];
+            }
+        }
+    }
+    errdefer {
+        const had_cap = v_capturing;
+        for (0..w) |r| {
+            if (v_capturing[r]) {
+                models[r].device.endGraphCapture(queues[r]) catch {
+                    v_drain_ok = false;
+                };
+                v_capturing[r] = false;
+            }
+        }
+        for (0..w) |r| {
+            if (submitted_work[r]) {
+                const ok = blk_vb: {
+                    models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]) catch break :blk_vb false;
+                    models[r].device.waitSignal(queues[r], &sigs[r], 10_000_000_000) catch break :blk_vb false;
+                    submitted_work[r] = false;
+                    break :blk_vb true;
+                };
+                if (!ok) v_drain_ok = false;
+            }
+        }
+        if (v_drain_ok and use_verify_graph) {
+            for (0..w) |r| {
+                if (had_cap[r]) workspaces[r].verify_graph_cache.invalidate(v_entries[r]);
+            }
+        }
+    }
+    if (use_verify_graph and v_all_hit) {
+        const pos_patch = [_]u32{pos_u32};
+        var targets_buf: [abi.HIX2_TP_MAX_WORLD]aql_graph.RankCaptureTarget = undefined;
+        for (0..w) |r| {
+            v_graphs[r].applyPatchContext(.{ .pos_per_seq = &pos_patch });
+            targets_buf[r] = .{ .allocator = models[r].allocator, .device = models[r].device, .queue = queues[r] };
+        }
+        try aql_graph.replayMultiRankGraphs(targets_buf[0..w], v_graphs[0..w], sigs[0..w], submitted_work[0..w], strict_zero_eager);
+        for (0..w) |r| {
+            try models[r].device.waitSignal(queues[r], &sigs[r], 60_000_000_000);
+            submitted_work[r] = false;
+            workspaces[r].verify_graph_hits += 1;
+        }
+        if (w > 1) try tp_group.?.checkAbort();
+        for (models[0..w]) |mm| mm.unpinAllLayers();
+        return;
+    }
+    if (!use_verify_graph and verify_all_logits) {
+        for (0..w) |r| workspaces[r].verify_eager_steps += 1;
+    }
     try PrefillWorkspace.emitProfPhase(prof_opt, models[0].device, queues[0], .step_total);
 
     for (0..w) |r| {
@@ -2297,10 +2589,10 @@ fn runPrefillChunkMulti(
     for (0..PagerMod.NUM_VISITS) |v| {
         const ve = PagerMod.VISIT_TABLE[v];
         const wait_this_visit = (!capture_last and !verify_all_logits) and (v + 1 == PagerMod.NUM_VISITS);
-        const sig_on_commit = wait_this_visit and !want_phases;
+        const sig_on_commit = (!use_verify_graph) and wait_this_visit and !want_phases;
 
         for (0..w) |r| {
-            try submitVisitPreD1(models[r], workspaces[r], queues[r], kernels[r], kv_mode, r, seq_idx, v, pos_u32, cur_m, capture_last, (r == 0) and want_last_taps, (r == 0) and verify_all_taps, &lst[r]);
+            try submitVisitPreD1(models[r], workspaces[r], queues[r], cap_graphs[r], kernels[r], kv_mode, r, seq_idx, v, pos_u32, cur_m, capture_last, (r == 0) and want_last_taps, (r == 0) and verify_all_taps, &lst[r]);
         }
         if (w > 1) {
             try tp_group.?.allReduceF16Async(o_out_vas[0..w], o_out_vas[0..w], cur_m * H, queues[0..w]);
@@ -2318,7 +2610,7 @@ fn runPrefillChunkMulti(
                 const do_lookahead = models[0].moe_lookahead and cur_m == 1 and (v + 1) < PagerMod.NUM_VISITS and
                     PagerMod.VISIT_TABLE[v + 1].layer_idx != ve.layer_idx;
                 for (0..w) |r| {
-                    try submitVisitD2ToRouter(models[r], workspaces[r], queues[r], kernels[r], seq_idx, v, pos_u32, cur_m, &lst[r]);
+                    try submitVisitD2ToRouter(models[r], workspaces[r], queues[r], cap_graphs[r], kernels[r], seq_idx, v, pos_u32, cur_m, &lst[r]);
                     if (do_lookahead) {
                         try submitVisitLookaheadRouterPrefill(models[r], workspaces[r], queues[r], kernels[r], v, 0);
                     }
@@ -2442,7 +2734,7 @@ fn runPrefillChunkMulti(
                     const m = models[r];
                     const ws = workspaces[r];
                     const k = kernels[r];
-                    try submitVisitD2ToE(m, ws, queues[r], &sigs[r], k, seq_idx, v, pos_u32, cur_m, &lst[r]);
+                    try submitVisitD2ToE(m, ws, queues[r], cap_graphs[r], &sigs[r], k, seq_idx, v, pos_u32, cur_m, &lst[r]);
                     try submitPrefillMoeWeightedSum(m, ws, queues[r], k, cur_m);
                 }
             }
@@ -2475,7 +2767,7 @@ fn runPrefillChunkMulti(
                     .n_blocks = lst[r].n_blocks,
                     .block_stride_elems = bs_stride,
                 };
-                try m.device.submitKernelEx(queues[r], scr_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe);
+                try submitPosPatched(m.device, queues[r], cap_graphs[r], scr_k, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe, @offsetOf(abi.Hix2PrefillSconvResArgs, "seq_pos_start"));
 
                 const scom_k = k.sconv_state_commit_f32 orelse return error.KernelNotLoaded;
                 const scom = SconvCommitArgs{
@@ -2492,7 +2784,7 @@ fn runPrefillChunkMulti(
             const k = kernels[0];
             const lay = &m.layer_descs[ve.layer_idx];
             const vis = adjustedVisitDesc(m, v, seq_idx, kv_ch);
-            try submitVisitD2ToE(m, ws, queues[0], &sigs[0], k, seq_idx, v, pos_u32, cur_m, &lst[0]);
+            try submitVisitD2ToE(m, ws, queues[0], cap_graphs[0], &sigs[0], k, seq_idx, v, pos_u32, cur_m, &lst[0]);
             const split_moe_for_steer = if (ws.active_steer) |sb| sb.isFfnPreResidualActive(v) and (k.moe_weighted_sum_f32 != null and k.sconv_residual_f32 != null and k.sconv_state_commit_f32 != null) else false;
             if (split_moe_for_steer) {
                 try submitPrefillMoeWeightedSum(m, ws, queues[0], k, cur_m);
@@ -2513,7 +2805,7 @@ fn runPrefillChunkMulti(
                     .n_blocks = lst[0].n_blocks,
                     .block_stride_elems = bs_stride,
                 };
-                try m.device.submitKernelEx(queues[0], k.sconv_residual_f32.?, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe);
+                try submitPosPatched(m.device, queues[0], cap_graphs[0], k.sconv_residual_f32.?, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe, @offsetOf(abi.Hix2PrefillSconvResArgs, "seq_pos_start"));
                 const scom = SconvCommitArgs{
                     .src_va = ws.post_attn_s.va,
                     .state_f32_va = vis.mlp_state_va,
@@ -2534,7 +2826,7 @@ fn runPrefillChunkMulti(
                     .top_k = top_k,
                     .seq_pos_start = pos_u32,
                 };
-                try m.device.submitKernelEx(queues[0], k.moe_accum, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&acc_args), null, q_pipe);
+                try submitPosPatched(m.device, queues[0], cap_graphs[0], k.moe_accum, .{ h_grid, m32_grid, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&acc_args), null, q_pipe, @offsetOf(abi.Hix2PrefillMoeAccumArgs, "seq_pos_start"));
 
                 const mcom = MoeCommitArgs{
                     .expert_outs_va = ws.expert_outs_s.va,
@@ -2595,8 +2887,8 @@ fn runPrefillChunkMulti(
                         v_loc,
                         cur_m,
                         SOFTCAP,
-                        if (w == 1) &sigs[r] else null,
-                        .{ .barrier = true, .flush_doorbell = true },
+                        if (w == 1 and !use_verify_graph) &sigs[r] else null,
+                        .{ .barrier = true, .flush_doorbell = !use_verify_graph },
                     );
                 } else {
                     const sav_k = k.softcap_argmax_val orelse return error.KernelNotLoaded;
@@ -2615,11 +2907,11 @@ fn runPrefillChunkMulti(
                             .{ 256, 1, 1 },
                             0,
                             std.mem.asBytes(&sav),
-                            if (w == 1 and cur_m == 1) &sigs[r] else null,
-                            .{ .barrier = (ti == 0), .flush_doorbell = (w == 1 and cur_m == 1) or (w > 1 and ti + 1 == cur_m) },
+                            if (!use_verify_graph and w == 1 and cur_m == 1) &sigs[r] else null,
+                            .{ .barrier = (ti == 0), .flush_doorbell = !use_verify_graph and ((w == 1 and cur_m == 1) or (w > 1 and ti + 1 == cur_m)) },
                         );
                     }
-                    if (w == 1 and cur_m > 1) {
+                    if (!use_verify_graph and w == 1 and cur_m > 1) {
                         try m.device.submitBarrier(queues[r], &.{}, &sigs[r]);
                     }
                 }
@@ -2638,22 +2930,35 @@ fn runPrefillChunkMulti(
                     v_loc,
                     cur_m,
                     SOFTCAP,
-                    &sigs[0],
-                    .{ .barrier = true, .flush_doorbell = true },
+                    if (use_verify_graph) null else &sigs[0],
+                    .{ .barrier = true, .flush_doorbell = !use_verify_graph },
                 );
             } else {
                 for (0..cur_m) |ti| {
                     const l_va = ws.verify_logits_s.va + @as(u64, ti) * v_loc * @sizeOf(f32);
                     const o_va = ws.verify_out_toks_s.va + @as(u64, ti) * @sizeOf(u32);
-                    const end_sig: ?*hal.Signal = if (cur_m == 1) &sigs[0] else null;
-                    try submitSampleOrArgmax(m.device, queues[0], k, l_va, o_va, v_loc, sampling, sample_step + ti, end_sig, .{ .barrier = (ti == 0), .flush_doorbell = (cur_m == 1) });
+                    const end_sig: ?*hal.Signal = if (!use_verify_graph and cur_m == 1) &sigs[0] else null;
+                    try submitSampleOrArgmax(m.device, queues[0], k, l_va, o_va, v_loc, sampling, sample_step + ti, end_sig, .{ .barrier = (ti == 0), .flush_doorbell = !use_verify_graph and (cur_m == 1) });
                 }
-                if (cur_m > 1) {
+                if (!use_verify_graph and cur_m > 1) {
                     try m.device.submitBarrier(queues[0], &.{}, &sigs[0]);
                 }
             }
         }
-        if (w > 1) {
+        if (use_verify_graph) {
+            if (w > 1) {
+                try tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], verify_out_tok_vas[0..w], vocab_offsets[0..w], cur_m, queues[0..w], null);
+            }
+            var targets_buf: [abi.HIX2_TP_MAX_WORLD]aql_graph.RankCaptureTarget = undefined;
+            for (0..w) |r| targets_buf[r] = .{ .allocator = models[r].allocator, .device = models[r].device, .queue = queues[r] };
+            try aql_graph.endAndReplayMultiRankGraphs(targets_buf[0..w], v_capturing[0..w], v_graphs[0..w], sigs[0..w], submitted_work[0..w], strict_zero_eager);
+            for (0..w) |r| {
+                try models[r].device.waitSignal(queues[r], &sigs[r], 60_000_000_000);
+                submitted_work[r] = false;
+                workspaces[r].verify_graph_captures += 1;
+            }
+            if (w > 1) try tp_group.?.checkAbort();
+        } else if (w > 1) {
             try tp_group.?.argmaxF32(val_vas[0..w], idx_vas[0..w], verify_out_tok_vas[0..w], vocab_offsets[0..w], cur_m, queues[0..w], sigs[0..w]);
         } else {
             try models[0].device.waitSignal(queues[0], &sigs[0], 60_000_000_000);
@@ -2731,8 +3036,19 @@ fn runPrefillChunkMulti(
             try models[0].device.waitSignal(queues[0], &sigs[0], 60_000_000_000);
         }
     } else {
-        for (0..w) |r| {
-            try models[r].device.waitSignal(queues[r], &sigs[r], 60_000_000_000);
+        if (use_verify_graph) {
+            var targets_buf: [abi.HIX2_TP_MAX_WORLD]aql_graph.RankCaptureTarget = undefined;
+            for (0..w) |r| targets_buf[r] = .{ .allocator = models[r].allocator, .device = models[r].device, .queue = queues[r] };
+            try aql_graph.endAndReplayMultiRankGraphs(targets_buf[0..w], v_capturing[0..w], v_graphs[0..w], sigs[0..w], submitted_work[0..w], strict_zero_eager);
+            for (0..w) |r| {
+                try models[r].device.waitSignal(queues[r], &sigs[r], 60_000_000_000);
+                submitted_work[r] = false;
+                workspaces[r].verify_graph_captures += 1;
+            }
+        } else {
+            for (0..w) |r| {
+                try models[r].device.waitSignal(queues[r], &sigs[r], 60_000_000_000);
+            }
         }
         if (w > 1) try tp_group.?.checkAbort();
     }
@@ -4913,4 +5229,22 @@ test "shouldUsePrefillBm16 bounds by routed pairs per expert" {
     // Larger chunks (e.g. 768 tokens = 48 avg pairs/expert) use BM32 instead of BM16.
     try std.testing.expect(!shouldUsePrefillBm16(768 * top_k, emod, true));
     try std.testing.expect(!shouldUsePrefillBm16(256 * top_k, emod, false));
+}
+
+test "canUseVerifyGraph gates verifier and commit paths cleanly" {
+    // DSpark greedy verify (m=2..7) and commit (m=1..6, capture_last=false) capture for both legacy and grouped v7.
+    try std.testing.expect(canUseVerifyGraph(true, 7, false, false, false, 0, true, false, 0.0, false, false, false));
+    try std.testing.expect(canUseVerifyGraph(true, 7, false, false, false, 0, true, false, 0.0, false, true, true));
+    try std.testing.expect(canUseVerifyGraph(true, 3, false, false, false, 0, false, false, 0.0, false, true, true));
+    // Reject ungrouped v7, offloaded pager, steer, spotlight, vision, stochastic, profiling phases, m=0/m>8, and prompt prefill.
+    try std.testing.expect(!canUseVerifyGraph(true, 7, false, false, false, 0, true, false, 0.0, false, true, false));
+    try std.testing.expect(!canUseVerifyGraph(true, 7, true, false, false, 0, true, false, 0.0, false, false, false));
+    try std.testing.expect(!canUseVerifyGraph(true, 7, false, true, false, 0, true, false, 0.0, false, false, false));
+    try std.testing.expect(!canUseVerifyGraph(true, 7, false, false, true, 0, true, false, 0.0, false, false, false));
+    try std.testing.expect(!canUseVerifyGraph(true, 7, false, false, false, 4, true, false, 0.0, false, false, false));
+    try std.testing.expect(!canUseVerifyGraph(true, 7, false, false, false, 0, true, false, 0.7, false, false, false));
+    try std.testing.expect(!canUseVerifyGraph(true, 7, false, false, false, 0, true, false, 0.0, true, false, false));
+    try std.testing.expect(!canUseVerifyGraph(true, 9, false, false, false, 0, true, false, 0.0, false, false, false));
+    try std.testing.expect(!canUseVerifyGraph(true, 4, false, false, false, 0, false, true, 0.0, false, false, false));
+    try std.testing.expect(!canUseVerifyGraph(false, 7, false, false, false, 0, true, false, 0.0, false, false, false));
 }

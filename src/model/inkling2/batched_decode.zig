@@ -18,14 +18,15 @@ const hi2_v7_pack = @import("hi2_v7_pack.zig");
 const steer_mod = @import("steer.zig");
 
 /// Returns true when batched decode may capture/replay AQL graphs.
-/// HI2 v7 MoE dispatch reads router IDs back to host between layers, so it must
-/// bypass graph capture rather than recording `waitSignal` inside a capture.
+/// Both legacy/FITQ2 and HI2 v7 (via GPU-driven grouped MoE with zero host router sync)
+/// support AQL graph capture/replay up to batch size 32.
 pub fn shouldUseBatchedGraphs(
     enable_graphs: bool,
     batch_size: usize,
     expert_format: hi2_v7_pack.Inkling2ExpertFormat,
 ) bool {
-    return enable_graphs and (batch_size <= 32) and (expert_format != .hi2blob7_v7);
+    _ = expert_format;
+    return enable_graphs and (batch_size <= 32);
 }
 
 const VOCAB_SIZE: usize = decode.VOCAB_SIZE;
@@ -1545,8 +1546,8 @@ fn submitVisitD2ToMoE(
                         const w2_list = m.hi2_v7_w2[ve.layer_idx];
                         const tbl13_va = m.hi2_v7_w13_tbl_va[ve.layer_idx];
                         const tbl2_va = m.hi2_v7_w2_tbl_va[ve.layer_idx];
-                        if (hi2_v7_pack.canUseGroupedMoeV7Metal(v7k, w13_list, w2_list, tbl13_va, tbl2_va, cfg.hidden_size, m.inter_moe)) {
-                            try hi2_v7_pack.dispatchMoeExpertsV7GroupedMetal(
+                        if (hi2_v7_pack.canUseGroupedMoeV7(v7k, w13_list, w2_list, tbl13_va, tbl2_va, cfg.hidden_size, m.inter_moe)) {
+                            try hi2_v7_pack.dispatchMoeExpertsV7Grouped(
                                 m.device,
                                 q,
                                 v7k,
@@ -1940,10 +1941,30 @@ fn runBatchedDecodeStepCore(
     var use_graphs = shouldUseBatchedGraphs(workspaces[0].enable_graphs, B_usize, models[0].expert_format);
     var any_steer = (workspaces[0].active_steer != null);
     var any_pager = models[0].hasExpertPager();
-    for (1..w) |r| {
-        if (!workspaces[r].enable_graphs or models[r].expert_format == .hi2blob7_v7) use_graphs = false;
-        if (workspaces[r].active_steer != null) any_steer = true;
-        if (models[r].hasExpertPager()) any_pager = true;
+    for (0..w) |r| {
+        if (r > 0) {
+            if (!workspaces[r].enable_graphs) use_graphs = false;
+            if (workspaces[r].active_steer != null) any_steer = true;
+            if (models[r].hasExpertPager()) any_pager = true;
+        }
+        if (models[r].expert_format == .hi2blob7_v7) {
+            const v7k_opt = models[r].hi2_v7_k;
+            const sw_opt = kernels[r].softcap_swiglu;
+            if (v7k_opt == null or sw_opt == null or
+                workspaces[r].v7_x_i8_s == null or workspaces[r].v7_x_sc_s == null or
+                !hi2_v7_pack.canUseGroupedMoeV7AllLayers(
+                    v7k_opt.?,
+                    &models[r].hi2_v7_w13,
+                    &models[r].hi2_v7_w2,
+                    &models[r].hi2_v7_w13_tbl_va,
+                    &models[r].hi2_v7_w2_tbl_va,
+                    H,
+                    models[r].inter_moe,
+                ))
+            {
+                use_graphs = false;
+            }
+        }
     }
     if (any_steer) use_graphs = false;
     const use_split_graphs = use_graphs and any_pager;
@@ -2829,11 +2850,12 @@ test "advanceVisitPreCounters tracks loop_start, messages, and boundary determin
     try std.testing.expectEqual(@as(u32, 2), n_blocks);
 }
 
-test "shouldUseBatchedGraphs disables graph capture for HI2 v7 MoE host router sync" {
+test "shouldUseBatchedGraphs allows graph capture for legacy and HI2 v7 up to batch 32" {
     try std.testing.expect(shouldUseBatchedGraphs(true, 1, .hi2blob1_legacy));
     try std.testing.expect(shouldUseBatchedGraphs(true, 32, .hi2blob1_legacy));
     try std.testing.expect(!shouldUseBatchedGraphs(true, 33, .hi2blob1_legacy));
     try std.testing.expect(!shouldUseBatchedGraphs(false, 1, .hi2blob1_legacy));
-    try std.testing.expect(!shouldUseBatchedGraphs(true, 1, .hi2blob7_v7));
-    try std.testing.expect(!shouldUseBatchedGraphs(true, 32, .hi2blob7_v7));
+    try std.testing.expect(shouldUseBatchedGraphs(true, 1, .hi2blob7_v7));
+    try std.testing.expect(shouldUseBatchedGraphs(true, 32, .hi2blob7_v7));
+    try std.testing.expect(!shouldUseBatchedGraphs(true, 33, .hi2blob7_v7));
 }
