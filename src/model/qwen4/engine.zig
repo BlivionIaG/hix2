@@ -4175,8 +4175,7 @@ pub const Qwen4Engine = struct {
         if (inf.need_mtp_sync) {
             if (self.mtp) |*mt| {
                 var mtp_cands: [step_pipeline_mod.MAX_PIPELINE_CANDS]types.StepCandidate = undefined;
-                var ar_decode_emitted: usize = 0;
-        for (inf.candsSlice(), 0..) |c, bi| {
+                for (inf.candsSlice(), 0..) |c, bi| {
                     const sl = &self.slots[c.slot_idx];
                     mtp_cands[bi] = .{
                         .slot_idx = c.slot_idx,
