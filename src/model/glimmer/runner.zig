@@ -1901,7 +1901,7 @@ pub const Runner = struct {
     }
 
     fn i8Sdot4PrefillEligible(
-        kv_mode: kv_pager.KvMode,
+        kv_mode: types.KvCacheMode,
         wmma_enabled: bool,
         m_tokens: u32,
         head_group: u32,
