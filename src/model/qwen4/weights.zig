@@ -4513,8 +4513,8 @@ pub const Qwen4Weights = struct {
                 );
 
                 // Build static `Hix2Hi2V7MoeExpertEntry` tables when no expert carries dynamic
-                // per-slot `inv_col_scale` or `post_unrot_scale` pointers, unlocking grouped/sorted
-                // `bm32`/`bm64` MoE prefill + decode across paged `TP=1/2/4` runs.
+                // per-slot `inv_col_scale` pointers; `post_unrot_scale_va` for OUTER_SVH w2 is
+                // updated dynamically by `expert_pager.writeExpertDescs` via `attachLayerV7W2PostUnrotTable`.
                 var tbl_ok = (n_e > 0 and (mc.hidden_size % 128) == 0 and (moe_sh.len % 128) == 0);
                 var sorted_ok = true;
                 var bm128_codecs_ok = true;
@@ -4533,8 +4533,6 @@ pub const Qwen4Weights = struct {
                         m13.inv_col_scale_len != 0 or m13.fixed_inv_col_scale_va != 0 or
                         m2.k_out != 0 or (m2.rot_out != 1 and m2.rot_out != 128) or
                         m2.inv_col_scale_len != 0 or m2.fixed_inv_col_scale_va != 0 or
-                        m2.fixed_post_unrot_scale_va != 0 or
-                        ((m2.flags & abi.HIX2_HI2V7_FLAG_OUTER_SVH) != 0 and m2.rot_out == 128) or
                         m13.rot_in == 0 or (m13.rot_in != 128 and m13.rot_in != 256 and m13.rot_in != 512) or (m13.cols % m13.rot_in) != 0 or
                         m2.rot_in == 0 or (m2.rot_in != 128 and m2.rot_in != 256 and m2.rot_in != 512) or (m2.cols % m2.rot_in) != 0)
                     {
@@ -4585,6 +4583,13 @@ pub const Qwen4Weights = struct {
                     }
                     v7_w13_tbl = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(tbl13), 256);
                     v7_w2_tbl = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(tbl2), 256);
+                    ep.attachLayerV7W2PostUnrotTable(
+                        l,
+                        self.weights_arena.buf,
+                        v7_w2_tbl.offset,
+                        @sizeOf(types.hi2v7_moe_abi.Hix2Hi2V7MoeExpertEntry),
+                        @offsetOf(types.hi2v7_moe_abi.Hix2Hi2V7MoeExpertEntry, "post_unrot_scale_va"),
+                    );
                     v7_paged_grouped_opt = .{
                         .n_exp = @intCast(n_e),
                         .sorted_ok = sorted_ok,
