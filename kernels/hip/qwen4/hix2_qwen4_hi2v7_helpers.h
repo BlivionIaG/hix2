@@ -876,7 +876,36 @@ __device__ __forceinline__ void qwen4_hi2v7_gemm_wave_m_fallback(
         const bool use_lds = AllowLds && (lds_x_buf != nullptr);
         const uint32_t* lds_u32 = reinterpret_cast<const uint32_t*>(lds_x_buf);
         const uint32_t lds_k_u32 = staged_kt << 2;
-        if (use_lds) {
+        if (IdentityRows && !is_soa && cid == HIX2_HI2V7_CID_PLAIN8) {
+                const uint32_t i0 = lane << 1;
+                const size_t p8_stride_kt = static_cast<size_t>(sk_splits) * 64u * static_cast<size_t>(n_rt);
+                size_t c_off = (static_cast<size_t>(sk_part) * n_rt + rt) * 64u + i0;
+                const uint32_t kh = khalf << 1;
+                if (sk_part < n_kt) {
+                    hix2_kir::kir_u32x2 q_cur = hix2_kir::kir_load_u32x2_slc(
+                        reinterpret_cast<G_CPTR(hix2_kir::kir_u32x2)>(codes + c_off));
+                    c_off += p8_stride_kt;
+                    #pragma unroll 1
+                    for (uint32_t kt = sk_part; kt < n_kt; kt += sk_splits) {
+                        const bool has_nxt = (kt + sk_splits < n_kt);
+                        const hix2_kir::kir_u32x2 q_nxt = has_nxt
+                            ? hix2_kir::kir_load_u32x2_slc(reinterpret_cast<G_CPTR(hix2_kir::kir_u32x2)>(codes + c_off))
+                            : hix2_kir::kir_u32x2{0u, 0u};
+                        #pragma unroll
+                        for (uint32_t m = 0u; m < MaxM; ++m) {
+                            if (m >= m_act) break;
+                            const uint2 xv = use_lds
+                                ? *reinterpret_cast<const uint2*>(lds_u32 + static_cast<size_t>(m) * lds_k_u32 + x_off + kh)
+                                : *reinterpret_cast<G_CPTR(uint2)>(x_u32_base + static_cast<size_t>(m) * k_u32 + x_off + kh);
+                            acc[m] = hix2_kir::kir_dot4_i8(q_cur[0], xv.x, acc[m]);
+                            acc[m] = hix2_kir::kir_dot4_i8(q_cur[1], xv.y, acc[m]);
+                        }
+                        q_cur = q_nxt;
+                        c_off += p8_stride_kt;
+                        x_off += x_step;
+                    }
+                }
+        } else if (use_lds) {
             #pragma unroll 1
             for (uint32_t kt = sk_part; kt < n_kt; kt += sk_splits) {
                 uint32_t q03 = 0u, q47 = 0u;
