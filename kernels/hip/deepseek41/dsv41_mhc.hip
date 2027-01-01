@@ -1136,12 +1136,14 @@ void hix2_ds41_mhc_combine(Hix2Ds41MhcCombineArgs a) {
     G_CPTR(uint16_t) del16 = reinterpret_cast<G_CPTR(uint16_t)>(a.delta_va) + row_d;
     G_CPTR(float) g = reinterpret_cast<G_CPTR(float)>(a.gates_va) + static_cast<uint64_t>(m) * 24u;
 
-    const bool res_aligned = res_f32 ? ((a.res_va & 7ull) == 0ull) : ((a.res_va & 3ull) == 0ull);
-    const bool vec2_ok = ((h & 1u) == 0u) && res_aligned && ((a.delta_va & 3ull) == 0ull) && ((a.gates_va & 15ull) == 0ull);
+    const bool res_aligned = res_f32 ? ((a.res_va & 15ull) == 0ull) : ((a.res_va & 15ull) == 0ull);
+    const bool vec4_f32_ok = res_f32 && ((h & 3u) == 0u) && res_aligned && ((a.delta_va & 7ull) == 0ull) && ((a.gates_va & 15ull) == 0ull);
+    const bool vec8_f16_ok = !res_f32 && ((h & 7u) == 0u) && res_aligned && ((a.delta_va & 15ull) == 0ull) && ((a.gates_va & 15ull) == 0ull);
+    const bool res_aligned2 = res_f32 ? ((a.res_va & 7ull) == 0ull) : ((a.res_va & 3ull) == 0ull);
+    const bool vec2_ok = ((h & 1u) == 0u) && res_aligned2 && ((a.delta_va & 3ull) == 0ull) && ((a.gates_va & 15ull) == 0ull);
 
-    if (vec2_ok) {
-        const uint32_t h_v = h >> 1;
-        const uint32_t stride_v = gridDim.y * 256u;
+    if (vec4_f32_ok || vec8_f16_ok || vec2_ok) {
+        const uint32_t stride_tid = gridDim.y * 256u;
         // Hoist all 20 post+comb gates into uniform SGPRs (one float4 at a time -> <= 4 temp VGPRs).
         const auto rf_f32 = [](float x) __attribute__((always_inline)) -> float {
             return __builtin_bit_cast(float, hix2_readfirst_u32(__builtin_bit_cast(uint32_t, x)));
@@ -1168,7 +1170,68 @@ void hix2_ds41_mhc_combine(Hix2Ds41MhcCombineArgs a) {
             c3j[0] = rf_f32(gc.x); c3j[1] = rf_f32(gc.y); c3j[2] = rf_f32(gc.z); c3j[3] = rf_f32(gc.w);
         }
 
-        for (uint32_t dv = blockIdx.y * 256u + threadIdx.x; dv < h_v; dv += stride_v) {
+        if (vec4_f32_ok) {
+            const uint32_t h_v = h >> 2;
+            G_CPTR(uint2) dp_ptr = reinterpret_cast<G_CPTR(uint2)>(del16);
+            G_PTR(float4) rp_base = reinterpret_cast<G_PTR(float4)>(res32);
+            for (uint32_t dv = blockIdx.y * 256u + threadIdx.x; dv < h_v; dv += stride_tid) {
+                const uint2 dp = dp_ptr[dv];
+                G_PTR(float4) rp = rp_base + dv;
+                const float4 v0 = rp[0u * h_v];
+                const float4 v1 = rp[1u * h_v];
+                const float4 v2 = rp[2u * h_v];
+                const float4 v3 = rp[3u * h_v];
+                float d0, d1, d2, d3;
+                hix2_kir::unpack_h2_word(dp.x, d0, d1);
+                hix2_kir::unpack_h2_word(dp.y, d2, d3);
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    const float o0 = fmaf(c3j[j], v3.x, fmaf(c2j[j], v2.x, fmaf(c1j[j], v1.x, fmaf(c0j[j], v0.x, gpj[j] * d0))));
+                    const float o1 = fmaf(c3j[j], v3.y, fmaf(c2j[j], v2.y, fmaf(c1j[j], v1.y, fmaf(c0j[j], v0.y, gpj[j] * d1))));
+                    const float o2 = fmaf(c3j[j], v3.z, fmaf(c2j[j], v2.z, fmaf(c1j[j], v1.z, fmaf(c0j[j], v0.z, gpj[j] * d2))));
+                    const float o3 = fmaf(c3j[j], v3.w, fmaf(c2j[j], v2.w, fmaf(c1j[j], v1.w, fmaf(c0j[j], v0.w, gpj[j] * d3))));
+                    rp[j * h_v] = make_float4(o0, o1, o2, o3);
+                }
+            }
+            return;
+        }
+        if (vec8_f16_ok) {
+            const uint32_t h_v = h >> 3;
+            G_CPTR(uint4) dp_ptr = reinterpret_cast<G_CPTR(uint4)>(del16);
+            G_PTR(uint4) rp_base = reinterpret_cast<G_PTR(uint4)>(res16);
+            for (uint32_t dv = blockIdx.y * 256u + threadIdx.x; dv < h_v; dv += stride_tid) {
+                const uint4 dp = dp_ptr[dv];
+                G_PTR(uint4) rp = rp_base + dv;
+                const uint4 v0 = rp[0u * h_v];
+                const uint4 v1 = rp[1u * h_v];
+                const uint4 v2 = rp[2u * h_v];
+                const uint4 v3 = rp[3u * h_v];
+                const auto comb_h2 = [&](uint32_t r0w, uint32_t r1w, uint32_t r2w, uint32_t r3w, uint32_t dw, uint32_t j) __attribute__((always_inline)) -> uint32_t {
+                    float a0, a1, b0, b1, e0, e1, f0, f1, dd0, dd1;
+                    hix2_kir::unpack_h2_word(r0w, a0, a1);
+                    hix2_kir::unpack_h2_word(r1w, b0, b1);
+                    hix2_kir::unpack_h2_word(r2w, e0, e1);
+                    hix2_kir::unpack_h2_word(r3w, f0, f1);
+                    hix2_kir::unpack_h2_word(dw, dd0, dd1);
+                    const float o0 = fmaf(c3j[j], f0, fmaf(c2j[j], e0, fmaf(c1j[j], b0, fmaf(c0j[j], a0, gpj[j] * dd0))));
+                    const float o1 = fmaf(c3j[j], f1, fmaf(c2j[j], e1, fmaf(c1j[j], b1, fmaf(c0j[j], a1, gpj[j] * dd1))));
+                    return hix2_kir::pack_h2_bits_rn(o0, o1);
+                };
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    const uint4 out = make_uint4(
+                        comb_h2(v0.x, v1.x, v2.x, v3.x, dp.x, j),
+                        comb_h2(v0.y, v1.y, v2.y, v3.y, dp.y, j),
+                        comb_h2(v0.z, v1.z, v2.z, v3.z, dp.z, j),
+                        comb_h2(v0.w, v1.w, v2.w, v3.w, dp.w, j));
+                    rp[j * h_v] = out;
+                }
+            }
+            return;
+        }
+
+        const uint32_t h_v = h >> 1;
+        for (uint32_t dv = blockIdx.y * 256u + threadIdx.x; dv < h_v; dv += stride_tid) {
             const uint32_t dp = reinterpret_cast<G_CPTR(uint32_t)>(del16)[dv];
             float d0, d1;
             hix2_kir::unpack_h2_word(dp, d0, d1);
@@ -1183,7 +1246,6 @@ void hix2_ds41_mhc_combine(Hix2Ds41MhcCombineArgs a) {
                     const float o0 = fmaf(c3j[j], v3.x, fmaf(c2j[j], v2.x, fmaf(c1j[j], v1.x, fmaf(c0j[j], v0.x, gpj[j] * d0))));
                     const float o1 = fmaf(c3j[j], v3.y, fmaf(c2j[j], v2.y, fmaf(c1j[j], v1.y, fmaf(c0j[j], v0.y, gpj[j] * d1))));
                     rp[j * h_v] = make_float2(o0, o1);
-                    __builtin_amdgcn_sched_barrier(0);
                 }
             } else {
                 G_PTR(uint32_t) rp = reinterpret_cast<G_PTR(uint32_t)>(res16) + dv;
@@ -1197,7 +1259,6 @@ void hix2_ds41_mhc_combine(Hix2Ds41MhcCombineArgs a) {
                     const float a0 = fmaf(c3j[j], r3[0], fmaf(c2j[j], r2[0], fmaf(c1j[j], r1[0], fmaf(c0j[j], r0[0], gpj[j] * d0))));
                     const float a1 = fmaf(c3j[j], r3[1], fmaf(c2j[j], r2[1], fmaf(c1j[j], r1[1], fmaf(c0j[j], r0[1], gpj[j] * d1))));
                     rp[j * h_v] = hix2_kir::pack_h2_bits_rn(a0, a1);
-                    __builtin_amdgcn_sched_barrier(0);
                 }
             }
         }
