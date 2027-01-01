@@ -1291,7 +1291,7 @@ fn loadFromFitq(
         .has_hi2v7 = false,
         .has_ggml = false,
         .stage = stage,
-        .tp = tp,
+        .tp = types.GlimmerTpPlan.initSingle(&mc),
         .host_backing = backing,
     };
 }
@@ -1759,7 +1759,7 @@ fn loadFromFitq2(
         .has_hi2v7 = false,
         .has_ggml = false,
         .stage = stage,
-        .tp = tp,
+        .tp = types.GlimmerTpPlan.initSingle(&mc),
         .host_backing = backing,
     };
 }

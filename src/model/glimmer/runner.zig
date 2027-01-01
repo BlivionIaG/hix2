@@ -3913,8 +3913,6 @@ pub const Runner = struct {
             }
             const target: f64 = @as(f64, rand_u01) * sum;
             var acc: f64 = 0.0;
-            _ = top_p;
-            _ = top_k;
             for (host_logits, 0..) |p, idx| {
                 acc += p;
                 if (acc >= target) return @intCast(idx);
