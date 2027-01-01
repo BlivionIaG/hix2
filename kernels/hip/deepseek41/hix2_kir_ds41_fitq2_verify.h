@@ -151,7 +151,6 @@ __device__ __forceinline__ void ds41_groups_lo_code(
     const uint32_t W_val = is_exact ? Fitq2CodeMeta<ExactCode>::W : dyn.w();
     G_CPTR(uint32_t) weights = reinterpret_cast<G_CPTR(uint32_t)>(d->qdata_va);
     const uint64_t x_base_va = args.x_i8_va;
-    G_CPTR(uint4) x_g = reinterpret_cast<G_CPTR(uint4)>(x_base_va);
 
     auto load_words = [&](G_CPTR(uint32_t) p) __attribute__((always_inline)) -> Fitq2LoWords {
         if constexpr (ExactCode == HIX2_FITQ_CODE_FQ2) {
@@ -170,7 +169,7 @@ __device__ __forceinline__ void ds41_groups_lo_code(
             fitq2_v4_extract_coarse_aligned16(w.coarse0, plan, raw_arr);
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                q[p] = fitq_coarse_phase<ExactCode == HIX2_FITQ_CODE_FQ2>(raw_arr[p], p);
+                q[p] = fitq_coarse_phase<Fitq2CodeMeta<ExactCode>::fam == Fitq2Fam::Q2>(raw_arr[p], p);
             }
             if constexpr (ExactCode == HIX2_FITQ_CODE_FQ3) {
                 const uint32_t wf_a = fitq_shfl(w.fine, half | (r >> 1));
