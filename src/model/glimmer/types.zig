@@ -555,7 +555,7 @@ pub fn loadKernelsFull(
     out.dense_gemm = try dense_gemm.Kernels.load(device, dgemm_mod);
     out.fitq = if (load_fitq) try FitqKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{};
     out.fitq2 = if (load_fitq2) try Fitq2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{};
-    out.hi2_v7 = if (load_hi2v7) try hi2_v7_loader.Hi2V7Kernels.load(allocator, io, device, hsaco_dir) else null;
+    out.hi2_v7 = if (load_hi2v7) try hi2_v7_loader.Hi2V7Kernels.loadOnDevice(allocator, io, device, dev_idx, hsaco_dir) else null;
     out.ggml = if (load_ggml) try GgmlKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{};
     out.dflash2 = if (load_dflash2) try DFlash2Kernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{};
     out.solospec = if (load_solospec) try SoloSpecKernels.load(allocator, io, device, dev_idx, hsaco_dir) else .{};
