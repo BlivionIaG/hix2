@@ -1356,7 +1356,19 @@ pub fn launchMatmulWithScratch(
             mat.uniform_cid == 17 or mat.uniform_cid == 18 or mat.uniform_cid == 38);
         const p3tri_gemm_ok = !k.is_metal and is_p3tri_cid and mc >= 16 and x_stride == mat.cols and
             (mat.rows % 64) == 0 and (mat.cols % 64) == 0;
+        const p3tri_min_words: u32 = switch (mat.uniform_cid) {
+            2 => 20,
+            5 => 22,
+            6 => 24,
+            17 => 26,
+            38 => 28,
+            18 => 30,
+            9 => 32,
+            10 => 34,
+            else => 0,
+        };
         const p3tri_gemv_ok = !k.is_metal and is_p3tri_cid and
+            mat.n_words >= p3tri_min_words and
             (mat.blk_k == 0 or (mat.blk_k == 64 and mat.exp_u4_va != 0 and (mat.cols % 128) == 0)) and
             (mat.rows % 16) == 0 and (mat.cols % 16) == 0 and (x_stride % 8) == 0;
 
@@ -3074,12 +3086,20 @@ test "launchMatmul routes dense p3tri/exp64 (HIP) and cid=9/38 sk16 (Metal)" {
     m_down.rows = 6656;
     m_down.cols = 19968;
     m_down.uniform_cid = 6;
+    m_down.n_words = 24;
     m_down.blk_k = 64;
     m_down.exp_u4_va = 0x2003_0000;
     m_down.k_out = 8;
     fake.order_len = 0;
     try launchMatmul(fake.device(), undefined, k, m_down, 0x3000_0000, 0x4000_0000, 0x5000_0000, 0, 1, m_down.rows, m_down.cols, m_down.cols, false, false, true, .{});
     try std.testing.expectEqual(@as(u8, 37), fake.order_log[0]); // exp64_c6_sk4_m1
+
+    // Truncated descriptor (n_words < kMinWords=24 for cid=6) must fall back to scalar reference.
+    var m_down_trunc = m_down;
+    m_down_trunc.n_words = 23;
+    fake.order_len = 0;
+    try launchMatmul(fake.device(), undefined, k, m_down_trunc, 0x3000_0000, 0x4000_0000, 0x5000_0000, 0, 1, m_down_trunc.rows, m_down_trunc.cols, m_down_trunc.cols, false, false, true, .{});
+    try std.testing.expectEqual(@as(u8, 6), fake.order_log[0]); // gemv_v6_tri
 
     fake.order_len = 0;
     try launchMatmul(fake.device(), undefined, k, m_down, 0x3000_0000, 0x4000_0000, 0x5000_0000, 0, 4, m_down.rows, m_down.cols, m_down.cols, false, false, true, .{});
