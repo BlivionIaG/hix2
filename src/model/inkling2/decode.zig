@@ -3746,11 +3746,11 @@ test "computePackLlmArenaBytes scales HI2-v7 EP MoE entries by tp_world" {
 
     const moe_bytes = 256 * 1024;
     const sc_bytes = 4 * 1024;
-    const items = [_]hix2pack.PlanItem{
-        .{ .name = "L0.moe.e0.w13.hi2v7blob", .dtype = .u8, .shape = &.{moe_bytes} },
-        .{ .name = "L0.moe.e0.w13.hi2v7_scale_mult", .dtype = .u8, .shape = &.{sc_bytes} },
-        .{ .name = "L0.moe.e1.w13.hi2v7blob", .dtype = .u8, .shape = &.{moe_bytes} },
-        .{ .name = "L0.moe.e1.w13.hi2v7_scale_mult", .dtype = .u8, .shape = &.{sc_bytes} },
+    const items = [_]hix2pack.PackPlanItem{
+        .{ .name = "L0.moe.e0.w13.hi2v7blob", .dtype = .u8, .shape = &.{moe_bytes}, .byte_len = moe_bytes },
+        .{ .name = "L0.moe.e0.w13.hi2v7_scale_mult", .dtype = .u8, .shape = &.{sc_bytes}, .byte_len = sc_bytes },
+        .{ .name = "L0.moe.e1.w13.hi2v7blob", .dtype = .u8, .shape = &.{moe_bytes}, .byte_len = moe_bytes },
+        .{ .name = "L0.moe.e1.w13.hi2v7_scale_mult", .dtype = .u8, .shape = &.{sc_bytes}, .byte_len = sc_bytes },
     };
     const meta = hix2pack.ModelMeta{
         .tp_world = 1,

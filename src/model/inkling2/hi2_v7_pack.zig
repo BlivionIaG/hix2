@@ -2589,7 +2589,7 @@ test "inkling2 hi2_v7_pack diagnostics, EP ownership partitioning, and zero-guar
     var msg_buf: [256]u8 = undefined;
     const msg = formatShapeMismatch(&msg_buf, "model.llm.unembed.weight", 4096, 2048);
     try std.testing.expectEqualStrings("inkling2 shape mismatch for 'model.llm.unembed.weight': expected 4096, got 2048", msg);
-    try std.testing.expectError(error.ShapeMismatch, failShapeMismatch("L0.w_q", 128, 64));
+    try std.testing.expectEqual(error.ShapeMismatch, failShapeMismatch("L0.w_q", 128, 64));
 
     try std.testing.expect(isV7MoeEntry("L0.moe.e0.w13.hi2v7blob"));
     try std.testing.expect(isV7MoeEntry("L15.moe.e127.w2.hi2v7_scale_mult"));
@@ -2624,15 +2624,11 @@ test "inkling2 hi2_v7_pack diagnostics, EP ownership partitioning, and zero-guar
     }
 
     // canUseGroupedMoeV7Metal rejects zeroed (unowned EP) descriptor entries.
-    const fake_k = hi2_v7_loader.Hi2V7Kernels{
-        .is_metal = true,
-        .fwht_quant_i8 = std.mem.zeroes(hal.KernelDesc),
-        .strip_outliers = std.mem.zeroes(hal.KernelDesc),
-        .gemm_hi2_v7_i8 = std.mem.zeroes(hal.KernelDesc),
-        .moe_fwht_i8 = std.mem.zeroes(hal.KernelDesc),
-        .moe_gemv_pair = std.mem.zeroes(hal.KernelDesc),
-        .moe_gemv_pair_unrot128 = std.mem.zeroes(hal.KernelDesc),
-    };
+    var fake_k = std.mem.zeroes(hi2_v7_loader.Hi2V7Kernels);
+    fake_k.is_metal = true;
+    fake_k.moe_fwht_i8 = std.mem.zeroes(hal.KernelDesc);
+    fake_k.moe_gemv_pair = std.mem.zeroes(hal.KernelDesc);
+    fake_k.moe_gemv_pair_unrot128 = std.mem.zeroes(hal.KernelDesc);
     const valid_mat = hi2_v7_loader.Hi2V7Mat{
         .desc_va = 0x1000,
         .codes_va = 0x2000,
@@ -2644,6 +2640,7 @@ test "inkling2 hi2_v7_pack diagnostics, EP ownership partitioning, and zero-guar
         .blk_k = 0,
         .rot_in = 128,
         .rot_out = 1,
+        .k_out = 0,
         .col_seed = 0,
         .row_seed = 0,
         .uniform_cid = 23,
