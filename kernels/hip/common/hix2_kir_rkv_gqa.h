@@ -838,7 +838,7 @@ __device__ __forceinline__ void rkv_gqa_prefill_d128_sdot4_impl(
                             }
                         }
                         zp_mine = zp_a + zp_b;
-                        if (max_p > 1.0e-38f) {
+                        if (max_p > 1.0e-30f) {
                             p_dn_mine = max_p * (1.0f / 127.0f);
                             const float inv_p = 126.9999f * __builtin_amdgcn_rcpf(max_p);
                             float4 pv4_cur = *reinterpret_cast<const float4*>(&s_lds.sP_f32[rr_p][0u]);
