@@ -16,6 +16,7 @@ const expert_pager = @import("../mem/expert_pager.zig");
 const nvme_pager = @import("../mem/nvme_pager.zig");
 const inkling2_expert_pager = @import("../model/inkling2/expert_pager.zig");
 const inkling2_fitq2_loader = @import("../model/inkling2/fitq2_loader.zig");
+const inkling2_hi2_v7_pack = @import("../model/inkling2/hi2_v7_pack.zig");
 const cfg = @import("../model/inkling2/config.zig").Inkling2Config;
 const prefill = @import("../model/inkling2/prefill.zig");
 const batched_decode = @import("../model/inkling2/batched_decode.zig");
@@ -6485,8 +6486,14 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
                 pack.embed_bytes += ent.byte_len;
             } else if (std.mem.eql(u8, ent.name, "lm_head.weight")) {
                 pack.lm_head_bytes += ent.byte_len;
-            } else if (std.mem.endsWith(u8, ent.name, ".hi2blob")) {
+            } else if (std.mem.endsWith(u8, ent.name, ".hi2blob") or inkling2_hi2_v7_pack.isV7MoeEntry(ent.name)) {
                 pack.hi2_bytes += ent.byte_len;
+            } else if (std.mem.endsWith(u8, ent.name, ".hi2v7blob")) {
+                const is_embed_blob = std.mem.eql(u8, ent.name, "model.llm.embed.hi2v7blob") or
+                    std.mem.eql(u8, ent.name, "embed_tokens.hi2v7blob");
+                if (inkling2_hi2_v7_pack.denseHi2V7DecodedBytes(&stream, &ent)) |dec| {
+                    if (!is_embed_blob) pack.dense_i8_bytes += dec.i8_bytes;
+                } else |_| {}
             } else {
                 const is_sharded_dense =
                     std.mem.endsWith(u8, ent.name, ".w_q") or
