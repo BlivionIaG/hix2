@@ -2317,17 +2317,7 @@ pub const DeepSeek41Engine = struct {
             }
         }
         if (self.rn.fitq2_scratch_loan_slot == null and !self.hasActivePrefill()) {
-            const caps: ?[4]u64 = if (self.kv_loan > 0 and self.slots.len > 0 and
-                (self.slots[0].kv.kv_mode == .fp16 or self.slots[0].kv.kv_mode == .hi2_8b) and
-                !self.slots[0].kv.kv_ring_active)
-            blk: {
-                const n_r = self.slots[0].kv.n_ranks;
-                if (n_r != 4) break :blk null;
-                var out: [4]u64 = @splat(0);
-                for (0..4) |ri| out[ri] = self.slots[0].kv.loanRange(ri).bytes;
-                break :blk out;
-            } else null;
-            _ = self.rn.lendScratchLoan(caps);
+            _ = self.rn.lendScratchLoan();
         }
     }
 

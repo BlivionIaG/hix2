@@ -2558,9 +2558,11 @@ pub const Runner = struct {
     fitq2_ev_delta_last: u64 = 0,
     fitq2_ev_last_poll_ns: i128 = 0,
     fitq2_ev_freeze_logged: bool = false,
-    // Expert pages in idle KV contexts (and idle spanned prompt-arena tail),
-    // one plan and one lease set per rank.
+    // Expert pages in idle KV contexts and idle spanned prompt-arena tail,
+    // with independent per-rank plans so the prompt-arena slot can use up to
+    // KvLoan.max_pages per layer even when KV contexts fit fewer.
     fitq2_kv_plans: [4]?fitq2_experts.KvLoan.Plan = @splat(null),
+    fitq2_scratch_plans: [4]?fitq2_experts.KvLoan.Plan = @splat(null),
     fitq2_kv_leases: [4]fitq2_experts.KvLoan.Leases = @splat(.{}),
     fitq2_scratch_loan_slot: ?usize = null,
     fitq2_scratch_loan_logged: bool = false,
@@ -5038,18 +5040,18 @@ pub const Runner = struct {
         );
     }
 
-    fn ensureKvLoanPlan(self: *Runner, ri: usize, max_bytes: u64) ?*const fitq2_experts.KvLoan.Plan {
+    fn ensureLoanPlan(self: *Runner, dst: *[4]?fitq2_experts.KvLoan.Plan, is_scratch: bool, ri: usize, max_bytes: u64) ?*const fitq2_experts.KvLoan.Plan {
         const Loan = fitq2_experts.KvLoan;
         const rk = &self.ranks[ri];
-        if (self.fitq2_kv_plans[ri] == null) {
+        if (dst[ri] == null) {
             var strides: [40]u32 = undefined;
             for (rk.w.layers, &strides) |*lay, *stride| {
                 if (lay.experts != .fitq2) return null;
                 stride.* = (lay.experts.fitq2.packed_loan orelse return null).stride;
             }
-            // Strict precedence: explicit HIX2_DS41_FITQ2_KV_PAGES_{0,3} > profile-weighted > uniform.
+            // Strict precedence (KV slots): explicit HIX2_DS41_FITQ2_KV_PAGES_{0,3} > profile-weighted > uniform.
             const uniform_default = Loan.Plan.init(&strides, max_bytes);
-            const digits = switch (ri) {
+            const digits = if (is_scratch) null else switch (ri) {
                 0 => util.env.getSlice(util.env.Names.ds41_fitq2_kv_pages_0),
                 3 => util.env.getSlice(util.env.Names.ds41_fitq2_kv_pages_3),
                 else => null,
@@ -5068,10 +5070,12 @@ pub const Runner = struct {
             else
                 uniform_default;
             if (plan.total == 0) return null;
-            std.debug.print("[fitq2-kv-loan] rank={d} mode={s} context_pages={d} context_bytes={d} per_layer={any}\n", .{ ri, mode_tag, plan.total, plan.used, plan.pages });
-            self.fitq2_kv_plans[ri] = plan;
+            if (!is_scratch) {
+                std.debug.print("[fitq2-kv-loan] rank={d} mode={s} context_pages={d} context_bytes={d} per_layer={any}\n", .{ ri, mode_tag, plan.total, plan.used, plan.pages });
+            }
+            dst[ri] = plan;
         }
-        return &self.fitq2_kv_plans[ri].?;
+        return &dst[ri].?;
     }
 
     /// Idle tail of the spanned residual arena (`span_res_va[1..span_cap)`).
@@ -5086,10 +5090,10 @@ pub const Runner = struct {
         return .{ .va = rk.span_res_va + rk.span_sub_res_bytes, .bytes = bytes };
     }
 
-    /// Lend idle spanned prompt-arena tail into an unused `KvLoan` slot during decode.
-    /// Zero extra VRAM and zero HIP kernel changes; displaced automatically if a KV
-    /// context needs the same slot, and reclaimed before any spanned prefill runs.
-    pub fn lendScratchLoan(self: *Runner, kv_bytes_cap_per_rank: ?[4]u64) bool {
+    /// Lend idle spanned prompt-arena tail into an unused `KvLoan` slot during decode,
+    /// using its own independent `fitq2_scratch_plans` (up to `KvLoan.max_pages` per
+    /// layer) so KV contexts stay unaffected at their smaller footprint.
+    pub fn lendScratchLoan(self: *Runner) bool {
         const Loan = fitq2_experts.KvLoan;
         if (self.fitq2_scratch_loan_slot != null) return true;
         if (self.ranks.len != 4 or self.is_metal or Loan.configured() == 0) return false;
@@ -5101,8 +5105,7 @@ pub const Runner = struct {
             const stage = rk.fitq2_decode_stage orelse return false;
             if (!stage.canLendKv() or rk.w.layers.len != 40) return false;
             const range = self.scratchLoanRange(ri) orelse return false;
-            const max_bytes = if (kv_bytes_cap_per_rank) |caps| @min(range.bytes, caps[ri]) else range.bytes;
-            const plan = self.ensureKvLoanPlan(ri, max_bytes) orelse return false;
+            const plan = self.ensureLoanPlan(&self.fitq2_scratch_plans, true, ri, range.bytes) orelse return false;
             if (plan.used > range.bytes) return false;
             vas[ri] = range.va;
             if (ri == 0) {
@@ -5114,7 +5117,7 @@ pub const Runner = struct {
         self.fitq2_scratch_loan_slot = slot;
         if (!self.fitq2_scratch_loan_logged) {
             std.debug.print("[fitq2-scratch-loan] slot={d} arena_bytes={d} used_bytes={d} pages={d}\n", .{
-                slot, range0_bytes, self.fitq2_kv_plans[0].?.used, plan0_pages,
+                slot, range0_bytes, self.fitq2_scratch_plans[0].?.used, plan0_pages,
             });
             self.fitq2_scratch_loan_logged = true;
         }
@@ -5140,7 +5143,7 @@ pub const Runner = struct {
         for (self.ranks, 0..) |*rk, ri| {
             const stage = rk.fitq2_decode_stage orelse return false;
             if (!stage.canLendKv() or rk.w.layers.len != 40) return false;
-            const plan = self.ensureKvLoanPlan(ri, kv.loanRange(ri).bytes) orelse return false;
+            const plan = self.ensureLoanPlan(&self.fitq2_kv_plans, false, ri, kv.loanRange(ri).bytes) orelse return false;
             if (plan.used > kv.loanRange(ri).bytes) return false;
         }
         if (self.fitq2_scratch_loan_slot == context) {
@@ -5167,14 +5170,22 @@ pub const Runner = struct {
 
     fn kvPages(self: *const Runner, rank: usize, layer: usize) ?fitq2_experts.DecodeStage.KvPages {
         if (rank >= 4 or layer >= 40) return null;
-        const plan = &(self.fitq2_kv_plans[rank] orelse return null);
         const leases = &self.fitq2_kv_leases[rank];
-        if (!leases.any() or plan.pages[layer] == 0) return null;
-        var out: fitq2_experts.DecodeStage.KvPages = .{ .va = @splat(0), .generation = leases.generation, .pages = plan.pages[layer] };
-        for (leases.base, &out.va) |base, *va| {
-            if (base != 0) va.* = base + plan.offsets[layer];
+        if (!leases.any()) return null;
+        var out: fitq2_experts.DecodeStage.KvPages = .{ .va = @splat(0), .generation = leases.generation, .pages = @splat(0) };
+        var any_active = false;
+        for (leases.base, &out.va, &out.pages, 0..) |base, *va, *pg, slot| {
+            if (base == 0) continue;
+            const slot_plan = if (self.fitq2_scratch_loan_slot == slot)
+                &(self.fitq2_scratch_plans[rank] orelse continue)
+            else
+                &(self.fitq2_kv_plans[rank] orelse continue);
+            if (slot_plan.pages[layer] == 0) continue;
+            va.* = base + slot_plan.offsets[layer];
+            pg.* = slot_plan.pages[layer];
+            any_active = true;
         }
-        return out;
+        return if (any_active) out else null;
     }
 
     pub fn syncAll(self: *Runner) !void {
@@ -18303,6 +18314,25 @@ test "scratchLoanRange exposes only span_res_va slots 1..span_cap and reclaims c
     // reclaimScratchLoan is a no-op when nothing is lent.
     try rn.reclaimScratchLoan();
     try t.expectEqual(@as(?usize, null), rn.fitq2_scratch_loan_slot);
+
+    // kvPages resolves independent per-slot page counts for KV vs prompt-arena slots.
+    var kv_plan: fitq2_experts.KvLoan.Plan = .{};
+    kv_plan.pages[0] = 3;
+    kv_plan.offsets[0] = 0x100;
+    var sc_plan: fitq2_experts.KvLoan.Plan = .{};
+    sc_plan.pages[0] = 8;
+    sc_plan.offsets[0] = 0x200;
+    rn.fitq2_kv_plans = @splat(kv_plan);
+    rn.fitq2_scratch_plans = @splat(sc_plan);
+    rn.fitq2_kv_leases[0].lend(1, 0x2000_0000);
+    rn.fitq2_kv_leases[0].lend(0, range.va);
+    rn.fitq2_scratch_loan_slot = 0;
+    const kp = rn.kvPages(0, 0).?;
+    try t.expectEqual(@as(u8, 8), kp.pages[0]);
+    try t.expectEqual(range.va + 0x200, kp.va[0]);
+    try t.expectEqual(@as(u8, 3), kp.pages[1]);
+    try t.expectEqual(@as(u64, 0x2000_0000 + 0x100), kp.va[1]);
+    try t.expectEqual(@as(u8, 0), kp.pages[2]);
 }
 
 test "computeRankSkewSummary identifies straggling MoE rank and ar2 wait spread" {
