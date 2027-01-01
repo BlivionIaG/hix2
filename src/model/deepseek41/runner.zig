@@ -5857,6 +5857,8 @@ pub const Runner = struct {
             st.total_sync2_ns += gpu_wait_ns;
             const cpu_was_straggler = all_gpu_done;
             if (cpu_was_straggler) st.total_cpu_stragglers += 1;
+            // Pair aggregate shared-pool `cpu_job_count` with aggregate `layer_gpu_cold_total`
+            // so both sides measure effective throughput across the same rank scope.
             st.splitter.observeOverlapBalance(layer_cpu_ns, cpu_job_count, gpu_total_ns, layer_gpu_cold_total, cpu_was_straggler);
             if (!st.auto_disabled and st.splitter.shouldAutoDisableFromObservations(6)) {
                 st.auto_disabled = true;

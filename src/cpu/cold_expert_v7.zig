@@ -3103,3 +3103,110 @@ test "computeColdExpertsFitq2GroupedBatch matches single-pair batch bit-for-bit 
         for (out_grp[0 .. m * hidden]) |b| try std.testing.expect(std.math.isFinite(f16BitsToF32(b)));
     }
 }
+
+test "computeColdExpertsFitq2GroupedBatch exact SIMD parity for fq0p75 and fq1 with rot=128" {
+    const alloc = std.testing.allocator;
+    const hidden: usize = 128;
+    const inter: usize = 128;
+    const h_blk = hidden / FITQ2_A8_BLOCK_SIZE;
+    const m: usize = 6;
+    const pool = try ThreadPool.init(alloc, 2);
+    defer pool.deinit();
+    const vt = isa.vtableFor(.scalar);
+
+    var prng = std.Random.DefaultPrng.init(0xF170_2075);
+    const rng = prng.random();
+
+    const rs_w13 = try alloc.alloc(f32, 2 * inter);
+    defer alloc.free(rs_w13);
+    const rs_w2 = try alloc.alloc(f32, hidden);
+    defer alloc.free(rs_w2);
+    for (rs_w13, 0..) |*s, i| s.* = 0.01 + @as(f32, @floatFromInt(i % 7)) * 0.003;
+    for (rs_w2, 0..) |*s, i| s.* = 0.01 + @as(f32, @floatFromInt(i % 5)) * 0.002;
+
+    const sign_in_w13 = [_]u32{ 0xA5A55A5A, 0x3C3CC3C3, 0x0F0FF0F0, 0x99666699 };
+    const sign_out_w13 = [_]u32{ 0x55AA55AA, 0x12345678, 0x87654321, 0xCAFEBABE, 0x00FF00FF, 0xF0F00F0F, 0x13579BDF, 0x2468ACE0 };
+    const sign_in_w2 = [_]u32{ 0xDEADBEEF, 0x01234567, 0x89ABCDEF, 0x5A5AA5A5 };
+    const sign_out_w2 = [_]u32{ 0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF00 };
+
+    var x_f16: [m * hidden]u16 = undefined;
+    var preq_i8: [m * hidden]i8 = undefined;
+    var preq_sc: [m * h_blk]f32 = undefined;
+    var preq_sum: [m * h_blk]i32 = undefined;
+    var x_raw: [hidden]f32 = undefined;
+    var tmp_h: [hidden]f32 = undefined;
+    for (0..m) |ti| {
+        for (0..hidden) |c| {
+            const v = @as(f32, @floatFromInt(rng.intRangeAtMost(i32, -20, 20))) * 0.1;
+            x_f16[ti * hidden + c] = f32ToF16Bits(v);
+            x_raw[c] = f16BitsToF32(x_f16[ti * hidden + c]);
+        }
+        quantizeA8Blk128(
+            vt,
+            &x_raw,
+            &sign_in_w13,
+            128,
+            preq_i8[ti * hidden ..][0..hidden],
+            preq_sc[ti * h_blk ..][0..h_blk],
+            preq_sum[ti * h_blk ..][0..h_blk],
+            &tmp_h,
+        );
+    }
+
+    var ws = try ColdExpertV7Workspace.init(alloc, m, m, hidden, inter);
+    defer ws.deinit();
+
+    for ([_]Fitq2Code{ .fq0p75, .fq1 }) |code| {
+        const w13_len = ((2 * inter) / TILE_H) * (hidden / TILE_W) * @as(usize, code.spec().W) * 4;
+        const w2_len = (hidden / TILE_H) * (inter / TILE_W) * @as(usize, code.spec().W) * 4;
+        const w13_data = try alloc.alloc(u8, w13_len);
+        defer alloc.free(w13_data);
+        const w2_data = try alloc.alloc(u8, w2_len);
+        defer alloc.free(w2_data);
+        rng.bytes(w13_data);
+        rng.bytes(w2_data);
+
+        var gjob = Fitq2GroupedExpertJob{
+            .w13 = .{
+                .code = code,
+                .qdata = w13_data.ptr,
+                .s_row = rs_w13.ptr,
+                .sign_in_words = &sign_in_w13,
+                .out_sign_words = &sign_out_w13,
+                .rot_in = 128,
+                .rot_out = 128,
+                .rows = 2 * inter,
+                .cols = hidden,
+            },
+            .w2 = .{
+                .code = code,
+                .qdata = w2_data.ptr,
+                .s_row = rs_w2.ptr,
+                .sign_in_words = &sign_in_w2,
+                .out_sign_words = &sign_out_w2,
+                .rot_in = 128,
+                .rot_out = 128,
+                .rows = hidden,
+                .cols = inter,
+            },
+            .n_tok = @intCast(m),
+            .row_off_gate = 0,
+            .row_off_up = inter,
+            .swiglu_limit = 7.0,
+            .scratch_base = 0,
+        };
+        for (0..m) |t| {
+            gjob.tok_idx[t] = @intCast(t);
+            gjob.out_slot[t] = @intCast(t);
+        }
+
+        var out_scalar: [m * hidden]u16 = undefined;
+        var out_avx2: [m * hidden]u16 = undefined;
+        var out_avx512: [m * hidden]u16 = undefined;
+        computeColdExpertsFitq2GroupedBatch(pool, vt, .scalar, &ws, &preq_i8, &preq_sc, &preq_sum, &.{gjob}, &out_scalar, hidden, hidden, inter, true);
+        computeColdExpertsFitq2GroupedBatch(pool, vt, .avx2, &ws, &preq_i8, &preq_sc, &preq_sum, &.{gjob}, &out_avx2, hidden, hidden, inter, true);
+        computeColdExpertsFitq2GroupedBatch(pool, vt, .avx512, &ws, &preq_i8, &preq_sc, &preq_sum, &.{gjob}, &out_avx512, hidden, hidden, inter, true);
+        try std.testing.expectEqualSlices(u16, &out_scalar, &out_avx2);
+        try std.testing.expectEqualSlices(u16, &out_scalar, &out_avx512);
+    }
+}

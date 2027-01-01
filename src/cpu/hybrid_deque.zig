@@ -126,6 +126,7 @@ pub const HybriMoEDynamicSplitter = struct {
     hard_max_cpu_m: u16 = 16,
     last_cpu_fraction: f64 = 0.25,
     observations: u64 = 0,
+    gpu_observations: u64 = 0,
 
     pub fn initDefault() HybriMoEDynamicSplitter {
         return .{};
@@ -296,11 +297,12 @@ pub const HybriMoEDynamicSplitter = struct {
         }
         if (gpu_count > 0 and gpu_total_ns > 0 and !cpu_finished_after_gpu) {
             const per_gpu = @as(f64, @floatFromInt(gpu_total_ns)) / @as(f64, @floatFromInt(gpu_count));
-            if (self.observations == 0) {
+            if (self.gpu_observations == 0) {
                 self.gpu_ns_per_expert = per_gpu;
             } else {
                 self.gpu_ns_per_expert = (1.0 - a) * self.gpu_ns_per_expert + a * per_gpu;
             }
+            self.gpu_observations += 1;
             const eff_gpu = @max(1.0, self.gpu_ns_per_expert);
             const eff_cpu = @max(1.0, self.cpu_ns_per_expert * self.cpu_contention_factor);
             self.last_cpu_fraction = std.math.clamp(eff_gpu / (eff_gpu + eff_cpu), 0.0, 0.85);
@@ -311,10 +313,16 @@ pub const HybriMoEDynamicSplitter = struct {
         self.observations += 1;
     }
 
+    pub const default_auto_disable_min_obs: u64 = 6;
+
     /// Returns true when repeated closed-loop observations show CPU contributes negligible value
     /// (`f_cpu < 0.05` after warmup), signaling clean auto-disable back to GPU-only.
+    /// Waits for at least 4 real GPU-timed observations (or `3 * min_obs` sustained straggler
+    /// observations) so cold first-touch host page faults do not prematurely kill CPU tail
+    /// before GPU PCIe DMA rate is measured.
     pub fn shouldAutoDisableFromObservations(self: *const HybriMoEDynamicSplitter, min_obs: u64) bool {
-        return self.observations >= min_obs and self.last_cpu_fraction < 0.05;
+        if (self.observations < min_obs or self.last_cpu_fraction >= 0.05) return false;
+        return self.gpu_observations >= 4 or self.observations >= min_obs * 3;
     }
 
     /// Neutral cold-start splitter (`f_cpu = 0.25`, zero host-specific constants) that ramps up
@@ -327,14 +335,21 @@ pub const HybriMoEDynamicSplitter = struct {
             .ema_alpha = 0.25,
             .last_cpu_fraction = 0.25,
             .observations = 0,
+            .gpu_observations = 0,
         };
     }
 
     /// Recommends CPU expert count directly from the current closed-loop `last_cpu_fraction`.
+    /// While auto-disable warmup is still incomplete, probes at least 1 cold expert so
+    /// `observeOverlapBalance` keeps advancing until the disable decision resolves.
     pub fn recommendClosedLoopCpuCount(self: *const HybriMoEDynamicSplitter, cold_host_count: usize) usize {
         if (cold_host_count == 0 or self.last_cpu_fraction <= 0.0) return 0;
         const target = @round(@as(f64, @floatFromInt(cold_host_count)) * self.last_cpu_fraction);
-        return @intFromFloat(std.math.clamp(target, 0.0, @as(f64, @floatFromInt(cold_host_count))));
+        const count: usize = @intFromFloat(std.math.clamp(target, 0.0, @as(f64, @floatFromInt(cold_host_count))));
+        if (count == 0 and self.gpu_observations < 4 and self.observations < default_auto_disable_min_obs * 3) {
+            return 1;
+        }
+        return count;
     }
 };
 
@@ -1220,4 +1235,29 @@ test "HybriMoEDynamicSplitter closed-loop overlap convergence and auto-disable g
     }
     try std.testing.expect(strag.last_cpu_fraction < 0.15);
     try std.testing.expect(strag.recommendClosedLoopCpuCount(20) <= 3);
+
+    // Cold first-touch straggler burst followed by 1 real GPU observation (with per-rank
+    // max cold count rather than 4-rank sum) must NOT prematurely auto-disable CPU tail
+    // before GPU DMA rate settles.
+    var warmup = S.initNeutral();
+    for (0..6) |_| {
+        warmup.observeOverlapBalance(4_000_000 * 2, 2, 0, 4, true);
+    }
+    try std.testing.expect(!warmup.shouldAutoDisableFromObservations(6));
+    // First real GPU observation on TP=4: 11.4ms parallel wall / 7 max-rank experts (~1.63ms/exp).
+    warmup.observeOverlapBalance(10_000_000, 2, 11_400_000, 7, false);
+    try std.testing.expectEqual(@as(u64, 1), warmup.gpu_observations);
+    try std.testing.expectApproxEqAbs(@as(f64, 11_400_000.0 / 7.0), warmup.gpu_ns_per_expert, 1.0);
+    try std.testing.expect(!warmup.shouldAutoDisableFromObservations(6));
+
+    // Sustained slow CPU driven via recommendClosedLoopCpuCount(12) must keep probing
+    // 1 expert through warmup so it still reaches auto-disable instead of stalling at 0.
+    var dead_cpu = S.initNeutral();
+    for (0..25) |_| {
+        if (dead_cpu.shouldAutoDisableFromObservations(S.default_auto_disable_min_obs)) break;
+        const cpu_n = dead_cpu.recommendClosedLoopCpuCount(12);
+        try std.testing.expect(cpu_n >= 1);
+        dead_cpu.observeOverlapBalance(5_000_000 * cpu_n, cpu_n, 0, 12 - cpu_n, true);
+    }
+    try std.testing.expect(dead_cpu.shouldAutoDisableFromObservations(S.default_auto_disable_min_obs));
 }
