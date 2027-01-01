@@ -227,6 +227,7 @@ pub const AqlGraph = struct {
     fallback_ops: std.ArrayList(FallbackOp) = .empty,
     uses_fallback_replay: bool = false,
     phase_marks: std.ArrayList(PhaseMark) = .empty,
+    internal_signals: std.ArrayList(hal.Signal) = .empty,
     last_is_barrier_safe: bool = true,
     has_link_gate: bool = false,
     last_ka_off: u32 = 0,
@@ -298,6 +299,7 @@ pub const AqlGraph = struct {
         self.bank_va_patches.deinit(self.allocator);
         self.fallback_ops.deinit(self.allocator);
         self.phase_marks.deinit(self.allocator);
+        self.internal_signals.deinit(self.allocator);
         self.chain_pending_done.deinit(self.allocator);
         self.chain_target_patches.deinit(self.allocator);
         if (self.chain_ctr_buf) |buf| self.device.freeMem(buf);
@@ -321,6 +323,7 @@ pub const AqlGraph = struct {
         self.bank_va_patches.clearRetainingCapacity();
         self.fallback_ops.clearRetainingCapacity();
         self.phase_marks.clearRetainingCapacity();
+        self.internal_signals.clearRetainingCapacity();
         self.last_is_barrier_safe = true;
         self.has_link_gate = false;
         self.last_ka_off = 0;
@@ -335,6 +338,32 @@ pub const AqlGraph = struct {
         self.chain_replays = 0;
         self.chain_stages_chained = 0;
         self.chain_stages_barrier = 0;
+    }
+
+    /// Records an internal cross-queue completion signal owned by this graph so
+    /// callers can re-arm all peer signals to `1` before ringing any doorbell.
+    pub fn recordInternalSignal(self: *AqlGraph, sig: hal.Signal) hal.Error!void {
+        if (sig.handle_va == 0) return;
+        for (self.internal_signals.items) |existing| {
+            if (existing.handle_va == sig.handle_va) return;
+        }
+        try self.internal_signals.append(self.allocator, sig);
+    }
+
+    /// Re-arms every internal cross-queue signal owned by this graph to `1`
+    /// with release semantics before replaying the graph.
+    pub fn resetInternalSignals(self: *const AqlGraph) void {
+        for (self.internal_signals.items) |sig| {
+            if (sig.host_ptr) |hp| {
+                @atomicStore(i64, @as(*i64, @ptrCast(@volatileCast(hp))), 1, .release);
+            }
+        }
+    }
+
+    /// Re-arms every internal cross-queue signal across a set of paired graphs
+    /// before ANY peer queue rings its doorbell, preventing waiter/signaler races.
+    pub fn resetInternalSignalsMany(graphs: []const *const AqlGraph) void {
+        for (graphs) |g| g.resetInternalSignals();
     }
 
     pub fn markPhase(self: *AqlGraph, phase_id: u8) hal.Error!void {
@@ -754,7 +783,7 @@ pub const MpkStepState = extern struct {
     // Cacheline 1 (bytes 64..127): host-polled completion & termination.
     complete_seq: u64 = 0,
     done_flag: u32 = 0,
-    status: u32 = @intFromEnum(MpkStepStatus.ok),
+    status: u32 = @backingInt(MpkStepStatus.ok),
     patch_active_k_va: u64 = 0,
     reserved1: [10]u32 = @splat(0),
 };
@@ -805,15 +834,15 @@ pub fn simulateMpkStepEpilogue(
     patch_active_k: ?*u32,
 ) MpkStepStatus {
     if (state.cu_mask_full_residency == 0) {
-        state.status = @intFromEnum(MpkStepStatus.bypassed_cu_mask);
+        state.status = @backingInt(MpkStepStatus.bypassed_cu_mask);
         return .bypassed_cu_mask;
     }
     if (state.done_flag != 0) {
-        state.status = @intFromEnum(MpkStepStatus.done_already);
+        state.status = @backingInt(MpkStepStatus.done_already);
         return .done_already;
     }
     if (state.complete_seq == std.math.maxInt(u64)) {
-        state.status = @intFromEnum(MpkStepStatus.overflow);
+        state.status = @backingInt(MpkStepStatus.overflow);
         return .overflow;
     }
 
@@ -861,7 +890,7 @@ pub fn simulateMpkStepEpilogue(
     state.pos = next_pos;
     state.seq_len = next_seq_len;
     state.active_k = next_active_k;
-    state.status = @intFromEnum(status);
+    state.status = @backingInt(status);
 
     if ((state.flags & MPK_STEP_FLAG_PATCH_KERNARGS) != 0) {
         if (patch_pos) |p| p.* = next_pos;
@@ -2918,4 +2947,28 @@ test "AqlGraph.patchSlotVa and recordMpkStepEpilogue enforce residency gate and 
     try std.testing.expectEqual(@as(u64, 0x3000_0000), mock.last_state_va);
     try std.testing.expect(mock.last_opts.barrier);
     try std.testing.expectEqual(@as(?hal.FenceScope, .system), mock.last_opts.release);
+
+    // Internal cross-queue signal tracking: dedup, ignore zero handle_va, and
+    // re-arm all paired peer signals to 1 before ringing any doorbell.
+    var g2 = try AqlGraph.init(std.testing.allocator, dev, 0, 4096);
+    defer g2.deinit();
+    var routes_val: i64 = 0;
+    var gate_val: i64 = 0;
+    var weights_val: i64 = 0;
+    const routes_sig: hal.Signal = .{ .handle_va = 0x1000, .host_ptr = @ptrCast(@volatileCast(&routes_val)) };
+    const gate_sig: hal.Signal = .{ .handle_va = 0x2000, .host_ptr = @ptrCast(@volatileCast(&gate_val)) };
+    const weights_sig: hal.Signal = .{ .handle_va = 0x3000, .host_ptr = @ptrCast(@volatileCast(&weights_val)) };
+    try g.recordInternalSignal(routes_sig);
+    try g.recordInternalSignal(routes_sig);
+    try g.recordInternalSignal(.{ .handle_va = 0, .host_ptr = null });
+    try g2.recordInternalSignal(gate_sig);
+    try g2.recordInternalSignal(weights_sig);
+    try std.testing.expectEqual(@as(usize, 1), g.internal_signals.items.len);
+    try std.testing.expectEqual(@as(usize, 2), g2.internal_signals.items.len);
+    AqlGraph.resetInternalSignalsMany(&.{ &g, &g2 });
+    try std.testing.expectEqual(@as(i64, 1), routes_val);
+    try std.testing.expectEqual(@as(i64, 1), gate_val);
+    try std.testing.expectEqual(@as(i64, 1), weights_val);
+    g.reset();
+    try std.testing.expectEqual(@as(usize, 0), g.internal_signals.items.len);
 }
