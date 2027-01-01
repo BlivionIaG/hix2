@@ -3433,11 +3433,22 @@ __device__ __forceinline__ void v7_gemv_p3tri_cid_sk_d4_rpt2_run(Hix2Hi2V7Matmul
     }
 
     __shared__ float s_red[2][SK][16];
+    __shared__ float s_ov[HasExp64 ? 2u : 1u][HasExp64 ? 16u : 1u];
+    const bool has_out = HasExp64 &&
+                         (desc->k_out != 0u && args.x_raw_va != 0ull &&
+                          desc->out_idx_va != 0ull && desc->out_w_va != 0ull && desc->out_scale_va != 0ull);
     const float s0 = hix2_dpp_add_step<1>(out_acc0);
     const float s1 = hix2_dpp_add_step<1>(out_acc1);
     if (h == 0u) {
         s_red[0][kw][row_in] = s0;
         s_red[1][kw][row_in] = s1;
+        // Hide outlier dot latency inside tail-wave slack (kw == SK-1 does 1 fewer iter when K blocks % SK != 0).
+        if constexpr (HasExp64) {
+            if (has_out && kw == (SK - 1u)) {
+                s_ov[0][row_in] = v7_outlier_dot_f32(desc, args.x_raw_va, 0u, r0, x_raw_stride, x_raw_f32);
+                s_ov[1][row_in] = v7_outlier_dot_f32(desc, args.x_raw_va, 0u, r1, x_raw_stride, x_raw_f32);
+            }
+        }
     }
     hix2_kir::kir_lds_barrier();
 
@@ -3453,8 +3464,16 @@ __device__ __forceinline__ void v7_gemv_p3tri_cid_sk_d4_rpt2_run(Hix2Hi2V7Matmul
         }
         const float rs0 = ((row_sc != nullptr) ? row_sc[r0] : 1.0f) * v7_qad_scale_mult(desc, r0);
         const float rs1 = ((row_sc != nullptr) ? row_sc[r1] : 1.0f) * v7_qad_scale_mult(desc, r1);
-        float v0 = sum0 * (xsc * rs0) + v7_outlier_dot_f32(desc, args.x_raw_va, 0u, r0, x_raw_stride, x_raw_f32);
-        float v1 = sum1 * (xsc * rs1) + v7_outlier_dot_f32(desc, args.x_raw_va, 0u, r1, x_raw_stride, x_raw_f32);
+        float ov0, ov1;
+        if constexpr (HasExp64) {
+            ov0 = has_out ? s_ov[0][row_in] : 0.0f;
+            ov1 = has_out ? s_ov[1][row_in] : 0.0f;
+        } else {
+            ov0 = v7_outlier_dot_f32(desc, args.x_raw_va, 0u, r0, x_raw_stride, x_raw_f32);
+            ov1 = v7_outlier_dot_f32(desc, args.x_raw_va, 0u, r1, x_raw_stride, x_raw_f32);
+        }
+        float v0 = sum0 * (xsc * rs0) + ov0;
+        float v1 = sum1 * (xsc * rs1) + ov1;
         v7_store_out_elem(args.out_va, r0, v0, out_f32);
         v7_store_out_elem(args.out_va, r1, v1, out_f32);
     }
@@ -3655,6 +3674,9 @@ extern "C" __global__ __launch_bounds__(512) void hix2_v7_gemv_p3tri_c17_sk16_m1
 }
 extern "C" __global__ __launch_bounds__(512) void hix2_v7_gemv_p3tri_c18_sk16_m1_rpt2(Hix2Hi2V7MatmulArgs args) {
     v7_gemv_p3tri_cid_sk_d4_rpt2_run<18, 16u, false>(args);
+}
+extern "C" __global__ __launch_bounds__(512) void hix2_v7_gemv_p3tri_exp64_c6_sk16_m1_rpt2(Hix2Hi2V7MatmulArgs args) {
+    v7_gemv_p3tri_cid_sk_d4_rpt2_run<6, 16u, true>(args);
 }
 extern "C" __global__ __launch_bounds__(512) void hix2_v7_gemv_p3tri_exp64_c17_sk16_m1_rpt2(Hix2Hi2V7MatmulArgs args) {
     v7_gemv_p3tri_cid_sk_d4_rpt2_run<17, 16u, true>(args);
