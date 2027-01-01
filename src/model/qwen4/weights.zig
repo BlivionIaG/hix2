@@ -4524,9 +4524,11 @@ pub const Qwen4Weights = struct {
                 var ref_rot_in: u16 = 0;
                 var ref_col_seed: u32 = 0;
                 var ref_col_off: u32 = 0;
+                var has_w2_col_off = false;
                 for (layouts, 0..) |ex, e| {
                     const m13 = ex.w13;
                     const m2 = ex.w2;
+                    if (m2.col_off != 0) has_w2_col_off = true;
                     if (!hi2_v7_loader.isGpuDirectCodec(m13.uniform_cid) or !hi2_v7_loader.isGpuDirectCodec(m2.uniform_cid) or
                         (m13.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0 or (m2.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) != 0 or
                         m13.rot_out != 1 or m13.col_off != 0 or
@@ -4600,6 +4602,7 @@ pub const Qwen4Weights = struct {
                         .w13_rot_in = ref_rot_in,
                         .w13_col_seed = ref_col_seed,
                         .w13_col_off = ref_col_off,
+                        .has_w2_col_off = has_w2_col_off,
                     };
                 }
 
@@ -4701,7 +4704,7 @@ pub const Qwen4Weights = struct {
                         .desc_va = m.desc_va,
                         .inv_col_scale_va = m.inv_col_scale_va,
                         .post_unrot_scale_va = m.post_unrot_scale_va,
-                        .pad0 = 0,
+                        .pad0 = m.col_off,
                     };
                 }
                 v7_w13_tbl = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(tbl), 256);
@@ -4829,7 +4832,7 @@ pub const Qwen4Weights = struct {
                         .desc_va = m.desc_va,
                         .inv_col_scale_va = m.inv_col_scale_va,
                         .post_unrot_scale_va = m.post_unrot_scale_va,
-                        .pad0 = 0,
+                        .pad0 = m.col_off,
                     };
                 }
                 v7_w2_tbl = try self.weights_arena.allocUpload(self.device, std.mem.sliceAsBytes(tbl), 256);

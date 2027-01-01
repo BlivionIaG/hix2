@@ -3385,6 +3385,7 @@ pub fn canUseGroupedHi2V7Moe(
 
     if (lw.moe.v7_w13 == null or lw.moe.v7_w2 == null) {
         const pg = lw.moe.v7_paged_grouped orelse return false;
+        if (pg.has_w2_col_off and kv7.is_metal) return false; // Metal moe_fwht_i8 doesn't read entry->pad0 col_off yet
         return pg.n_exp > 0;
     }
     const e13_list = lw.moe.v7_w13.?;

@@ -1794,6 +1794,7 @@ pub const V7PagedGroupedInfo = struct {
     w13_rot_in: u16,
     w13_col_seed: u32,
     w13_col_off: u32,
+    has_w2_col_off: bool = false,
 };
 
 pub const LayerMoeWeights = struct {
