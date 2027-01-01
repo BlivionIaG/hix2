@@ -5743,9 +5743,9 @@ pub const Runner = struct {
         // Launch ALL ranks first (DMA of remaining GPU-cold experts + resident/LoanCache MoE),
         // keeping active LoanCache/KvLoan/preserve_hot/frequency options intact.
         const t_gpu_launch = util.common.nowNs();
-        var layer_gpu_cold_total: usize = 0;
+        var max_rank_gpu_cold: usize = 0;
         for (self.ranks, 0..) |*rk, ri| {
-            layer_gpu_cold_total += rank_gpu_cold[ri];
+            max_rank_gpu_cold = @max(max_rank_gpu_cold, rank_gpu_cold[ri]);
             const lay = &rk.w.layers[li];
             var bank = lay.experts.fitq2;
             var staged_bank: ?fitq2_experts.Bank = null;
@@ -5857,7 +5857,7 @@ pub const Runner = struct {
             st.total_sync2_ns += gpu_wait_ns;
             const cpu_was_straggler = all_gpu_done;
             if (cpu_was_straggler) st.total_cpu_stragglers += 1;
-            st.splitter.observeOverlapBalance(layer_cpu_ns, cpu_job_count, gpu_total_ns, layer_gpu_cold_total, cpu_was_straggler);
+            st.splitter.observeOverlapBalance(layer_cpu_ns, cpu_job_count, gpu_total_ns, max_rank_gpu_cold, cpu_was_straggler);
             if (!st.auto_disabled and st.splitter.shouldAutoDisableFromObservations(6)) {
                 st.auto_disabled = true;
                 std.debug.print("[dsv41-cpu-tail] closed-loop auto-disabled (f_cpu={d:.3} after {d} obs); restoring GPU overlap\n", .{ st.splitter.last_cpu_fraction, st.splitter.observations });

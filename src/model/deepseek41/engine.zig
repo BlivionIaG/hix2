@@ -3359,6 +3359,16 @@ pub const DeepSeek41Engine = struct {
         return true;
     }
 
+    fn d7TurnIsTerminal(max_k_avail: usize) bool {
+        return max_k_avail == 0;
+    }
+
+    test "d7TurnIsTerminal identifies final-token D7 slots for solo finish" {
+        try std.testing.expect(d7TurnIsTerminal(0));
+        try std.testing.expect(!d7TurnIsTerminal(1));
+        try std.testing.expect(!d7TurnIsTerminal(25));
+    }
+
     fn stepD7Turn(self: *DeepSeek41Engine, active_dec: u32) !bool {
         _ = active_dec;
         const n = self.slots.len;
@@ -3374,7 +3384,23 @@ pub const DeepSeek41Engine = struct {
                 std.math.maxInt(usize);
             const rem_ctx: usize = self.cfg.max_seq_len -| (p_pos + 1);
             const max_k_avail: usize = @min(rem_gen -| 1, rem_ctx -| 1);
-            if (max_k_avail == 0) return false;
+            if (d7TurnIsTerminal(max_k_avail)) {
+                // Solo-finish the terminal slot with d7_prompt=0 instead of returning
+                // false (which drops peer D7 slots into non-D7 AR without tap capture)
+                // or skipping it (which starves it behind active peers).
+                const greedy = blk: {
+                    const prior = self.rn.d7_prompt;
+                    defer self.rn.d7_prompt = prior;
+                    self.rn.d7_prompt = 0;
+                    break :blk try self.rn.forwardStepWithPrefetchAlpha(&sl.kv, &.{anchor_tok}, @intCast(p_pos), &sl.ngram, false, null, sl.sampling.steer_alpha);
+                };
+                sl.processed_pos = p_pos + 1;
+                self.total_decode_steps += 1;
+                const tok = try self.pickNextToken(sl, greedy);
+                self.rr_cursor = (idx + 1) % n;
+                _ = try self.emitSlotToken(sl, tok, p_pos + 1);
+                return true;
+            }
             if (!util.sampling.isGreedy(sl.sampling) or self.rn.ranks.len != 4 or
                 p_pos < sl.orig_prompt_len or self.rn.verify_logits_cap < 8 or
                 sl.kv.max_verify_tokens < 8 or sl.kv.window_cap < 8 or self.cfg.max_chunk < 8)
