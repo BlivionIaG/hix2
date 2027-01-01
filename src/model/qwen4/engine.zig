@@ -2361,7 +2361,9 @@ pub const Qwen4Engine = struct {
                     (if (self.tp_world > 1) rk.k.verify_gdn_slice_v6_tp else rk.k.verify_gdn_slice_v6)
                 else
                     zero_k;
-                const gdn_slice_prof_k = if (is_fitq2 or is_hi2v7)
+                const gdn_slice_prof_k = if (is_hi2v7)
+                    (if (self.tp_world > 1 and !primary_m8) rk.k.verify_gdn_slice_hi2v7_tp_prof else zero_k)
+                else if (is_fitq2)
                     zero_k
                 else if (primary_m8)
                     gdn_slice_prof_m8_k
@@ -2379,7 +2381,9 @@ pub const Qwen4Engine = struct {
                     (if (self.tp_world > 1) rk.k.verify_qsa_slice_v6_tp else rk.k.verify_qsa_slice_v6)
                 else
                     zero_k;
-                const qsa_slice_prof_k = if (is_fitq2 or is_hi2v7)
+                const qsa_slice_prof_k = if (is_hi2v7)
+                    (if (self.tp_world > 1 and !primary_m8) rk.k.verify_qsa_slice_hi2v7_tp_prof else zero_k)
+                else if (is_fitq2)
                     zero_k
                 else if (primary_m8)
                     qsa_slice_prof_m8_k
@@ -2397,7 +2401,9 @@ pub const Qwen4Engine = struct {
                     (if (self.tp_world > 1) rk.k.verify_lm_slice_v6_tp else rk.k.verify_lm_slice_v6)
                 else
                     zero_k;
-                const lm_slice_prof_k = if (is_fitq2 or is_hi2v7)
+                const lm_slice_prof_k = if (is_hi2v7)
+                    (if (self.tp_world > 1 and !primary_m8) rk.k.verify_lm_slice_hi2v7_tp_prof else zero_k)
+                else if (is_fitq2)
                     zero_k
                 else if (primary_m8)
                     lm_slice_prof_m8_k
@@ -2415,7 +2421,9 @@ pub const Qwen4Engine = struct {
                     (if (self.tp_world > 1) rk.k.verify_moe_layer_v6_tp else rk.k.verify_moe_layer_v6)
                 else
                     zero_k;
-                const moe_layer_prof_k = if (is_fitq2 or is_hi2v7)
+                const moe_layer_prof_k = if (is_hi2v7)
+                    (if (self.tp_world > 1 and !primary_m8) rk.k.verify_moe_layer_hi2v7_tp_prof else zero_k)
+                else if (is_fitq2)
                     zero_k
                 else if (primary_m8)
                     moe_layer_prof_m8_k

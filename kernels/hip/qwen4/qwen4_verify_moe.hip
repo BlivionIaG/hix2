@@ -1920,6 +1920,10 @@ HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_hi2v7_tp, Hix2Qwen4Veri
     moe_verify_layer_body<6u, true, false, false, true>(args);
 }
 
+HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_hi2v7_tp_prof, Hix2Qwen4VerifyMoeLayerArgs, args) {
+    moe_verify_layer_body<6u, true, true, false, true>(args);
+}
+
 HIX2_QWEN4_MOE_VERIFY_KERNEL(hix2_qwen4_verify_moe_layer_hi2v7_m8, Hix2Qwen4VerifyMoeLayerArgs, args) {
     moe_verify_layer_body<8u, false, false, false, true>(args);
 }
