@@ -6228,7 +6228,8 @@ pub const Runner = struct {
                 .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
                 ._pad = 0,
             };
-            try self.device.submitKernelEx(rk.q, kernels.quant_a8_blk128, .{ tokens, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qargs), null, .{ .barrier = ordered });
+            const ql = kernels.selectQuantA8Blk128(tokens, k, fm.desc.rot_in);
+            try self.device.submitKernelEx(rk.q, ql.kd, ql.grid, ql.block, ql.lds, std.mem.asBytes(&qargs), null, .{ .barrier = ordered });
         }
         if (phase == .quantize) return;
         if (phase != .rotate) {
