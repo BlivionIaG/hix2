@@ -5534,6 +5534,22 @@ pub const Runner = struct {
         st.total_total_ns += @intCast(@max(@as(i128, 0), util.common.nowNs() - t_layer0));
     }
 
+    /// Sorts cold-miss expert IDs ascending by prompt-end heat (deterministic
+    /// `eid asc` tie-break) so the coldest misses stream first and the hottest
+    /// prompt-end experts land in the final wave, remaining VRAM-resident at
+    /// decode start. 100% lossless: only reorders wave execution.
+    pub fn sortColdMissesHeatAsc(eids: []u32, heat: []const u64) void {
+        if (eids.len <= 1) return;
+        std.mem.sort(u32, eids, heat, struct {
+            fn lessThan(h: []const u64, a: u32, b: u32) bool {
+                const ha = if (a < h.len) h[a] else 0;
+                const hb = if (b < h.len) h[b] else 0;
+                if (ha != hb) return ha < hb;
+                return a < b;
+            }
+        }.lessThan);
+    }
+
     fn runRankMoEOffloadWaves(
         self: *Runner,
         rk: *RankState,
@@ -5551,6 +5567,7 @@ pub const Runner = struct {
         const ep_w = plan.moe_ep_world;
         const ep_r = plan.moe_ep_rank;
 
+        var cold_heat: [512]u64 = @splat(0);
         var raw_cnt: usize = 0;
         for (0..pairs) |pi| {
             const raw_id = self.host_rids[pi];
@@ -5565,6 +5582,10 @@ pub const Runner = struct {
             }
             rk.host_wave_wts[pi] = self.host_wts[pi];
             const le: u32 = if (is_ep) (geid / ep_w) else geid;
+            if (le < cold_heat.len and tk > 0) {
+                const tok_idx: u64 = @as(u64, pi / tk);
+                cold_heat[le] +|= tok_idx + 1;
+            }
             rk.host_wave_rids[raw_cnt] = le;
             raw_cnt += 1;
         }
@@ -5586,6 +5607,9 @@ pub const Runner = struct {
                     rk.host_uniq_eids[ui] = tmp;
                     res_end += 1;
                 }
+            }
+            if (m_tokens > 1 and res_end < uniq_n) {
+                sortColdMissesHeatAsc(rk.host_uniq_eids[res_end..uniq_n], &cold_heat);
             }
         }
 
@@ -17789,4 +17813,26 @@ test "computeRankSkewSummary identifies straggling MoE rank and ar2 wait spread"
     const empty = computeRankSkewSummary(&.{});
     try t.expectEqual(@as(usize, 0), empty.slowest_work_rank);
     try t.expectApproxEqAbs(@as(f64, 0.0), empty.work_skew_ms, 1e-9);
+}
+
+test "sortColdMissesHeatAsc streams coldest misses first and preserves resident prefix" {
+    const t = std.testing;
+    // Slots 0..2 are resident (must remain untouched); slots 2..8 are cold misses.
+    var eids = [_]u32{ 99, 88, 5, 2, 7, 1, 4, 3 };
+    var heat: [16]u64 = @splat(0);
+    heat[5] = 100; // hot prompt-end expert -> must land in final wave
+    heat[2] = 10; // cold early expert -> must stream first
+    heat[7] = 20; // tied with 4 -> deterministic eid asc (4 before 7)
+    heat[4] = 20;
+    heat[1] = 1; // coldest -> very first
+    heat[3] = 50; // warm -> second-to-last
+
+    Runner.sortColdMissesHeatAsc(eids[2..], &heat);
+    try t.expectEqualSlices(u32, &.{ 99, 88, 1, 2, 4, 7, 3, 5 }, &eids);
+
+    // Edge cases: empty & single-element slices.
+    var single = [_]u32{42};
+    Runner.sortColdMissesHeatAsc(single[0..0], &heat);
+    Runner.sortColdMissesHeatAsc(single[0..], &heat);
+    try t.expectEqual(@as(u32, 42), single[0]);
 }
