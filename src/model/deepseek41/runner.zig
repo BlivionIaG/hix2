@@ -6639,7 +6639,7 @@ pub const Runner = struct {
                         return;
                     }
                 }
-                if (self.is_metal and m_tokens >= self.rcfg.prefill_nax_min_m and fm.fp16_range_safe) {
+                if ((!self.is_metal and m_tokens > 8 and fm.rows >= 64) or (self.is_metal and m_tokens >= self.rcfg.prefill_nax_min_m and fm.fp16_range_safe)) {
                     if (rk.k.dense_bf16_gemm) |gemm_k| {
                         try self.sub(rk, gemm_k, .{ (fm.rows + 63) / 64, (m_tokens + 63) / 64, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41Bf16GemvArgs{
                             .x_va = x_f16_va,
@@ -6655,7 +6655,7 @@ pub const Runner = struct {
                         return;
                     }
                 }
-                const batched = self.is_metal and (m_tokens > 1 and m_tokens <= 8);
+                const batched = (m_tokens > 1 and m_tokens <= 8);
                 try self.sub(rk, rk.k.dense_bf16_gemv, .{ (fm.rows + 3) / 4, if (batched) 1 else m_tokens, 1 }, .{ 128, 1, 1 }, abi.Hix2Ds41Bf16GemvArgs{
                     .x_va = x_f16_va,
                     .w_va = fm.va,
