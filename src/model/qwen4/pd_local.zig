@@ -40,6 +40,7 @@ const HandoffInflight = struct {
     enqueued_ns: u64,
     nbytes_total: u64,
     submit_ns: i128,
+    cancelled: bool = false,
 };
 
 /// Single-instance in-engine SDMA PCIe PD coordinator for `Qwen4` (`2 x TP` split).
@@ -47,7 +48,7 @@ const HandoffInflight = struct {
 /// One `hix2 serve` process owns a single shared `KfdAql` context and partitions its
 /// GPUs into a Prefill group `[0..tp)` and a Decode group `[tp..2*tp)`. Cold text
 /// prompts at or above `threshold_tokens` run `0 .. prompt_len - 2` on Prefill
-/// (skipping `lm_head` and MTP weights), copy finished KV/GDN/conv/QSA state directly
+/// (skipping MTP weights and `lm_head` execution), copy finished KV/GDN/conv/QSA state directly
 /// into Decode's peer-mapped `state_arena` over parallel hardware SDMA P2P writes,
 /// and let Decode execute the final prompt token `prompt[prompt_len - 1]` natively
 /// for exact greedy parity and zero hidden/logits transfer.
@@ -351,6 +352,15 @@ pub const Qwen4PdLocalCoordinator = struct {
     }
 
     pub fn cancelRequest(self: *Qwen4PdLocalCoordinator, req_id: u64) bool {
+        // Intercept cancellations for in-flight SDMA handoffs before falling through
+        // to `decode_eng.cancelRequest`, which would free `dst_slot` while hardware
+        // SDMA is still writing to it over PCIe BAR.
+        if (self.handoff_inflight) |*inf| {
+            if (inf.req_id == req_id) {
+                inf.cancelled = true;
+                return true;
+            }
+        }
         {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
@@ -533,6 +543,16 @@ pub const Qwen4PdLocalCoordinator = struct {
         var segs: std.ArrayList(hal.SdmaCopySeg) = .empty;
         defer segs.deinit(self.allocator);
 
+        var submitted_ranks: usize = 0;
+        // LIFO errdefer: drain any already-submitted SDMA writes before freeing `dst_slot_idx`.
+        errdefer {
+            for (0..submitted_ranks) |ri| {
+                while (!self.pairs[ri].isDone()) {
+                    std.atomic.spinLoopHint();
+                }
+            }
+        }
+
         var total_bytes: u64 = 0;
         const submit_ns = util.nowNs();
         for (0..self.tp_world) |r| {
@@ -540,6 +560,7 @@ pub const Qwen4PdLocalCoordinator = struct {
             const rank_bytes = try self.buildRankTransferSegs(r, dst_slot_idx, rd.processed_pos, &segs);
             total_bytes += rank_bytes;
             try self.pairs[r].submitTransfer(self.raw_device, segs.items, &.{});
+            submitted_ranks = r + 1;
         }
 
         self.handoff_inflight = .{
@@ -563,6 +584,27 @@ pub const Qwen4PdLocalCoordinator = struct {
             self.released_prefill_req_id = inf.req_id;
             self.cv.broadcast(self.io);
             self.mu.unlock(self.io);
+        }
+
+        if (inf.cancelled) {
+            const sl = &self.decode_eng.slots[inf.dst_slot];
+            self.decode_eng.deltas.append(self.decode_eng.allocator, .{
+                .req_id = inf.req_id,
+                .token_id = 0,
+                .finished = true,
+                .finish_reason = "cancelled",
+                .prompt_tokens = inf.prompt.len,
+                .completion_tokens = 0,
+                .cached_prompt_tokens = 0,
+            }) catch {};
+            self.decode_eng.freeSequenceAllRanks(inf.dst_slot);
+            sl.in_use = false;
+            sl.pending_cancel = false;
+            sl.req_id = 0;
+            sl.processed_pos = 0;
+            sl.prompt_len = 0;
+            self.decode_eng.total_requests_cancelled += 1;
+            return;
         }
 
         // Upload the newly allocated Decode block tables before activating the slot.
