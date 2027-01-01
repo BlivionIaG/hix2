@@ -1317,6 +1317,9 @@ pub const SharedPackOptions = struct {
     /// Optional host-pinned embedding slices owned by rank 0 (`host_embed_buf == null`
     /// on peer ranks) and already granted access via `DeviceHAL.grantHostBufferAccess`.
     shared_embed: ?SharedEmbedView = null,
+    /// Optional read-only PLE RAM backing borrowed from another in-process engine
+    /// (`tp_rank == 0` only; caller guarantees owner outlives this engine).
+    shared_ple: ?[]const types.PleShardBacking = null,
 };
 
 const QuantBlobShard = union(enum) {
@@ -3746,6 +3749,7 @@ pub const Qwen4Weights = struct {
     fn freePleBacking(allocator: std.mem.Allocator, backing: types.PleShardBacking) void {
         switch (backing) {
             .ram => |rb| {
+                if (!rb.owns_allocs) return;
                 for (rb.i8_allocs) |b| allocator.free(b);
                 for (rb.scale_allocs) |b| allocator.free(b);
                 allocator.free(rb.i8_allocs);
@@ -4197,6 +4201,14 @@ pub const Qwen4Weights = struct {
                         .views = try allocator.alloc(ngram.ShardInt8View, 0),
                         .i8_allocs = try allocator.alloc([]align(64) u8, 0),
                         .scale_allocs = try allocator.alloc([]align(64) u8, 0),
+                    } };
+                } else if (opts.shared_ple != null and self.num_ple_layers < opts.shared_ple.?.len and opts.shared_ple.?[self.num_ple_layers] == .ram) {
+                    const rb = opts.shared_ple.?[self.num_ple_layers].ram;
+                    backing = .{ .ram = .{
+                        .views = rb.views,
+                        .i8_allocs = &.{},
+                        .scale_allocs = &.{},
+                        .owns_allocs = false,
                     } };
                 } else if (ple_mode == .ram) {
                     const sref = &(self.stream.?);
