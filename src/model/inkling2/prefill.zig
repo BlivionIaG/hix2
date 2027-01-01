@@ -988,6 +988,85 @@ pub fn submitFitq2DenseMat(
     try submitDenseGemmEx(m.device, q, k, m_tokens, fm.desc.k_cols, &seg, force_64x128, opts);
 }
 
+fn submitPlain8StageB(
+    m: *const decode.MegaModel,
+    ws: *const PrefillWorkspace,
+    q: hal.QueueHandle,
+    k: Phase3Kernels,
+    lay: *const abi.Hix2LayerDesc,
+    v: usize,
+    cur_m_u32: u32,
+    nh: u32,
+    nkv: u32,
+    n_blocks: u32,
+) !bool {
+    const v7k = m.hi2_v7_k orelse return false;
+    const ve = PagerMod.VISIT_TABLE[v];
+    const vd = &m.hi2_v7_dense[ve.layer_idx];
+    if (vd.w_q == null and vd.w_k == null and vd.w_v == null and vd.w_gate == null) return false;
+
+    const ops = prefillStageOpsWithPartial(k, ws);
+    const ws_vas = prefillWsVas(ws);
+    try visit_ops.submitVisitStageA(.prefill, m.device, q, ops, ws_vas, lay, v, cur_m_u32, false, n_blocks);
+
+    const H: u32 = cfg.hidden_size;
+    const D: u32 = cfg.head_dim;
+    const q_ch: u32 = nh * D;
+    const kv_ch: u32 = nkv * D;
+    const one_stream = (lay.is_sliding != 0) and !ve.has_msgs;
+    const hq_ptr = ws.hq_s.va;
+    const hk_ptr = if (one_stream) ws.hq_s.va else (ws.hq_s.va + @as(u64, cur_m_u32) * H * @sizeOf(u16));
+    const hv_ptr = if (one_stream) ws.hq_s.va else (ws.hq_s.va + 2 * @as(u64, cur_m_u32) * H * @sizeOf(u16));
+    const use_slc = cur_m_u32 <= 8;
+
+    const Item = struct { mat: ?hi2_v7_loader.Hi2V7Mat, f16_va: u64, x_va: u64, out_va: u64, n_rows: u32, out_f32: bool };
+    const items = [_]Item{
+        .{ .mat = vd.w_q, .f16_va = lay.w_q_va, .x_va = hq_ptr, .out_va = ws.q_raw_s.va, .n_rows = q_ch, .out_f32 = false },
+        .{ .mat = vd.w_gate, .f16_va = lay.w_gate_va, .x_va = hq_ptr, .out_va = ws.gate_raw_s.va, .n_rows = q_ch, .out_f32 = false },
+        .{ .mat = vd.w_k, .f16_va = lay.w_k_va, .x_va = hk_ptr, .out_va = ws.k_raw_s.va, .n_rows = kv_ch, .out_f32 = false },
+        .{ .mat = vd.w_v, .f16_va = lay.w_v_va, .x_va = hv_ptr, .out_va = ws.v_raw_s.va, .n_rows = kv_ch, .out_f32 = false },
+    };
+
+    var done: [items.len]bool = @splat(false);
+    for (items, 0..) |first, i| {
+        if (done[i]) continue;
+        const first_m = first.mat orelse {
+            done[i] = true;
+            const seg = [_]abi.Hix2DenseGemmSeg{
+                .{ .x_va = first.x_va, .w_va = first.f16_va, .out_va = first.out_va, .g_begin = 0, .g_end = 0, .n_rows = first.n_rows, .ldx = H, .ldo = first.n_rows, .out_f32 = @intFromBool(first.out_f32) },
+            };
+            try submitDenseGemmEx(m.device, q, k, cur_m_u32, H, &seg, false, q_pipe);
+            continue;
+        };
+        try hi2_v7_loader.launchFwhtQuantI8WithColOff(m.device, q, v7k, first.x_va, first_m.inv_col_scale_va, ws.x_i8_s.va, ws.x_sc_s.va, cur_m_u32, first_m.cols, first_m.rot_in, first_m.col_off, first_m.col_seed, q_pipe);
+        for (items[i..], i..) |it, j| {
+            if (done[j] or it.x_va != first.x_va) continue;
+            const im = it.mat orelse continue;
+            if (!hi2_v7_pack.canSharePlain8ActQuant(first_m, im)) continue;
+            try hi2_v7_pack.dispatchPlain8MatPreQuanted(m.device, q, v7k, im, ws.x_i8_s.va, ws.x_sc_s.va, it.out_va, cur_m_u32, it.out_f32, use_slc, q_pipe);
+            done[j] = true;
+        }
+    }
+
+    // FP16 tiny projections (rel, sink, full-attn dyn_k/dyn_v)
+    const fp16_segs = [_]abi.Hix2DenseGemmSeg{
+        .{ .x_va = hq_ptr, .w_va = lay.w_rel_va, .out_va = ws.rel_raw_s.va, .g_begin = 0, .g_end = 0, .n_rows = nh * cfg.d_rel, .ldx = H, .ldo = nh * cfg.d_rel, .out_f32 = 0 },
+        .{ .x_va = hq_ptr, .w_va = lay.w_sink_va, .out_va = ws.sinks_s.va, .g_begin = 0, .g_end = 0, .n_rows = nh, .ldx = H, .ldo = nh, .out_f32 = 1 },
+    };
+    try submitDenseGemmEx(m.device, q, k, cur_m_u32, H, &fp16_segs, false, q_pipe);
+    if (lay.is_sliding == 0) {
+        const dk_seg = [_]abi.Hix2DenseGemmSeg{
+            .{ .x_va = hk_ptr, .w_va = lay.w_dyn_k_va, .out_va = ws.dyn_k_s.va, .g_begin = 0, .g_end = 0, .n_rows = nkv * 4, .ldx = H, .ldo = nkv * 4, .out_f32 = 1 },
+        };
+        try submitDenseGemmEx(m.device, q, k, cur_m_u32, H, &dk_seg, true, q_pipe);
+        const dv_seg = [_]abi.Hix2DenseGemmSeg{
+            .{ .x_va = hv_ptr, .w_va = lay.w_dyn_v_va, .out_va = ws.dyn_v_s.va, .g_begin = 0, .g_end = 0, .n_rows = nkv * 4, .ldx = H, .ldo = nkv * 4, .out_f32 = 1 },
+        };
+        try submitDenseGemmEx(m.device, q, k, cur_m_u32, H, &dv_seg, true, q_pipe);
+    }
+    return true;
+}
+
 fn submitFitq2StageB(
     m: *const decode.MegaModel,
     ws: *const PrefillWorkspace,
@@ -1271,6 +1350,9 @@ fn submitVisitStageAandB(
                 return;
             }
         }
+    }
+    if (m.has_plain8_dense and m.hi2_v7_k != null) {
+        if (try submitPlain8StageB(m, ws, q, k, lay, v, cur_m_u32, nh, nkv, lst.n_blocks)) return;
     }
     try visit_ops.submitVisitStageAandB(.prefill, m.device, q, ops, ws_vas, lay, v, cur_m_u32, nh, nkv, false, lst.n_blocks);
 }
@@ -1572,6 +1654,12 @@ fn submitVisitPreD1(
                 try submitFitq2DenseMat(m, ws, q, k, wo, ws.attn_out_s.va, ws.o_out_s.va, cur_m_u32, false, false, q_pipe);
                 return;
             }
+        }
+    }
+    if (m.hi2_v7_dense[ve.layer_idx].w_o) |wo_v7| {
+        if (m.hi2_v7_k) |v7k| {
+            try hi2_v7_pack.dispatchPlain8Mat(m.device, q, v7k, wo_v7, ws.attn_out_s.va, ws.x_i8_s.va, ws.x_sc_s.va, ws.o_out_s.va, cur_m_u32, false, cur_m_u32 <= 8, q_pipe);
+            return;
         }
     }
     const o_seg = [_]abi.Hix2DenseGemmSeg{
@@ -2883,6 +2971,8 @@ fn runPrefillChunkMulti(
 
             if (m.source_format == .fitq2_dir and m.fitq2_globals != null and m.fitq2_globals.?.lm_head.hasDesc()) {
                 try submitFitq2DenseMat(m, ws, queues[r], k, m.fitq2_globals.?.lm_head, ws.hq_s.va, ws.verify_logits_s.va, cur_m_u32, true, true, q_pipe);
+            } else if (m.lm_head_v7 != null and m.hi2_v7_k != null) {
+                try hi2_v7_pack.dispatchPlain8Mat(m.device, queues[r], m.hi2_v7_k.?, m.lm_head_v7.?, ws.hq_s.va, ws.x_i8_s.va, ws.x_sc_s.va, ws.verify_logits_s.va, cur_m_u32, true, cur_m_u32 <= 8, q_pipe);
             } else {
                 const lm_seg = [_]abi.Hix2DenseGemmSeg{
                     .{ .x_va = ws.hq_s.va, .w_va = m.lm_head_w_va, .out_va = ws.verify_logits_s.va, .g_begin = 0, .g_end = 0, .n_rows = v_loc, .ldx = H, .ldo = v_loc, .out_f32 = 1 },
@@ -2993,6 +3083,8 @@ fn runPrefillChunkMulti(
 
             if (m.source_format == .fitq2_dir and m.fitq2_globals != null and m.fitq2_globals.?.lm_head.hasDesc()) {
                 try submitFitq2DenseMat(m, ws, queues[r], k, m.fitq2_globals.?.lm_head, m.state_struct.hq_va, m.out_logits_slice.va, 1, true, true, q_pipe);
+            } else if (m.lm_head_v7 != null and m.hi2_v7_k != null) {
+                try hi2_v7_pack.dispatchPlain8Mat(m.device, queues[r], m.hi2_v7_k.?, m.lm_head_v7.?, m.state_struct.hq_va, ws.x_i8_s.va, ws.x_sc_s.va, m.out_logits_slice.va, 1, true, true, q_pipe);
             } else {
                 try submitLmHeadGemv(m.device, queues[r], k, m.state_struct.hq_va, m.lm_head_w_va, m.out_logits_slice.va, 1, v_loc, H, q_pipe);
             }
@@ -4723,6 +4815,8 @@ pub fn runRaggedStep48VisitTp(
             // Stage D1: Unified O_proj across D + P tokens
             if (m.source_format == .fitq2_dir and m.fitq2_layers != null and m.fitq2_layers.?[ve.layer_idx].w_o.hasDesc()) {
                 try submitFitq2DenseMat(m, ws, queues[r], k, m.fitq2_layers.?[ve.layer_idx].w_o, ws.attn_out_s.va, ws.o_out_s.va, M_u32, false, false, q_pipe);
+            } else if (m.hi2_v7_dense[ve.layer_idx].w_o != null and m.hi2_v7_k != null) {
+                try hi2_v7_pack.dispatchPlain8Mat(m.device, queues[r], m.hi2_v7_k.?, m.hi2_v7_dense[ve.layer_idx].w_o.?, ws.attn_out_s.va, ws.x_i8_s.va, ws.x_sc_s.va, ws.o_out_s.va, M_u32, false, M_u32 <= 8, q_pipe);
             } else {
                 const o_seg = [_]abi.Hix2DenseGemmSeg{
                     .{ .x_va = ws.attn_out_s.va, .w_va = lay.w_o_va, .out_va = ws.o_out_s.va, .g_begin = 0, .g_end = 0, .n_rows = H, .ldx = q_ch, .ldo = H, .out_f32 = 0 },
@@ -5067,6 +5161,8 @@ pub fn runRaggedStep48VisitTp(
 
         if (m.source_format == .fitq2_dir and m.fitq2_globals != null and m.fitq2_globals.?.lm_head.hasDesc()) {
             try submitFitq2DenseMat(m, ws, queues[r], k, m.fitq2_globals.?.lm_head, rs.hq_va, rs.logits_va, lm_m_u32, true, true, q_pipe);
+        } else if (m.lm_head_v7 != null and m.hi2_v7_k != null) {
+            try hi2_v7_pack.dispatchPlain8Mat(m.device, queues[r], m.hi2_v7_k.?, m.lm_head_v7.?, rs.hq_va, ws.x_i8_s.va, ws.x_sc_s.va, rs.logits_va, lm_m_u32, true, lm_m_u32 <= 8, q_pipe);
         } else if (lm_m_u32 <= 16) {
             try submitLmHeadGemv(m.device, queues[r], k, rs.hq_va, m.lm_head_w_va, rs.logits_va, lm_m_u32, v_loc, H, q_pipe);
         } else {

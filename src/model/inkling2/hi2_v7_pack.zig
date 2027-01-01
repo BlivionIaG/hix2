@@ -33,6 +33,223 @@ pub const Inkling2ExpertFormat = enum {
     hi2blob7_v7,
 };
 
+pub const V7DenseLayerWeights = struct {
+    w_q: ?hi2_v7_loader.Hi2V7Mat = null,
+    w_k: ?hi2_v7_loader.Hi2V7Mat = null,
+    w_v: ?hi2_v7_loader.Hi2V7Mat = null,
+    w_gate: ?hi2_v7_loader.Hi2V7Mat = null,
+    w_o: ?hi2_v7_loader.Hi2V7Mat = null,
+};
+
+pub fn isNativePlain8Header(hdr: *const hi2_v7.Hi2V7BlobHeader) bool {
+    return hdr.uniform_cid == abi.HIX2_HI2V7_CID_PLAIN8 and
+        hdr.num_slices == 1 and
+        hdr.blk_k == 0 and
+        (hdr.flags & abi.HIX2_HI2V7_FLAG_SOA) == 0 and
+        (hdr.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) == 0 and
+        hdr.rot_out == 1 and
+        hdr.k_out == 0 and
+        hdr.rot_in > 0;
+}
+
+pub fn isV7NativePlain8LmHeadName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "model.llm.unembed.hi2v7blob") or
+        std.mem.eql(u8, name, "lm_head.hi2v7blob");
+}
+
+pub fn isV7NativePlain8DenseName(name: []const u8) bool {
+    if (!std.mem.endsWith(u8, name, ".hi2v7blob")) return false;
+    return std.mem.endsWith(u8, name, ".attn.wq_du.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".attn.wk_dv.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".attn.wv_dv.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".attn.gate_attn.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".attn.wo_ud.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".w_q.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".w_k.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".w_v.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".w_gate.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".w_o.hi2v7blob");
+}
+
+pub fn isV7NativePlain8ColShardName(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".attn.wo_ud.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".w_o.hi2v7blob");
+}
+
+fn hasPlain8Sidecars(stream: *const hix2pack.Hix2PackStream, blob_name: []const u8) bool {
+    const suffix = ".hi2v7blob";
+    if (!std.mem.endsWith(u8, blob_name, suffix)) return false;
+    const prefix = blob_name[0 .. blob_name.len - suffix.len];
+    var sbuf: [320]u8 = undefined;
+    const sm_name = std.fmt.bufPrint(&sbuf, "{s}.hi2v7_scale_mult", .{prefix}) catch return true;
+    if (stream.getEntry(sm_name) != null) return true;
+    const ics_name = std.fmt.bufPrint(&sbuf, "{s}.hi2v7_inv_col_scale", .{prefix}) catch return true;
+    if (stream.getEntry(ics_name) != null) return true;
+    return false;
+}
+
+/// Returns true when `e` is a native `plain8` `HI2BLOB7` static dense/lm_head blob
+/// eligible to stay quantized on device without FP16 decoding or sym-I8 shadow allocation.
+pub fn isNativePlain8BlobEntry(
+    stream: *const hix2pack.Hix2PackStream,
+    e: *const hix2pack.Hix2PackEntry,
+    tp_world: u32,
+) !bool {
+    const is_lm = isV7NativePlain8LmHeadName(e.name);
+    const is_dense = isV7NativePlain8DenseName(e.name);
+    if (!is_lm and !is_dense) return false;
+    if (hasPlain8Sidecars(stream, e.name)) return false;
+    var hdr_buf: [@sizeOf(hi2_v7.Hi2V7BlobHeader)]u8 = undefined;
+    try stream.readEntryRange(e, 0, &hdr_buf);
+    var hdr: hi2_v7.Hi2V7BlobHeader = undefined;
+    @memcpy(std.mem.asBytes(&hdr), &hdr_buf);
+    _ = try hi2_v7.validateBlobHeader(&hdr);
+    if (!isNativePlain8Header(&hdr)) return false;
+    const w: u32 = @max(@as(u32, 1), tp_world);
+    if (isV7NativePlain8ColShardName(e.name)) {
+        if ((hdr.k_pad % w) != 0) return false;
+        const k_loc = hdr.k_pad / w;
+        return (k_loc % hi2_v7.TILE_W_V7) == 0 and (k_loc % hdr.rot_in) == 0 and (hdr.r_slice % hi2_v7.TILE_H_V7) == 0;
+    }
+    if ((hdr.r_slice % w) != 0) return false;
+    const r_loc = hdr.r_slice / w;
+    return (r_loc % hi2_v7.TILE_H_V7) == 0 and (hdr.k_pad % hi2_v7.TILE_W_V7) == 0;
+}
+
+/// Loads a `plain8` `HI2BLOB7` static dense/unembed tensor directly onto device VRAM,
+/// row-sharding or K-sharding cleanly without FP16 dequantization.
+/// Returns `null` if no eligible native `plain8` blob exists so callers keep FP16 fallback.
+pub fn tryLoadPlain8BlobMat(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: anytype,
+    stream: *const hix2pack.Hix2PackStream,
+    is_v7: bool,
+    blob_alts: []const []const u8,
+    glob_rows: u32,
+    glob_cols: u32,
+    row_lo: u32,
+    row_count: u32,
+    col_lo: u32,
+    col_count: u32,
+) !?hi2_v7_loader.Hi2V7Mat {
+    if (!is_v7) return null;
+    const be = resolveEntry(stream, blob_alts) orelse return null;
+    if (hasPlain8Sidecars(stream, be.name)) return null;
+    var hdr_buf: [@sizeOf(hi2_v7.Hi2V7BlobHeader)]u8 = undefined;
+    try stream.readEntryRange(be, 0, &hdr_buf);
+    var hdr: hi2_v7.Hi2V7BlobHeader = undefined;
+    @memcpy(std.mem.asBytes(&hdr), &hdr_buf);
+    _ = try hi2_v7.validateBlobHeader(&hdr);
+    if (!isNativePlain8Header(&hdr)) return null;
+    if (hdr.r_slice != glob_rows or hdr.k_pad != glob_cols) return null;
+    if ((row_lo % hi2_v7.TILE_H_V7) != 0 or (row_count % hi2_v7.TILE_H_V7) != 0 or row_lo + row_count > glob_rows) return null;
+    if ((col_lo % hi2_v7.TILE_W_V7) != 0 or (col_count % hi2_v7.TILE_W_V7) != 0 or col_lo + col_count > glob_cols) return null;
+    const is_row_shard = (row_lo != 0 or row_count != glob_rows);
+    const is_col_shard = (col_lo != 0 or col_count != glob_cols);
+    if (is_row_shard and is_col_shard) return null;
+    if (is_col_shard and ((col_lo % hdr.rot_in) != 0 or (col_count % hdr.rot_in) != 0)) return null;
+
+    const raw = try stream.readEntryAlloc(allocator, be.name);
+    defer allocator.free(raw);
+    if (is_row_shard) {
+        const sliced = try hi2_v7.sliceHi2V7BlobRowSharded(allocator, raw, row_lo, row_count);
+        defer allocator.free(sliced);
+        return try hi2_v7_loader.uploadHi2V7Blob(device, arena, sliced, .{}, row_count, col_count);
+    }
+    if (is_col_shard) {
+        const sliced = try hi2_v7.sliceHi2V7BlobKShard(allocator, raw, col_lo, col_count);
+        defer allocator.free(sliced);
+        return try hi2_v7_loader.uploadHi2V7Blob(device, arena, sliced, .{}, row_count, col_count);
+    }
+    return try hi2_v7_loader.uploadHi2V7Blob(device, arena, raw, .{}, row_count, col_count);
+}
+
+pub fn canSharePlain8ActQuant(a: hi2_v7_loader.Hi2V7Mat, b: hi2_v7_loader.Hi2V7Mat) bool {
+    return a.cols == b.cols and
+        a.rot_in == b.rot_in and
+        a.col_off == b.col_off and
+        a.col_seed == b.col_seed and
+        a.inv_col_scale_va == b.inv_col_scale_va;
+}
+
+pub fn dispatchPlain8MatPreQuanted(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: hi2_v7_loader.Hi2V7Kernels,
+    mat: hi2_v7_loader.Hi2V7Mat,
+    x_i8_va: u64,
+    x_sc_va: u64,
+    out_va: u64,
+    m_tokens: u32,
+    out_f32: bool,
+    use_slc: bool,
+    opts: hal.DispatchOpts,
+) !void {
+    try hi2_v7_loader.launchMatmul(
+        device,
+        q,
+        k,
+        mat,
+        x_i8_va,
+        x_sc_va,
+        0,
+        out_va,
+        m_tokens,
+        mat.rows,
+        mat.cols,
+        mat.cols,
+        out_f32,
+        false,
+        use_slc,
+        opts,
+    );
+}
+
+pub fn dispatchPlain8Mat(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: hi2_v7_loader.Hi2V7Kernels,
+    mat: hi2_v7_loader.Hi2V7Mat,
+    x_va: u64,
+    x_i8_va: u64,
+    x_sc_va: u64,
+    out_va: u64,
+    m_tokens: u32,
+    out_f32: bool,
+    use_slc: bool,
+    opts: hal.DispatchOpts,
+) !void {
+    try hi2_v7_loader.launchFwhtQuantI8WithColOff(
+        device,
+        q,
+        k,
+        x_va,
+        mat.inv_col_scale_va,
+        x_i8_va,
+        x_sc_va,
+        m_tokens,
+        mat.cols,
+        mat.rot_in,
+        mat.col_off,
+        mat.col_seed,
+        opts,
+    );
+    try dispatchPlain8MatPreQuanted(
+        device,
+        q,
+        k,
+        mat,
+        x_i8_va,
+        x_sc_va,
+        out_va,
+        m_tokens,
+        out_f32,
+        use_slc,
+        .{ .barrier = true, .flush_doorbell = false },
+    );
+}
+
 pub fn formatShapeMismatch(buf: []u8, name: []const u8, expected: usize, got: usize) []const u8 {
     return std.fmt.bufPrint(buf, "inkling2 shape mismatch for '{s}': expected {d}, got {d}", .{ name, expected, got }) catch "inkling2 shape mismatch";
 }
@@ -3153,4 +3370,44 @@ test "planHipSortedMoeV7 handles EP, k_out, dynamic CU sort CTAs, and rejects in
     w13_u4[1].blk_k = 16;
     w13_u4[1].exp_u4_va = 0x9999;
     try std.testing.expect(planHipSortedMoeV7(k, &w13_u4, &w2, 768, 8, 2304, 1152, sc) == null);
+}
+
+test "native plain8 dense/lm_head helpers classify names, headers, and shared act quant" {
+    try std.testing.expect(isV7NativePlain8LmHeadName("model.llm.unembed.hi2v7blob"));
+    try std.testing.expect(isV7NativePlain8LmHeadName("lm_head.hi2v7blob"));
+    try std.testing.expect(!isV7NativePlain8LmHeadName("model.llm.unembed.weight"));
+
+    try std.testing.expect(isV7NativePlain8DenseName("model.llm.layers.0.attn.wq_du.hi2v7blob"));
+    try std.testing.expect(isV7NativePlain8DenseName("model.llm.layers.3.attn.wo_ud.hi2v7blob"));
+    try std.testing.expect(isV7NativePlain8ColShardName("model.llm.layers.3.attn.wo_ud.hi2v7blob"));
+    try std.testing.expect(!isV7NativePlain8ColShardName("model.llm.layers.3.attn.wq_du.hi2v7blob"));
+    try std.testing.expect(!isV7NativePlain8DenseName("model.llm.embed.hi2v7blob"));
+    try std.testing.expect(!isV7NativePlain8DenseName("L0.moe.e0.w13.hi2v7blob"));
+
+    var hdr = std.mem.zeroes(hi2_v7.Hi2V7BlobHeader);
+    hdr.uniform_cid = abi.HIX2_HI2V7_CID_PLAIN8;
+    hdr.num_slices = 1;
+    hdr.rot_in = 128;
+    hdr.rot_out = 1;
+    try std.testing.expect(isNativePlain8Header(&hdr));
+    hdr.flags = abi.HIX2_HI2V7_FLAG_SOA;
+    try std.testing.expect(!isNativePlain8Header(&hdr));
+    hdr.flags = 0;
+    hdr.k_out = 4;
+    try std.testing.expect(!isNativePlain8Header(&hdr));
+    hdr.k_out = 0;
+    hdr.uniform_cid = 17;
+    try std.testing.expect(!isNativePlain8Header(&hdr));
+
+    var a = std.mem.zeroes(hi2_v7_loader.Hi2V7Mat);
+    a.cols = 2304;
+    a.rot_in = 128;
+    a.col_seed = 0x1111;
+    var b = a;
+    try std.testing.expect(canSharePlain8ActQuant(a, b));
+    b.col_seed = 0x2222;
+    try std.testing.expect(!canSharePlain8ActQuant(a, b));
+    b.col_seed = 0x1111;
+    b.col_off = 1536;
+    try std.testing.expect(!canSharePlain8ActQuant(a, b));
 }

@@ -205,7 +205,7 @@ pub fn submitPreLoopMessages(
     }
 }
 
-pub fn submitVisitStageAandB(
+pub fn submitVisitStageA(
     comptime mode: DenseModeTag,
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
@@ -214,15 +214,10 @@ pub fn submitVisitStageAandB(
     lay: *const abi.Hix2LayerDesc,
     v: usize,
     m_tokens: u32,
-    num_heads: u32,
-    num_kv_heads: u32,
     w8: bool,
     n_blocks: u32,
 ) !void {
     const H: u32 = cfg.hidden_size;
-    const D: u32 = cfg.head_dim;
-    const q_ch: u32 = num_heads * D;
-    const kv_ch: u32 = num_kv_heads * D;
     const ve = PagerMod.VISIT_TABLE[v];
 
     // Stage A
@@ -338,6 +333,29 @@ pub fn submitVisitStageAandB(
             }
         }
     }
+}
+
+pub fn submitVisitStageAandB(
+    comptime mode: DenseModeTag,
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    ops: StageOps,
+    ws: StageWsVas,
+    lay: *const abi.Hix2LayerDesc,
+    v: usize,
+    m_tokens: u32,
+    num_heads: u32,
+    num_kv_heads: u32,
+    w8: bool,
+    n_blocks: u32,
+) !void {
+    const H: u32 = cfg.hidden_size;
+    const D: u32 = cfg.head_dim;
+    const q_ch: u32 = num_heads * D;
+    const kv_ch: u32 = num_kv_heads * D;
+    const ve = PagerMod.VISIT_TABLE[v];
+
+    try submitVisitStageA(mode, device, q, ops, ws, lay, v, m_tokens, w8, n_blocks);
 
     // Stage B: Multi-Segment Projections
     const one_stream = (lay.is_sliding != 0) and !ve.has_msgs;

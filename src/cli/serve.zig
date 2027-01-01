@@ -6644,8 +6644,18 @@ fn runInkling2ServeOrLoopbackImpl(opts: Inkling2ServeOpts, out: anytype) !void {
                     // rank's owned bytes directly in replicated_other_bytes (resident-only).
                     v7_moe_by_rank[eid % w_v7_u64] += std.mem.alignForward(u64, ent.byte_len + 1024, 256);
                 } else if (std.mem.endsWith(u8, ent.name, ".hi2v7blob")) {
-                    const dec_opt = inkling2_hi2_v7_pack.denseHi2V7DecodedBytes(&stream, &ent) catch null;
-                    accountInkling2V7NonMoeEntry(&pack, ent.name, ent.byte_len, ent.dtype, dec_opt);
+                    const is_native_p8 = inkling2_hi2_v7_pack.isNativePlain8BlobEntry(&stream, &ent, c.tp_world) catch false;
+                    if (is_native_p8) {
+                        const raw_aligned = std.mem.alignForward(u64, ent.byte_len + 1024, 256);
+                        if (inkling2_hi2_v7_pack.isV7NativePlain8LmHeadName(ent.name)) {
+                            pack.lm_head_bytes += raw_aligned;
+                        } else {
+                            pack.sharded_dense_bytes += raw_aligned;
+                        }
+                    } else {
+                        const dec_opt = inkling2_hi2_v7_pack.denseHi2V7DecodedBytes(&stream, &ent) catch null;
+                        accountInkling2V7NonMoeEntry(&pack, ent.name, ent.byte_len, ent.dtype, dec_opt);
+                    }
                 } else {
                     accountInkling2V7NonMoeEntry(&pack, ent.name, ent.byte_len, ent.dtype, null);
                 }
@@ -6986,7 +6996,12 @@ fn runInkling2ServeOrLoopbackImpl(opts: Inkling2ServeOpts, out: anytype) !void {
                 const vm_t = ebpf_monitor.snapshotTelemetry(cmn.io, cmn.allocator);
                 const active_spec: []const u8 = if (eng_ptr.enable_dspark and eng_ptr.dm != null) "dspark" else "none";
                 const active_draft_vocab: usize = if (eng_ptr.dm) |*dm| (if (dm.hot_vocab_len > 0) dm.hot_vocab_len else eng_ptr.m.vocab_size) else 0;
-                const active_dense: []const u8 = if (eng_ptr.dense_mode == abi.HIX2_DENSE_MODE_FP16) "fp16" else "w8a16";
+                const active_dense: []const u8 = if (eng_ptr.m.has_plain8_dense)
+                    "plain8"
+                else if (eng_ptr.dense_mode == abi.HIX2_DENSE_MODE_FP16)
+                    "fp16"
+                else
+                    "w8a16";
                 const active_moe_act: []const u8 = if (eng_ptr.m.moe_prefill_fp16) "a16" else "a8";
                 const vcn_active = if (eng_ptr.vcn_ctx) |vc| vc.hasHardwareJpeg() else false;
                 try w.print(
