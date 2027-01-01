@@ -2212,7 +2212,8 @@ pub const LayerPlan = struct {
         }
         const input_sign_va: u64 = if (first_sign.len > 0) (try arena.allocUpload(device, first_sign, 64)).va else 0;
         try self.stageWithSign(pager, layer_idx, input_sign_va);
-        if (util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_CACHED_HOST") orelse "0"))
+        // Keep `.host_pinned` (`host_ptr != null`) when CPU tail is enabled; `.host_gpu_cached` unmaps host_ptr.
+        if (!cpuTailEnabled() and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_CACHED_HOST") orelse "0"))
             try pager.publishImmutableFitqRam(layer_idx);
         const gate_up_descs = try self.allocator.alloc(abi.Hix2FitqDesc, self.experts.len);
         defer self.allocator.free(gate_up_descs);

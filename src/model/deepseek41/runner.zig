@@ -3660,7 +3660,7 @@ pub const Runner = struct {
         if (w4a4_prefill) {
             std.debug.print("[hix2-warn] HIX2_W4A4_PREFILL=1 enables EXPERIMENTAL lossy W4A4 prefill (default off; measure KLD/needles before use)\n", .{});
         }
-        const fitq2_cpu_tail: ?*Fitq2CpuTailState = if (!is_metal and w_ranks.len == 4 and w_ranks[0].quant_mode == .fitq2 and fitq2_experts.cpuTailEnabled()) blk: {
+        const fitq2_cpu_tail: ?*Fitq2CpuTailState = if (!is_metal and w_ranks.len >= 1 and w_ranks.len <= abi.HIX2_TP_MAX_WORLD and w_ranks[0].quant_mode == .fitq2 and fitq2_experts.cpuTailEnabled()) blk: {
             const h_dim: usize = mc.hidden_size;
             const i_dim: usize = w_ranks[0].tp_plan.moe_inter_local;
             var uniform_inter = (h_dim % cold_expert_v7.FITQ2_A8_BLOCK_SIZE == 0) and (i_dim % cold_expert_v7.FITQ2_A8_BLOCK_SIZE == 0) and i_dim > 0;
@@ -4899,7 +4899,7 @@ pub const Runner = struct {
     }
 
     const Fitq2CpuTailState = struct {
-        const MAX_RANKS: usize = 4;
+        const MAX_RANKS: usize = abi.HIX2_TP_MAX_WORLD;
         const MAX_M: usize = 8;
         const MAX_PAIRS: usize = 48;
 
@@ -4909,6 +4909,7 @@ pub const Runner = struct {
         ws: cold_expert_v7.ColdExpertV7Workspace,
         splitter: hybrid_deque_mod.HybriMoEDynamicSplitter,
         auto_disabled: bool = false,
+        max_ranks: usize,
         hidden: usize,
         inter: usize,
         h_blk: usize,
@@ -4925,7 +4926,17 @@ pub const Runner = struct {
         total_cpu_cold_exp: u64 = 0,
         total_cpu_pairs: u64 = 0,
         total_cpu_ns: u64 = 0,
+        total_sync1_ns: u64 = 0,
+        total_d2h_ns: u64 = 0,
+        total_sync2_ns: u64 = 0,
+        total_h2d_ns: u64 = 0,
         total_total_ns: u64 = 0,
+        skip_no_page: u64 = 0,
+        skip_no_slab_flag: u64 = 0,
+        skip_null_slab: u64 = 0,
+        skip_code: u64 = 0,
+        skip_rot: u64 = 0,
+        skip_bounds: u64 = 0,
 
         fn fitq2CodeFromAbi(code: u32) ?cold_expert_v7.Fitq2Code {
             if (code < abi.HIX2_FITQ_CODE_V2_BASE or code > abi.HIX2_FITQ_CODE_V2_PLAIN8) return null;
@@ -4955,7 +4966,7 @@ pub const Runner = struct {
             errdefer allocator.destroy(st);
             const pool = try cpu_tail_mod.ThreadPool.init(allocator, plan.worker_count);
             errdefer pool.deinit();
-            var ws = try cold_expert_v7.ColdExpertV7Workspace.init(allocator, MAX_RANKS * MAX_M, MAX_RANKS * MAX_PAIRS, hidden, inter);
+            var ws = try cold_expert_v7.ColdExpertV7Workspace.init(allocator, n_ranks * MAX_M, n_ranks * MAX_PAIRS, hidden, inter);
             errdefer ws.deinit();
 
             const h_blk = hidden / cold_expert_v7.FITQ2_A8_BLOCK_SIZE;
@@ -4963,15 +4974,15 @@ pub const Runner = struct {
             errdefer allocator.free(norm_f16);
             const norm_f32 = try allocator.alloc(f32, MAX_M * hidden);
             errdefer allocator.free(norm_f32);
-            const preq_x_i8 = try allocator.alloc(i8, MAX_RANKS * MAX_M * hidden);
+            const preq_x_i8 = try allocator.alloc(i8, n_ranks * MAX_M * hidden);
             errdefer allocator.free(preq_x_i8);
-            const preq_x_sc = try allocator.alloc(f32, MAX_RANKS * MAX_M * h_blk);
+            const preq_x_sc = try allocator.alloc(f32, n_ranks * MAX_M * h_blk);
             errdefer allocator.free(preq_x_sc);
-            const preq_x_sum = try allocator.alloc(i32, MAX_RANKS * MAX_M * h_blk);
+            const preq_x_sum = try allocator.alloc(i32, n_ranks * MAX_M * h_blk);
             errdefer allocator.free(preq_x_sum);
             const quant_tmp = try allocator.alloc(f32, hidden);
             errdefer allocator.free(quant_tmp);
-            const out_f16 = try allocator.alloc(u16, MAX_RANKS * MAX_PAIRS * hidden);
+            const out_f16 = try allocator.alloc(u16, n_ranks * MAX_PAIRS * hidden);
             errdefer allocator.free(out_f16);
 
             st.* = .{
@@ -4980,6 +4991,7 @@ pub const Runner = struct {
                 .active_isa = active_isa,
                 .ws = ws,
                 .splitter = hybrid_deque_mod.HybriMoEDynamicSplitter.initNeutral(),
+                .max_ranks = n_ranks,
                 .hidden = hidden,
                 .inter = inter,
                 .h_blk = h_blk,
@@ -5013,11 +5025,22 @@ pub const Runner = struct {
 
         fn printSummary(self: *const Fitq2CpuTailState) void {
             if (self.total_layers == 0) return;
-            const avg_cpu_ms = (@as(f64, @floatFromInt(self.total_cpu_ns)) / 1e6) / @as(f64, @floatFromInt(self.total_layers));
-            const avg_tot_ms = (@as(f64, @floatFromInt(self.total_total_ns)) / 1e6) / @as(f64, @floatFromInt(self.total_layers));
+            const n = @as(f64, @floatFromInt(self.total_layers));
+            const avg_cpu_ms = (@as(f64, @floatFromInt(self.total_cpu_ns)) / 1e6) / n;
+            const avg_s1_ms = (@as(f64, @floatFromInt(self.total_sync1_ns)) / 1e6) / n;
+            const avg_d2h_ms = (@as(f64, @floatFromInt(self.total_d2h_ns)) / 1e6) / n;
+            const avg_s2_ms = (@as(f64, @floatFromInt(self.total_sync2_ns)) / 1e6) / n;
+            const avg_h2d_ms = (@as(f64, @floatFromInt(self.total_h2d_ns)) / 1e6) / n;
+            const avg_tot_ms = (@as(f64, @floatFromInt(self.total_total_ns)) / 1e6) / n;
             std.debug.print(
-                "[dsv41-cpu-tail] summary layers={d} res_exp={d} gpu_cold_exp={d} cpu_cold_exp={d} cpu_pairs={d} avg_cpu_ms={d:.3} avg_layer_ms={d:.3} f_cpu={d:.3} auto_disabled={}\n",
-                .{ self.total_layers, self.total_resident_exp, self.total_gpu_cold_exp, self.total_cpu_cold_exp, self.total_cpu_pairs, avg_cpu_ms, avg_tot_ms, self.splitter.last_cpu_fraction, self.auto_disabled },
+                "[dsv41-cpu-tail] summary layers={d} res_exp={d} gpu_cold_exp={d} cpu_cold_exp={d} cpu_pairs={d} avg_s1_ms={d:.3} avg_d2h_ms={d:.3} avg_cpu_ms={d:.3} avg_s2_ms={d:.3} avg_h2d_ms={d:.3} avg_layer_ms={d:.3} f_cpu={d:.3} auto_disabled={} skips(page={d},slab={d},null={d},code={d},rot={d},bnd={d})\n",
+                .{
+                    self.total_layers,    self.total_resident_exp, self.total_gpu_cold_exp, self.total_cpu_cold_exp,
+                    self.total_cpu_pairs, avg_s1_ms,               avg_d2h_ms,              avg_cpu_ms,
+                    avg_s2_ms,            avg_h2d_ms,              avg_tot_ms,              self.splitter.last_cpu_fraction,
+                    self.auto_disabled,   self.skip_no_page,       self.skip_no_slab_flag,  self.skip_null_slab,
+                    self.skip_code,       self.skip_rot,           self.skip_bounds,
+                },
             );
         }
     };
@@ -5043,10 +5066,14 @@ pub const Runner = struct {
 
         // Ensure router IDs, weights, and norm_out are finalized on GPU before host split.
         try self.syncAll();
+        const t_after_s1 = util.common.nowNs();
+        st.total_sync1_ns += @intCast(@max(@as(i128, 0), t_after_s1 - t_layer0));
         try self.device.copyD2H(std.mem.sliceAsBytes(self.host_rids[0..p_us]), self.ranks[0].scratch_arena.buf, self.ranks[0].eids_s.offset);
         try self.device.copyD2H(std.mem.sliceAsBytes(self.host_wts[0..p_us]), self.ranks[0].scratch_arena.buf, self.ranks[0].eweights_s.offset);
         const norm_off = self.ranks[0].norm_out_va - self.ranks[0].scratch_arena.buf.va;
         try self.device.copyD2H(std.mem.sliceAsBytes(st.norm_f16[0 .. m_us * h_us]), self.ranks[0].scratch_arena.buf, norm_off);
+        const t_after_d2h = util.common.nowNs();
+        st.total_d2h_ns += @intCast(@max(@as(i128, 0), t_after_d2h - t_after_s1));
 
         const ColdEntry = struct {
             local_eid: u32,
@@ -5091,21 +5118,42 @@ pub const Runner = struct {
                 gpu_wts[ri][pi] = self.host_wts[pi];
                 gpu_rids[ri][pi] = local_eid;
 
-                if (bank.host_page_ids.len <= local_eid) continue;
+                if (bank.host_page_ids.len <= local_eid) {
+                    st.skip_no_page += 1;
+                    continue;
+                }
                 const page_id = bank.host_page_ids[local_eid];
                 if (pager.isExpertResidentInVram(li, page_id)) {
                     st.total_resident_exp += 1;
                     continue;
                 }
-                if (!pager.hasExpertHostRamSlab(li, page_id)) continue;
-                const slab = pager.getExpertRamSlabSlice(li, page_id) orelse continue;
+                if (!pager.hasExpertHostRamSlab(li, page_id)) {
+                    st.skip_no_slab_flag += 1;
+                    continue;
+                }
+                const slab = pager.getExpertRamSlabSlice(li, page_id) orelse {
+                    st.skip_null_slab += 1;
+                    continue;
+                };
                 const meta = pager.getExpertMeta(li, page_id);
-                const c13 = Fitq2CpuTailState.fitq2CodeFromAbi(meta.w13.fitq_code) orelse continue;
-                const c2 = Fitq2CpuTailState.fitq2CodeFromAbi(meta.w2.fitq_code) orelse continue;
+                const c13 = Fitq2CpuTailState.fitq2CodeFromAbi(meta.w13.fitq_code) orelse {
+                    st.skip_code += 1;
+                    continue;
+                };
+                const c2 = Fitq2CpuTailState.fitq2CodeFromAbi(meta.w2.fitq_code) orelse {
+                    st.skip_code += 1;
+                    continue;
+                };
                 _ = c13;
                 _ = c2;
-                if (meta.w13.rot_in > 128 or meta.w13.rot_out > 128 or meta.w2.rot_in > 128 or meta.w2.rot_out > 128) continue;
-                if (meta.w13.row_scale_rel >= slab.len or meta.w2.row_scale_rel >= slab.len) continue;
+                if (meta.w13.rot_in > 128 or meta.w13.rot_out > 128 or meta.w2.rot_in > 128 or meta.w2.rot_out > 128) {
+                    st.skip_rot += 1;
+                    continue;
+                }
+                if (meta.w13.row_scale_rel >= slab.len or meta.w2.row_scale_rel >= slab.len) {
+                    st.skip_bounds += 1;
+                    continue;
+                }
 
                 var found_idx: ?usize = null;
                 for (0..cold_len) |ci| {
@@ -5300,25 +5348,28 @@ pub const Runner = struct {
             st.total_cpu_ns += layer_cpu_ns;
         }
 
-        // Wait for GPU resident + GPU-cold work, then update closed-loop EMA splitter.
-        const t_sync0 = util.common.nowNs();
-        try self.syncAll();
-        const t_after_sync = util.common.nowNs();
-        const gpu_wait_ns: u64 = @intCast(@max(@as(i128, 0), t_after_sync - t_sync0));
-        const gpu_total_ns: u64 = @intCast(@max(@as(i128, 0), t_after_sync - t_gpu_launch));
+        // Wait for GPU resident + GPU-cold work ONLY when CPU pairs must be merged back into routed_out_va.
         if (cpu_job_count > 0) {
+            const t_sync0 = util.common.nowNs();
+            try self.syncAll();
+            const t_after_sync = util.common.nowNs();
+            const gpu_wait_ns: u64 = @intCast(@max(@as(i128, 0), t_after_sync - t_sync0));
+            const gpu_total_ns: u64 = @intCast(@max(@as(i128, 0), t_after_sync - t_gpu_launch));
+            st.total_sync2_ns += gpu_wait_ns;
             const cpu_was_straggler = (gpu_wait_ns <= 10_000 and layer_gpu_cold_total > 0);
             st.splitter.observeOverlapBalance(layer_cpu_ns, cpu_job_count, gpu_total_ns, layer_gpu_cold_total, cpu_was_straggler);
             if (!st.auto_disabled and st.splitter.shouldAutoDisableFromObservations(12)) {
                 st.auto_disabled = true;
                 std.debug.print("[dsv41-cpu-tail] closed-loop auto-disabled (f_cpu={d:.3} after {d} obs)\n", .{ st.splitter.last_cpu_fraction, st.splitter.observations });
             }
-        }
-        for (cpu_pairs_buf[0..cpu_pair_count]) |cp| {
-            const rk = &self.ranks[cp.ri];
-            const dst_off = (rk.routed_out_va - rk.scratch_arena.buf.va) + @as(u64, cp.pid) * h_us * 2;
-            const src_off = (@as(usize, cp.ri) * MAX_P + @as(usize, cp.pid)) * h_us;
-            try self.device.copyH2D(rk.scratch_arena.buf, dst_off, std.mem.sliceAsBytes(st.out_f16[src_off..][0..h_us]));
+            const t_h2d0 = util.common.nowNs();
+            for (cpu_pairs_buf[0..cpu_pair_count]) |cp| {
+                const rk = &self.ranks[cp.ri];
+                const dst_off = (rk.routed_out_va - rk.scratch_arena.buf.va) + @as(u64, cp.pid) * h_us * 2;
+                const src_off = (@as(usize, cp.ri) * MAX_P + @as(usize, cp.pid)) * h_us;
+                try self.device.copyH2D(rk.scratch_arena.buf, dst_off, std.mem.sliceAsBytes(st.out_f16[src_off..][0..h_us]));
+            }
+            st.total_h2d_ns += @intCast(@max(@as(i128, 0), util.common.nowNs() - t_h2d0));
         }
         st.total_cpu_pairs += cpu_pair_count;
         st.total_layers += 1;
@@ -12842,7 +12893,8 @@ pub const Runner = struct {
                 if (do_prof) try profTick.tick(self, &p_acc, 9, &t_ph, use_gpu_ts, all_ranks, &ts_len);
             } else if (!need_wave_host) {
                 const use_fitq2_cpu_tail = (!fitq2_stage and span_mode == .full and !self.is_metal and
-                    self.fitq2_cpu_tail != null and self.ranks.len == 4 and
+                    self.fitq2_cpu_tail != null and self.ranks.len >= 1 and self.ranks.len <= Fitq2CpuTailState.MAX_RANKS and
+                    self.ranks.len <= self.fitq2_cpu_tail.?.max_ranks and
                     lay0.experts == .fitq2 and m_tokens >= 1 and m_tokens <= 8 and pairs <= 48 and
                     (h % cold_expert_v7.FITQ2_A8_BLOCK_SIZE) == 0 and
                     (self.ranks[0].w.tp_plan.moe_inter_local % cold_expert_v7.FITQ2_A8_BLOCK_SIZE) == 0);
