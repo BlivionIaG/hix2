@@ -549,6 +549,7 @@ pub const Qwen4PdLocalCoordinator = struct {
             total_bytes += @intCast(copy_b);
         }
 
+        local_sdma.sortAndCoalesceSegs(segs);
         return total_bytes;
     }
 
