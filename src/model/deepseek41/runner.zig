@@ -11996,7 +11996,7 @@ pub const Runner = struct {
                     }
                     if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 6, &t_ph, use_gpu_ts, all_ranks, &ts_len);
 
-                    const cpu_tail_eligible = (!fitq2_stage and span_mode == .full and !self.is_metal and !need_wave_host and
+                    const cpu_tail_eligible = (!fitq2_stage and span_mode == .full and !self.is_metal and
                         self.fitq2_cpu_tail != null and !self.fitq2_cpu_tail.?.auto_disabled and
                         self.ranks.len >= 1 and self.ranks.len <= Fitq2CpuTailState.MAX_RANKS and
                         self.ranks.len <= self.fitq2_cpu_tail.?.max_ranks and
