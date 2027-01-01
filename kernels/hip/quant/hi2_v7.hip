@@ -3268,7 +3268,7 @@ __device__ __forceinline__ void v7_p3tri_aos_decode_pair(
 template <int CID, uint32_t SK, bool HasExp64>
 __device__ __forceinline__ void v7_gemv_p3tri_cid_sk_d4_rpt2_run(Hix2Hi2V7MatmulArgs args) {
     constexpr uint32_t NW = (CID == 5) ? 22u : (CID == 6) ? 24u : (CID == 17) ? 26u : 30u;
-    constexpr uint32_t DEEP = HasExp64 ? 4u : 4u;
+    constexpr uint32_t DEEP = 4u;
     const uint32_t tid = threadIdx.x;
     const uint32_t kw = tid >> 5;
     const uint32_t lane = tid & 31u;

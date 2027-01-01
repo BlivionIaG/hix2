@@ -1796,7 +1796,6 @@ void hix2_glimmer_post_add_rmsnorm_fwht_quant_i8(Hix2GlimmerPostAddRmsNormQuantA
 
     G_CPTR(uint4) __restrict__ x4 = reinterpret_cast<G_CPTR(uint4)>(reinterpret_cast<G_CPTR(uint16_t)>(a.x_va) + off);
     G_PTR(uint4) __restrict__ r4 = reinterpret_cast<G_PTR(uint4)>(reinterpret_cast<G_PTR(uint16_t)>(a.resid_va) + off);
-    G_CPTR(uint16_t) __restrict__ resid_h = reinterpret_cast<G_CPTR(uint16_t)>(a.resid_va) + off;
     G_CPTR(float4) __restrict__ wp4 = reinterpret_cast<G_CPTR(float4)>(a.w_post_va);
     G_CPTR(float) __restrict__ wn = reinterpret_cast<G_CPTR(float)>(a.w_next_va);
     G_PTR(int8_t) __restrict__ out_i8 = reinterpret_cast<G_PTR(int8_t)>(a.out_i8_va) + off;
@@ -1822,11 +1821,14 @@ void hix2_glimmer_post_add_rmsnorm_fwht_quant_i8(Hix2GlimmerPostAddRmsNormQuantA
         hix2_kir::fq4_unpack_8_f16(r4[i], rv);
         glimmer_load_w8(wp4, i, wpv);
         uint32_t pk[4];
+        const uint32_t base_col = i << 3;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const float y0 = hix2_round_f16_f(xv[j * 2 + 0] * inv1 * wpv[j * 2 + 0] + rv[j * 2 + 0]);
             const float y1 = hix2_round_f16_f(xv[j * 2 + 1] * inv1 * wpv[j * 2 + 1] + rv[j * 2 + 1]);
             pk[j] = hix2_kir::pack_h2_bits_rn(y0, y1);
+            s_rot[base_col + static_cast<uint32_t>(j * 2 + 0)] = y0;
+            s_rot[base_col + static_cast<uint32_t>(j * 2 + 1)] = y1;
             sq2 += y0 * y0 + y1 * y1;
         }
         r4[i] = make_uint4(pk[0], pk[1], pk[2], pk[3]);
@@ -1837,9 +1839,7 @@ void hix2_glimmer_post_add_rmsnorm_fwht_quant_i8(Hix2GlimmerPostAddRmsNormQuantA
     float am = 0.0f;
     for (uint32_t ti = wave; ti < n_tiles; ti += 8u) {
         const uint32_t bc = (ti << 7) + (lane << 2);
-        const uint2 rp = *reinterpret_cast<G_CPTR(uint2)>(resid_h + bc);
         float rv[4];
-        glimmer_unpack_h2x2(rp, rv);
         float wv[4] = {1.0f, 1.0f, 1.0f, 1.0f};
         if (wn != nullptr) {
             const float4 w4 = *reinterpret_cast<G_CPTR(float4)>(wn + bc);
@@ -1847,7 +1847,7 @@ void hix2_glimmer_post_add_rmsnorm_fwht_quant_i8(Hix2GlimmerPostAddRmsNormQuantA
         }
         #pragma unroll
         for (uint32_t i = 0u; i < 4u; ++i) {
-            const float y = hix2_round_f16_f(rv[i] * inv2 * wv[i]);
+            const float y = hix2_round_f16_f(s_rot[bc + i] * inv2 * wv[i]);
             rv[i] = hix2_xor_sign(y, hix2_pw_sbit(seed, bc + i));
         }
         hix2_fwht128_wave32_regs(rv, lane);
