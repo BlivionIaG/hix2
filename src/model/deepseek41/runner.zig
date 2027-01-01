@@ -5153,15 +5153,18 @@ pub const Runner = struct {
             const ep_r = bank.ep_rank;
 
             // Read active LoanCache (+ KvLoan) VRAM hits so CPU tail never steals HBM2-cached experts.
+            // Both `adaptive_loan_prepare` and `frequency_prepare` share `adaptive_loan_generation` tags.
             var loan_hit_mask: [8]u64 = @splat(0);
-            if (rk.fitq2_decode_stage) |stage| {
-                if (pager.idlePrefillBank()) |loan| {
-                    const preserve = self.fitq2_preserve_hot and self.ranks.len == 4 and
-                        self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030") and
-                        self.fitq2_adaptive_loan and !self.fitq2_frequency and bank.packed_loan != null and
-                        bank.packed_loan.?.untouched(loan.slot_bytes, bank.n_experts_local);
-                    const expected_gen: u64 = if (preserve) (@as(u64, 1) << 45) else loan.generation;
-                    stage.readLoanCachedMask(self.device, rk.scratch_arena.buf, bank.loan_cache_layer, expected_gen, self.kvPages(ri, li), &loan_hit_mask) catch {};
+            if (self.fitq2_adaptive_loan) {
+                if (rk.fitq2_decode_stage) |stage| {
+                    if (pager.idlePrefillBank()) |loan| {
+                        const preserve = self.fitq2_preserve_hot and self.ranks.len == 4 and
+                            self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030") and
+                            !self.fitq2_frequency and bank.packed_loan != null and
+                            bank.packed_loan.?.untouched(loan.slot_bytes, bank.n_experts_local);
+                        const expected_gen: u64 = if (preserve) (@as(u64, 1) << 45) else loan.generation;
+                        stage.readLoanCachedMask(self.device, rk.scratch_arena.buf, bank.loan_cache_layer, expected_gen, self.kvPages(ri, li), &loan_hit_mask) catch {};
+                    }
                 }
             }
 
@@ -11993,7 +11996,14 @@ pub const Runner = struct {
                     }
                     if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 6, &t_ph, use_gpu_ts, all_ranks, &ts_len);
 
-                    if (!fitq2_stage and (self.fitq2_cpu_tail == null or self.fitq2_cpu_tail.?.auto_disabled) and parity_graph == null and self.fitq2_stage_min_uses != 0 and m_tokens >= 2 and (m_tokens <= 8 or self.fitq2_joint16 or (util.env.fitq2_preset.active == .off and m_tokens <= 21)) and
+                    const cpu_tail_eligible = (!fitq2_stage and span_mode == .full and !self.is_metal and !need_wave_host and
+                        self.fitq2_cpu_tail != null and !self.fitq2_cpu_tail.?.auto_disabled and
+                        self.ranks.len >= 1 and self.ranks.len <= Fitq2CpuTailState.MAX_RANKS and
+                        self.ranks.len <= self.fitq2_cpu_tail.?.max_ranks and
+                        lay.experts == .fitq2 and m_tokens >= 1 and m_tokens <= 8 and pairs <= 48 and
+                        (h % cold_expert_v7.FITQ2_A8_BLOCK_SIZE) == 0 and
+                        (self.ranks[0].w.tp_plan.moe_inter_local % cold_expert_v7.FITQ2_A8_BLOCK_SIZE) == 0);
+                    if (!fitq2_stage and !cpu_tail_eligible and parity_graph == null and self.fitq2_stage_min_uses != 0 and m_tokens >= 2 and (m_tokens <= 8 or self.fitq2_joint16 or (util.env.fitq2_preset.active == .off and m_tokens <= 21)) and
                         (pairs <= fitq2_experts.DecodeStage.max_pairs or (self.fitq2_joint16 and pairs <= 144)) and lay.experts == .fitq2)
                     {
                         const bank = lay.experts.fitq2;
