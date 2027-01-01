@@ -428,6 +428,28 @@ pub fn dispatchExpertProjV7(
 /// `rot_out = 128` unrotation via `f32_scratch_va`). Under `tp_world > 1`, executes
 /// expert-parallel ownership (`eid % tp_world == tp_rank`) after asynchronously zeroing
 /// `exp_outs_va` via `zero_u32_k` so the caller's weighted-sum + all-reduce sums cleanly.
+fn zeroGpuBytes(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    z_k: hal.KernelDesc,
+    va: u64,
+    out_bytes: usize,
+    cu_count: u32,
+    opts: hal.DispatchOpts,
+) !void {
+    if (out_bytes == 0) return;
+    if ((out_bytes & 3) != 0) return error.InvalidHi2V7Shape;
+    const n_words: u32 = @intCast(out_bytes / 4);
+    const z_args = abi.Hix2ZeroU32Args{
+        .va = va,
+        .n_words = n_words,
+        .pad = 0,
+    };
+    const cta_cap: u32 = if (cu_count > 0) cu_count else 64;
+    const grid_x: u32 = @max(@as(u32, 1), @min(cta_cap, (n_words + 255) / 256));
+    try device.submitKernelEx(q, z_k, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&z_args), null, opts);
+}
+
 pub fn dispatchMoeExpertsV7(
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
@@ -461,16 +483,8 @@ pub fn dispatchMoeExpertsV7(
         if (tp_rank >= tp_world) return error.InvalidTpGeometry;
         const out_bytes = try std.math.mul(usize, rids_host.len, @as(usize, hidden_size) * @sizeOf(u16));
         if (out_bytes > 0) {
-            if ((out_bytes & 3) != 0) return error.InvalidHi2V7Shape;
             const z_k = zero_u32_k orelse return error.MissingZeroKernel;
-            const n_words: u32 = @intCast(out_bytes / 4);
-            const z_args = abi.Hix2ZeroU32Args{
-                .va = exp_outs_va,
-                .n_words = n_words,
-                .pad = 0,
-            };
-            const grid_x: u32 = @max(@as(u32, 1), @min(@as(u32, 64), (n_words + 255) / 256));
-            try device.submitKernelEx(q, z_k, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&z_args), null, first_opts);
+            try zeroGpuBytes(device, q, z_k, exp_outs_va, out_bytes, 0, first_opts);
         } else {
             try device.submitBarrierEx(q, &.{}, null, first_opts);
         }
@@ -566,6 +580,7 @@ pub const GroupedV7Scratch = struct {
     gu_bytes: usize = 0,
     moe_sort_hist_k: ?hal.KernelDesc = null,
     moe_sort_scatter_k: ?hal.KernelDesc = null,
+    zero_u32_k: ?hal.KernelDesc = null,
     tp_world: u32 = 1,
     tp_rank: u32 = 0,
     cu_count: u32 = 0,
@@ -636,6 +651,7 @@ pub fn planHipSortedMoeV7(
 
     if (sc.tp_world > 1) {
         if (sc.tp_world > 255 or sc.tp_rank >= sc.tp_world or (n_exp % sc.tp_world) != 0) return null;
+        if (sc.zero_u32_k == null or ((@as(usize, pairs) * hidden_size * @sizeOf(u16)) % 4) != 0) return null;
     }
     const eff_exp: u32 = if (sc.tp_world > 1) (n_exp / sc.tp_world) else n_exp;
     if (eff_exp == 0 or eff_exp > 512) return null;
@@ -837,6 +853,10 @@ pub fn dispatchMoeExpertsV7Grouped(
             .pad = hp.ep_bits,
         };
         try device.submitKernelEx(q, sc.moe_sort_hist_k.?, .{ hp.g_sort_par, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, first_opts);
+        if (hp.ep_bits != 0) {
+            const out_bytes: usize = @as(usize, pairs) * @as(usize, hidden_size) * @sizeOf(u16);
+            try zeroGpuBytes(device, q, sc.zero_u32_k.?, exp_outs_va, out_bytes, sc.cu_count, par_opts);
+        }
         try device.submitKernelEx(q, sc.moe_sort_scatter_k.?, .{ hp.g_sort_par, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, pipe_opts);
 
         if (hp.w13_has_k_out) {
@@ -3334,6 +3354,7 @@ test "planHipSortedMoeV7 handles EP, k_out, dynamic CU sort CTAs, and rejects in
         .gu_bytes = 6144 * 2304 * 2,
         .moe_sort_hist_k = fake_kd,
         .moe_sort_scatter_k = fake_kd,
+        .zero_u32_k = fake_kd,
         .tp_world = 2,
         .tp_rank = 1,
         .cu_count = 72,
@@ -3370,6 +3391,11 @@ test "planHipSortedMoeV7 handles EP, k_out, dynamic CU sort CTAs, and rejects in
     w13_u4[1].blk_k = 16;
     w13_u4[1].exp_u4_va = 0x9999;
     try std.testing.expect(planHipSortedMoeV7(k, &w13_u4, &w2, 768, 8, 2304, 1152, sc) == null);
+
+    // EP (tp_world > 1) requires zero_u32_k so unowned pair rows in exp_outs_va never carry stale sums.
+    var sc_no_zero = sc;
+    sc_no_zero.zero_u32_k = null;
+    try std.testing.expect(planHipSortedMoeV7(k, &w13, &w2, 768, 8, 2304, 1152, sc_no_zero) == null);
 }
 
 test "native plain8 dense/lm_head helpers classify names, headers, and shared act quant" {

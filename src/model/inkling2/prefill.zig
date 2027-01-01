@@ -1039,11 +1039,13 @@ fn submitPlain8StageB(
             continue;
         };
         try hi2_v7_loader.launchFwhtQuantI8WithColOff(m.device, q, v7k, first.x_va, first_m.inv_col_scale_va, ws.x_i8_s.va, ws.x_sc_s.va, cur_m_u32, first_m.cols, first_m.rot_in, first_m.col_off, first_m.col_seed, q_pipe);
+        var sib_idx: usize = 0;
         for (items[i..], i..) |it, j| {
             if (done[j] or it.x_va != first.x_va) continue;
             const im = it.mat orelse continue;
             if (!hi2_v7_pack.canSharePlain8ActQuant(first_m, im)) continue;
-            try hi2_v7_pack.dispatchPlain8MatPreQuanted(m.device, q, v7k, im, ws.x_i8_s.va, ws.x_sc_s.va, it.out_va, cur_m_u32, it.out_f32, use_slc, q_pipe);
+            try hi2_v7_pack.dispatchPlain8MatPreQuanted(m.device, q, v7k, im, ws.x_i8_s.va, ws.x_sc_s.va, it.out_va, cur_m_u32, it.out_f32, use_slc, if (sib_idx == 0) q_pipe else q_par);
+            sib_idx += 1;
             done[j] = true;
         }
     }
@@ -1888,6 +1890,7 @@ fn tryDispatchGroupedMoeV7(
             .gu_bytes = ws.gu_s.size,
             .moe_sort_hist_k = k.moe_sort_hist,
             .moe_sort_scatter_k = k.moe_sort_scatter,
+            .zero_u32_k = m.hi2_v7_zero_u32_k,
             .tp_world = m.tp_world,
             .tp_rank = m.tp_rank,
             .cu_count = cuCountForDevice(m.device, m.dev_idx),
