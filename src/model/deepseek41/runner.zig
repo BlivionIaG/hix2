@@ -3674,9 +3674,9 @@ pub const Runner = struct {
                 std.debug.print("[dsv41-cpu-tail] skipped (non-uniform moe_inter_local or missing pager)\n", .{});
                 break :blk null;
             }
-            break :blk try Fitq2CpuTailState.init(allocator, h_dim, i_dim, @intCast(mc.num_experts_per_tok), w_ranks.len);
+            break :blk try Fitq2CpuTailState.init(allocator, device, dev_indices, h_dim, i_dim, @intCast(mc.num_experts_per_tok));
         } else null;
-        errdefer if (fitq2_cpu_tail) |st| st.deinit(allocator);
+        errdefer if (fitq2_cpu_tail) |st| st.deinit(allocator, device, dev_indices);
         return .{
             .allocator = allocator,
             .io = io,
@@ -3779,7 +3779,9 @@ pub const Runner = struct {
         }
         if (self.fitq2_cpu_tail) |st| {
             st.printSummary();
-            st.deinit(self.allocator);
+            var dev_ids: [abi.HIX2_TP_MAX_WORLD]u32 = undefined;
+            for (self.ranks, 0..) |rk, ri| dev_ids[ri] = rk.dev_idx;
+            st.deinit(self.allocator, self.device, dev_ids[0..self.ranks.len]);
             self.fitq2_cpu_tail = null;
         }
         if (self.fitq2_decode_tp_group) |*tp| tp.deinit();
@@ -4920,11 +4922,14 @@ pub const Runner = struct {
         preq_x_sum: []i32,
         quant_tmp: []f32,
         out_f16: []u16,
+        gpu_done_sigs: [MAX_RANKS]?hal.Signal = @splat(null),
         total_layers: u64 = 0,
         total_resident_exp: u64 = 0,
+        total_loan_hit_exp: u64 = 0,
         total_gpu_cold_exp: u64 = 0,
         total_cpu_cold_exp: u64 = 0,
         total_cpu_pairs: u64 = 0,
+        total_cpu_stragglers: u64 = 0,
         total_cpu_ns: u64 = 0,
         total_sync1_ns: u64 = 0,
         total_d2h_ns: u64 = 0,
@@ -4970,8 +4975,9 @@ pub const Runner = struct {
             return true;
         }
 
-        fn init(allocator: std.mem.Allocator, hidden: usize, inter: usize, top_k: usize, n_ranks: usize) !?*Fitq2CpuTailState {
+        fn init(allocator: std.mem.Allocator, device: hal.DeviceHAL, dev_indices: []const u32, hidden: usize, inter: usize, top_k: usize) !?*Fitq2CpuTailState {
             _ = top_k;
+            const n_ranks = dev_indices.len;
             const cfg = cpu_tail_mod.Hix2CpuTailConfig.fromEnv(@intCast(n_ranks));
             const phys = try cpu_tail_mod.discoverPhysicalCoreCpus(allocator);
             defer allocator.free(phys);
@@ -5012,6 +5018,14 @@ pub const Runner = struct {
             const out_f16 = try allocator.alloc(u16, n_ranks * MAX_PAIRS * hidden);
             errdefer allocator.free(out_f16);
 
+            var gpu_done_sigs: [MAX_RANKS]?hal.Signal = @splat(null);
+            errdefer for (dev_indices, 0..) |di, ri| {
+                if (gpu_done_sigs[ri]) |sig| device.freeSignal(di, sig);
+            };
+            for (dev_indices, 0..) |di, ri| {
+                gpu_done_sigs[ri] = device.allocSignal(di) catch null;
+            }
+
             st.* = .{
                 .pool = pool,
                 .vt = vt,
@@ -5029,6 +5043,7 @@ pub const Runner = struct {
                 .preq_x_sum = preq_x_sum,
                 .quant_tmp = quant_tmp,
                 .out_f16 = out_f16,
+                .gpu_done_sigs = gpu_done_sigs,
             };
             std.debug.print(
                 "[dsv41-cpu-tail] enabled threads={d} phys={d} isa={s} h={d} inter={d} init_f_cpu={d:.2} (closed-loop auto-tuned)\n",
@@ -5037,7 +5052,13 @@ pub const Runner = struct {
             return st;
         }
 
-        fn deinit(self: *Fitq2CpuTailState, allocator: std.mem.Allocator) void {
+        fn deinit(self: *Fitq2CpuTailState, allocator: std.mem.Allocator, device: hal.DeviceHAL, dev_indices: []const u32) void {
+            for (dev_indices, 0..) |di, ri| {
+                if (self.gpu_done_sigs[ri]) |sig| {
+                    device.freeSignal(di, sig);
+                    self.gpu_done_sigs[ri] = null;
+                }
+            }
             allocator.free(self.out_f16);
             allocator.free(self.quant_tmp);
             allocator.free(self.preq_x_sum);
@@ -5060,13 +5081,14 @@ pub const Runner = struct {
             const avg_h2d_ms = (@as(f64, @floatFromInt(self.total_h2d_ns)) / 1e6) / n;
             const avg_tot_ms = (@as(f64, @floatFromInt(self.total_total_ns)) / 1e6) / n;
             std.debug.print(
-                "[dsv41-cpu-tail] summary layers={d} res_exp={d} gpu_cold_exp={d} cpu_cold_exp={d} cpu_pairs={d} avg_s1_ms={d:.3} avg_d2h_ms={d:.3} avg_cpu_ms={d:.3} avg_s2_ms={d:.3} avg_h2d_ms={d:.3} avg_layer_ms={d:.3} f_cpu={d:.3} auto_disabled={} skips(page={d},slab={d},null={d},code={d},rot={d},bnd={d})\n",
+                "[dsv41-cpu-tail] summary layers={d} res_exp={d} loan_hit_exp={d} gpu_cold_exp={d} cpu_cold_exp={d} cpu_pairs={d} strag={d} avg_s1_ms={d:.3} avg_d2h_ms={d:.3} avg_cpu_ms={d:.3} avg_s2_ms={d:.3} avg_h2d_ms={d:.3} avg_layer_ms={d:.3} f_cpu={d:.3} auto_disabled={} skips(page={d},slab={d},null={d},code={d},rot={d},bnd={d})\n",
                 .{
-                    self.total_layers,    self.total_resident_exp, self.total_gpu_cold_exp, self.total_cpu_cold_exp,
-                    self.total_cpu_pairs, avg_s1_ms,               avg_d2h_ms,              avg_cpu_ms,
-                    avg_s2_ms,            avg_h2d_ms,              avg_tot_ms,              self.splitter.last_cpu_fraction,
-                    self.auto_disabled,   self.skip_no_page,       self.skip_no_slab_flag,  self.skip_null_slab,
-                    self.skip_code,       self.skip_rot,           self.skip_bounds,
+                    self.total_layers,       self.total_resident_exp,         self.total_loan_hit_exp,   self.total_gpu_cold_exp,
+                    self.total_cpu_cold_exp, self.total_cpu_pairs,            self.total_cpu_stragglers, avg_s1_ms,
+                    avg_d2h_ms,              avg_cpu_ms,                      avg_s2_ms,                 avg_h2d_ms,
+                    avg_tot_ms,              self.splitter.last_cpu_fraction, self.auto_disabled,        self.skip_no_page,
+                    self.skip_no_slab_flag,  self.skip_null_slab,             self.skip_code,            self.skip_rot,
+                    self.skip_bounds,
                 },
             );
         }
@@ -5130,6 +5152,19 @@ pub const Runner = struct {
             const ep_w = bank.ep_world;
             const ep_r = bank.ep_rank;
 
+            // Read active LoanCache (+ KvLoan) VRAM hits so CPU tail never steals HBM2-cached experts.
+            var loan_hit_mask: [8]u64 = @splat(0);
+            if (rk.fitq2_decode_stage) |stage| {
+                if (pager.idlePrefillBank()) |loan| {
+                    const preserve = self.fitq2_preserve_hot and self.ranks.len == 4 and
+                        self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030") and
+                        self.fitq2_adaptive_loan and !self.fitq2_frequency and bank.packed_loan != null and
+                        bank.packed_loan.?.untouched(loan.slot_bytes, bank.n_experts_local);
+                    const expected_gen: u64 = if (preserve) (@as(u64, 1) << 45) else loan.generation;
+                    stage.readLoanCachedMask(self.device, rk.scratch_arena.buf, bank.loan_cache_layer, expected_gen, self.kvPages(ri, li), &loan_hit_mask) catch {};
+                }
+            }
+
             var cold_list: [MAX_P]ColdEntry = undefined;
             var cold_len: usize = 0;
 
@@ -5152,6 +5187,10 @@ pub const Runner = struct {
                 const page_id = bank.host_page_ids[local_eid];
                 if (pager.isExpertResidentInVram(li, page_id)) {
                     st.total_resident_exp += 1;
+                    continue;
+                }
+                if (fitq2_experts.DecodeStage.isHitInMask(&loan_hit_mask, local_eid)) {
+                    st.total_loan_hit_exp += 1;
                     continue;
                 }
                 if (!pager.hasExpertHostRamSlab(li, page_id)) {
@@ -5303,7 +5342,8 @@ pub const Runner = struct {
             try self.device.copyH2D(rk.scratch_arena.buf, wave_wts_off, std.mem.sliceAsBytes(gpu_wts[ri][0..p_us]));
         }
 
-        // Launch ALL 4 GPUs first (DMA of remaining GPU-cold experts + resident MoE), flush doorbells immediately!
+        // Launch ALL ranks first (DMA of remaining GPU-cold experts + resident/LoanCache MoE),
+        // keeping active LoanCache/KvLoan/preserve_hot/frequency options intact.
         const t_gpu_launch = util.common.nowNs();
         var layer_gpu_cold_total: usize = 0;
         for (self.ranks, 0..) |*rk, ri| {
@@ -5311,19 +5351,40 @@ pub const Runner = struct {
             const lay = &rk.w.layers[li];
             var bank = lay.experts.fitq2;
             var staged_bank: ?fitq2_experts.Bank = null;
-            if (rank_gpu_cold[ri] > 0) {
-                if (rk.fitq2_decode_stage) |stage| {
-                    const pager = rk.w.fitq2_pager.?;
-                    if (pager.idlePrefillBank()) |loan| {
-                        staged_bank = try stage.submit(self.device, rk.q, bank, loan, rk.wave_eids_va, pairs);
-                        if (stage.wouldClobberLoanCache(pairs, loan.slots, bank.loan_cache_layer)) {
-                            pager.invalidatePrefillBankLoanCache();
-                        }
-                        bank = staged_bank.?;
+            if (rk.fitq2_decode_stage) |stage| {
+                const pager = rk.w.fitq2_pager.?;
+                if (pager.idlePrefillBank()) |loan| {
+                    const preserve = self.fitq2_preserve_hot and self.ranks.len == 4 and
+                        self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030") and
+                        self.fitq2_adaptive_loan and !self.fitq2_frequency and bank.packed_loan != null and
+                        bank.packed_loan.?.untouched(loan.slot_bytes, bank.n_experts_local);
+                    const stage_opts = fitq2_experts.gateDecodeStageOptions(.{
+                        .min_uses = self.fitq2_stage_min_uses,
+                        .mask_copy = self.fitq2_mask_copy,
+                        .copy_blocks = if (self.ranks.len == 4 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030")) self.fitq2_copy_blocks else 16,
+                        .pipelined_copy = self.fitq2_pipelined_copy,
+                        .gate_first = false,
+                        .limit_gate = self.fitq2_limit_gate,
+                        .verify_pipe = false,
+                        .adaptive_loan = self.fitq2_adaptive_loan,
+                        .preserve_hot = preserve,
+                        .kv_pages = self.kvPages(ri, li),
+                        .frequency = self.fitq2_frequency and self.fitq2_adaptive_loan and self.ranks.len == 4 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"),
+                    }, 0, 1, self.pollFitq2EvDelta());
+                    staged_bank = try stage.submitWithOptions(self.device, rk.q, bank, loan, rk.wave_eids_va, pairs, stage_opts, null, null);
+                    if (stage.wouldClobberLoanCache(pairs, loan.slots, bank.loan_cache_layer)) {
+                        pager.invalidatePrefillBankLoanCache();
                     }
+                    bank = staged_bank.?;
                 }
             }
             try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, clamp_lim, rk.wave_eids_va, bank.n_experts_local, pairs, false, staged_bank);
+            if (cpu_job_count > 0) {
+                if (st.gpu_done_sigs[ri]) |*sig| {
+                    try self.device.submitBarrierEx(rk.q, &.{}, sig, .{ .flush_doorbell = true });
+                    continue;
+                }
+            }
             self.device.flushQueue(rk.q);
         }
 
@@ -5377,17 +5438,31 @@ pub const Runner = struct {
 
         // Wait for GPU resident + GPU-cold work ONLY when CPU pairs must be merged back into routed_out_va.
         if (cpu_job_count > 0) {
+            // Poll hardware completion signals BEFORE syncAll() so sync overhead never masks a CPU straggler.
+            var all_gpu_done = true;
+            for (self.ranks, 0..) |_, ri| {
+                if (st.gpu_done_sigs[ri]) |*sig| {
+                    if (!self.device.pollSignal(sig)) {
+                        all_gpu_done = false;
+                        break;
+                    }
+                } else {
+                    all_gpu_done = false;
+                    break;
+                }
+            }
             const t_sync0 = util.common.nowNs();
             try self.syncAll();
             const t_after_sync = util.common.nowNs();
             const gpu_wait_ns: u64 = @intCast(@max(@as(i128, 0), t_after_sync - t_sync0));
             const gpu_total_ns: u64 = @intCast(@max(@as(i128, 0), t_after_sync - t_gpu_launch));
             st.total_sync2_ns += gpu_wait_ns;
-            const cpu_was_straggler = (gpu_wait_ns <= 10_000 and layer_gpu_cold_total > 0);
+            const cpu_was_straggler = all_gpu_done;
+            if (cpu_was_straggler) st.total_cpu_stragglers += 1;
             st.splitter.observeOverlapBalance(layer_cpu_ns, cpu_job_count, gpu_total_ns, layer_gpu_cold_total, cpu_was_straggler);
             if (!st.auto_disabled and st.splitter.shouldAutoDisableFromObservations(12)) {
                 st.auto_disabled = true;
-                std.debug.print("[dsv41-cpu-tail] closed-loop auto-disabled (f_cpu={d:.3} after {d} obs)\n", .{ st.splitter.last_cpu_fraction, st.splitter.observations });
+                std.debug.print("[dsv41-cpu-tail] closed-loop auto-disabled (f_cpu={d:.3} after {d} obs); restoring GPU overlap\n", .{ st.splitter.last_cpu_fraction, st.splitter.observations });
             }
             const t_h2d0 = util.common.nowNs();
             for (cpu_pairs_buf[0..cpu_pair_count]) |cp| {
@@ -11918,7 +11993,7 @@ pub const Runner = struct {
                     }
                     if (do_prof and ri == 0) try profTick.tick(self, &p_acc, 6, &t_ph, use_gpu_ts, all_ranks, &ts_len);
 
-                    if (!fitq2_stage and self.fitq2_cpu_tail == null and parity_graph == null and self.fitq2_stage_min_uses != 0 and m_tokens >= 2 and (m_tokens <= 8 or self.fitq2_joint16 or (util.env.fitq2_preset.active == .off and m_tokens <= 21)) and
+                    if (!fitq2_stage and (self.fitq2_cpu_tail == null or self.fitq2_cpu_tail.?.auto_disabled) and parity_graph == null and self.fitq2_stage_min_uses != 0 and m_tokens >= 2 and (m_tokens <= 8 or self.fitq2_joint16 or (util.env.fitq2_preset.active == .off and m_tokens <= 21)) and
                         (pairs <= fitq2_experts.DecodeStage.max_pairs or (self.fitq2_joint16 and pairs <= 144)) and lay.experts == .fitq2)
                     {
                         const bank = lay.experts.fitq2;
@@ -12920,7 +12995,8 @@ pub const Runner = struct {
                 if (do_prof) try profTick.tick(self, &p_acc, 9, &t_ph, use_gpu_ts, all_ranks, &ts_len);
             } else if (!need_wave_host) {
                 const use_fitq2_cpu_tail = (!fitq2_stage and span_mode == .full and !self.is_metal and
-                    self.fitq2_cpu_tail != null and self.ranks.len >= 1 and self.ranks.len <= Fitq2CpuTailState.MAX_RANKS and
+                    self.fitq2_cpu_tail != null and !self.fitq2_cpu_tail.?.auto_disabled and
+                    self.ranks.len >= 1 and self.ranks.len <= Fitq2CpuTailState.MAX_RANKS and
                     self.ranks.len <= self.fitq2_cpu_tail.?.max_ranks and
                     lay0.experts == .fitq2 and m_tokens >= 1 and m_tokens <= 8 and pairs <= 48 and
                     (h % cold_expert_v7.FITQ2_A8_BLOCK_SIZE) == 0 and

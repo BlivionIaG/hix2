@@ -735,6 +735,19 @@ test "deepseek41 FITQ2 TP4 packed bank never overlaps transient writes or preced
     try std.testing.expectError(error.InvalidFitq2ExpertPlacement, PackedLoan.plan(4, 2, true, &pages, 192, 16, 24, &layout));
 }
 
+test "DecodeStage.adaptiveLoanGeneration and isHitInMask match HIP tag layout" {
+    const gen: u64 = 7;
+    const tag_gen = DecodeStage.adaptiveLoanGeneration(gen);
+    try std.testing.expectEqual(@as(u64, 1) << 63 | (gen << 17), tag_gen);
+    try std.testing.expectEqual(@as(u64, 0), tag_gen & 0x1ffff);
+    var mask: [8]u64 = @splat(0);
+    const eid: usize = 137;
+    mask[eid >> 6] |= @as(u64, 1) << @intCast(eid & 63);
+    try std.testing.expect(DecodeStage.isHitInMask(&mask, 137));
+    try std.testing.expect(!DecodeStage.isHitInMask(&mask, 138));
+    try std.testing.expect(!DecodeStage.isHitInMask(&mask, 512));
+}
+
 test "DecodeStage.selectStageSlots preserves adaptive LoanCache while expanding free headroom" {
     const t = std.testing;
     // No LoanCache: c=1/2 stays at 16, c=4/DSpark expands up to max_slots (32) across both idle banks.
@@ -1120,6 +1133,69 @@ pub const DecodeStage = struct {
         return stage_slots +| reserved > loan_slots *| 2 and stage_slots > default_single_slots;
     }
 
+    /// Matches `adaptive_loan_generation` in `hix2_kir_fitq2_stage.h`.
+    pub fn adaptiveLoanGeneration(generation: u64) u64 {
+        const mask: u64 = (@as(u64, 1) << 46) - 1;
+        return (@as(u64, 1) << 63) | ((generation & mask) << 17);
+    }
+
+    pub fn isHitInMask(mask: *const [8]u64, local_eid: u32) bool {
+        if (local_eid >= 512) return false;
+        return (mask[local_eid >> 6] & (@as(u64, 1) << @intCast(local_eid & 63))) != 0;
+    }
+
+    /// Reads active `LoanCache` (+ optional `KvLoan`) VRAM-resident expert tags for `layer`
+    /// into a 512-bit bitmask (`out_mask`) so hybrid CPU offloading never steals HBM2 hits.
+    pub fn readLoanCachedMask(
+        self: DecodeStage,
+        device: hal.DeviceHAL,
+        arena_buf: hal.GpuBuf,
+        layer: u32,
+        expected_loan_gen: u64,
+        kv_pages: ?KvPages,
+        out_mask: *[8]u64,
+    ) !void {
+        out_mask.* = @splat(0);
+        const cache = self.loan_cache orelse return;
+        if (layer >= cache.layers) return;
+        const base_va = arena_buf.va;
+        const arena_end = base_va + arena_buf.size;
+
+        const tag_off_bytes = @as(u64, layer) * cache.tag_stride * @sizeOf(u64);
+        const main_va = cache.tags_va + tag_off_bytes;
+        const main_count: usize = abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS;
+        const main_bytes = main_count * @sizeOf(u64);
+        if (main_va >= base_va and main_va + main_bytes <= arena_end) {
+            var main_tags: [abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS]u64 = undefined;
+            try device.copyD2H(std.mem.sliceAsBytes(&main_tags), arena_buf, @intCast(main_va - base_va));
+            const want_gen = adaptiveLoanGeneration(expected_loan_gen);
+            for (main_tags) |tag| {
+                if ((tag & ~@as(u64, 0x1ffff)) == want_gen) {
+                    const eid: usize = @intCast(tag & 511);
+                    out_mask[eid >> 6] |= @as(u64, 1) << @intCast(eid & 63);
+                }
+            }
+        }
+        if (cache.kv) |kv| {
+            if (kv_pages) |kp| {
+                const kv_va = kv.tags_va + @as(u64, layer) * KvKernels.tag_bytes;
+                if (kv_va >= base_va and kv_va + KvKernels.tag_bytes <= arena_end) {
+                    var kv_tags: [KvLoan.max_slots]u64 = undefined;
+                    try device.copyD2H(std.mem.sliceAsBytes(&kv_tags), arena_buf, @intCast(kv_va - base_va));
+                    for (kv_tags, 0..) |tag, extra| {
+                        const ctx_idx = extra / @as(usize, KvLoan.max_pages);
+                        if (ctx_idx >= KvLoan.max_contexts or kp.va[ctx_idx] == 0) continue;
+                        const want_gen = adaptiveLoanGeneration(kp.generation[ctx_idx]);
+                        if ((tag & ~@as(u64, 0x1ffff)) == want_gen) {
+                            const eid: usize = @intCast(tag & 511);
+                            out_mask[eid >> 6] |= @as(u64, 1) << @intCast(eid & 63);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn submit(
         self: DecodeStage,
         device: hal.DeviceHAL,
@@ -1132,7 +1208,7 @@ pub const DecodeStage = struct {
         return self.submitWithOptions(device, q, bank, loan, eids_va, pairs, .{}, null, null);
     }
 
-    fn submitWithOptions(
+    pub fn submitWithOptions(
         self: DecodeStage,
         device: hal.DeviceHAL,
         q: hal.QueueHandle,
@@ -2211,8 +2287,9 @@ pub const LayerPlan = struct {
         }
         const input_sign_va: u64 = if (first_sign.len > 0) (try arena.allocUpload(device, first_sign, 64)).va else 0;
         try self.stageWithSign(pager, layer_idx, input_sign_va);
-        // Keep `.host_pinned` (`host_ptr != null`) when CPU tail is enabled; `.host_gpu_cached` unmaps host_ptr.
-        if (!cpuTailEnabled() and util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_CACHED_HOST") orelse "0"))
+        // KFD maps `.host_gpu_cached` read-only on host (PROT_READ) so CPU tail can read immutable slabs
+        // directly while GPU retains cached-host PCIe DMA bandwidth.
+        if (util.env.parseBoolTrue(util.env.getSlice("HIX2_DS41_FITQ2_CACHED_HOST") orelse "0"))
             try pager.publishImmutableFitqRam(layer_idx);
         const gate_up_descs = try self.allocator.alloc(abi.Hix2FitqDesc, self.experts.len);
         defer self.allocator.free(gate_up_descs);

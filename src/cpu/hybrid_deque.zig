@@ -317,14 +317,15 @@ pub const HybriMoEDynamicSplitter = struct {
         return self.observations >= min_obs and self.last_cpu_fraction < 0.05;
     }
 
-    /// Neutral cold-start splitter (`f_cpu = 0.50`, zero host-specific constants).
+    /// Neutral cold-start splitter (`f_cpu = 0.25`, zero host-specific constants) that ramps up
+    /// or auto-disables cleanly from hardware-observed GPU-vs-CPU overlap timing.
     pub fn initNeutral() HybriMoEDynamicSplitter {
         return .{
             .gpu_ns_per_expert = 100_000.0,
             .cpu_ns_per_expert = 100_000.0,
             .cpu_contention_factor = 1.0,
             .ema_alpha = 0.25,
-            .last_cpu_fraction = 0.50,
+            .last_cpu_fraction = 0.25,
             .observations = 0,
         };
     }
@@ -1212,11 +1213,11 @@ test "HybriMoEDynamicSplitter closed-loop overlap convergence and auto-disable g
     }
     try std.testing.expect(tiny_cpu.shouldAutoDisableFromObservations(12));
 
-    // CPU straggler (finished after GPU) smoothly reduces share from 0.50 downward.
+    // CPU straggler (finished after GPU) smoothly reduces share from 0.25 downward.
     var strag = S.initNeutral();
     for (0..10) |_| {
         strag.observeOverlapBalance(800_000 * 10, 10, 0, 10, true);
     }
-    try std.testing.expect(strag.last_cpu_fraction < 0.30);
-    try std.testing.expect(strag.recommendClosedLoopCpuCount(20) < 6);
+    try std.testing.expect(strag.last_cpu_fraction < 0.15);
+    try std.testing.expect(strag.recommendClosedLoopCpuCount(20) <= 3);
 }
