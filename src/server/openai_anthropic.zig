@@ -2036,6 +2036,9 @@ pub fn parseApiRequestWithOpts(
                     tools_emitted = true;
                 }
                 try prompt.appendSlice(allocator, "<|im_end|>\n");
+            } else if (template == .muse_glimmer and !has_system_msg) {
+                try appendMuseGlimmerSystemTurn(allocator, &prompt, null, active_tools, tool_choice_hint, enable_thinking_opt, reasoning_effort_opt);
+                if (active_tools != null) tools_emitted = true;
             } else if (active_tools) |tv| {
                 if (template == .inkling2) {
                     try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .inkling2, tv, tool_choice_hint);
@@ -2072,9 +2075,6 @@ pub fn parseApiRequestWithOpts(
                 try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "system" ++ tool_calls_mod.hy_middle ++ tool_calls_mod.hy_reasoning_mode ++ "reasoning_effort:");
                 try prompt.appendSlice(allocator, eff_str);
                 try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
-            } else if (template == .muse_glimmer and !has_system_msg) {
-                try appendMuseGlimmerSystemTurn(allocator, &prompt, null, active_tools, tool_choice_hint, enable_thinking_opt, reasoning_effort_opt);
-                if (active_tools != null) tools_emitted = true;
             }
 
             if (root.get("messages")) |msgs_v| {
@@ -2274,6 +2274,9 @@ pub fn parseApiRequestWithOpts(
                     tools_emitted = true;
                 }
                 try prompt.appendSlice(allocator, "<|im_end|>\n");
+            } else if (template == .muse_glimmer and !has_system_msg) {
+                try appendMuseGlimmerSystemTurn(allocator, &prompt, null, active_tools, tool_choice_hint, enable_thinking_opt, reasoning_effort_opt);
+                if (active_tools != null) tools_emitted = true;
             } else if (active_tools) |tv| {
                 if (template == .inkling2) {
                     try tool_calls_mod.appendToolsDeclaration(allocator, &prompt, .inkling2, tv, tool_choice_hint);
@@ -2306,9 +2309,6 @@ pub fn parseApiRequestWithOpts(
                 try prompt.appendSlice(allocator, tool_calls_mod.hy_start ++ "system" ++ tool_calls_mod.hy_middle ++ tool_calls_mod.hy_reasoning_mode ++ "reasoning_effort:");
                 try prompt.appendSlice(allocator, eff_str);
                 try prompt.appendSlice(allocator, tool_calls_mod.hy_end);
-            } else if (template == .muse_glimmer and !has_system_msg) {
-                try appendMuseGlimmerSystemTurn(allocator, &prompt, null, active_tools, tool_choice_hint, enable_thinking_opt, reasoning_effort_opt);
-                if (active_tools != null) tools_emitted = true;
             }
             var first = true;
             for (msgs_slice) |msg_v| {
@@ -5427,6 +5427,10 @@ test "all 6 model families render OpenAI and Anthropic tool/reasoning round-trip
     ;
     var muse_req = try parseApiRequestWithTemplate(allocator, "POST", "/v1/chat/completions", muse_plain_hist, "muse", .muse_glimmer);
     defer muse_req.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, muse_req.prompt_text, "Knowledge cutoff:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, muse_req.prompt_text, "Reasoning strength:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, muse_req.prompt_text, "\"bash\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, muse_req.prompt_text, "# Valid recipients:") != null);
     try std.testing.expect(std.mem.indexOf(u8, muse_req.prompt_text, "<|start|>assistant to=user<|message|>Hello!<|eot|>") != null);
 
     // Audio response preserves both `audio` payload and `reasoning_content`.
@@ -6078,4 +6082,12 @@ test "muse_glimmer multi-turn non-tool history emits to=user and honors reasonin
     try t.expect(std.mem.indexOf(u8, resp.prompt_text, "# Valid recipients: \"self\", \"commentary\", \"user\".") != null);
     try t.expect(std.mem.indexOf(u8, resp.prompt_text, "<|start|>assistant to=user<|message|>Hello<|eot|>") != null);
     try t.expect(std.mem.endsWith(u8, resp.prompt_text, "<|start|>user<|message|>Again<|eot|><|start|>assistant"));
+
+    const resp_tools_body = "{\"model\":\"muse\",\"tools\":[{\"type\":\"function\",\"name\":\"search\",\"parameters\":{\"type\":\"object\"}}],\"input\":[{\"role\":\"user\",\"content\":\"Find it\"}]}";
+    var resp_tools = try parseApiRequestWithTemplate(alloc, "POST", "/v1/responses", resp_tools_body, "muse", .muse_glimmer);
+    defer resp_tools.deinit();
+    try t.expect(std.mem.indexOf(u8, resp_tools.prompt_text, "Knowledge cutoff:") != null);
+    try t.expect(std.mem.indexOf(u8, resp_tools.prompt_text, "Reasoning strength: 512.") != null);
+    try t.expect(std.mem.indexOf(u8, resp_tools.prompt_text, "\"search\"") != null);
+    try t.expect(std.mem.indexOf(u8, resp_tools.prompt_text, "# Valid recipients: \"self\", \"commentary\", \"search.*\", \"user\".") != null);
 }
