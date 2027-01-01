@@ -3171,50 +3171,6 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                 const uint32_t n_kw_kb = (kt_e - kt_b) * 4u;
 
                 {
-                    if constexpr (CodeId == kFitq2V4LoId) {
-                        const uint32_t W_d = dyn.w();
-                        const uint32_t t0 = rt * 8u + hw_tile_loc;
-                        const uint32_t t1 = t0 + 4u;
-                        const uint32_t kt0 = kt_b + kt_loc_thr;
-                        const uint32_t kt1 = kt0 + 4u;
-                        const bool okt0 = (kt0 < kt_e);
-                        const bool okt1 = (kt1 < kt_e);
-                        const bool r0_ok = (t0 < n_rt_16);
-                        const bool r1_ok = (t1 < n_rt_16);
-                        Fitq2LoWords w00 = {}, w01 = {}, w10 = {}, w11 = {};
-                        if (okt0 && r0_ok) w00 = fitq2_next_lo(qdata_u32 + (static_cast<uint64_t>(kt0) * n_rt_16 + t0) * W_d, dec_r, dyn);
-                        if (okt0 && r1_ok) w01 = fitq2_next_lo(qdata_u32 + (static_cast<uint64_t>(kt0) * n_rt_16 + t1) * W_d, dec_r, dyn);
-                        if (okt1 && r0_ok) w10 = fitq2_next_lo(qdata_u32 + (static_cast<uint64_t>(kt1) * n_rt_16 + t0) * W_d, dec_r, dyn);
-                        if (okt1 && r1_ok) w11 = fitq2_next_lo(qdata_u32 + (static_cast<uint64_t>(kt1) * n_rt_16 + t1) * W_d, dec_r, dyn);
-                        const uint32_t c0 = hw_tile_loc * 16u + dec_r;
-                        const uint32_t c1 = (4u + hw_tile_loc) * 16u + dec_r;
-                        uint32_t q[4] = {0u, 0u, 0u, 0u};
-                        if (okt0 && r0_ok) fitq2_decode_tile_row_v4<CodeId, false, false, true, true>(qdata_u32, t0, n_rt_16, kt0, dec_r, dec_half, dec_plan, dyn, 0u, q, w00);
-                        smem_bn128.pipe.lds_w[dec_kw0 + 0u][c0] = q[0];
-                        smem_bn128.pipe.lds_w[dec_kw0 + 1u][c0] = q[1];
-                        smem_bn128.pipe.lds_w[dec_kw0 + 2u][c0] = q[2];
-                        smem_bn128.pipe.lds_w[dec_kw0 + 3u][c0] = q[3];
-                        q[0] = q[1] = q[2] = q[3] = 0u;
-                        if (okt0 && r1_ok) fitq2_decode_tile_row_v4<CodeId, false, false, true, true>(qdata_u32, t1, n_rt_16, kt0, dec_r, dec_half, dec_plan, dyn, 0u, q, w01);
-                        smem_bn128.pipe.lds_w[dec_kw0 + 0u][c1] = q[0];
-                        smem_bn128.pipe.lds_w[dec_kw0 + 1u][c1] = q[1];
-                        smem_bn128.pipe.lds_w[dec_kw0 + 2u][c1] = q[2];
-                        smem_bn128.pipe.lds_w[dec_kw0 + 3u][c1] = q[3];
-                        if (kt_b + 4u < kt_e) {
-                            q[0] = q[1] = q[2] = q[3] = 0u;
-                            if (okt1 && r0_ok) fitq2_decode_tile_row_v4<CodeId, false, false, true, true>(qdata_u32, t0, n_rt_16, kt1, dec_r, dec_half, dec_plan, dyn, 0u, q, w10);
-                            smem_bn128.pipe.lds_w[16u + dec_kw0 + 0u][c0] = q[0];
-                            smem_bn128.pipe.lds_w[16u + dec_kw0 + 1u][c0] = q[1];
-                            smem_bn128.pipe.lds_w[16u + dec_kw0 + 2u][c0] = q[2];
-                            smem_bn128.pipe.lds_w[16u + dec_kw0 + 3u][c0] = q[3];
-                            q[0] = q[1] = q[2] = q[3] = 0u;
-                            if (okt1 && r1_ok) fitq2_decode_tile_row_v4<CodeId, false, false, true, true>(qdata_u32, t1, n_rt_16, kt1, dec_r, dec_half, dec_plan, dyn, 0u, q, w11);
-                            smem_bn128.pipe.lds_w[16u + dec_kw0 + 0u][c1] = q[0];
-                            smem_bn128.pipe.lds_w[16u + dec_kw0 + 1u][c1] = q[1];
-                            smem_bn128.pipe.lds_w[16u + dec_kw0 + 2u][c1] = q[2];
-                            smem_bn128.pipe.lds_w[16u + dec_kw0 + 3u][c1] = q[3];
-                        }
-                    } else
                     #pragma unroll 1
                     for (uint32_t kh = 0u; kh < 2u; ++kh) {
                         const uint32_t kt_base = kt_b + kh * 4u;
@@ -3278,35 +3234,7 @@ __device__ __forceinline__ void fitq2_gemm_a8_impl(const Hix2FitqGemmA8Args& arg
                         sr_u[mi] = hix2_readfirst_u32((m_loc < count_u) ? src_row_lds[m_loc] : 0xFFFFFFFFu);
                     }
                     int32_t acc[4][4] = {};
-                    if (n_kw_u == 32u && (m_base_u + m_half_off + 3u < count_u)) {
-                        #pragma unroll 1
-                        for (uint32_t k4 = 0u; k4 < 8u; ++k4) {
-                            const uint32_t kw0 = k4 * 4u;
-                            uint4 av[4];
-                            #pragma unroll
-                            for (uint32_t mi = 0u; mi < 4u; ++mi) {
-                                av[mi] = *reinterpret_cast<fitq2_c_u4_ptr>(
-                                    xi_base_u + (static_cast<uint64_t>(sr_u[mi]) * k_words_u + kw_base_u + kw0) * 4ull);
-                            }
-                            uint4 bv = *reinterpret_cast<const uint4*>(&smem_bn128.pipe.lds_w[kw0][c_col_base]);
-                            #pragma unroll
-                            for (uint32_t k = 0u; k < 4u; ++k) {
-                                const uint4 bv_cur = bv;
-                                if (k + 1u < 4u) {
-                                    bv = *reinterpret_cast<const uint4*>(&smem_bn128.pipe.lds_w[kw0 + k + 1u][c_col_base]);
-                                }
-                                #pragma unroll
-                                for (int mi = 0; mi < 4; ++mi) {
-                                    const uint32_t av_r = (k == 0u) ? av[mi].x : ((k == 1u) ? av[mi].y : ((k == 2u) ? av[mi].z : av[mi].w));
-                                    acc[mi][0] = sdot4_i8(static_cast<int32_t>(bv_cur.x), static_cast<int32_t>(av_r), acc[mi][0]);
-                                    acc[mi][1] = sdot4_i8(static_cast<int32_t>(bv_cur.y), static_cast<int32_t>(av_r), acc[mi][1]);
-                                    acc[mi][2] = sdot4_i8(static_cast<int32_t>(bv_cur.z), static_cast<int32_t>(av_r), acc[mi][2]);
-                                    acc[mi][3] = sdot4_i8(static_cast<int32_t>(bv_cur.w), static_cast<int32_t>(av_r), acc[mi][3]);
-                                }
-                            }
-                            __builtin_amdgcn_sched_barrier(0);
-                        }
-                    } else if (n_kw_u == 32u) {
+                    if (n_kw_u == 32u) {
                         #pragma unroll 1
                         for (uint32_t k4 = 0u; k4 < 8u; ++k4) {
                             const uint32_t kw0 = k4 * 4u;
