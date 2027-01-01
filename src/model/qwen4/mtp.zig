@@ -5430,7 +5430,6 @@ pub const MtpRuntime = struct {
             return false;
         }
         try self.drainAsyncPrefill(engine);
-        const spec_t0_ns: i128 = @intCast(util.common.nowNs());
         const B: usize = cands.len;
         const w: usize = @intCast(engine.tp_world);
         const mc = &engine.w.mc;
@@ -5494,6 +5493,9 @@ pub const MtpRuntime = struct {
                 if (is_s_cd) self.saveSlotD0Logits(sl.slot_idx, vocab_size, self.draft_logits_host[0..vocab_size]);
             }
         }
+        // Start step timer after cooldown flush so bypassed AR catch-up never inflates
+        // `spec_ns_per_tok` on probe steps.
+        const spec_t0_ns: i128 = @intCast(util.common.nowNs());
 
         var sorted_cands: [MAX_BATCH_SPEC]types.StepCandidate = undefined;
         @memcpy(sorted_cands[0..B], cands);

@@ -426,24 +426,24 @@ pub const BatchSpecCostGuard = struct {
         recompute(r);
     }
 
+    fn logTransition(batch_size: usize, prev: bool, r: *const Regime) void {
+        if (r.bypassed != prev) {
+            std.log.info("[hix2-mtp] batch_cost_guard B={d} bypassed={} spec_ms_tok={d:.2} ar_ms_tok={d:.2}", .{ batch_size, r.bypassed, r.spec_ns_per_tok / 1.0e6, r.ar_ns_per_tok / 1.0e6 });
+        }
+    }
+
     pub fn observeSpecAndLog(self: *BatchSpecCostGuard, batch_size: usize, step_ns: i128, emitted_toks: usize) void {
         const idx = regimeIndex(batch_size) orelse return;
         const prev = self.regimes[idx].bypassed;
         self.observeSpec(batch_size, step_ns, emitted_toks);
-        const r = &self.regimes[idx];
-        if (r.bypassed != prev) {
-            std.log.info("[hix2-mtp] batch_cost_guard B={d} bypassed={} spec_ms_tok={d:.2} ar_ms_tok={d:.2}", .{ batch_size, r.bypassed, r.spec_ns_per_tok / 1.0e6, r.ar_ns_per_tok / 1.0e6 });
-        }
+        logTransition(batch_size, prev, &self.regimes[idx]);
     }
 
     pub fn observeArAndLog(self: *BatchSpecCostGuard, batch_size: usize, step_ns: i128, emitted_toks: usize) void {
         const idx = regimeIndex(batch_size) orelse return;
         const prev = self.regimes[idx].bypassed;
         self.observeAr(batch_size, step_ns, emitted_toks);
-        const r = &self.regimes[idx];
-        if (r.bypassed != prev) {
-            std.log.info("[hix2-mtp] batch_cost_guard B={d} bypassed={} spec_ms_tok={d:.2} ar_ms_tok={d:.2}", .{ batch_size, r.bypassed, r.spec_ns_per_tok / 1.0e6, r.ar_ns_per_tok / 1.0e6 });
-        }
+        logTransition(batch_size, prev, &self.regimes[idx]);
     }
 };
 

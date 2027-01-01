@@ -4105,6 +4105,7 @@ pub const Qwen4Engine = struct {
             self.mixed_policy.observeStep(inf.strict_bg_dec, inf.pf_toks_this_step, @as(f64, @floatFromInt(step_ns)) / 1.0e6);
         }
 
+        var ar_decode_emitted: usize = 0;
         for (inf.candsSlice(), 0..) |c, bi| {
             const sl = &self.slots[c.slot_idx];
             if (self.step_pipeline.takePendingCancel(c.slot_idx, c.req_id) or (sl.pending_cancel and sl.req_id == c.req_id)) {
@@ -4153,6 +4154,7 @@ pub const Qwen4Engine = struct {
                 }
             } else {
                 self.total_decode_steps += 1;
+                ar_decode_emitted += 1;
                 if (self.cfg.decode_snapshot_interval > 0 and sl.processed_pos % self.cfg.decode_snapshot_interval == 0) {
                     try self.captureRadixPrefix(sl);
                 }
@@ -4173,7 +4175,8 @@ pub const Qwen4Engine = struct {
         if (inf.need_mtp_sync) {
             if (self.mtp) |*mt| {
                 var mtp_cands: [step_pipeline_mod.MAX_PIPELINE_CANDS]types.StepCandidate = undefined;
-                for (inf.candsSlice(), 0..) |c, bi| {
+                var ar_decode_emitted: usize = 0;
+        for (inf.candsSlice(), 0..) |c, bi| {
                     const sl = &self.slots[c.slot_idx];
                     mtp_cands[bi] = .{
                         .slot_idx = c.slot_idx,
@@ -4188,9 +4191,9 @@ pub const Qwen4Engine = struct {
                 }
                 const sync_t0 = monotonicNsNow();
                 try mt.syncBatchStep(self, mtp_cands[0..inf.n_cands]);
-                if (inf.pf_toks_this_step == 0 and inf.n_decode >= 2 and step_ns > 0) {
+                if (inf.pf_toks_this_step == 0 and ar_decode_emitted >= 2 and step_ns > 0) {
                     const ar_total_ns = step_ns + @max(@as(i128, 0), monotonicNsNow() - sync_t0);
-                    mt.batch_cost_guard.observeArAndLog(inf.n_decode, ar_total_ns, inf.n_decode);
+                    mt.batch_cost_guard.observeArAndLog(ar_decode_emitted, ar_total_ns, ar_decode_emitted);
                 }
             }
         }
