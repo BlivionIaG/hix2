@@ -1770,6 +1770,7 @@ pub const Fitq2Kernels = struct {
         if (device.gfxTarget(dev_idx) != hal.METAL_GFX_TARGET) {
             if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dsv41_fitq2_verify_tile.hsaco")) |verifier| {
                 fk.v4_lo.compact_sk4 = device.getKernel(verifier, "hix2_ds41_sk4_groups_lo") catch null;
+                fk.v4_hi.compact_sk4 = device.getKernel(verifier, "hix2_ds41_sk4_groups_hi") catch null;
                 fk.v4_lo.compact_groups = device.getKernel(verifier, "hix2_ds41_verify_groups_lo") catch null;
                 const is_gfx1030 = (device.gfxTarget(dev_idx) == hal.parseGfxTarget("gfx1030"));
                 inline for (.{ abi.HIX2_FITQ_CODE_FQ4, abi.HIX2_FITQ_CODE_FQ5, abi.HIX2_FITQ_CODE_FQ5P5, abi.HIX2_FITQ_CODE_FQ6, abi.HIX2_FITQ_CODE_V2_PLAIN8 }) |id| {

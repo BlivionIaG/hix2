@@ -9,6 +9,7 @@ const std = @import("std");
 const st = @import("../../loader/safetensors.zig");
 const st_dir = @import("../../loader/safetensors_dir.zig");
 const hy_cfg = @import("config.zig");
+const fitq_lc = @import("../../loader/fitq_loader_common.zig");
 
 pub const TensorRef = struct {
     shard_idx: usize,
@@ -50,6 +51,8 @@ pub const Hy41Manifest = struct {
     has_dfly21: bool = false,
     has_lookup_table: bool = false,
     lookup_table_len: u32 = 0,
+    is_fitq2: bool = false,
+    model_dir: []u8 = &.{},
 
     pub fn open(allocator: std.mem.Allocator, model_dir: []const u8) !Hy41Manifest {
         const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir});
@@ -67,10 +70,15 @@ pub const Hy41Manifest = struct {
         var dir = try st_dir.SafetensorsDir.open(allocator, model_dir);
         errdefer dir.deinit();
 
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const md_copy = try allocator.dupe(u8, model_dir);
+        errdefer allocator.free(md_copy);
         var self = Hy41Manifest{
             .allocator = allocator,
             .config = cfg,
             .dir = dir,
+            .is_fitq2 = fitq_lc.isFitq2Path(io, model_dir),
+            .model_dir = md_copy,
         };
         errdefer self.deinitEngramShards();
 
@@ -90,6 +98,7 @@ pub const Hy41Manifest = struct {
 
     pub fn deinit(self: *Hy41Manifest) void {
         self.deinitEngramShards();
+        if (self.model_dir.len > 0) self.allocator.free(self.model_dir);
         self.dir.deinit();
     }
 
@@ -110,14 +119,16 @@ pub const Hy41Manifest = struct {
 
     fn scanAndValidate(self: *Hy41Manifest) !void {
         // Validate backbone anchors (header-only: zero full mmap of large shards).
-        const embed_info = (try self.inspectHeaderRef("model.embed_tokens.weight")) orelse return error.MissingEmbedTokens;
-        defer self.allocator.free(embed_info.path);
-        if (embed_info.ref.ndim != 2 or embed_info.ref.shape[0] != self.config.vocab_size or embed_info.ref.shape[1] != self.config.hidden_size) {
-            return error.InvalidEmbedShape;
+        if (!self.is_fitq2) {
+            const embed_info = (try self.inspectHeaderRef("model.embed_tokens.weight")) orelse return error.MissingEmbedTokens;
+            defer self.allocator.free(embed_info.path);
+            if (embed_info.ref.ndim != 2 or embed_info.ref.shape[0] != self.config.vocab_size or embed_info.ref.shape[1] != self.config.hidden_size) {
+                return error.InvalidEmbedShape;
+            }
         }
 
         // Validate representative INT4 MoE layer (layer 1) without reading payload.
-        if (self.config.num_hidden_layers > 1 and self.config.layer_mlp[1] == .latent_moe) {
+        if (!self.is_fitq2 and self.config.num_hidden_layers > 1 and self.config.layer_mlp[1] == .latent_moe) {
             const gu = (try self.inspectHeaderRef("model.layers.1.mlp.experts.gate_up_proj_packed")) orelse return error.MissingMoeExperts;
             defer self.allocator.free(gu.path);
             const expected_k_packed = self.config.routed_expert_hidden_size / 8;
@@ -176,8 +187,13 @@ pub const Hy41Manifest = struct {
             }
         }
 
-        // Check DFly2.1 presence (header-only): validate both weight and matching BF16 block scale.
-        if (try self.inspectHeaderRef("model.dfly_layers.lm_head.weight")) |df| {
+        // Check DFly2.1 presence (header-only).
+        if (self.is_fitq2) {
+            if (try self.inspectHeaderRef("model.dfly_layers.0.input_layernorm.weight")) |df| {
+                self.allocator.free(df.path);
+                self.has_dfly21 = true;
+            }
+        } else if (try self.inspectHeaderRef("model.dfly_layers.lm_head.weight")) |df| {
             defer self.allocator.free(df.path);
             if (df.ref.dtype != .f8_e4m3 or df.ref.ndim != 2 or
                 df.ref.shape[0] != self.config.vocab_size or df.ref.shape[1] != self.config.hidden_size)

@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const spec = @import("../../spec/spec.zig");
+const util = @import("util");
 const hy_cfg = @import("config.zig");
 const hy_abi = @import("hix2_hy41_abi.zig");
 
@@ -55,7 +56,7 @@ pub const Dfly21State = struct {
     enabled: bool = true,
     cfg: hy_cfg.Dfly21Config = .{},
     extra_kv_bytes: u64 = 0, // Guaranteed 0: reuses target sparse KV + index_k!
-    confidence_threshold: f32 = 0.25,
+    confidence_threshold: f32 = 0.0,
     telemetry: Dfly21Telemetry = .{},
 
     pub fn init(cfg: hy_cfg.Dfly21Config, enabled: bool) Dfly21State {
@@ -141,8 +142,283 @@ pub const Dfly21State = struct {
         self.telemetry.disabled_steps += 1;
     }
 
+    /// Exact Leviathan/Chen rejection sampling step for a deterministic greedy draft token `draft_tok`
+    /// under target sampling parameters `sp` (temperature, top_k, top_p, softcap).
+    /// Returns `null` when `draft_tok` is accepted (with probability `p(draft_tok)`), or the exact
+    /// residual-sampled replacement token (from `p(v) / (1 - p(draft_tok))` for `v != draft_tok`).
+    pub fn verifySampledStep(
+        logits: []const f32,
+        draft_tok: u32,
+        sp: util.sampling.SamplingParams,
+        softcap: f32,
+        u_accept: f64,
+        u_resample: f64,
+    ) !?u32 {
+        const n = logits.len;
+        if (n == 0) return null;
+        if (util.sampling.isGreedy(sp)) {
+            const top = util.sampling.argmaxRawLogits(logits).idx;
+            return if (top == draft_tok) null else top;
+        }
+        const inv_t: f64 = 1.0 / @as(f64, sp.temperature);
+        const use_top_p = (sp.top_p > 0.0 and sp.top_p < 1.0);
+        const F32V = @Vector(8, f32);
+        const neg_floor: F32V = @splat(-1.0e30);
+        const inf_v: F32V = @splat(std.math.inf(f32));
+        const max_v: f32 = blk_mx: {
+            var mv: F32V = neg_floor;
+            var i: usize = 0;
+            while (i + 8 <= n) : (i += 8) {
+                const vv: F32V = logits[i..][0..8].*;
+                const valid = (vv == vv) & (@abs(vv) < inf_v);
+                mv = @max(mv, @select(f32, valid, vv, neg_floor));
+            }
+            var mx: f32 = @reduce(.Max, mv);
+            while (i < n) : (i += 1) {
+                const raw = logits[i];
+                const v = if (std.math.isFinite(raw)) raw else -1.0e30;
+                if (v > mx) mx = v;
+            }
+            break :blk_mx mx;
+        };
+        const g_max: f64 = if (softcap > 0.0)
+            @as(f64, softcap) * std.math.tanh(@as(f64, max_v) / @as(f64, softcap))
+        else
+            @as(f64, max_v);
+
+        // Compute normalized filtered target distribution p(v) over surviving candidates.
+        const Cand = struct { w: f64, i: u32 };
+        var stack_cands: [2048]Cand = undefined;
+
+        // Fast exact 8-wide SIMD-pruned path for top_k == 0 (skips exp() for all logits < g_max - 40*T).
+        if (sp.top_k == 0) {
+            const t_f64: f64 = @as(f64, sp.temperature);
+            const tail_cut: f64 = g_max - 16.0 * t_f64;
+            const zero_cut: f64 = g_max - 40.0 * t_f64;
+            const fast_raw_cut: f32 = if (softcap == 0.0) @floatCast(zero_cut) else -1.0e30;
+            const cut_v: F32V = @splat(fast_raw_cut);
+            var tot_all: f64 = 0.0;
+            var cands_sum: f64 = 0.0;
+            var draft_w_fast: f64 = 0.0;
+            var draft_in_cands: f64 = 0.0;
+            var m_cand: usize = 0;
+            var i: usize = 0;
+            while (i + 8 <= n) : (i += 8) {
+                const vv: F32V = logits[i..][0..8].*;
+                const valid = (vv == vv) & (@abs(vv) < inf_v);
+                const clean = @select(f32, valid, vv, neg_floor);
+                if (softcap == 0.0 and !@reduce(.Or, clean >= cut_v)) continue;
+                inline for (0..8) |lane| {
+                    const v = clean[lane];
+                    if (softcap != 0.0 or v >= fast_raw_cut) {
+                        const idx = i + lane;
+                        const sv: f64 = if (softcap > 0.0)
+                            @as(f64, softcap) * std.math.tanh(@as(f64, v) / @as(f64, softcap))
+                        else
+                            @as(f64, v);
+                        if (sv >= zero_cut) {
+                            const w = @exp((sv - g_max) * inv_t);
+                            tot_all += w;
+                            if (idx == draft_tok) draft_w_fast = w;
+                            if (sv >= tail_cut) {
+                                if (m_cand < stack_cands.len) {
+                                    stack_cands[m_cand] = .{ .w = w, .i = @intCast(idx) };
+                                    cands_sum += w;
+                                    if (idx == draft_tok) draft_in_cands = w;
+                                }
+                                m_cand += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            while (i < n) : (i += 1) {
+                const raw = logits[i];
+                const v = if (std.math.isFinite(raw)) raw else -1.0e30;
+                const sv: f64 = if (softcap > 0.0)
+                    @as(f64, softcap) * std.math.tanh(@as(f64, v) / @as(f64, softcap))
+                else
+                    @as(f64, v);
+                if (sv < zero_cut) continue;
+                const w = @exp((sv - g_max) * inv_t);
+                tot_all += w;
+                if (i == draft_tok) draft_w_fast = w;
+                if (sv >= tail_cut) {
+                    if (m_cand < stack_cands.len) {
+                        stack_cands[m_cand] = .{ .w = w, .i = @intCast(i) };
+                        cands_sum += w;
+                        if (i == draft_tok) draft_in_cands = w;
+                    }
+                    m_cand += 1;
+                }
+            }
+            if (tot_all > 0.0) {
+                if (!use_top_p) {
+                    const p_draft = draft_w_fast / tot_all;
+                    const ua = std.math.clamp(u_accept, @as(f64, 0.0), @as(f64, 0.99999994));
+                    if (ua < p_draft) return null;
+                    const rem_w = tot_all - draft_w_fast;
+                    if (!(rem_w > 0.0)) return null;
+                    const ur = std.math.clamp(u_resample, @as(f64, 0.0), @as(f64, 0.99999994));
+                    const tgt = ur * rem_w;
+                    if (m_cand <= stack_cands.len and tgt < (cands_sum - draft_in_cands)) {
+                        var cdf: f64 = 0.0;
+                        var fallback: u32 = draft_tok;
+                        for (stack_cands[0..m_cand]) |cd| {
+                            if (cd.i == draft_tok) continue;
+                            fallback = cd.i;
+                            cdf += cd.w;
+                            if (cdf > tgt) return cd.i;
+                        }
+                        return fallback;
+                    }
+                    var cdf: f64 = 0.0;
+                    var fallback: u32 = draft_tok;
+                    for (logits, 0..) |raw, idx| {
+                        if (idx == draft_tok) continue;
+                        const v = if (std.math.isFinite(raw)) raw else -1.0e30;
+                        const sv: f64 = if (softcap > 0.0)
+                            @as(f64, softcap) * std.math.tanh(@as(f64, v) / @as(f64, softcap))
+                        else
+                            @as(f64, v);
+                        if (sv < zero_cut) continue;
+                        fallback = @intCast(idx);
+                        cdf += @exp((sv - g_max) * inv_t);
+                        if (cdf > tgt) return @intCast(idx);
+                    }
+                    return fallback;
+                }
+                // Exact top-p prefix proof: every excluded element has strictly smaller weight than
+                // every element in stack_cands, so if cands_sum >= top_p * tot_all, the top-p cutoff
+                // lies strictly within stack_cands[0..m_cand].
+                if (m_cand > 0 and m_cand <= stack_cands.len and cands_sum >= @as(f64, sp.top_p) * tot_all) {
+                    std.mem.sort(Cand, stack_cands[0..m_cand], {}, struct {
+                        fn lessThan(_: void, x: Cand, y: Cand) bool {
+                            return x.w > y.w or (x.w == y.w and x.i < y.i);
+                        }
+                    }.lessThan);
+                    const target = @as(f64, sp.top_p) * tot_all;
+                    var psum: f64 = 0.0;
+                    var pe: usize = 0;
+                    var dw: f64 = 0.0;
+                    while (pe < m_cand) {
+                        const cd = stack_cands[pe];
+                        psum += cd.w;
+                        if (cd.i == draft_tok) dw = cd.w;
+                        pe += 1;
+                        if (psum >= target) break;
+                    }
+                    const p_draft = dw / psum;
+                    const ua = std.math.clamp(u_accept, @as(f64, 0.0), @as(f64, 0.99999994));
+                    if (ua < p_draft) return null;
+                    const rem_w = psum - dw;
+                    if (!(rem_w > 0.0)) return null;
+                    const ur = std.math.clamp(u_resample, @as(f64, 0.0), @as(f64, 0.99999994));
+                    const tgt = ur * rem_w;
+                    var cdf: f64 = 0.0;
+                    var fallback: u32 = draft_tok;
+                    for (stack_cands[0..pe]) |cd| {
+                        if (cd.i == draft_tok) continue;
+                        fallback = cd.i;
+                        cdf += cd.w;
+                        if (cdf > tgt) return cd.i;
+                    }
+                    return fallback;
+                }
+            }
+        }
+
+        const raw_thr: f32 = if (sp.top_k > 0 and sp.top_k < n)
+            util.sampling.radixSelectTopKRaw(logits, sp.top_k)
+        else
+            -1.0e31;
+        const use_heap = (sp.top_k == 0 or sp.top_k > stack_cands.len);
+        const alloc = std.heap.page_allocator;
+        const buf: []Cand = if (use_heap) try alloc.alloc(Cand, n) else &stack_cands;
+        defer if (use_heap) alloc.free(buf);
+
+        var m: usize = 0;
+        var tot_k: f64 = 0.0;
+        for (logits, 0..) |raw, idx| {
+            const v = if (std.math.isFinite(raw)) raw else -1.0e30;
+            if (v < raw_thr) continue;
+            if (m >= buf.len) break;
+            const sv: f64 = if (softcap > 0.0)
+                @as(f64, softcap) * std.math.tanh(@as(f64, v) / @as(f64, softcap))
+            else
+                @as(f64, v);
+            const w = @exp((sv - g_max) * inv_t);
+            buf[m] = .{ .w = w, .i = @intCast(idx) };
+            tot_k += w;
+            m += 1;
+        }
+        if (m == 0 or !(tot_k > 0.0)) {
+            const top = util.sampling.argmaxRawLogits(logits).idx;
+            return if (top == draft_tok) null else top;
+        }
+        var end_m = m;
+        var tot_f = tot_k;
+        if (use_top_p or (sp.top_k > 0 and m > sp.top_k)) {
+            std.mem.sort(Cand, buf[0..m], {}, struct {
+                fn lessThan(_: void, x: Cand, y: Cand) bool {
+                    return x.w > y.w or (x.w == y.w and x.i < y.i);
+                }
+            }.lessThan);
+            if (sp.top_k > 0 and m > sp.top_k) {
+                end_m = sp.top_k;
+                tot_k = 0.0;
+                for (buf[0..end_m]) |cd| tot_k += cd.w;
+                tot_f = tot_k;
+            }
+            if (use_top_p and tot_k > 0.0) {
+                const target = @as(f64, sp.top_p) * tot_k;
+                var psum: f64 = 0.0;
+                var pe: usize = 0;
+                while (pe < end_m) {
+                    psum += buf[pe].w;
+                    pe += 1;
+                    if (psum >= target) break;
+                }
+                end_m = pe;
+                tot_f = psum;
+            }
+        }
+        if (end_m == 0 or !(tot_f > 0.0)) {
+            const top = util.sampling.argmaxRawLogits(logits).idx;
+            return if (top == draft_tok) null else top;
+        }
+
+        // Probability assigned to draft_tok by filtered target distribution p.
+        var draft_w: f64 = 0.0;
+        for (buf[0..end_m]) |cd| {
+            if (cd.i == draft_tok) {
+                draft_w = cd.w;
+                break;
+            }
+        }
+        const p_draft = draft_w / tot_f;
+        const ua = std.math.clamp(u_accept, @as(f64, 0.0), @as(f64, 0.99999994));
+        if (ua < p_draft) return null; // Accept draft_tok.
+
+        // Reject: resample from residual p_res(v) = p(v) / (1 - p(draft_tok)) for v != draft_tok.
+        const rem_w = tot_f - draft_w;
+        if (!(rem_w > 0.0)) return null; // Degenerate: draft_tok holds 100% mass.
+        const ur = std.math.clamp(u_resample, @as(f64, 0.0), @as(f64, 0.99999994));
+        const tgt = ur * rem_w;
+        var cdf: f64 = 0.0;
+        var fallback: u32 = draft_tok;
+        for (buf[0..end_m]) |cd| {
+            if (cd.i == draft_tok) continue;
+            fallback = cd.i;
+            cdf += cd.w;
+            if (cdf > tgt) return cd.i;
+        }
+        return fallback;
+    }
+
     /// Adaptive early stop when `sigmoid(confidence_logit) < threshold`.
     pub fn shouldAcceptConfidence(self: *const Dfly21State, confidence_logit: f32) bool {
+        if (self.confidence_threshold <= 0.0) return true;
         const prob = 1.0 / (1.0 + @exp(-confidence_logit));
         return prob >= self.confidence_threshold;
     }
@@ -246,5 +522,83 @@ pub fn applyLogitCorrectionSlotRef(
         const row = out_proj[v * rank .. (v + 1) * rank];
         for (0..rank) |r| acc += row[r] * low_rank[r];
         l.* += acc * slot_scale;
+    }
+}
+
+test "verifySampledStep preserves exact target marginal distribution" {
+    const logits = [_]f32{ 2.0, 1.0, 0.5, -0.5 };
+    const sp = util.sampling.SamplingParams{ .temperature = 1.0, .top_p = 1.0, .top_k = 0 };
+    var exact_p: [4]f64 = undefined;
+    var sum: f64 = 0.0;
+    for (logits, 0..) |v, i| {
+        exact_p[i] = @exp(@as(f64, v));
+        sum += exact_p[i];
+    }
+    for (&exact_p) |*p| p.* /= sum;
+
+    // Integrate on a dense 2D stratified grid over (u_accept, u_resample) in [0, 1)^2.
+    const n_grid: usize = 200;
+    const draft_tok: u32 = 1; // intentionally non-argmax draft
+    var counts: [4]u64 = @splat(0);
+    for (0..n_grid) |ia| {
+        const ua = (@as(f64, @floatFromInt(ia)) + 0.5) / @as(f64, @floatFromInt(n_grid));
+        for (0..n_grid) |ir| {
+            const ur = (@as(f64, @floatFromInt(ir)) + 0.5) / @as(f64, @floatFromInt(n_grid));
+            const picked = (try Dfly21State.verifySampledStep(&logits, draft_tok, sp, 0.0, ua, ur)) orelse draft_tok;
+            counts[picked] += 1;
+        }
+    }
+    const total: f64 = @floatFromInt(n_grid * n_grid);
+    for (0..4) |i| {
+        const emp = @as(f64, @floatFromInt(counts[i])) / total;
+        try std.testing.expectApproxEqAbs(exact_p[i], emp, 0.01);
+    }
+}
+
+test "verifySampledStep pruned top_p=0.95 temp=0.6 matches exact distribution" {
+    var logits: [4096]f32 = @splat(-12.0);
+    logits[0] = 3.0;
+    logits[1] = 2.4;
+    logits[2] = 2.0;
+    logits[3] = 1.6;
+    logits[4] = 1.2;
+    logits[5] = 0.5;
+    const sp = util.sampling.SamplingParams{ .temperature = 0.6, .top_p = 0.95, .top_k = 0 };
+    const inv_t: f64 = 1.0 / 0.6;
+    var exact_w: [6]f64 = undefined;
+    var tot: f64 = 0.0;
+    for (0..6) |i| {
+        exact_w[i] = @exp((@as(f64, logits[i]) - 3.0) * inv_t);
+        tot += exact_w[i];
+    }
+    var tail_w: f64 = 0.0;
+    for (6..logits.len) |i| tail_w += @exp((@as(f64, logits[i]) - 3.0) * inv_t);
+    tot += tail_w;
+    var psum: f64 = 0.0;
+    var pe: usize = 0;
+    while (pe < 6) {
+        psum += exact_w[pe];
+        pe += 1;
+        if (psum >= 0.95 * tot) break;
+    }
+    var exact_p: [6]f64 = @splat(0.0);
+    for (0..pe) |i| exact_p[i] = exact_w[i] / psum;
+
+    const n_grid: usize = 200;
+    const draft_tok: u32 = 2; // non-argmax surviving token
+    var counts: [6]u64 = @splat(0);
+    for (0..n_grid) |ia| {
+        const ua = (@as(f64, @floatFromInt(ia)) + 0.5) / @as(f64, @floatFromInt(n_grid));
+        for (0..n_grid) |ir| {
+            const ur = (@as(f64, @floatFromInt(ir)) + 0.5) / @as(f64, @floatFromInt(n_grid));
+            const picked = (try Dfly21State.verifySampledStep(&logits, draft_tok, sp, 0.0, ua, ur)) orelse draft_tok;
+            try std.testing.expect(picked < 6);
+            counts[picked] += 1;
+        }
+    }
+    const total: f64 = @floatFromInt(n_grid * n_grid);
+    for (0..6) |i| {
+        const emp = @as(f64, @floatFromInt(counts[i])) / total;
+        try std.testing.expectApproxEqAbs(exact_p[i], emp, 0.01);
     }
 }

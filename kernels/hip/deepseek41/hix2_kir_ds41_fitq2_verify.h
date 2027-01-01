@@ -123,9 +123,8 @@ __device__ __forceinline__ void ds41_verify_tile(const Hix2FitqGemvA8Args& args)
 } // namespace hix2_kir
 
 namespace hix2_kir {
-template <bool split4 = false>
-__device__ __forceinline__ void ds41_verify_groups_lo(const Hix2FitqGemvA8GroupedArgs& args) {
-    constexpr uint32_t id = kFitq2V4LoId;
+template <uint32_t id = kFitq2V4LoId, bool split4 = false>
+__device__ __forceinline__ void ds41_verify_groups_v4(const Hix2FitqGemvA8GroupedArgs& args) {
     __shared__ int32_t dots[4][4][32];
     const uint32_t wave = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
@@ -167,31 +166,52 @@ __device__ __forceinline__ void ds41_verify_groups_lo(const Hix2FitqGemvA8Groupe
                 // weight unpacking and avoid testing the first row inside K.
                 const uint32_t end = begin + 8u < tiles ? begin + 8u : tiles;
                 if (col < n && begin < end) {
-                    const uint64_t stride = static_cast<uint64_t>(n >> 4u) * dyn.w();
-                    G_CPTR(uint32_t) ptr = weights + begin * stride + (col >> 4u) * dyn.w();
-                    Fitq2LoWords next = fitq2_next_lo(ptr, r, dyn);
-                    #pragma unroll 1
-                    for (uint32_t kt = begin; kt < end; ++kt) {
-                        const uint4 x0 = x[(xr & 255u) * tiles + kt];
-                        const Fitq2LoWords current = next;
-                        if (kt + 1u < end) {
-                            ptr += stride;
-                            next = fitq2_next_lo(ptr, r, dyn);
+                    if constexpr (id == kFitq2V4LoId) {
+                        const uint64_t stride = static_cast<uint64_t>(n >> 4u) * dyn.w();
+                        G_CPTR(uint32_t) ptr = weights + begin * stride + (col >> 4u) * dyn.w();
+                        Fitq2LoWords next = fitq2_next_lo(ptr, r, dyn);
+                        #pragma unroll 1
+                        for (uint32_t kt = begin; kt < end; ++kt) {
+                            const uint4 x0 = x[(xr & 255u) * tiles + kt];
+                            const Fitq2LoWords current = next;
+                            if (kt + 1u < end) {
+                                ptr += stride;
+                                next = fitq2_next_lo(ptr, r, dyn);
+                            }
+                            // Start the second row before weight unpacking, without
+                            // reading an unused row ID in a singleton part.
+                            uint4 x1 = {};
+                            if (rows > 1u) x1 = x[((xr >> 8u) & 255u) * tiles + kt];
+                            uint32_t q[4];
+                            fitq2_decode_tile_row_v4<id, false, false, true, true>(
+                                weights, col >> 4u, n >> 4u, kt, r, half, plan, dyn, 0u, q, current);
+                            sum[0] += fitq_dot16_u4(q, x0);
+                            if (rows > 1u) sum[1] += fitq_dot16_u4(q, x1);
+                        #pragma unroll
+                            for (uint32_t m = 2; m < 4u; ++m) {
+                                if (m < rows) {
+                                    const uint32_t row = (xr >> (8u * m)) & 255u;
+                                    sum[m] += fitq_dot16_u4(q, x[row * tiles + kt]);
+                                }
+                            }
                         }
-                        // Start the second row before weight unpacking, without
-                        // reading an unused row ID in a singleton part.
-                        uint4 x1 = {};
-                        if (rows > 1u) x1 = x[((xr >> 8u) & 255u) * tiles + kt];
-                        uint32_t q[4];
-                        fitq2_decode_tile_row_v4<id, false, false, true, true>(
-                            weights, col >> 4u, n >> 4u, kt, r, half, plan, dyn, 0u, q, current);
-                        sum[0] += fitq_dot16_u4(q, x0);
-                        if (rows > 1u) sum[1] += fitq_dot16_u4(q, x1);
-                    #pragma unroll
-                        for (uint32_t m = 2; m < 4u; ++m) {
-                            if (m < rows) {
-                                const uint32_t row = (xr >> (8u * m)) & 255u;
-                                sum[m] += fitq_dot16_u4(q, x[row * tiles + kt]);
+                    } else {
+                        #pragma unroll 1
+                        for (uint32_t kt = begin; kt < end; ++kt) {
+                            const uint4 x0 = x[(xr & 255u) * tiles + kt];
+                            uint4 x1 = {};
+                            if (rows > 1u) x1 = x[((xr >> 8u) & 255u) * tiles + kt];
+                            uint32_t q[4];
+                            fitq2_decode_tile_row_v4<id, false, false, true, false>(
+                                weights, col >> 4u, n >> 4u, kt, r, half, plan, dyn, 0u, q);
+                            sum[0] += fitq_dot16_u4(q, x0);
+                            if (rows > 1u) sum[1] += fitq_dot16_u4(q, x1);
+                        #pragma unroll
+                            for (uint32_t m = 2; m < 4u; ++m) {
+                                if (m < rows) {
+                                    const uint32_t row = (xr >> (8u * m)) & 255u;
+                                    sum[m] += fitq_dot16_u4(q, x[row * tiles + kt]);
+                                }
                             }
                         }
                     }
@@ -225,6 +245,11 @@ __device__ __forceinline__ void ds41_verify_groups_lo(const Hix2FitqGemvA8Groupe
             }
         }
     }
+}
+
+template <bool split4 = false>
+__device__ __forceinline__ void ds41_verify_groups_lo(const Hix2FitqGemvA8GroupedArgs& args) {
+    ds41_verify_groups_v4<kFitq2V4LoId, split4>(args);
 }
 } // namespace hix2_kir
 

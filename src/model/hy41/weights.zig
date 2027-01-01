@@ -15,6 +15,7 @@ const st = @import("../../loader/safetensors.zig");
 const hy_cfg = @import("config.zig");
 const hy_loader = @import("loader.zig");
 const hy_engram = @import("engram_disk.zig");
+const hy_fitq2 = @import("fitq2.zig");
 
 pub const TpEpShardPlan = struct {
     tp_world: u32,
@@ -318,6 +319,11 @@ pub const Hy41DflyVAs = struct {
     lc_out_packed: u64 = 0,
     lc_out_scale: u64 = 0,
     lc_slot_scale: u64 = 0,
+    is_bf16: bool = false,
+    lc_gate_bf16: u64 = 0,
+    lc_up_bf16: u64 = 0,
+    lc_down_bf16: u64 = 0,
+    lc_out_bf16: u64 = 0,
     conf_w: u64 = 0,
     conf_b: u64 = 0,
     conf_bias_f32: f32 = 0.0,
@@ -599,6 +605,7 @@ pub const Hy41Weights = struct {
     hc_head_base_va: u64 = 0,
     hc_head_scale_va: u64 = 0,
     dfly: Hy41DflyVAs = .{},
+    fitq2: ?hy_fitq2.Hy41Fitq2Weights = null,
     layers: []Hy41LayerVAs,
     engram_tables: [hy_cfg.MAX_ENGRAM_LAYERS]?hy_engram.DiskEngramTable = @splat(null),
     num_engram_tables: u32 = 0,
@@ -633,6 +640,40 @@ pub const Hy41Weights = struct {
         extra_arena_bytes: usize,
     ) !Hy41Weights {
         const cfg = manifest.config;
+        if (manifest.is_fitq2) {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            var self = try hy_fitq2.loadFitq2IntoWeights(
+                allocator,
+                io,
+                device,
+                dev_idx,
+                mem_kind,
+                manifest.model_dir,
+                cfg,
+                plan,
+                load_dfly and manifest.has_dfly21,
+                extra_arena_bytes,
+            );
+            errdefer self.deinit();
+            if (plan.isEngramGatherRank() and cfg.num_engram_layers > 0) {
+                const staging_lt = try allocator.alloc(u8, 4 * 1024 * 1024);
+                var sr_lt = ShardReader{
+                    .allocator = allocator,
+                    .manifest = manifest,
+                    .arena = &self.arena.?,
+                    .device = device,
+                    .staging = staging_lt,
+                };
+                defer sr_lt.deinit();
+                var kb_lt: [160]u8 = undefined;
+                const first_li = cfg.engram_layers[0].backbone_layer_idx;
+                const lt_host = try sr_lt.readHostI32(try TensorNames.layerKey(&kb_lt, first_li, "engram_layer.lookup_table"));
+                defer allocator.free(lt_host);
+                self.engram_hasher = try hy_engram.EngramHasher.init(allocator, &cfg, lt_host);
+                try self.attachDiskEngramTables(manifest, cache_rows_per_layer);
+            }
+            return self;
+        }
         const est = estimateRankVramBudget(&cfg, &plan, 32 * 1024 * 1024 * 1024, 0, 0, 2, 2, load_dfly and manifest.has_dfly21);
         // Add 256 MiB alignment slack across ~2000 tensor slices.
         const arena_bytes: usize = @intCast(est.total_resident_bytes + 256 * 1024 * 1024 + extra_arena_bytes);
@@ -897,6 +938,10 @@ pub const Hy41Weights = struct {
                 t.deinit();
                 slot.* = null;
             }
+        }
+        if (self.fitq2) |*f2| {
+            f2.deinit();
+            self.fitq2 = null;
         }
         if (self.arena) |*a| {
             if (self.device) |dev| a.deinit(dev);
