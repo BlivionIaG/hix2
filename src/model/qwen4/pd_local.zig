@@ -116,9 +116,6 @@ pub const Qwen4PdLocalCoordinator = struct {
     ) !*Qwen4PdLocalCoordinator {
         try local_sdma.validateTopology(opts.tp_world, opts.gpu_ids.len, 1);
         if (opts.topo.num_gpus < opts.tp_world * 2) return error.PdLocalGpuCountMismatch;
-        if (opts.prefill_cfg.kv_resident_tokens > 0) {
-            return error.PdLocalRequiresResidentPrefillKv;
-        }
         if (opts.prefill_cfg.kv_mode != opts.decode_cfg.kv_mode) {
             return error.PdLocalKvModeMismatch;
         }
@@ -483,25 +480,43 @@ pub const Qwen4PdLocalCoordinator = struct {
         const dst_sl = &dst_rk.slots[dst_slot_idx];
         const src_kp = &(src_rk.kv_pager.*.?);
         const dst_kp = &(dst_rk.kv_pager.*.?);
+        const src_qs_opt = &(src_rk.qsa_kvstream.*);
         const dst_qs_opt = &(dst_rk.qsa_kvstream.*);
         var total_bytes: u64 = 0;
 
-        // 1. Active paged KV blocks across all QSA layers (directly into Decode's
-        //    host mirror when `qsa_kvstream` is enabled on Decode, else VRAM KV pool).
+        // 1. Active paged KV blocks across all QSA layers.
+        //    When `qsa_kvstream` is enabled on Prefill, read directly from its VRAM
+        //    ring if the whole prompt fits in-ring (single PCIe hop, mapped lb->lb),
+        //    otherwise read from its write-through `host_mirror_buf` (mapped by ps).
+        //    Write directly into Decode's `host_mirror_buf` when enabled, else VRAM KV pool.
         const n_blks_needed = (processed_pos + KvPagerMod.BLOCK_SIZE - 1) / KvPagerMod.BLOCK_SIZE;
         const blk_bytes: u64 = @intCast(src_kp.block_bytes);
         std.debug.assert(src_kp.num_layers == dst_kp.num_layers);
         std.debug.assert(src_kp.block_bytes == dst_kp.block_bytes);
+        if (src_qs_opt.*) |*sqs| {
+            std.debug.assert(sqs.cfg.num_qsa_layers == src_kp.num_layers);
+            std.debug.assert(sqs.cfg.block_bytes == src_kp.block_bytes);
+        }
         if (dst_qs_opt.*) |*dqs| {
             std.debug.assert(dqs.cfg.num_qsa_layers == src_kp.num_layers);
             std.debug.assert(dqs.cfg.block_bytes == src_kp.block_bytes);
         }
+        const src_in_ring = if (src_qs_opt.*) |*sqs|
+            (sqs.in_ring_prefill_slot != null and sqs.in_ring_prefill_slot.? == 0 and
+                processed_pos <= sqs.in_ring_prefill_end_pos and
+                n_blks_needed <= sqs.cfg.n_ring_slots)
+        else
+            false;
         for (0..src_kp.num_layers) |l| {
             const max_l_src = src_kp.maxLogicalBlocksForLayer(l);
             const max_l_dst = dst_kp.maxLogicalBlocksForLayer(l);
             const n_blks = @min(n_blks_needed, @min(max_l_src, max_l_dst));
             const src_row = src_kp.host_tables[l][0..max_l_src];
             const dst_row = dst_kp.host_tables[l][dst_slot_idx * max_l_dst ..][0..max_l_dst];
+            const src_base_l: u64 = if (src_qs_opt.*) |*sqs|
+                (if (src_in_ring) sqs.ringLayerVa(l) else sqs.hostLayerVa(l))
+            else
+                src_kp.kv_pool_slices[l].va;
             const dst_base_l: u64 = if (dst_qs_opt.*) |*dqs|
                 dqs.hostLayerVa(l)
             else
@@ -510,7 +525,8 @@ pub const Qwen4PdLocalCoordinator = struct {
                 const ps = src_row[lb];
                 const pd = dst_row[lb];
                 if (ps == KvPagerMod.TAP_NONE or pd == KvPagerMod.TAP_NONE) return error.PdLocalUnmappedKvBlock;
-                const src_va = src_kp.kv_pool_slices[l].va + @as(u64, ps) * blk_bytes;
+                const src_slot_idx_blk: u64 = if (src_in_ring) @as(u64, lb) else @as(u64, ps);
+                const src_va = src_base_l + src_slot_idx_blk * blk_bytes;
                 const dst_va = dst_base_l + @as(u64, pd) * blk_bytes;
                 try local_sdma.appendSeg(segs, self.allocator, dst_va, src_va, blk_bytes);
                 total_bytes += blk_bytes;
