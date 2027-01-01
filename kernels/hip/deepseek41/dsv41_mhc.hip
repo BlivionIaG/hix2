@@ -132,6 +132,11 @@ void hix2_ds41_rmsnorm(Hix2Ds41RmsNormArgs a) {
         : (((a.out_va & 7ull) == 0ull) && ((out_stride & 3u) == 0u));
     const bool vec4_1pass_ok = ((h_len & 3u) == 0u) && (h_len <= 2048u) &&
                                in_aligned && out_aligned && ((a.w_va & 7ull) == 0ull);
+    if (h_len == 5120u && a.in_is_f32 == 0u && a.out_is_f32 == 0u &&
+        in_aligned && out_aligned && ((a.w_va & 7ull) == 0ull)) {
+        hix2_kir::ds41_rmsnorm_f16_5120(a, m, tid, s_red);
+        return;
+    }
     if (vec4_1pass_ok) {
         const uint32_t hv = h_len >> 2;
         float4 xreg[2] = { make_float4(0.0f, 0.0f, 0.0f, 0.0f), make_float4(0.0f, 0.0f, 0.0f, 0.0f) };
@@ -822,6 +827,83 @@ void hix2_ds41_mhc_gates_p1_pre_mix(Hix2Ds41MhcGatesPreMixArgs a) {
         const uint32_t dv1 = dv0 + q + ((ch < rem) ? 1u : 0u);
         const uint32_t use_slc_fn = (a.m_tokens <= 1u) ? 1u : 0u;
 
+        const uint32_t span = dv1 - dv0;
+        if (span <= 32u) {
+            // Stream-parallel across all 4 waves (avoids 3/4 dead waves when H/4/n_chunks <= 32, e.g. 5120/4/64=20).
+            __shared__ float4 s_mix[4][32];
+            const uint32_t s = wave;
+            const bool active = (lane < span);
+            if (active) {
+                const uint32_t dv = dv0 + lane;
+                const uint32_t cv = s * h_v + dv;
+                float v0, v1, v2, v3;
+                if (res_f32) {
+                    const uint4 rv = *reinterpret_cast<G_CPTR(uint4)>(res32 + static_cast<uint64_t>(cv) * 4u);
+                    v0 = __uint_as_float(rv.x);
+                    v1 = __uint_as_float(rv.y);
+                    v2 = __uint_as_float(rv.z);
+                    v3 = __uint_as_float(rv.w);
+                } else {
+                    const uint2 rp = *reinterpret_cast<G_CPTR(uint2)>(res16 + static_cast<uint64_t>(cv) * 4u);
+                    hix2_kir::unpack_h2_word(rp.x, v0, v1);
+                    hix2_kir::unpack_h2_word(rp.y, v2, v3);
+                }
+                sq = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3, 0.0f))));
+                const float gs = use_prev ? prev_g[s] : ((s == 0u) ? 1.0f : 0.0f);
+                s_mix[s][lane] = make_float4(gs * v0, gs * v1, gs * v2, gs * v3);
+
+                G_CPTR(uint4) fn_p = reinterpret_cast<G_CPTR(uint4)>(fn + static_cast<uint64_t>(cv) * 4u);
+                #pragma unroll
+                for (int grp = 0; grp < 12; ++grp) {
+                    uint4 fv[2];
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        fv[j] = hix2_load_uint4_slc(fn_p, use_slc_fn);
+                        fn_p += dim4_v;
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int r = grp * 2 + j;
+                        p[r] = fmaf(v0, __uint_as_float(fv[j].x),
+                               fmaf(v1, __uint_as_float(fv[j].y),
+                               fmaf(v2, __uint_as_float(fv[j].z),
+                               fmaf(v3, __uint_as_float(fv[j].w), p[r]))));
+                        asm volatile("" : "+v"(p[r]));
+                    }
+                }
+            }
+            sq = hix2_kir::wave_sum_f32(sq);
+            if (lane == 0u) s_red[wave][24] = sq;
+            #pragma unroll
+            for (int r = 0; r < 24; ++r) {
+                const float sm = hix2_kir::wave_sum_f32(p[r]);
+                if (lane == 0u) s_red[wave][r] = sm;
+            }
+            __syncthreads();
+            if (wave == 0u && active) {
+                const float4 m0 = s_mix[0][lane];
+                const float4 m1 = s_mix[1][lane];
+                const float4 m2 = s_mix[2][lane];
+                const float4 m3 = s_mix[3][lane];
+                const float mix0 = ((m0.x + m1.x) + m2.x) + m3.x;
+                const float mix1 = ((m0.y + m1.y) + m2.y) + m3.y;
+                const float mix2 = ((m0.z + m1.z) + m2.z) + m3.z;
+                const float mix3 = ((m0.w + m1.w) + m2.w) + m3.w;
+                const uint32_t dv = dv0 + lane;
+                if (out_f32) {
+                    reinterpret_cast<G_PTR(float4)>(out32)[dv] = make_float4(mix0, mix1, mix2, mix3);
+                } else {
+                    reinterpret_cast<G_PTR(uint2)>(out16)[dv] = make_uint2(
+                        hix2_kir::pack_h2_bits_rn(mix0, mix1),
+                        hix2_kir::pack_h2_bits_rn(mix2, mix3));
+                }
+            }
+            if (tid < 25u) {
+                const float tot = (s_red[0][tid] + s_red[1][tid]) + (s_red[2][tid] + s_red[3][tid]);
+                reinterpret_cast<G_PTR(float)>(a.part_va)[(static_cast<uint64_t>(m) * a.n_chunks + ch) * 25u + tid] = tot;
+            }
+            return;
+        }
         for (uint32_t dv = dv0 + tid; dv < dv1; dv += 128u) {
             float mix0 = 0.0f, mix1 = 0.0f, mix2 = 0.0f, mix3 = 0.0f;
             #pragma nounroll
