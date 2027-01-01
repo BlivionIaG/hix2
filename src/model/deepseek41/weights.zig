@@ -3515,11 +3515,15 @@ pub fn loadFromPathEx(
                 try out_log.print("[fitq2-bank] rank={d} original_mb={d} local_mb={d} slots={d} page={d} reserved={d}\n", .{ tp_rank, original, oc.vram_budget_mb, slots, max_page_bytes, opts.fitq2_bank_budget_bytes });
             }
         }
-        const fixed_placement = try fitq2_experts.staticPlacement(page_bytes, plan.n_experts_local, local_cfg);
+        const use_compact = fitq2_experts.compactResidencyEnabled();
+        const fixed_placement = if (use_compact)
+            try fitq2_experts.compactBudget(page_bytes, plan.n_experts_local, local_cfg)
+        else
+            try fitq2_experts.staticPlacement(page_bytes, plan.n_experts_local, local_cfg);
         var layer_slots: ?std.json.Parsed([4][40]u32) = null;
         defer if (layer_slots) |ls| ls.deinit();
         if (tp_world == 4 and plan.moe_tp_world == 2 and fitq2_expert_plans.len == 40 and
-            heat_order != null and fitq2_experts.compactResidencyEnabled() and
+            heat_order != null and use_compact and
             device.gfxTarget(dev_idx) == hal.parseGfxTarget("gfx1030"))
         {
             if (util.env.getSlice("HIX2_DS41_FITQ2_LAYER_SLOTS")) |path| {
@@ -3545,7 +3549,7 @@ pub fn loadFromPathEx(
                 fitq2_local_counts = lc;
             }
         }
-        const compact = if (fitq2_experts.compactResidencyEnabled())
+        const compact = if (use_compact)
             try fitq2_experts.CompactPlacement.withinStaticBudgetAuto(
                 allocator,
                 fitq2_expert_plans,
@@ -3577,6 +3581,7 @@ pub fn loadFromPathEx(
             }
         }
         const placement = if (compact) |packed_layout| packed_layout.placement else fixed_placement;
+        try placement.checkHostBudget(plan.n_experts_local, local_cfg);
         if (fitq2_expert_plans.len == 40 and fitq2_local_counts.len == 40 * plan.n_experts_local) {
             var cw: [40][fitq2_experts.KvLoan.max_pages]u64 = @splat(@splat(0));
             for (0..40) |li| {
