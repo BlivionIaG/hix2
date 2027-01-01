@@ -595,13 +595,67 @@ pub const AqlGraph = struct {
     }
 
     pub fn allocKernarg(self: *AqlGraph, size: usize) hal.Error!usize {
-        const aligned_sz = (size + 63) & ~@as(usize, 63);
-        if (self.kernarg_pos + aligned_sz > self.kernarg_cap) {
-            return error.OutOfMemory;
+        const aligned_sz = std.mem.alignForward(usize, size, 64);
+        const needed = std.math.add(usize, self.kernarg_pos, aligned_sz) catch return error.OutOfMemory;
+        if (needed > self.kernarg_cap) {
+            try self.growKernarg(needed);
         }
         const off = self.kernarg_pos;
-        self.kernarg_pos += aligned_sz;
+        self.kernarg_pos = needed;
         return off;
+    }
+
+    /// Dynamically doubles (or grows to `needed`, page-aligned) the host-pinned
+    /// kernarg arena and rebases every recorded AQL kernel dispatch packet's
+    /// `kernarg_address` (`bytes 40..48`). Barrier packets (`type != 2`) and
+    /// offset-based patch tables remain untouched.
+    fn growKernarg(self: *AqlGraph, needed: usize) hal.Error!void {
+        const max_cap: usize = (@as(usize, std.math.maxInt(u32)) + 1) & ~@as(usize, 4095);
+        if (needed > max_cap) {
+            std.debug.print("[aql-graph] kernarg exceeds u32 offset limit dev={d} pos={d} need={d} cap={d} pkts={d}\n", .{
+                self.dev_idx,
+                self.kernarg_pos,
+                needed - self.kernarg_pos,
+                self.kernarg_cap,
+                self.packets.items.len,
+            });
+            return error.OutOfMemory;
+        }
+        const doubled = std.math.mul(usize, self.kernarg_cap, 2) catch max_cap;
+        const new_cap = @min(max_cap, std.mem.alignForward(usize, @max(doubled, needed), 4096));
+        const new_buf = self.device.allocMem(self.dev_idx, new_cap, .host_pinned) catch |err| {
+            std.debug.print("[aql-graph] kernarg grow allocMem failed dev={d} old_cap={d} new_cap={d} pkts={d}: {s}\n", .{
+                self.dev_idx,
+                self.kernarg_cap,
+                new_cap,
+                self.packets.items.len,
+                @errorName(err),
+            });
+            return err;
+        };
+        const new_hp = new_buf.host_ptr orelse {
+            self.device.freeMem(new_buf);
+            return error.OutOfMemory;
+        };
+        const old_buf = self.kernarg_buf;
+        if (self.kernarg_pos > 0) {
+            const old_hp = old_buf.host_ptr orelse {
+                self.device.freeMem(new_buf);
+                return error.OutOfMemory;
+            };
+            @memcpy(new_hp[0..self.kernarg_pos], old_hp[0..self.kernarg_pos]);
+        }
+        const old_end = old_buf.va +| old_buf.size;
+        for (self.packets.items) |*pkt| {
+            if ((pkt[0] & 0xFF) != 2) continue; // HSA_PACKET_TYPE_KERNEL_DISPATCH
+            const ka_va = std.mem.readInt(u64, pkt[40..48], .little);
+            if (ka_va >= old_buf.va and ka_va < old_end) {
+                std.mem.writeInt(u64, pkt[40..48], new_buf.va + (ka_va - old_buf.va), .little);
+            }
+        }
+        self.device.freeMem(old_buf);
+        self.kernarg_buf = new_buf;
+        self.kernarg_cap = @intCast(new_buf.size);
     }
 
     pub fn recordPatch(self: *AqlGraph, seq_idx: u16, field_byte_offset: usize, kind: PatchKind) hal.Error!void {
@@ -2971,4 +3025,52 @@ test "AqlGraph.patchSlotVa and recordMpkStepEpilogue enforce residency gate and 
     try std.testing.expectEqual(@as(i64, 1), weights_val);
     g.reset();
     try std.testing.expectEqual(@as(usize, 0), g.internal_signals.items.len);
+
+    // Dynamic kernarg auto-grow across >= 2 doublings preserves bytes, rebases
+    // dispatch packet kernarg_address [40..48], leaves barriers untouched, and
+    // keeps PatchSlot / BankVaPatch offsets valid.
+    var ga = try AqlGraph.init(std.testing.allocator, dev, 0, 4096);
+    defer ga.deinit();
+    const initial_cap = ga.kernarg_cap;
+    const initial_va = ga.kernarg_buf.va;
+    const off0 = try ga.allocKernarg(2048);
+    ga.last_ka_off = @intCast(off0);
+    const sentinel = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x23, 0x45, 0x67 };
+    @memcpy(ga.kernarg_buf.host_ptr.?[off0..][0..sentinel.len], &sentinel);
+    try ga.recordPatch(0, 0, .pos_u32);
+    try ga.recordBankVaPatch(16, 2, 2, .{ 0x100, 0x200, 0, 0, 0, 0, 0, 0 });
+
+    var dispatch_pkt: RawAqlPacket = @splat(0);
+    dispatch_pkt[0] = 2; // HSA_PACKET_TYPE_KERNEL_DISPATCH
+    std.mem.writeInt(u64, dispatch_pkt[40..48], initial_va + off0, .little);
+    try ga.packets.append(std.testing.allocator, dispatch_pkt);
+
+    var barrier_pkt: RawAqlPacket = @splat(0);
+    barrier_pkt[0] = 3; // HSA_PACKET_TYPE_BARRIER_AND
+    const barrier_payload: u64 = initial_va + off0;
+    std.mem.writeInt(u64, barrier_pkt[40..48], barrier_payload, .little);
+    try ga.packets.append(std.testing.allocator, barrier_pkt);
+
+    // First doubling (4096 -> 8192).
+    const off1 = try ga.allocKernarg(4096);
+    try std.testing.expectEqual(@as(usize, 2048), off1);
+    try std.testing.expect(ga.kernarg_cap >= initial_cap * 2);
+    // Second doubling (8192 -> 16384+).
+    const off2 = try ga.allocKernarg(8192);
+    try std.testing.expectEqual(@as(usize, 6144), off2);
+    try std.testing.expect(ga.kernarg_cap >= initial_cap * 4);
+    // Prior kernarg bytes copied verbatim.
+    try std.testing.expectEqualSlices(u8, &sentinel, ga.kernarg_buf.host_ptr.?[off0..][0..sentinel.len]);
+    // Dispatch packet kernarg_address rebased; barrier packet untouched.
+    try std.testing.expectEqual(
+        ga.kernarg_buf.va + off0,
+        std.mem.readInt(u64, ga.packets.items[0][40..48], .little),
+    );
+    try std.testing.expectEqual(
+        barrier_payload,
+        std.mem.readInt(u64, ga.packets.items[1][40..48], .little),
+    );
+    // Offset-based patch tables remain valid against the grown arena.
+    try std.testing.expectEqual(@as(?u64, ga.kernarg_buf.va + off0), ga.patchSlotVa(0, .pos_u32));
+    try std.testing.expectEqual(@as(u32, @intCast(off0 + 16)), ga.bank_va_patches.items[0].kernarg_off);
 }
