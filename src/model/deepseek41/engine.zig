@@ -3362,15 +3362,35 @@ pub const DeepSeek41Engine = struct {
             try self.d7_slots[sl.slot_idx].?.validateAnchor(p_pos - sl.orig_prompt_len, anchor_tok);
             // Joint verification has a different reduction order and keeps its own row budget.
             const draft = try self.rn.d7DraftPrefix(sl.slot_idx, &sl.kv, p_pos, anchor_tok, sl.sampling.hix2_d7_min_confidence);
-            const ids = draft.ids;
-            const eff_k = @min(max_k_avail, draft.len);
+            var chain_ids: [d7_chain.MAX_CHAIN_DRAFT]u32 = undefined;
+            const chain_plan = d7_chain.planChainedDraft(
+                sl.history.items[0 .. p_pos + 1],
+                anchor_tok,
+                draft.ids[0..draft.len],
+                draft.len == d7mod.MAX_DRAFT_TOKENS,
+                .{
+                    .hip_verify_m16 = D7_WIDE_M16_HIP_READY,
+                    .verify_logits_cap = self.rn.verify_logits_cap,
+                    .max_verify_tokens = sl.kv.max_verify_tokens,
+                    .window_cap = sl.kv.window_cap,
+                    .max_chunk = self.cfg.max_chunk,
+                    .rem_gen_avail = rem_gen -| 1,
+                    .rem_ctx_avail = rem_ctx -| 1,
+                    .ordered_verify = self.rn.fitq2_greedy_order,
+                    .cold_cost_cap = max_k_avail,
+                },
+                &chain_ids,
+            );
+            const eff_k = chain_plan.total_draft;
+            if (eff_k == 0) return false;
+            const ids = chain_ids[0..eff_k];
             const t_d1 = std.Io.Timestamp.now(self.rn.io, .awake);
 
-            var verify_toks: [d7mod.MAX_DRAFT_TOKENS + 1]u32 = undefined;
-            var verify_argmax: [d7mod.MAX_DRAFT_TOKENS + 1]u32 = undefined;
+            var verify_toks: [d7_chain.MAX_CHAIN_VERIFY_ROWS]u32 = undefined;
+            var verify_argmax: [d7_chain.MAX_CHAIN_VERIFY_ROWS]u32 = undefined;
             verify_toks[0] = anchor_tok;
             @memcpy(verify_toks[1 .. 1 + eff_k], ids[0..eff_k]);
-            const m_ver = eff_k + 1;
+            const m_ver = chain_plan.verify_rows;
             {
                 const prev_d7s = self.rn.d7_active_slot;
                 const prev_d7p = self.rn.d7_prompt;
@@ -3473,7 +3493,11 @@ pub const DeepSeek41Engine = struct {
             if (self.rn.prof_phases or self.mtp_prof) {
                 const d_ms = @as(f64, @floatFromInt(t_d0.durationTo(t_d1).nanoseconds)) / 1.0e6;
                 const v_ms = @as(f64, @floatFromInt(t_d1.durationTo(t_d2).nanoseconds)) / 1.0e6;
-                std.debug.print("[D7-PROF step] draft={d:.2}ms verify={d:.2}ms sum={d:.2}ms acc={d}/{d}\n", .{ d_ms, v_ms, d_ms + v_ms, keep_acc, eff_k });
+                if (chain_plan.used_suffix_ext) {
+                    std.debug.print("[D7-PROF step] draft={d:.2}ms verify={d:.2}ms sum={d:.2}ms acc={d}/{d} ext={d}\n", .{ d_ms, v_ms, d_ms + v_ms, keep_acc, eff_k, chain_plan.ext_len });
+                } else {
+                    std.debug.print("[D7-PROF step] draft={d:.2}ms verify={d:.2}ms sum={d:.2}ms acc={d}/{d}\n", .{ d_ms, v_ms, d_ms + v_ms, keep_acc, eff_k });
+                }
             }
             sl.processed_pos = p_pos + keep_acc + 1;
             self.rr_cursor = (idx + 1) % n;
