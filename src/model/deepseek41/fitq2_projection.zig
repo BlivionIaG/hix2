@@ -511,7 +511,7 @@ pub const Projection = struct {
             }
         }
         const matmul = kernels.forCode(self.desc.code);
-        const ordered = self.greedy_order and supportsOrderedVerifyRows(tokens, false);
+        const ordered = self.greedy_order and supportsOrderedVerifyRows(tokens, true);
         const tile = verifyTile(matmul, tokens, k, n, self.multi_row_gemv and !ordered);
         const multi = multiRowGemv(matmul, tokens, self.multi_row_gemv and !ordered);
         const dispatch = if (self.row_select_world != 0 and tile != null) RowDispatch.select(true, self.row_select_world, device.gfxTarget(0) == hal.parseGfxTarget("gfx1030"), self.byte_desc_va != 0, self.desc.code, tokens, k, n) else RowDispatch.unchanged;

@@ -11263,7 +11263,7 @@ pub const Runner = struct {
                             self.ranks[0].idx_sel_shard_va != 0;
                         const narrow = !bypass_idx and self.fitq2_narrow_index and !solo and !prefill_shard and !use_cand0 and
                             !self.is_metal and parity_graph == null and !self.fitq2_group_index and
-                            dropped == 0 and total_rows == m_tokens and allowSoloVerifyRows(m_tokens, self.d7_prompt != 0, self.fitq2_solo9, false) and
+                            dropped == 0 and total_rows == m_tokens and allowSoloVerifyRows(m_tokens, self.d7_prompt != 0, self.fitq2_solo9, true) and
                             idx_heads == 32 and idx_dim == 128 and idx_topk == 512 and
                             self.ranks[0].k.indexer_score_i8_narrow != null and self.ranks[0].use_i8_idx and
                             self.ranks[0].scores_cap_floats >= @as(usize, m_tokens) * max_c_rows0;
@@ -17847,6 +17847,7 @@ test "sortColdMissesHeatAsc streams coldest misses first and preserves resident 
     Runner.sortColdMissesHeatAsc(single[0..0], &heat);
     Runner.sortColdMissesHeatAsc(single[0..], &heat);
     try t.expectEqual(@as(u32, 42), single[0]);
+}
 
 test "allowSoloVerifyRows keeps m<=8/9 defaults and unlocks m<=16 with wide_m16_cap" {
     const t = std.testing;

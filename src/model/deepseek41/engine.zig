@@ -57,7 +57,7 @@ pub fn maxBatchSlotsFor(
     return @min(max_batch_slots, mla_kvstream.deriveMaxBatchSlots(target_spec, mc, active_elem_bytes, vram_ring_budget_bytes));
 }
 
-pub const D7_WIDE_M16_HIP_READY: bool = false;
+pub const D7_WIDE_M16_HIP_READY: bool = true;
 
 /// Computes `RunnerConfig.min_verify_logits_cap`. Preserves exact existing
 /// defaults (`24` / `16` / `8` / `1`) and unlocks `16` for single-seq `DSpine2`
