@@ -1521,13 +1521,20 @@ pub fn patchStageGraphArgs(
     const gen_off = p.ka_off + rel_gen_off;
     @memcpy(hp[gen_off..][0..@sizeOf(u64)], std.mem.asBytes(&eff_gen));
     if (p.has_kv_loan) {
+        const va_off = p.ka_off + @offsetOf(abi.Hix2Ds41Fitq2KvLoanArgs, "kv_va");
+        const kg_off = p.ka_off + @offsetOf(abi.Hix2Ds41Fitq2KvLoanArgs, "kv_generation");
+        const pg_off = p.ka_off + @offsetOf(abi.Hix2Ds41Fitq2KvLoanArgs, "kv_pages");
         if (kv_pages) |kp| {
-            const va_off = p.ka_off + @offsetOf(abi.Hix2Ds41Fitq2KvLoanArgs, "kv_va");
-            const kg_off = p.ka_off + @offsetOf(abi.Hix2Ds41Fitq2KvLoanArgs, "kv_generation");
-            const pg_off = p.ka_off + @offsetOf(abi.Hix2Ds41Fitq2KvLoanArgs, "kv_pages");
             @memcpy(hp[va_off..][0..@sizeOf(@TypeOf(kp.va))], std.mem.asBytes(&kp.va));
             @memcpy(hp[kg_off..][0..@sizeOf(@TypeOf(kp.generation))], std.mem.asBytes(&kp.generation));
-            @memcpy(hp[pg_off..][0..@sizeOf(u32)], std.mem.asBytes(&kp.pages));
+            @memcpy(hp[pg_off..][0..@sizeOf(@TypeOf(kp.pages))], std.mem.asBytes(&kp.pages));
+        } else {
+            const zero_va: [KvLoan.max_contexts]u64 = @splat(0);
+            const zero_gen: [KvLoan.max_contexts]u64 = @splat(0);
+            const zero_pages: u32 = 0;
+            @memcpy(hp[va_off..][0..@sizeOf(@TypeOf(zero_va))], std.mem.asBytes(&zero_va));
+            @memcpy(hp[kg_off..][0..@sizeOf(@TypeOf(zero_gen))], std.mem.asBytes(&zero_gen));
+            @memcpy(hp[pg_off..][0..@sizeOf(@TypeOf(zero_pages))], std.mem.asBytes(&zero_pages));
         }
     }
 }

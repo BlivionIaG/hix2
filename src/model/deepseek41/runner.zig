@@ -7488,6 +7488,12 @@ pub const Runner = struct {
     fn buildFitq2GraphKey(self: *const Runner, kv: *const KvState) Fitq2GraphKey {
         const rk0 = &self.ranks[0];
         if (rk0.w.quant_mode != .fitq2) return .{ .valid = false };
+        const kv_loan_active = blk_kvl: {
+            for (self.fitq2_kv_leases[0..@min(self.ranks.len, self.fitq2_kv_leases.len)]) |*leases| {
+                if (leases.any()) break :blk_kvl true;
+            }
+            break :blk_kvl false;
+        };
         var key: Fitq2GraphKey = .{
             .valid = true,
             .ordered_verify = self.fitq2_ordered_verify,
@@ -7501,7 +7507,7 @@ pub const Runner = struct {
             .resident_first = self.fitq2_resident_first,
             .copy_blocks = self.fitq2_copy_blocks,
             .min_uses = self.fitq2_stage_min_uses,
-            .kv_loan_active = self.kvPages(0, 0) != null,
+            .kv_loan_active = kv_loan_active,
             .d7_active = self.d7_prompt != 0 and self.d7_native != null,
             .d7_slot = @intCast(self.d7_active_slot),
             .preserve_hot_mask = @splat(0),
@@ -12748,7 +12754,9 @@ pub const Runner = struct {
                                             self.fitq2_adaptive_loan and !self.fitq2_frequency and bank.packed_loan != null and
                                             bank.packed_loan.?.untouched(loan.slot_bytes, bank.n_experts_local);
                                         if (preserve) self.fitq2_preserved[ri] |= @as(u64, 1) << @intCast(li);
-                                        const ev_delta = self.pollFitq2EvDelta();
+                                        // Freeze ev_delta=0 while capturing so all 40 layers match
+                                        // transfer_q_masked and loan options; post-capture ev check discards.
+                                        const ev_delta: u64 = if (parity_graph != null) 0 else self.pollFitq2EvDelta();
                                         const stage_opts = fitq2_experts.gateDecodeStageOptions(.{
                                             .min_uses = self.fitq2_stage_min_uses,
                                             .sample = decode_profile and use_gpu_ts,
@@ -12771,6 +12779,11 @@ pub const Runner = struct {
                                             .frequency = self.fitq2_frequency and self.fitq2_adaptive_loan and self.ranks.len == 4 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030"),
                                             .capture = stage_cap,
                                         }, 0, 1, ev_delta);
+                                        if (parity_graph) |pg| {
+                                            if (pg.ranks[ri].transfer_seg != null) {
+                                                std.debug.assert(stage_opts.mask_copy == pg.ranks[ri].transfer_q_masked);
+                                            }
+                                        }
                                         staged_banks[ri] = try overlap.beginWithOptions(self.device, rk.q, li, rk.fitq2_decode_stage.?, bank, loan, routes_va, pairs, stage_opts);
                                         // Grouped GEMV writes only its selected pair positions. Keep the
                                         // original routes and weights for the final ordered reduction.
@@ -15984,6 +15997,41 @@ pub const Runner = struct {
                     try self.device.endGraphCapture(self.ranks[ri].q);
                 }
                 cap_ranks = 0;
+                // Discard newly captured graph if an eviction fired mid-capture.
+                if (self.pollFitq2EvDelta() != 0) {
+                    dg.deinit(self.allocator);
+                    try self.runForwardImpl(kv, tokens, start_pos, null, graph_taps, true, true, 0, async_ptr, true, null, null, false, false, null, steer_ctx, false);
+                    if (self.ranks.len == 1) try self.syncRank(rk0) else try self.syncAll();
+                    self.harvestExpertProfile();
+                    try rk0.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(out_argmax), .{
+                        .va = rk0.next_tok_s.va,
+                        .offset = rk0.next_tok_s.offset,
+                        .size = tokens.len * 4,
+                    });
+                    if (out_logits_rows) |lr| {
+                        const vocab_sz: usize = rk0.w.mc.vocab_size;
+                        if (self.ranks.len > 1 and rk0.w.tp_plan.head_sharded) {
+                            for (self.ranks) |*rk| {
+                                const off: usize = rk.w.tp_plan.head_vocab_offset;
+                                const v_loc: usize = rk.w.tp_plan.head_vocab_local;
+                                for (0..tokens.len) |ti| {
+                                    try rk.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(lr[ti * vocab_sz + off .. ti * vocab_sz + off + v_loc]), .{
+                                        .va = rk.logits_s.va + ti * v_loc * 4,
+                                        .offset = rk.logits_s.offset + ti * v_loc * 4,
+                                        .size = v_loc * 4,
+                                    });
+                                }
+                            }
+                        } else {
+                            try rk0.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(lr), .{
+                                .va = rk0.logits_s.va,
+                                .offset = rk0.logits_s.offset,
+                                .size = lr.len * 4,
+                            });
+                        }
+                    }
+                    return;
+                }
             } else {
                 for (0..self.ranks.len) |ri| {
                     patchDecodeGraphRank(&dg.ranks[ri], &self.ranks[ri], &kv.ranks[ri], start_pos, &rk0.w.mc);
@@ -18713,4 +18761,16 @@ test "deepseek41 Fitq2GraphKey, KvVerifyGraphSet m<=16, and patchStageGraphArgs"
         .preserve_hot = true,
     }, 99, kp);
     try t.expectEqual(@as(u64, 1) << 45, kv_args.loan.generation);
+
+    // Clearing kv_pages zeros kv_va, kv_generation, and kv_pages cleanly.
+    fitq2_experts.patchStageGraphArgs(std.mem.asBytes(&kv_args).ptr, .{
+        .ka_off = 0,
+        .layer = 3,
+        .has_kv_loan = true,
+        .preserve_hot = false,
+    }, 100, null);
+    try t.expectEqual(@as(u64, 100), kv_args.loan.generation);
+    try t.expectEqualSlices(u64, &.{ 0, 0, 0, 0 }, &kv_args.kv_va);
+    try t.expectEqualSlices(u64, &.{ 0, 0, 0, 0 }, &kv_args.kv_generation);
+    try t.expectEqual(@as(u32, 0), kv_args.kv_pages);
 }
