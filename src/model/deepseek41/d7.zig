@@ -10,6 +10,78 @@ pub fn supported(prompt: usize, max_seq_len: usize) bool {
     return prompt >= WINDOW_ROWS and prompt < max_seq_len;
 }
 
+pub const Batch = struct {
+    slots: usize,
+    drafts: usize,
+    ordered: bool,
+};
+
+/// The ordered verifier handles eight rows in total, including both anchors.
+/// Mixed requests fall back to individual turns so one request cannot change
+/// the verification order of another. The caller rotates after the last slot.
+pub fn batchPlan(ready: usize, requested: usize, supported_pairs: bool, capacity: usize) ?Batch {
+    if (ready < 2 or ready > 4) return null;
+    if (requested != 0) {
+        if (requested != ready or !supported_pairs or capacity < 8) return null;
+        return .{ .slots = 2, .drafts = 3, .ordered = true };
+    }
+    const rows = @min(@as(usize, 6), capacity / ready);
+    if (rows < 2) return null;
+    return .{ .slots = ready, .drafts = rows - 1, .ordered = false };
+}
+
+test "D7 ordered pairs keep the eight-row bound and preserve default joint budgets" {
+    const expect = std.testing.expect;
+    try expect(batchPlan(1, 1, true, 24) == null);
+    for (2..5) |n| {
+        try expect(batchPlan(n, 1, true, 24) == null);
+        try expect(batchPlan(n, n, false, 24) == null);
+        try expect(batchPlan(n, n, true, 7) == null);
+        const pair = batchPlan(n, n, true, 24).?;
+        try expect(pair.ordered and pair.slots == 2 and pair.drafts == 3);
+        for (12..25) |cap| {
+            const normal = batchPlan(n, 0, false, cap).?;
+            try expect(!normal.ordered and normal.slots == n and normal.drafts + 1 == @min(6, cap / n));
+        }
+    }
+}
+
+/// Only a decode immediately following a prefill can grant a second turn.
+/// A second ordered pair covers every remaining slot in a four-slot service.
+pub fn followUpPair(after_prefill: bool, ready: usize, plan: Batch) bool {
+    return after_prefill and plan.ordered and ready > plan.slots;
+}
+
+test "D7 ordered pairs service the skipped slot before prefill without starving prompts" {
+    const expect = std.testing.expect;
+    for (2..5) |n| {
+        const pair = batchPlan(n, n, true, 24).?;
+        const normal = batchPlan(n, 0, true, 24).?;
+        try expect(!followUpPair(true, n, normal));
+        try expect(!followUpPair(false, n, pair));
+        try expect(followUpPair(true, n, pair) == (n > 2));
+        const turns: usize = if (followUpPair(true, n, pair)) 2 else 1;
+        for (0..n) |start| {
+            var covered: [4]bool = @splat(false);
+            for (0..turns * pair.slots) |i| covered[(start + i) % n] = true;
+            for (covered[0..n]) |seen| try expect(seen);
+        }
+    }
+}
+
+pub fn lastTargetRow(remaining_generation: usize, remaining_context: usize) bool {
+    return @min(remaining_generation, remaining_context) <= 1;
+}
+
+test "D7 final target row cannot borrow another slot for a plain decode batch" {
+    const expect = std.testing.expect;
+    for (0..9) |rem| {
+        try expect(lastTargetRow(rem, 65536) == (rem <= 1));
+        try expect(lastTargetRow(std.math.maxInt(usize), rem) == (rem <= 1));
+    }
+    try expect(!lastTargetRow(2, 2));
+}
+
 pub const Probe = struct {
     prompt_len: usize,
     emitted: usize = 0,
