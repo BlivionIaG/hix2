@@ -265,6 +265,76 @@ pub const HybriMoEDynamicSplitter = struct {
         const target = @round(@as(f64, @floatFromInt(cold_host_count)) * share);
         return @intFromFloat(std.math.clamp(target, 0.0, @as(f64, @floatFromInt(cold_host_count))));
     }
+
+    /// Hardware-agnostic auto-disable guard: returns true when host lacks sufficient
+    /// physical cores (`< 4`) or fast SIMD (`.scalar`) and the caller did not set an
+    /// explicit thread override.
+    pub fn shouldAutoDisable(avail_physical_cores: usize, is_scalar_isa: bool, explicit_threads: bool) bool {
+        if (explicit_threads) return false;
+        return avail_physical_cores < 4 or is_scalar_isa;
+    }
+
+    /// Closed-loop online EMA update using real overlapped GPU-vs-CPU layer wall times.
+    /// Shifts `last_cpu_fraction` smoothly toward equilibrium (`t_gpu_cold == t_cpu_cold`)
+    /// with zero host-specific constants. When `cpu_finished_after_gpu` is true (GPU wait
+    /// after CPU was negligible), applies a bounded downward step without fabricating GPU time.
+    pub fn observeOverlapBalance(
+        self: *HybriMoEDynamicSplitter,
+        cpu_ns: u64,
+        cpu_count: usize,
+        gpu_total_ns: u64,
+        gpu_count: usize,
+        cpu_finished_after_gpu: bool,
+    ) void {
+        if (cpu_count == 0 or cpu_ns == 0) return;
+        const a = std.math.clamp(self.ema_alpha, 0.01, 1.0);
+        const per_cpu = @as(f64, @floatFromInt(cpu_ns)) / @as(f64, @floatFromInt(cpu_count));
+        if (self.observations == 0) {
+            self.cpu_ns_per_expert = per_cpu;
+        } else {
+            self.cpu_ns_per_expert = (1.0 - a) * self.cpu_ns_per_expert + a * per_cpu;
+        }
+        if (gpu_count > 0 and gpu_total_ns > 0 and !cpu_finished_after_gpu) {
+            const per_gpu = @as(f64, @floatFromInt(gpu_total_ns)) / @as(f64, @floatFromInt(gpu_count));
+            if (self.observations == 0) {
+                self.gpu_ns_per_expert = per_gpu;
+            } else {
+                self.gpu_ns_per_expert = (1.0 - a) * self.gpu_ns_per_expert + a * per_gpu;
+            }
+            const eff_gpu = @max(1.0, self.gpu_ns_per_expert);
+            const eff_cpu = @max(1.0, self.cpu_ns_per_expert * self.cpu_contention_factor);
+            self.last_cpu_fraction = std.math.clamp(eff_gpu / (eff_gpu + eff_cpu), 0.0, 0.85);
+        } else if (cpu_finished_after_gpu) {
+            // CPU was the straggler: step CPU share down smoothly until GPU wait reappears.
+            self.last_cpu_fraction = std.math.clamp(self.last_cpu_fraction * (1.0 - a * 0.5), 0.0, 0.85);
+        }
+        self.observations += 1;
+    }
+
+    /// Returns true when repeated closed-loop observations show CPU contributes negligible value
+    /// (`f_cpu < 0.05` after warmup), signaling clean auto-disable back to GPU-only.
+    pub fn shouldAutoDisableFromObservations(self: *const HybriMoEDynamicSplitter, min_obs: u64) bool {
+        return self.observations >= min_obs and self.last_cpu_fraction < 0.05;
+    }
+
+    /// Neutral cold-start splitter (`f_cpu = 0.50`, zero host-specific constants).
+    pub fn initNeutral() HybriMoEDynamicSplitter {
+        return .{
+            .gpu_ns_per_expert = 100_000.0,
+            .cpu_ns_per_expert = 100_000.0,
+            .cpu_contention_factor = 1.0,
+            .ema_alpha = 0.25,
+            .last_cpu_fraction = 0.50,
+            .observations = 0,
+        };
+    }
+
+    /// Recommends CPU expert count directly from the current closed-loop `last_cpu_fraction`.
+    pub fn recommendClosedLoopCpuCount(self: *const HybriMoEDynamicSplitter, cold_host_count: usize) usize {
+        if (cold_host_count == 0 or self.last_cpu_fraction <= 0.0) return 0;
+        const target = @round(@as(f64, @floatFromInt(cold_host_count)) * self.last_cpu_fraction);
+        return @intFromFloat(std.math.clamp(target, 0.0, @as(f64, @floatFromInt(cold_host_count))));
+    }
 };
 
 /// Contention-adaptive dual-ended queue (`HybridExpertDeque`).
@@ -1108,4 +1178,45 @@ test "HybriMoEDynamicSplitter link/(link+k*R) auto-split calibration" {
     try std.testing.expectApproxEqAbs(@as(f64, 2.0), sp.cpu_contention_factor, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 230_000.0), sp.gpu_ns_per_expert, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f64, 57_500.0), sp.cpu_ns_per_expert, 1e-6);
+}
+
+test "HybriMoEDynamicSplitter closed-loop overlap convergence and auto-disable guards" {
+    const S = HybriMoEDynamicSplitter;
+
+    // Hardware auto-disable guard: too few cores or scalar ISA without explicit override.
+    try std.testing.expect(S.shouldAutoDisable(1, false, false));
+    try std.testing.expect(S.shouldAutoDisable(2, false, false));
+    try std.testing.expect(S.shouldAutoDisable(16, true, false));
+    try std.testing.expect(!S.shouldAutoDisable(16, false, false));
+    try std.testing.expect(!S.shouldAutoDisable(2, true, true));
+
+    // Fast CPU / slow PCIe (400 us/exp GPU vs 150 us/exp CPU -> converges near 400/550 = 0.727).
+    var fast_cpu = S.initNeutral();
+    for (0..30) |_| {
+        fast_cpu.observeOverlapBalance(150_000 * 10, 10, 400_000 * 10, 10, false);
+    }
+    try std.testing.expectApproxEqAbs(@as(f64, 400.0 / 550.0), fast_cpu.last_cpu_fraction, 0.01);
+    try std.testing.expect(!fast_cpu.shouldAutoDisableFromObservations(12));
+
+    // Slow CPU / fast PCIe (50 us/exp GPU vs 500 us/exp CPU -> converges near 50/550 = 0.091).
+    var slow_cpu = S.initNeutral();
+    for (0..30) |_| {
+        slow_cpu.observeOverlapBalance(500_000 * 10, 10, 50_000 * 10, 10, false);
+    }
+    try std.testing.expectApproxEqAbs(@as(f64, 50.0 / 550.0), slow_cpu.last_cpu_fraction, 0.01);
+
+    // Very slow CPU / fast PCIe (50 us/exp GPU vs 2000 us/exp CPU -> auto-disables < 0.05).
+    var tiny_cpu = S.initNeutral();
+    for (0..30) |_| {
+        tiny_cpu.observeOverlapBalance(2_000_000 * 10, 10, 50_000 * 10, 10, false);
+    }
+    try std.testing.expect(tiny_cpu.shouldAutoDisableFromObservations(12));
+
+    // CPU straggler (finished after GPU) smoothly reduces share from 0.50 downward.
+    var strag = S.initNeutral();
+    for (0..10) |_| {
+        strag.observeOverlapBalance(800_000 * 10, 10, 0, 10, true);
+    }
+    try std.testing.expect(strag.last_cpu_fraction < 0.30);
+    try std.testing.expect(strag.recommendClosedLoopCpuCount(20) < 6);
 }

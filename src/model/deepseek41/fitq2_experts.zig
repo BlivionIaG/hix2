@@ -868,6 +868,10 @@ pub const Bank = struct {
     loan_cache_layer: u32 = 0,
     packed_loan: ?PackedLoan = null,
     loan_hot_ids: [abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS]u32 = @splat(abi.HIX2_MOE_SKIP_EID),
+    /// Optional host-side `local_id -> pager page_idx` table (populated only when `cpuTailEnabled()`).
+    host_page_ids: []const u32 = &.{},
+    /// Optional 4-byte-aligned host copy of uniform layer `w13.sign_in` bits (populated only when `cpuTailEnabled()`).
+    gate_up_sign_host: []align(4) const u8 = &.{},
 
     pub fn staged(self: Bank) Bank {
         var bank = self;
@@ -875,7 +879,20 @@ pub const Bank = struct {
         bank.down_descs_va = self.stage_down_descs_va;
         return bank;
     }
+
+    pub fn deinitCpuTailHostMeta(self: *Bank, allocator: std.mem.Allocator) void {
+        if (self.host_page_ids.len > 0) allocator.free(self.host_page_ids);
+        if (self.gate_up_sign_host.len > 0) allocator.free(self.gate_up_sign_host);
+        self.host_page_ids = &.{};
+        self.gate_up_sign_host = &.{};
+    }
 };
+
+/// Reuses existing `HIX2_CPU_TAIL` knob (zero new env vars). Opt-in default OFF until qualified.
+pub fn cpuTailEnabled() bool {
+    const raw = util.env.getSlice("HIX2_CPU_TAIL") orelse return false;
+    return std.mem.eql(u8, raw, "1") or std.ascii.eqlIgnoreCase(raw, "true");
+}
 
 fn useGroupedPrefill(value: ?[]const u8, world: usize, all_gfx1030: bool) bool {
     const mode = value orelse "auto";
@@ -2207,8 +2224,19 @@ pub const LayerPlan = struct {
         if (cold_pages.len != 0) @memset(cold_pages, .{ .va = 0, .bytes = 0, .pad = 0 });
         var host_experts: u32 = 0;
         var hot_ids: [abi.HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS]u32 = @splat(abi.HIX2_MOE_SKIP_EID);
+        const want_cpu_meta = cpuTailEnabled();
+        const host_page_ids: []u32 = if (want_cpu_meta) try self.allocator.alloc(u32, self.experts.len) else &.{};
+        errdefer if (host_page_ids.len > 0) self.allocator.free(host_page_ids);
+        if (host_page_ids.len > 0) @memset(host_page_ids, 0);
+        const gate_up_sign_host: []align(4) u8 = if (want_cpu_meta and first_sign.len > 0) blk: {
+            const buf = try self.allocator.alignedAlloc(u8, .@"4", first_sign.len);
+            @memcpy(buf, first_sign);
+            break :blk buf;
+        } else &.{};
+        errdefer if (gate_up_sign_host.len > 0) self.allocator.free(gate_up_sign_host);
         for (self.experts, 0..) |expert, page_idx| {
             const page_id: u32 = @intCast(page_idx);
+            if (host_page_ids.len > 0) host_page_ids[expert.local_id] = page_id;
             const address = pager.getExpertActiveSlotVa(layer_idx, page_id) orelse host: {
                 if (host_experts < hot_ids.len) hot_ids[host_experts] = expert.local_id;
                 host_experts += 1;
@@ -2263,6 +2291,8 @@ pub const LayerPlan = struct {
             .host_experts = host_experts,
             .loan_cache_layer = @intCast(layer_idx),
             .loan_hot_ids = hot_ids,
+            .host_page_ids = host_page_ids,
+            .gate_up_sign_host = gate_up_sign_host,
         };
     }
 

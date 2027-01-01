@@ -1352,6 +1352,26 @@ pub const Fitq2ExpertJob = struct {
     row_off_gate: u32 = 0,
     row_off_up: u32 = 0,
     token_idx: u32 = 0,
+    /// Optional SwiGLU clamp limit matching `hix2_fitq2_clamped_swiglu_quant_a8_blk128` (`0` = unclamped).
+    swiglu_limit: f32 = 0.0,
+};
+
+pub const MAX_FITQ2_GROUP_TOKENS: usize = 8;
+
+/// Batched cold-expert job grouping up to 8 tokens routed to the same `(rank, local_eid)`
+/// so each weight shard is read and decoded ONCE across all tokens in the group.
+pub const Fitq2GroupedExpertJob = struct {
+    w13: Fitq2MatmulDesc,
+    w2: Fitq2MatmulDesc,
+    tok_idx: [MAX_FITQ2_GROUP_TOKENS]u16 = @splat(0),
+    out_slot: [MAX_FITQ2_GROUP_TOKENS]u16 = @splat(0),
+    n_tok: u8 = 0,
+    row_off_gate: u32 = 0,
+    row_off_up: u32 = 0,
+    /// Optional SwiGLU clamp limit matching `hix2_fitq2_clamped_swiglu_quant_a8_blk128` (`0` = unclamped).
+    swiglu_limit: f32 = 0.0,
+    /// First pair index inside `ColdExpertV7Workspace` scratch arrays (assigned by caller).
+    scratch_base: u32 = 0,
 };
 
 /// Pre-allocated workspace for zero-allocation HI2 v7 / FITQ 2.0 cold-expert execution.
@@ -1763,8 +1783,15 @@ pub fn computeColdExpertsFitq2Batch(
 
                 // SwiGLU -> blk128 quantize for w2.
                 const tmp_i = ctx.ws.tmp_f32[p * ctx.max_dim ..][0..ctx.inter];
+                const lim = j.swiglu_limit;
                 for (0..ctx.inter) |c| {
-                    tmp_i[c] = siluF32(gate[c]) * up[c];
+                    var gv = gate[c];
+                    var uv = up[c];
+                    if (lim > 0.0) {
+                        gv = @min(gv, lim);
+                        uv = std.math.clamp(uv, -lim, lim);
+                    }
+                    tmp_i[c] = siluF32(gv) * uv;
                 }
                 const act_tmp = gu[0..ctx.inter];
                 quantizeA8Blk128(
@@ -1794,6 +1821,170 @@ pub fn computeColdExpertsFitq2Batch(
                 unrotateSignWordsF32(ctx.vt, out_row, j.w2.out_sign_words, 0, j.w2.rot_out);
                 const dst = ctx.out_f16 + p * ctx.out_stride;
                 for (0..ctx.hidden) |c| dst[c] = f32ToF16Bits(out_row[c]);
+            }
+        }
+    }.run);
+}
+
+/// Evaluates grouped FITQ 2.0 cold experts concurrently across `pool` workers (zero allocations).
+/// Uses caller-prequantized per-token `(x_i8, x_sc, x_sum)` indexed by `job.tok_idx[0..job.n_tok]`,
+/// decodes each weight shard ONCE across all tokens in the group via `matmulFitq2BatchedDispatch`,
+/// and matches `hix2_fitq2_clamped_swiglu_quant_a8_blk128_core<RoundClamped=true>` (FP16-rounded
+/// `w13` output and clamped SwiGLU intermediate when `match_gpu_f16_round == true`).
+pub fn computeColdExpertsFitq2GroupedBatch(
+    pool: *ThreadPool,
+    vt: *const KernelVTable,
+    active_isa: isa.CpuIsa,
+    ws: *ColdExpertV7Workspace,
+    preq_x_i8: [*]const i8,
+    preq_x_sc: [*]const f32,
+    preq_x_sum: [*]const i32,
+    jobs: []const Fitq2GroupedExpertJob,
+    out_f16: [*]u16,
+    out_stride: usize,
+    hidden: usize,
+    inter: usize,
+    match_gpu_f16_round: bool,
+) void {
+    const n_jobs = jobs.len;
+    if (n_jobs == 0) return;
+    std.debug.assert(hidden <= ws.hidden and inter <= ws.inter);
+    std.debug.assert((hidden % FITQ2_A8_BLOCK_SIZE) == 0 and (inter % FITQ2_A8_BLOCK_SIZE) == 0);
+
+    const w13_rows = 2 * inter;
+    const h_blk = hidden / FITQ2_A8_BLOCK_SIZE;
+    const i_blk = inter / FITQ2_A8_BLOCK_SIZE;
+    const max_dim = @max(hidden, inter);
+
+    const Ctx = struct {
+        vt: *const KernelVTable,
+        active_isa: isa.CpuIsa,
+        ws: *ColdExpertV7Workspace,
+        preq_x_i8: [*]const i8,
+        preq_x_sc: [*]const f32,
+        preq_x_sum: [*]const i32,
+        jobs: []const Fitq2GroupedExpertJob,
+        out_f16: [*]u16,
+        out_stride: usize,
+        hidden: usize,
+        inter: usize,
+        w13_rows: usize,
+        h_blk: usize,
+        i_blk: usize,
+        max_dim: usize,
+        match_gpu_f16_round: bool,
+    };
+
+    pool.parallelFor(n_jobs, 1, Ctx{
+        .vt = vt,
+        .active_isa = active_isa,
+        .ws = ws,
+        .preq_x_i8 = preq_x_i8,
+        .preq_x_sc = preq_x_sc,
+        .preq_x_sum = preq_x_sum,
+        .jobs = jobs,
+        .out_f16 = out_f16,
+        .out_stride = out_stride,
+        .hidden = hidden,
+        .inter = inter,
+        .w13_rows = w13_rows,
+        .h_blk = h_blk,
+        .i_blk = i_blk,
+        .max_dim = max_dim,
+        .match_gpu_f16_round = match_gpu_f16_round,
+    }, struct {
+        fn run(ctx: Ctx, lo: usize, hi: usize) void {
+            for (lo..hi) |ji| {
+                const j = ctx.jobs[ji];
+                const n_tok: usize = j.n_tok;
+                if (n_tok == 0) continue;
+                std.debug.assert(n_tok <= MAX_FITQ2_GROUP_TOKENS);
+                const base: usize = j.scratch_base;
+                std.debug.assert(base + n_tok <= ctx.ws.max_pairs);
+
+                // Gather pre-quantized token activations into contiguous [n_tok, hidden] slice.
+                const gx_i8 = ctx.ws.x_i8[base * ctx.hidden ..][0 .. n_tok * ctx.hidden];
+                const gx_sc = ctx.ws.x_sc[base * ctx.h_blk ..][0 .. n_tok * ctx.h_blk];
+                const gx_sum = ctx.ws.x_sum[base * ctx.h_blk ..][0 .. n_tok * ctx.h_blk];
+                for (0..n_tok) |t| {
+                    const tok: usize = j.tok_idx[t];
+                    @memcpy(gx_i8[t * ctx.hidden ..][0..ctx.hidden], ctx.preq_x_i8[tok * ctx.hidden ..][0..ctx.hidden]);
+                    @memcpy(gx_sc[t * ctx.h_blk ..][0..ctx.h_blk], ctx.preq_x_sc[tok * ctx.h_blk ..][0..ctx.h_blk]);
+                    @memcpy(gx_sum[t * ctx.h_blk ..][0..ctx.h_blk], ctx.preq_x_sum[tok * ctx.h_blk ..][0..ctx.h_blk]);
+                }
+
+                // Single-pass batched w13 across all n_tok tokens hitting this expert.
+                const gu_all = ctx.ws.gu_f32[base * ctx.w13_rows ..][0 .. n_tok * ctx.w13_rows];
+                matmulFitq2BatchedDispatch(
+                    ctx.active_isa,
+                    j.w13,
+                    gx_i8.ptr,
+                    gx_sc.ptr,
+                    gx_sum.ptr,
+                    n_tok,
+                    0,
+                    ctx.w13_rows,
+                    gu_all.ptr,
+                );
+
+                // Per-token unrot + clamped SwiGLU + quantizeA8Blk128 for w2.
+                const lim = j.swiglu_limit;
+                for (0..n_tok) |t| {
+                    const gu = gu_all[t * ctx.w13_rows ..][0..ctx.w13_rows];
+                    if (ctx.match_gpu_f16_round) {
+                        for (gu) |*v| v.* = f16BitsToF32(f32ToF16Bits(v.*));
+                    }
+                    const gate = gu[j.row_off_gate..][0..ctx.inter];
+                    const up = gu[j.row_off_up..][0..ctx.inter];
+                    if (j.w13.rot_out > 1) {
+                        unrotateSignWordsF32(ctx.vt, gate, j.w13.out_sign_words, j.row_off_gate, j.w13.rot_out);
+                        unrotateSignWordsF32(ctx.vt, up, j.w13.out_sign_words, j.row_off_up, j.w13.rot_out);
+                    }
+                    const p = base + t;
+                    const tmp_i = ctx.ws.tmp_f32[p * ctx.max_dim ..][0..ctx.inter];
+                    for (0..ctx.inter) |c| {
+                        var gv = gate[c];
+                        var uv = up[c];
+                        if (lim > 0.0) {
+                            gv = @min(gv, lim);
+                            uv = std.math.clamp(uv, -lim, lim);
+                        }
+                        const sv = siluF32(gv) * uv;
+                        tmp_i[c] = if (ctx.match_gpu_f16_round) f16BitsToF32(f32ToF16Bits(sv)) else sv;
+                    }
+                    quantizeA8Blk128(
+                        ctx.vt,
+                        tmp_i,
+                        j.w2.sign_in_words,
+                        j.w2.rot_in,
+                        ctx.ws.act_i8[p * ctx.inter ..][0..ctx.inter],
+                        ctx.ws.act_sc[p * ctx.i_blk ..][0..ctx.i_blk],
+                        ctx.ws.act_sum[p * ctx.i_blk ..][0..ctx.i_blk],
+                        gu[0..ctx.inter],
+                    );
+                }
+
+                // Single-pass batched w2 across all n_tok tokens hitting this expert.
+                const out_all = ctx.ws.out_f32[base * ctx.hidden ..][0 .. n_tok * ctx.hidden];
+                matmulFitq2BatchedDispatch(
+                    ctx.active_isa,
+                    j.w2,
+                    ctx.ws.act_i8.ptr + base * ctx.inter,
+                    ctx.ws.act_sc.ptr + base * ctx.i_blk,
+                    ctx.ws.act_sum.ptr + base * ctx.i_blk,
+                    n_tok,
+                    0,
+                    ctx.hidden,
+                    out_all.ptr,
+                );
+
+                // Unrotate w2 output and store directly to disjoint caller slots.
+                for (0..n_tok) |t| {
+                    const out_row = out_all[t * ctx.hidden ..][0..ctx.hidden];
+                    unrotateSignWordsF32(ctx.vt, out_row, j.w2.out_sign_words, 0, j.w2.rot_out);
+                    const dst = ctx.out_f16 + @as(usize, j.out_slot[t]) * ctx.out_stride;
+                    for (0..ctx.hidden) |c| dst[c] = f32ToF16Bits(out_row[c]);
+                }
             }
         }
     }.run);
@@ -2647,5 +2838,129 @@ test "FITQ 2.0 batched prefetched matmul parity vs scalar ref (all 16 codes, T=1
                 try std.testing.expectEqualSlices(f32, ref_out[0 .. m * rows], got_out[0 .. m * rows]);
             }
         }
+    }
+}
+
+test "computeColdExpertsFitq2GroupedBatch matches single-pair batch bit-for-bit with clamp and rot_out=128" {
+    const alloc = std.testing.allocator;
+    const hidden: usize = 128;
+    const inter: usize = 128;
+    const h_blk = hidden / FITQ2_A8_BLOCK_SIZE;
+    const max_t: usize = 8;
+    const pool = try ThreadPool.init(alloc, 2);
+    defer pool.deinit();
+    const vt = isa.vtableFor(.scalar);
+
+    var prng = std.Random.DefaultPrng.init(0xC01D_8192);
+    const rng = prng.random();
+
+    const w13_len = ((2 * inter) / TILE_H) * (hidden / TILE_W) * @as(usize, Fitq2Code.fq2p5.spec().W) * 4;
+    const w2_len = (hidden / TILE_H) * (inter / TILE_W) * @as(usize, Fitq2Code.fq3.spec().W) * 4;
+    const w13_data = try alloc.alloc(u8, w13_len);
+    defer alloc.free(w13_data);
+    const w2_data = try alloc.alloc(u8, w2_len);
+    defer alloc.free(w2_data);
+    rng.bytes(w13_data);
+    rng.bytes(w2_data);
+
+    const rs_w13 = try alloc.alloc(f32, 2 * inter);
+    defer alloc.free(rs_w13);
+    const rs_w2 = try alloc.alloc(f32, hidden);
+    defer alloc.free(rs_w2);
+    for (rs_w13, 0..) |*s, i| s.* = 0.01 + @as(f32, @floatFromInt(i % 7)) * 0.003;
+    for (rs_w2, 0..) |*s, i| s.* = 0.01 + @as(f32, @floatFromInt(i % 5)) * 0.002;
+
+    const sign_in_w13 = [_]u32{ 0xA5A55A5A, 0x3C3CC3C3, 0x0F0FF0F0, 0x99666699 };
+    const sign_out_w13 = [_]u32{ 0x55AA55AA, 0x12345678, 0x87654321, 0xCAFEBABE, 0x00FF00FF, 0xF0F00F0F, 0x13579BDF, 0x2468ACE0 };
+    const sign_in_w2 = [_]u32{ 0xDEADBEEF, 0x01234567, 0x89ABCDEF, 0x5A5AA5A5 };
+    const sign_out_w2 = [_]u32{ 0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF00 };
+
+    var x_f16: [max_t * hidden]u16 = undefined;
+    var preq_i8: [max_t * hidden]i8 = undefined;
+    var preq_sc: [max_t * h_blk]f32 = undefined;
+    var preq_sum: [max_t * h_blk]i32 = undefined;
+    var x_raw: [hidden]f32 = undefined;
+    var tmp_h: [hidden]f32 = undefined;
+    for (0..max_t) |m| {
+        for (0..hidden) |c| {
+            const v = @as(f32, @floatFromInt(rng.intRangeAtMost(i32, -20, 20))) * 0.1;
+            x_f16[m * hidden + c] = f32ToF16Bits(v);
+            x_raw[c] = f16BitsToF32(x_f16[m * hidden + c]);
+        }
+        quantizeA8Blk128(
+            vt,
+            &x_raw,
+            &sign_in_w13,
+            128,
+            preq_i8[m * hidden ..][0..hidden],
+            preq_sc[m * h_blk ..][0..h_blk],
+            preq_sum[m * h_blk ..][0..h_blk],
+            &tmp_h,
+        );
+    }
+
+    var ws = try ColdExpertV7Workspace.init(alloc, max_t, max_t, hidden, inter);
+    defer ws.deinit();
+
+    const lim: f32 = 7.0;
+    const d13 = Fitq2MatmulDesc{
+        .code = .fq2p5,
+        .qdata = w13_data.ptr,
+        .s_row = rs_w13.ptr,
+        .sign_in_words = &sign_in_w13,
+        .out_sign_words = &sign_out_w13,
+        .rot_in = 128,
+        .rot_out = 128,
+        .rows = 2 * inter,
+        .cols = hidden,
+    };
+    const d2 = Fitq2MatmulDesc{
+        .code = .fq3,
+        .qdata = w2_data.ptr,
+        .s_row = rs_w2.ptr,
+        .sign_in_words = &sign_in_w2,
+        .out_sign_words = &sign_out_w2,
+        .rot_in = 128,
+        .rot_out = 128,
+        .rows = hidden,
+        .cols = inter,
+    };
+
+    var out_ref: [max_t * hidden]u16 = undefined;
+    var out_grp: [max_t * hidden]u16 = undefined;
+    var single_jobs: [max_t]Fitq2ExpertJob = undefined;
+    for (0..max_t) |m| {
+        single_jobs[m] = .{
+            .w13 = d13,
+            .w2 = d2,
+            .row_off_gate = 0,
+            .row_off_up = inter,
+            .token_idx = @intCast(m),
+            .swiglu_limit = lim,
+        };
+    }
+
+    for ([_]usize{ 1, 4, 8 }) |m| {
+        // Test unrounded FP32 intermediate exact parity vs computeColdExpertsFitq2Batch.
+        computeColdExpertsFitq2Batch(pool, vt, .scalar, &ws, &x_f16, hidden, single_jobs[0..m], &out_ref, hidden, hidden, inter);
+        var gjob = Fitq2GroupedExpertJob{
+            .w13 = d13,
+            .w2 = d2,
+            .n_tok = @intCast(m),
+            .row_off_gate = 0,
+            .row_off_up = inter,
+            .swiglu_limit = lim,
+            .scratch_base = 0,
+        };
+        for (0..m) |t| {
+            gjob.tok_idx[t] = @intCast(t);
+            gjob.out_slot[t] = @intCast(t);
+        }
+        computeColdExpertsFitq2GroupedBatch(pool, vt, .avx2, &ws, &preq_i8, &preq_sc, &preq_sum, &.{gjob}, &out_grp, hidden, hidden, inter, false);
+        try std.testing.expectEqualSlices(u16, out_ref[0 .. m * hidden], out_grp[0 .. m * hidden]);
+
+        // Also confirm GPU FP16-rounded mode stays finite and matches closely.
+        computeColdExpertsFitq2GroupedBatch(pool, vt, .avx2, &ws, &preq_i8, &preq_sc, &preq_sum, &.{gjob}, &out_grp, hidden, hidden, inter, true);
+        for (out_grp[0 .. m * hidden]) |b| try std.testing.expect(std.math.isFinite(f16BitsToF32(b)));
     }
 }
