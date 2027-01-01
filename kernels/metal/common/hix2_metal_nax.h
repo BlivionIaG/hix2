@@ -476,7 +476,11 @@ struct alignas(16) NaxFa32x32D128Smem {
 }; // Total = 22,912 B (< 32 KiB)
 static_assert(sizeof(NaxFa32x32D128Smem) <= kNaxMaxThreadgroupBytes, "NaxFa32x32D128Smem TG budget");
 
-template <uint32_t SG, typename KvLoader, typename PvCT>
+struct NaxNoBias {
+    inline float operator()(uint32_t, uint32_t) const { return 0.0f; }
+};
+
+template <uint32_t SG, typename KvLoader, typename PvCT, typename ScoreBiasFn = NaxNoBias>
 static inline void nax_fa_32x32_d128_loop(
     uint32_t c0,
     uint32_t c1,
@@ -497,7 +501,8 @@ static inline void nax_fa_32x32_d128_loop(
     thread float (&m_cur)[32u / SG],
     thread float (&l_cur)[32u / SG],
     thread PvCT& pv_cT,
-    thread const uint8_t (&pv_lm)[(32u * 128u) / (SG * 32u)]) {
+    thread const uint8_t (&pv_lm)[(32u * 128u) / (SG * 32u)],
+    ScoreBiasFn score_bias_fn = NaxNoBias{}) {
     constexpr uint32_t ROWS_PER_WAVE = 32u / SG;
     constexpr uint16_t PV_CAP = (32u * 128u) / (SG * 32u);
     const uint32_t wave = tid >> 5;
@@ -550,7 +555,8 @@ static inline void nax_fa_32x32_d128_loop(
             float sv[ROWS_PER_WAVE], mnew[ROWS_PER_WAVE], al[ROWS_PER_WAVE];
             #pragma unroll
             for (uint32_t g = 0u; g < ROWS_PER_WAVE; ++g) {
-                sv[g] = tg_s[(wave * ROWS_PER_WAVE + g) * 32u + lane] * scale_log2;
+                const uint32_t r = wave * ROWS_PER_WAVE + g;
+                sv[g] = fma(tg_s[r * 32u + lane], scale_log2, score_bias_fn(r, k0 + lane));
             }
             #pragma unroll
             for (uint32_t g = 0u; g < ROWS_PER_WAVE; ++g) {
@@ -575,7 +581,7 @@ static inline void nax_fa_32x32_d128_loop(
                 const uint32_t pos = start_pos + tok;
                 const uint32_t row_lo = (window != 0u && pos + 1u > window) ? (pos + 1u - window) : 0u;
                 const bool vld = (r < active_rows) && (tok < m_tokens) && (lane < tile_len) && (kp_l <= pos) && (kp_l >= row_lo);
-                const float sv = vld ? (tg_s[r * 32u + lane] * scale_log2) : -INFINITY;
+                const float sv = vld ? fma(tg_s[r * 32u + lane], scale_log2, score_bias_fn(r, kp_l)) : -INFINITY;
                 const float m_new = fmax(m_cur[g], simd_max(sv));
                 const bool live = (m_new != -INFINITY);
                 const float alpha = live ? exp2(m_cur[g] - m_new) : 1.0f;
