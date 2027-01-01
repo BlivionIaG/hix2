@@ -20,7 +20,7 @@ void hix2_hy41_ihc_pre_mix(Hix2Hy41IhcArgs a) {
     const uint32_t lane = tid & 31u;
     const uint32_t flat_dim = a.hc_mult * a.hidden;
 
-    __shared__ float s_red[8];
+    __shared__ float s_red[9][8];
     __shared__ float s_inv_rms;
     __shared__ float s_pre[8];
 
@@ -73,43 +73,47 @@ void hix2_hy41_ihc_pre_mix(Hix2Hy41IhcArgs a) {
         }
 
         const float w_sq = hix2_kir::wave_sum_f32(sq);
-        if (lane == 0u) s_red[wave] = w_sq;
-        __syncthreads();
-        if (tid == 0u) {
-            float tot = 0.0f;
-            #pragma unroll
-            for (uint32_t w = 0u; w < 8u; ++w) tot += s_red[w];
-            s_inv_rms = rsqrtf(tot / static_cast<float>(flat_dim) + a.rms_eps);
+        const float wd0 = hix2_kir::wave_sum_f32(d0);
+        const float wd1 = hix2_kir::wave_sum_f32(d1);
+        const float wd2 = hix2_kir::wave_sum_f32(d2);
+        const float wd3 = hix2_kir::wave_sum_f32(d3);
+        const float wd4 = hix2_kir::wave_sum_f32(d4);
+        const float wd5 = hix2_kir::wave_sum_f32(d5);
+        const float wd6 = hix2_kir::wave_sum_f32(d6);
+        const float wd7 = hix2_kir::wave_sum_f32(d7);
+        if (lane == 0u) {
+            s_red[0][wave] = w_sq;
+            s_red[1][wave] = wd0;
+            s_red[2][wave] = wd1;
+            s_red[3][wave] = wd2;
+            s_red[4][wave] = wd3;
+            s_red[5][wave] = wd4;
+            s_red[6][wave] = wd5;
+            s_red[7][wave] = wd6;
+            s_red[8][wave] = wd7;
         }
         __syncthreads();
-
-        const float inv_rms = s_inv_rms;
-        auto finish_row = [&](uint32_t r, float d_val) {
-            const float wd = hix2_kir::wave_sum_f32(d_val);
-            if (lane == 0u) s_red[wave] = wd;
-            __syncthreads();
-            if (tid == 0u) {
+        if (tid == 0u) {
+            float tot_sq = 0.0f;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 8u; ++w) tot_sq += s_red[0][w];
+            const float inv_rms = rsqrtf(tot_sq / static_cast<float>(flat_dim) + a.rms_eps);
+            const float sc0 = scale[0];
+            const float sc1 = scale[1];
+            G_PTR(float) post_out = reinterpret_cast<G_PTR(float)>(a.post_f32_va) + static_cast<uint64_t>(m) * a.hc_mult;
+            for (uint32_t r = 0u; r < n_mix; ++r) {
                 float tot = 0.0f;
                 #pragma unroll
-                for (uint32_t w = 0u; w < 8u; ++w) tot += s_red[w];
+                for (uint32_t w = 0u; w < 8u; ++w) tot += s_red[r + 1u][w];
                 const float dot = tot * inv_rms;
                 if (r < a.hc_mult) {
-                    s_pre[r] = hix2_kir::sigmoid_f32(dot * scale[0] + base[r]) + a.hc_eps;
+                    s_pre[r] = hix2_kir::sigmoid_f32(dot * sc0 + base[r]) + a.hc_eps;
                 } else {
-                    const float pv = a.hc_magnitude * hix2_kir::sigmoid_f32(dot * scale[1] + base[r]) + a.hc_eps;
-                    reinterpret_cast<G_PTR(float)>(a.post_f32_va)[static_cast<uint64_t>(m) * a.hc_mult + (r - a.hc_mult)] = pv;
+                    post_out[r - a.hc_mult] = a.hc_magnitude * hix2_kir::sigmoid_f32(dot * sc1 + base[r]) + a.hc_eps;
                 }
             }
-            __syncthreads();
-        };
-        if (0u < n_mix) finish_row(0u, d0);
-        if (1u < n_mix) finish_row(1u, d1);
-        if (2u < n_mix) finish_row(2u, d2);
-        if (3u < n_mix) finish_row(3u, d3);
-        if (4u < n_mix) finish_row(4u, d4);
-        if (5u < n_mix) finish_row(5u, d5);
-        if (6u < n_mix) finish_row(6u, d6);
-        if (7u < n_mix) finish_row(7u, d7);
+        }
+        __syncthreads();
 
         // Vectorized weighted stream sum -> out[m, hidden].
         const uint32_t hid_v8 = a.hidden >> 3;
@@ -143,12 +147,12 @@ void hix2_hy41_ihc_pre_mix(Hix2Hy41IhcArgs a) {
         sq = fmaf(v, v, sq);
     }
     const float w_sq = hix2_kir::wave_sum_f32(sq);
-    if (lane == 0u) s_red[wave] = w_sq;
+    if (lane == 0u) s_red[0][wave] = w_sq;
     __syncthreads();
     if (tid == 0u) {
         float tot = 0.0f;
         #pragma unroll
-        for (uint32_t w = 0u; w < 8u; ++w) tot += s_red[w];
+        for (uint32_t w = 0u; w < 8u; ++w) tot += s_red[0][w];
         s_inv_rms = rsqrtf(tot / static_cast<float>(flat_dim) + a.rms_eps);
     }
     __syncthreads();
@@ -289,5 +293,115 @@ void hix2_hy41_ihc_head_collapse(Hix2Hy41IhcArgs a) {
             acc = fmaf(s_pre[c], hix2_kir::f16_bits_to_f32(st[static_cast<uint64_t>(c) * a.hidden + d]), acc);
         }
         out[d] = hix2_kir::f32_to_f16_bits_rn(acc);
+    }
+}
+
+// Fused RMSNorm(sub_out, ln_w_bf16) + iHC post-add into streams (zero ABI change).
+// Reuses Hix2Hy41IhcArgs: out_va = FP16 sub_out[m, hidden], fn_f32_va = BF16 ln_w[hidden],
+// streams_va = FP16 streams[m, hc_mult, hidden], post_f32_va = FP32 post[m, hc_mult].
+// Grid: (m_tokens, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_hy41_rmsnorm_ihc_post_add(Hix2Hy41IhcArgs a) {
+    const uint32_t m = static_cast<uint32_t>(blockIdx.x);
+    if (m >= a.m_tokens) return;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    __shared__ float s_red[8];
+    __shared__ float s_inv_rms;
+
+    G_CPTR(float) post = reinterpret_cast<G_CPTR(float)>(a.post_f32_va) + static_cast<uint64_t>(m) * a.hc_mult;
+    if (((a.hidden & 7u) == 0u) && (((a.out_va | a.fn_f32_va | a.streams_va) & 15ull) == 0ull)) {
+        const uint32_t hid_v8 = a.hidden >> 3;
+        G_CPTR(uint4) sub_v = reinterpret_cast<G_CPTR(uint4)>(a.out_va) + static_cast<uint64_t>(m) * hid_v8;
+        G_CPTR(uint4) lnw_v = reinterpret_cast<G_CPTR(uint4)>(a.fn_f32_va);
+        G_PTR(uint4) st_v = reinterpret_cast<G_PTR(uint4)>(a.streams_va) +
+            static_cast<uint64_t>(m) * a.hc_mult * hid_v8;
+
+        float sq = 0.0f;
+        for (uint32_t i = tid; i < hid_v8; i += 256u) {
+            const uint4 sv = sub_v[i];
+            const uint32_t sw[4] = { sv.x, sv.y, sv.z, sv.w };
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const float v0 = hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(sw[k] & 0xFFFFu));
+                const float v1 = hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(sw[k] >> 16));
+                sq = fmaf(v0, v0, sq);
+                sq = fmaf(v1, v1, sq);
+            }
+        }
+        const float w_sq = hix2_kir::wave_sum_f32(sq);
+        if (lane == 0u) s_red[wave] = w_sq;
+        __syncthreads();
+        if (tid == 0u) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 8u; ++w) tot += s_red[w];
+            s_inv_rms = rsqrtf(tot / static_cast<float>(a.hidden) + a.rms_eps);
+        }
+        __syncthreads();
+
+        const float inv_rms = s_inv_rms;
+        for (uint32_t i = tid; i < hid_v8; i += 256u) {
+            const uint4 sv = sub_v[i];
+            const uint4 wv = lnw_v[i];
+            const uint32_t sw[4] = { sv.x, sv.y, sv.z, sv.w };
+            const uint32_t ww[4] = { wv.x, wv.y, wv.z, wv.w };
+            float sf[8];
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const float x0 = hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(sw[k] & 0xFFFFu));
+                const float x1 = hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(sw[k] >> 16));
+                const float g0 = hix2_bf16_bits2f(static_cast<uint16_t>(ww[k] & 0xFFFFu));
+                const float g1 = hix2_bf16_bits2f(static_cast<uint16_t>(ww[k] >> 16));
+                sf[2u * k + 0u] = x0 * inv_rms * g0;
+                sf[2u * k + 1u] = x1 * inv_rms * g1;
+            }
+            for (uint32_t c = 0u; c < a.hc_mult; ++c) {
+                const float pc = post[c];
+                const uint64_t idx = static_cast<uint64_t>(c) * hid_v8 + i;
+                const uint4 rq = st_v[idx];
+                const uint32_t rw[4] = { rq.x, rq.y, rq.z, rq.w };
+                uint32_t ow[4];
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const float r0 = hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(rw[k] & 0xFFFFu));
+                    const float r1 = hix2_kir::f16_bits_to_f32(static_cast<uint16_t>(rw[k] >> 16));
+                    ow[k] = hix2_kir::pack_h2_bits_rn(fmaf(pc, sf[2u * k + 0u], r0), fmaf(pc, sf[2u * k + 1u], r1));
+                }
+                st_v[idx] = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+            }
+        }
+        return;
+    }
+
+    G_CPTR(uint16_t) sub = reinterpret_cast<G_CPTR(uint16_t)>(a.out_va) + static_cast<uint64_t>(m) * a.hidden;
+    G_CPTR(uint16_t) lnw = reinterpret_cast<G_CPTR(uint16_t)>(a.fn_f32_va);
+    G_PTR(uint16_t) st = reinterpret_cast<G_PTR(uint16_t)>(a.streams_va) +
+        static_cast<uint64_t>(m) * a.hc_mult * a.hidden;
+    float sq = 0.0f;
+    for (uint32_t d = tid; d < a.hidden; d += 256u) {
+        const float v = hix2_kir::f16_bits_to_f32(sub[d]);
+        sq = fmaf(v, v, sq);
+    }
+    const float w_sq = hix2_kir::wave_sum_f32(sq);
+    if (lane == 0u) s_red[wave] = w_sq;
+    __syncthreads();
+    if (tid == 0u) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) tot += s_red[w];
+        s_inv_rms = rsqrtf(tot / static_cast<float>(a.hidden) + a.rms_eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_inv_rms;
+    for (uint32_t d = tid; d < a.hidden; d += 256u) {
+        const float sf = hix2_kir::f16_bits_to_f32(sub[d]) * inv_rms * hix2_bf16_bits2f(lnw[d]);
+        for (uint32_t c = 0u; c < a.hc_mult; ++c) {
+            const uint64_t idx = static_cast<uint64_t>(c) * a.hidden + d;
+            const float res = hix2_kir::f16_bits_to_f32(st[idx]);
+            st[idx] = hix2_kir::f32_to_f16_bits_rn(fmaf(post[c], sf, res));
+        }
     }
 }

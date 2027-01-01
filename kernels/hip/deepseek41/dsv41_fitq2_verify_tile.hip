@@ -150,3 +150,8 @@ extern "C" __global__ __launch_bounds__(128, 4)
 void hix2_ds41_sk4_groups_lo(Hix2FitqGemvA8GroupedArgs args) {
     hix2_kir::ds41_verify_groups_lo<true>(args);
 }
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void hix2_ds41_sk4_groups_hi(Hix2FitqGemvA8GroupedArgs args) {
+    hix2_kir::ds41_verify_groups_v4<hix2_kir::kFitq2V4HiId, true>(args);
+}

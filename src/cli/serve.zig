@@ -3048,7 +3048,11 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
     }
 
     const max_seq: u32 = @intCast(opts.max_seq_len_opt orelse @as(usize, 262_144));
-    const max_chunk: u32 = @intCast(opts.prefill_chunk_opt orelse @as(usize, 2048));
+    const hy_fitq2 = @import("../model/hy41/fitq2.zig");
+    const is_fitq2_hy41 = hy_fitq2.isFitq2Dir(opts.io, pfp);
+    const min_gpu_vram_pre: u64 = minSelectedGpuVram(opts.topo, tp_world);
+    const default_hy41_chunk: usize = if (is_fitq2_hy41 and min_gpu_vram_pre >= 30 * 1024 * 1024 * 1024) 4096 else 2048;
+    const max_chunk: u32 = @intCast(opts.prefill_chunk_opt orelse default_hy41_chunk);
     const load_dfly = (opts.speculator_mode == .auto);
     const hy_cfg_mod = @import("../model/hy41/config.zig");
     var probe_cfg = hy_cfg_mod.Hy41Config.initDefault();
@@ -3072,9 +3076,20 @@ pub fn runHy41Serve(opts_in: Hy41ServeOpts, out: anytype) !void {
         0;
     const raw_usable_vram: u64 = computeHy41UsableVram(minSelectedGpuVram(opts.topo, tp_world), opts.gpu_mem_util);
     const usable_vram: u64 = raw_usable_vram -| @as(u64, hy_steer_vram);
-    const kv_mode = try resolveHy41KvMode(&probe_cfg, tp_world, usable_vram, max_seq, max_chunk, load_dfly, opts_in.kv_cache_mode);
+    const kv_mode = if (is_fitq2_hy41) (opts_in.kv_cache_mode orelse .int8_per32) else try resolveHy41KvMode(&probe_cfg, tp_world, usable_vram, max_seq, max_chunk, load_dfly, opts_in.kv_cache_mode);
     const kv_i8 = (kv_mode == .int8_per32);
-    const slot_decision = try resolveHy41MaxActiveSeqs(
+    const slot_decision = if (is_fitq2_hy41) blk_sd: {
+        const kv_elem: u64 = if (kv_i8) 1 else 2;
+        const kv_per_seq: u64 = @as(u64, max_seq) * probe_cfg.kvBytesPerToken(kv_elem, 2) + probe_cfg.swaRingBytes(kv_elem);
+        break :blk_sd hy41_engine.KvBudgetDecision{
+            .admitted_slots = hy41_engine.Hy41Engine.RUNNER_KV_SLOTS,
+            .available_kv_bytes = kv_per_seq,
+            .kv_bytes_per_seq = kv_per_seq,
+            .capped_by_vram = false,
+            .capped_by_runner = (opts.max_active_seqs > hy41_engine.Hy41Engine.RUNNER_KV_SLOTS),
+            .runner_kv_slots = hy41_engine.Hy41Engine.RUNNER_KV_SLOTS,
+        };
+    } else try resolveHy41MaxActiveSeqs(
         &probe_cfg,
         tp_world,
         usable_vram,

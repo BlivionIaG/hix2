@@ -586,7 +586,7 @@ inline fn orderedU32ToFloat(u: u32) f32 {
     return @bitCast(raw);
 }
 
-fn radixSelectTopKRaw(logits: []const f32, top_k: u32) f32 {
+pub fn radixSelectTopKRaw(logits: []const f32, top_k: u32) f32 {
     var rem_k = top_k;
     var prefix: u32 = 0;
     var thresh_u: u32 = 0;

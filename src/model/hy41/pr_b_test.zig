@@ -442,6 +442,9 @@ test "Hy41 PR C: DFly2.1 partial acceptance selects accepted row and confidence 
     try std.testing.expectEqual(@as(u32, 7), hy_runner.Hy41Runtime.selectDflyTargetRow(7, 7));
 
     // Confidence gating activation requires config enabled, weights loaded (va != 0), and dfly state present.
+    // Default threshold is 0.0 (fixed draft depth, matching Radiance); opt-in threshold activates gating.
+    try std.testing.expect(!hy_runner.Hy41Runtime.isDflyConfidenceGatingActive(true, 0x1000, &dfly));
+    dfly.confidence_threshold = 0.25;
     try std.testing.expect(hy_runner.Hy41Runtime.isDflyConfidenceGatingActive(true, 0x1000, &dfly));
     try std.testing.expect(!hy_runner.Hy41Runtime.isDflyConfidenceGatingActive(false, 0x1000, &dfly));
     try std.testing.expect(!hy_runner.Hy41Runtime.isDflyConfidenceGatingActive(true, 0, &dfly));

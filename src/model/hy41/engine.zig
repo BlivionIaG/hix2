@@ -34,7 +34,7 @@ pub const EngineConfig = struct {
     ep_world: u32 = 4,
     kv_i8: bool = false,
     speculator_mode: spec.SpeculatorMode = .auto,
-    engram_cache_rows_per_layer: usize = 65_536, // ~12 MiB/layer userspace LRU default
+    engram_cache_rows_per_layer: usize = 524_288, // ~96 MiB/layer userspace LRU default
     served_model_name: []const u8 = "hy41-flash",
     steer_file: ?[]const u8 = null,
     steer_alpha: ?f32 = null,
@@ -749,16 +749,29 @@ pub const Hy41Engine = struct {
             try self.preparePrefixForReq(req);
         }
         const is_greedy = util.sampling.isGreedy(req.sampling);
+        const use_gpu_sample = !is_greedy and req.sampling.top_k == 0 and (req.sampling.top_p <= 0.0 or req.sampling.top_p >= 1.0) and req.sampling.temperature > 0.0;
         const max_toks = self.effectiveMaxTokens(req.prompt_tokens.len, req.sampling.max_tokens);
         const req_steer_salt = self.effectiveSteerCacheSalt(req.sampling.steer_alpha);
         if (self.step_hook == null and self.runtime != null) {
             const rt = self.runtime.?;
-            if (!was_prefill and req.reprefill_len == 0 and is_greedy and self.dfly.enabled and rt.hasDfly21() and req.generated + 1 < max_toks and req.processed < self.cfg.max_seq_len and rt.max_batch >= hy_dfly.MAX_BLOCK_SIZE) {
+            if (!was_prefill and req.reprefill_len == 0 and self.dfly.enabled and rt.hasDfly21() and req.generated + 1 < max_toks and req.processed < self.cfg.max_seq_len and rt.max_batch >= hy_dfly.MAX_BLOCK_SIZE) {
                 const last_in = req.history.items[req.history.items.len - 1];
                 const anchor_pos: u32 = @intCast(req.processed);
                 var draft_buf: [hy_dfly.MAX_SPEC_TOKENS]u32 = @splat(0);
+                var draft_meta: @TypeOf(rt.*).DflyDraftSampleMeta = .{};
                 const max_verify_draft = @min(hy_dfly.MAX_SPEC_TOKENS, (self.cfg.max_seq_len - req.processed) -| 1);
-                const n_draft = if (max_verify_draft > 0) try rt.draftDfly21(last_in, anchor_pos, req.last_accepted_slot, &self.dfly, draft_buf[0..max_verify_draft]) else 0;
+                const n_draft = if (max_verify_draft > 0)
+                    (if (use_gpu_sample)
+                        try rt.draftDfly21Sampled(last_in, anchor_pos, req.last_accepted_slot, &self.dfly, draft_buf[0..max_verify_draft], .{
+                            .temperature = req.sampling.temperature,
+                            .seed = req.sampling.seed,
+                            .base_generated = req.generated,
+                            .out_meta = &draft_meta,
+                        })
+                    else
+                        try rt.draftDfly21(last_in, anchor_pos, req.last_accepted_slot, &self.dfly, draft_buf[0..max_verify_draft]))
+                else
+                    0;
                 if (n_draft > 0) {
                     var verify_in: [hy_dfly.MAX_BLOCK_SIZE]u32 = @splat(0);
                     verify_in[0] = last_in;
@@ -773,7 +786,51 @@ pub const Hy41Engine = struct {
                         false,
                         req.sampling.steer_alpha,
                     );
-                    const outcome = try self.dfly.verifyGreedy(anchor_pos, draft_buf[0..n_draft], target_argmax[0 .. n_draft + 1]);
+                    const outcome = if (is_greedy)
+                        try self.dfly.verifyGreedy(anchor_pos, draft_buf[0..n_draft], target_argmax[0 .. n_draft + 1])
+                    else if (use_gpu_sample) blk_g: {
+                        const out_g = try rt.verifySampledGpu(anchor_pos, draft_buf[0..n_draft], req.sampling.temperature, req.sampling.seed, req.generated, &draft_meta);
+                        self.dfly.recordStep(n_draft, out_g.accepted_count);
+                        break :blk_g out_g;
+                    } else blk_s: {
+                        // Exact lossless Leviathan/Chen rejection sampling with lazy row-by-row D2H.
+                        var out_s = hy_dfly.VerifyOutcome{
+                            .accepted_count = 0,
+                            .emit_count = 0,
+                            .next_anchor = 0,
+                            .next_pos = anchor_pos,
+                        };
+                        var accepted: u32 = 0;
+                        var rejected = false;
+                        for (0..n_draft) |k| {
+                            const row_logits = try self.gatherLogitsFromRuntime(rt, k);
+                            const draw_base: u64 = (req.generated + k) * 2;
+                            const u_acc: f64 = util.sampling.randU01FromSeed(req.sampling.seed, draw_base);
+                            const u_res: f64 = util.sampling.randU01FromSeed(req.sampling.seed, draw_base + 1);
+                            if (try hy_dfly.Dfly21State.verifySampledStep(row_logits, draft_buf[k], req.sampling, 0.0, u_acc, u_res)) |rep_tok| {
+                                out_s.emit_tokens[k] = rep_tok;
+                                out_s.accepted_count = accepted;
+                                out_s.emit_count = accepted + 1;
+                                out_s.next_anchor = rep_tok;
+                                out_s.next_pos = anchor_pos + out_s.emit_count;
+                                rejected = true;
+                                break;
+                            }
+                            out_s.emit_tokens[k] = draft_buf[k];
+                            accepted += 1;
+                        }
+                        if (!rejected) {
+                            const bonus_logits = try self.gatherLogitsFromRuntime(rt, n_draft);
+                            const bonus_tok = sampleLogitsForReq(bonus_logits, req.sampling, (req.generated + n_draft) * 2);
+                            out_s.emit_tokens[n_draft] = bonus_tok;
+                            out_s.accepted_count = accepted;
+                            out_s.emit_count = accepted + 1;
+                            out_s.next_anchor = bonus_tok;
+                            out_s.next_pos = anchor_pos + out_s.emit_count;
+                        }
+                        self.dfly.recordStep(n_draft, accepted);
+                        break :blk_s out_s;
+                    };
                     try rt.commitSpecTail(anchor_pos, outcome.emit_count);
                     req.last_accepted_slot = outcome.accepted_count;
                     var done = false;
@@ -833,6 +890,10 @@ pub const Hy41Engine = struct {
                 req.reprefill_len = 0;
                 req.last_accepted_slot = rt.last_target_row;
                 if (is_greedy) break :blk last_tok[0];
+                if (use_gpu_sample) {
+                    const rand_u: f64 = util.sampling.randU01FromSeed(req.sampling.seed, req.generated);
+                    break :blk try rt.sampleRowGpu(0, req.sampling.temperature, rand_u, 0xffffffff);
+                }
                 const full_logits = try self.gatherLogitsFromRuntime(rt, 0);
                 break :blk sampleLogitsForReq(full_logits, req.sampling, req.generated);
             } else if (req.generated == 0) {
@@ -853,6 +914,10 @@ pub const Hy41Engine = struct {
                 }
                 req.last_accepted_slot = rt.last_target_row;
                 if (is_greedy) break :blk last_tok[0];
+                if (use_gpu_sample) {
+                    const rand_u: f64 = util.sampling.randU01FromSeed(req.sampling.seed, req.generated);
+                    break :blk try rt.sampleRowGpu(0, req.sampling.temperature, rand_u, 0xffffffff);
+                }
                 const full_logits = try self.gatherLogitsFromRuntime(rt, 0);
                 break :blk sampleLogitsForReq(full_logits, req.sampling, req.generated);
             } else {
@@ -862,6 +927,10 @@ pub const Hy41Engine = struct {
                 req.processed += 1;
                 req.last_accepted_slot = 0;
                 if (is_greedy) break :blk next_tok[0];
+                if (use_gpu_sample) {
+                    const rand_u: f64 = util.sampling.randU01FromSeed(req.sampling.seed, req.generated);
+                    break :blk try rt.sampleRowGpu(0, req.sampling.temperature, rand_u, 0xffffffff);
+                }
                 const full_logits = try self.gatherLogitsFromRuntime(rt, 0);
                 break :blk sampleLogitsForReq(full_logits, req.sampling, req.generated);
             }
