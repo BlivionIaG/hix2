@@ -1132,22 +1132,12 @@ __device__ __forceinline__ uint32_t s4_pack_i8x4_f32_fast(
 
 template <int Mask>
 __device__ __forceinline__ float s4_dpp_row_max_f32(float v) {
-    const float p = __builtin_bit_cast(
-        float,
-        __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x160 + Mask, 0xF, 0xF, false));
-    return fmaxf(v, p);
+    return hix2_kir::rkv_gqa_dpp_row_max_f32<Mask>(v);
 }
 
 template <int N>
 __device__ __forceinline__ uint32_t s4_dpp_row_share_u32(uint32_t v) {
-#if defined(HIX2_RDNA2)
-    return hix2_kir::dpp_row_share_dpp8<N>(v);
-#elif defined(HIX2_RDNA)
-    return static_cast<uint32_t>(
-        __builtin_amdgcn_update_dpp(0, static_cast<int>(v), 0x150 + N, 0xF, 0xF, true));
-#else
-    return v;
-#endif
+    return dpp_row_share<N>(v);
 }
 
 template <bool IsSplit>
