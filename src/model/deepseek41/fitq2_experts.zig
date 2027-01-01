@@ -901,8 +901,12 @@ pub const Bank = struct {
     }
 };
 
-/// Reuses existing `HIX2_CPU_TAIL` knob (zero new env vars). Opt-in default OFF until qualified.
+/// Process-local CLI override for `--cpu-tail` / `--no-cpu-tail` (set before workers start).
+pub var cpu_tail_override: ?bool = null;
+
+/// Reuses existing `HIX2_CPU_TAIL` knob (zero new env vars). Opt-in default OFF.
 pub fn cpuTailEnabled() bool {
+    if (cpu_tail_override) |v| return v;
     return util.env.parseBoolTrue(util.env.getSlice("HIX2_CPU_TAIL") orelse "0");
 }
 

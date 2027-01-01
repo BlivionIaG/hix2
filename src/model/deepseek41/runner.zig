@@ -5265,10 +5265,15 @@ pub const Runner = struct {
             }
 
             const n_cpu = if (st.auto_disabled) 0 else st.splitter.recommendClosedLoopCpuCount(cold_len);
-            const n_gpu_cold = cold_len - n_cpu;
+            if (!st.auto_disabled and st.splitter.shouldAutoDisableFromObservations(6)) {
+                st.auto_disabled = true;
+                std.debug.print("[dsv41-cpu-tail] closed-loop auto-disabled (f_cpu={d:.3} after {d} obs); restoring GPU overlap\n", .{ st.splitter.last_cpu_fraction, st.splitter.observations });
+            }
+            const eff_cpu = if (st.auto_disabled) 0 else n_cpu;
+            const n_gpu_cold = cold_len - eff_cpu;
             rank_gpu_cold[ri] = n_gpu_cold;
             st.total_gpu_cold_exp += n_gpu_cold;
-            st.total_cpu_cold_exp += n_cpu;
+            st.total_cpu_cold_exp += eff_cpu;
 
             for (n_gpu_cold..cold_len) |ci| {
                 const ce = cold_list[ci];
@@ -5463,7 +5468,7 @@ pub const Runner = struct {
             const cpu_was_straggler = all_gpu_done;
             if (cpu_was_straggler) st.total_cpu_stragglers += 1;
             st.splitter.observeOverlapBalance(layer_cpu_ns, cpu_job_count, gpu_total_ns, layer_gpu_cold_total, cpu_was_straggler);
-            if (!st.auto_disabled and st.splitter.shouldAutoDisableFromObservations(12)) {
+            if (!st.auto_disabled and st.splitter.shouldAutoDisableFromObservations(6)) {
                 st.auto_disabled = true;
                 std.debug.print("[dsv41-cpu-tail] closed-loop auto-disabled (f_cpu={d:.3} after {d} obs); restoring GPU overlap\n", .{ st.splitter.last_cpu_fraction, st.splitter.observations });
             }

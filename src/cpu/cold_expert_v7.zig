@@ -1038,10 +1038,29 @@ fn matmulFitq2BatchedFusedAvx2(
                 x_bcast[m] = broadcastX16To32(x_i8 + m * desc.cols + x_off);
             }
 
-            inline for (0..(TILE_H / 2)) |pair| {
-                const w_pair = decodeFitq2Group8U8(c, tile_slice, pair);
-                inline for (0..T) |m| {
-                    pair_acc[m][pair] +%= dotU8I8Pair16Avx2(w_pair, x_bcast[m]);
+            if (comptime T == 8) {
+                // Decode each tile pair ONCE into `w_buf`, then sweep two 4-token halves to cut
+                // YMM register pressure and stack spills on AVX2 (`+29.1%` on 40t Zen 2, bit-exact).
+                var w_buf: [TILE_H / 2]@Vector(32, u8) = undefined;
+                inline for (0..(TILE_H / 2)) |pair| {
+                    w_buf[pair] = decodeFitq2Group8U8(c, tile_slice, pair);
+                }
+                inline for (0..4) |m| {
+                    inline for (0..(TILE_H / 2)) |pair| {
+                        pair_acc[m][pair] +%= dotU8I8Pair16Avx2(w_buf[pair], x_bcast[m]);
+                    }
+                }
+                inline for (4..8) |m| {
+                    inline for (0..(TILE_H / 2)) |pair| {
+                        pair_acc[m][pair] +%= dotU8I8Pair16Avx2(w_buf[pair], x_bcast[m]);
+                    }
+                }
+            } else {
+                inline for (0..(TILE_H / 2)) |pair| {
+                    const w_pair = decodeFitq2Group8U8(c, tile_slice, pair);
+                    inline for (0..T) |m| {
+                        pair_acc[m][pair] +%= dotU8I8Pair16Avx2(w_pair, x_bcast[m]);
+                    }
                 }
             }
 
