@@ -121,7 +121,7 @@ fn d7ColdMissCount(rn: *const ds41_runner.Runner) ?u64 {
 
 fn d7ColdPoolCount(rn: *const ds41_runner.Runner) u32 {
     if (rn.ranks.len == 0) return 0;
-    const w0 = &rn.ranks[0].w;
+    const w0 = rn.ranks[0].w;
     if (w0.fitq2_pager != null) {
         return w0.tp_plan.n_experts_local -| w0.fitq2_vram_slots_per_layer;
     }
