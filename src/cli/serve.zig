@@ -6466,6 +6466,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     try rejectNonQwen4MoeServeOpts(c.moe_topk, c.moe_token_alpha_explicit, out);
     try rejectNonQwen4AdaptiveSkip(c.moe_adaptive_skip, out);
     var pack = Inkling2PackSizing{};
+    var is_v7_pack: bool = false;
     const is_fitq2_dir: bool = if (c.pack_file_path) |pfp| inkling2_fitq2_loader.isFitq2Path(c.io, pfp) else false;
     if (is_fitq2_dir) {
         const sz = try inkling2_fitq2_loader.readPackSizing(c.allocator, c.io, c.pack_file_path.?, c.tp_world);
@@ -6473,6 +6474,7 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
     } else if (c.pack_file_path) |pfp| {
         var stream = try hix2pack.Hix2PackStream.open(c.allocator, pfp, true, false);
         defer stream.deinit();
+        is_v7_pack = inkling2_hi2_v7_pack.hasHi2V7Experts(&stream);
         pack.has_pack = true;
         pack.payload_bytes = stream.header.payload_bytes;
         pack.has_dspark = (stream.header.meta.flags & 2) != 0;
@@ -6752,9 +6754,9 @@ pub fn runInkling2ServeOrLoopback(opts: Inkling2ServeOpts, out: anytype) !void {
         .moe_prefill_act = opts.moe_prefill_act,
         .speculator_mode = effective_spec_mode,
         .vcn_mode = .auto,
-        .enable_megakernel = (c.steer_file == null and c.topo.backend != .metal),
-        .enable_graphs = (c.topo.backend != .metal),
-        .enforce_zero_eager_decode = (c.topo.backend != .metal),
+        .enable_megakernel = (c.steer_file == null and c.topo.backend != .metal and !is_v7_pack),
+        .enable_graphs = (c.topo.backend != .metal and !is_v7_pack),
+        .enforce_zero_eager_decode = (c.topo.backend != .metal and !is_v7_pack),
         .max_active_seqs = c.max_active_seqs,
         .max_snapshots = if (avail_budget <= 12 * @as(u64, 1024 * 1024 * 1024)) 4 else continuous_batch.DEFAULT_MAX_SNAPSHOTS,
         .prefill_chunk = ink_prefill_chunk,
