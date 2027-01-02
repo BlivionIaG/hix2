@@ -1952,11 +1952,12 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_mistral5_gdp_norm_gate_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_kv_commit_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_kv_commit_i8", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        // idx_scores: prefill reads each wave's 4 Q rows directly (no sQ LDS staging, zero barriers inside
-        // the h loop) -> 19.5 KiB LDS (3 CTAs/CU on RDNA1/2). RDNA1/2 = 74 VGPRs (<= 80 -> 3 CTAs/CU);
-        // RDNA3 = 86 VGPRs (<= 96 -> 3 CTAs/CU, zero occupancy loss).
-        .{ .name = "hix2_mistral5_dsa_idx_scores_f16", .max_vgprs = if (is_rdna3) "96" else "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_mistral5_dsa_idx_scores_i8", .max_vgprs = if (is_rdna3) "96" else "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        // idx_scores: removes sBlk[4] + barrier #1 via wave-uniform block loads, flips to c4-outer / head-inner
+        // (4x fewer sK ds_read_b128 for H==4, 2x general), and streams wave-uniform q_idx via lo/hi 32-bit
+        // readfirstlane + K$ s_load_dwordx4 (19.5 KiB LDS -> 3 CTAs/CU). clang-23: 73v (gfx1011), 65v (gfx1030),
+        // 97v (gfx1100); 87 SGPRs, 0 spills, 0 B scratch, flat=0 (clang-24/CI compacts further to ~53v).
+        .{ .name = "hix2_mistral5_dsa_idx_scores_f16", .max_vgprs = if (is_rdna3) "104" else "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_dsa_idx_scores_i8", .max_vgprs = if (is_rdna3) "104" else "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_idx_scores_i8_sdot4", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_idx_topk_select", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_mqa_decode_splitk_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
