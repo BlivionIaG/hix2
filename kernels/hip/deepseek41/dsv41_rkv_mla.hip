@@ -2251,8 +2251,8 @@ __device__ __forceinline__ void rkv_u8rel_mla_quant_512_64_impl(const Hix2Ds41Kv
     }
     hix2_kir::kir_lds_barrier();
 
-    if (g >= kCGrp) return;
     const float head_s_raw = hix2_kir::rkv_wave_max_f32((lane < 28u) ? s_g_sf[lane] : 0.0f);
+    if (g >= kCGrp) return;
     const uint16_t head_sh = hix2_f2h_bits(head_s_raw);
     const float head_s = hix2_h_bits2f(head_sh);
     const float inv_head = (head_s > 0.0f) ? (1.0f / head_s) : 0.0f;
@@ -2691,17 +2691,17 @@ __device__ __forceinline__ void rkv_u8rel_pf_sdot4_512_64_impl(const Hix2Ds41Spa
                             const uint32_t h = lane;
                             float pg[8];
                             float mx = 0.0f;
-                            float p_sum_k = 0.0f;
                             #pragma unroll
                             for (uint32_t k = 0u; k < 8u; ++k) {
                                 const float v = s_p2.s_sc[h][k0 + k] * s_p2.s_ksc[k0 + k][g16_hw];
                                 pg[k] = v;
                                 mx = fmaxf(mx, v);
-                                if constexpr (Bits == 6u) p_sum_k += v;
                             }
                             const float iv = 127.0f * __builtin_amdgcn_rcpf(fmaxf(mx, 1.0e-30f));
                             psc_mine = mx * (1.0f / 127.0f);
-                            if constexpr (Bits == 6u) bias_mine = 0.5f * p_sum_k;
+                            if constexpr (Bits == 6u) {
+                                bias_mine = 0.5f * (((pg[0] + pg[1]) + (pg[2] + pg[3])) + ((pg[4] + pg[5]) + (pg[6] + pg[7])));
+                            }
                             pq0 = static_cast<int32_t>(fmaf(pg[0], iv, 0.5f))
                                 | (static_cast<int32_t>(fmaf(pg[1], iv, 0.5f)) << 8)
                                 | (static_cast<int32_t>(fmaf(pg[2], iv, 0.5f)) << 16)
@@ -2977,9 +2977,6 @@ __device__ __forceinline__ void rkv_sparse_mla_u8rel_512_64_impl(const Hix2Ds41S
                         (static_cast<uint16_t>(row_u8[kTailOff + 1u]) << 8);
                     const float head_s = hix2_h_bits2f(head_sh);
 
-                    uint32_t kw_c[4];
-                    float sc_c[4];
-                    uint32_t pe_y_bits = 0u;
                     float c_dot = 0.0f;
                     float pe_dot = 0.0f;
                     constexpr float kMidBias = (Bits == 6u) ? 0.5f : 0.0f;
@@ -3000,8 +2997,6 @@ __device__ __forceinline__ void rkv_sparse_mla_u8rel_512_64_impl(const Hix2Ds41S
                                 kw = hix2_kir::rkv_u8rel_6b_unpack_i8x4(pk, cp[16u + t]);
                                 rel_s = hix2_kir::rkv_ue4m4_decode(static_cast<uint32_t>(cp[24u + half]));
                             }
-                            kw_c[b] = kw;
-                            sc_c[b] = head_s * rel_s;
                             const uint32_t kh0 = rkv_pack_h2(
                                 static_cast<float>(static_cast<int8_t>(kw & 0xFFu)) + kMidBias,
                                 static_cast<float>(static_cast<int8_t>((kw >> 8) & 0xFFu)) + kMidBias);
@@ -3015,9 +3010,6 @@ __device__ __forceinline__ void rkv_sparse_mla_u8rel_512_64_impl(const Hix2Ds41S
                             // Each g in {14, 15} spans 8 lanes x 2 u32/lane = 16 u32 (32 FP16 elements).
                             const uint32_t pe_off_u32 = (kPeOff >> 2) + (g - kCGrp) * 16u + t * 2u;
                             const uint2 kv_pe = make_uint2(s_m.k_rkv[kt][pe_off_u32], s_m.k_rkv[kt][pe_off_u32 + 1u]);
-                            kw_c[b] = kv_pe.x;
-                            sc_c[b] = 0.0f;
-                            pe_y_bits = kv_pe.y;
                             pe_dot = rkv_dot2_h2(qp[b].x, kv_pe.x, pe_dot);
                             pe_dot = rkv_dot2_h2(qp[b].y, kv_pe.y, pe_dot);
                         }
@@ -3035,21 +3027,35 @@ __device__ __forceinline__ void rkv_sparse_mla_u8rel_512_64_impl(const Hix2Ds41S
                         p = rkv_exp_f32(score - high);
                     }
                     denom += p;
+                    const float p_head = p * head_s;
                     #pragma unroll
                     for (int b = 0; b < 4; ++b) {
                         const uint32_t g = static_cast<uint32_t>(b) * 4u + g_in_b;
                         if (g < kCGrp) {
-                            const float ps = p * sc_c[b];
-                            const float bias = (Bits == 6u) ? 0.5f : 0.0f;
-                            const uint32_t kw = kw_c[b];
-                            acc[b * 4 + 0] = fmaf(ps, static_cast<float>(static_cast<int8_t>(kw & 0xFFu)) + bias, acc[b * 4 + 0]);
-                            acc[b * 4 + 1] = fmaf(ps, static_cast<float>(static_cast<int8_t>((kw >> 8) & 0xFFu)) + bias, acc[b * 4 + 1]);
-                            acc[b * 4 + 2] = fmaf(ps, static_cast<float>(static_cast<int8_t>((kw >> 16) & 0xFFu)) + bias, acc[b * 4 + 2]);
-                            acc[b * 4 + 3] = fmaf(ps, static_cast<float>(static_cast<int8_t>((kw >> 24) & 0xFFu)) + bias, acc[b * 4 + 3]);
+                            const uint32_t half = t >> 2;
+                            uint32_t kw = 0u;
+                            float rel_s = 0.0f;
+                            if constexpr (Bits == 8u) {
+                                kw = s_m.k_rkv[kt][g * 8u + t];
+                                rel_s = hix2_kir::rkv_ue4m4_decode(static_cast<uint32_t>(row_u8[kCDim + g * 2u + half]));
+                            } else {
+                                const uint8_t* cp = row_u8 + g * hix2_kir::kRkv6bU8RelChunkBytes;
+                                const uint16_t pk = static_cast<uint16_t>(cp[t * 2u]) |
+                                    (static_cast<uint16_t>(cp[t * 2u + 1u]) << 8);
+                                kw = hix2_kir::rkv_u8rel_6b_unpack_i8x4(pk, cp[16u + t]);
+                                rel_s = hix2_kir::rkv_ue4m4_decode(static_cast<uint32_t>(cp[24u + half]));
+                            }
+                            const float ps = p_head * rel_s;
+                            acc[b * 4 + 0] = fmaf(ps, static_cast<float>(static_cast<int8_t>(kw & 0xFFu)) + kMidBias, acc[b * 4 + 0]);
+                            acc[b * 4 + 1] = fmaf(ps, static_cast<float>(static_cast<int8_t>((kw >> 8) & 0xFFu)) + kMidBias, acc[b * 4 + 1]);
+                            acc[b * 4 + 2] = fmaf(ps, static_cast<float>(static_cast<int8_t>((kw >> 16) & 0xFFu)) + kMidBias, acc[b * 4 + 2]);
+                            acc[b * 4 + 3] = fmaf(ps, static_cast<float>(static_cast<int8_t>((kw >> 24) & 0xFFu)) + kMidBias, acc[b * 4 + 3]);
                         } else {
+                            const uint32_t pe_off_u32 = (kPeOff >> 2) + (g - kCGrp) * 16u + t * 2u;
+                            const uint2 kv_pe = make_uint2(s_m.k_rkv[kt][pe_off_u32], s_m.k_rkv[kt][pe_off_u32 + 1u]);
                             float k0, k1, k2, k3;
-                            hix2_unpack_h2_word(kw_c[b], k0, k1);
-                            hix2_unpack_h2_word(pe_y_bits, k2, k3);
+                            hix2_unpack_h2_word(kv_pe.x, k0, k1);
+                            hix2_unpack_h2_word(kv_pe.y, k2, k3);
                             acc[b * 4 + 0] = fmaf(p, k0, acc[b * 4 + 0]);
                             acc[b * 4 + 1] = fmaf(p, k1, acc[b * 4 + 1]);
                             acc[b * 4 + 2] = fmaf(p, k2, acc[b * 4 + 2]);
