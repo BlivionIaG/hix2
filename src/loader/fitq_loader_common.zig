@@ -1478,6 +1478,8 @@ pub const Fitq2CodeKernels = struct {
     gemv_a8_m8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_m4_cta_sk4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_m4_cta_sk8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    gemv_a8_m4_cta_sk8_u4: ?hal.KernelDesc = null,
+    gemv_a8_m8_cta_sk8_u4: ?hal.KernelDesc = null,
     gemv_a8_cta_sk4_m4: ?hal.KernelDesc = null,
     gemv_a8_cta_sk4_m8: ?hal.KernelDesc = null,
     gemv_a8_cta_sk8_t2: ?hal.KernelDesc = null,
@@ -1488,6 +1490,8 @@ pub const Fitq2CodeKernels = struct {
     gemv_a8_cta_sk8_t2_m8_unrot128: ?hal.KernelDesc = null,
     gemv_a8_t1_sk8: ?hal.KernelDesc = null,
     gemv_a8_r8_sk8: ?hal.KernelDesc = null,
+    gemv_a8_r8_sk8_m4: ?hal.KernelDesc = null,
+    gemv_a8_r8_sk8_m8: ?hal.KernelDesc = null,
     gemv_a8_t1_sk8_unrot128: ?hal.KernelDesc = null,
     gemv_a8_t1_sk16: ?hal.KernelDesc = null,
     gemv_a8_t1_sk16_unrot128: ?hal.KernelDesc = null,
@@ -1771,6 +1775,26 @@ pub const Fitq2Kernels = struct {
         return null;
     }
 
+    /// Resolves `m4_cta_sk8_u4` for `code_id`: prefers a per-code kernel (`fq4p5..fq6`),
+    /// falling back to the shared `v4_lo` suite for `FQ2..FQ4`.
+    pub fn forCodeM4Sk8U4(self: *const Fitq2Kernels, code_id: u32) ?hal.KernelDesc {
+        if (self.forCode(code_id).gemv_a8_m4_cta_sk8_u4) |k| return k;
+        if (self.has_v4_split and code_id >= abi.HIX2_FITQ_CODE_FQ2 and code_id <= abi.HIX2_FITQ_CODE_FQ4) {
+            return self.v4_lo.gemv_a8_m4_cta_sk8_u4;
+        }
+        return null;
+    }
+
+    /// Resolves `m8_cta_sk8_u4` for `code_id`: prefers a per-code kernel (`fq4p5..fq6`),
+    /// falling back to the shared `v4_lo` suite for `FQ2..FQ4`.
+    pub fn forCodeM8Sk8U4(self: *const Fitq2Kernels, code_id: u32) ?hal.KernelDesc {
+        if (self.forCode(code_id).gemv_a8_m8_cta_sk8_u4) |k| return k;
+        if (self.has_v4_split and code_id >= abi.HIX2_FITQ_CODE_FQ2 and code_id <= abi.HIX2_FITQ_CODE_FQ4) {
+            return self.v4_lo.gemv_a8_m8_cta_sk8_u4;
+        }
+        return null;
+    }
+
     fn loadCodeSuite(
         device: hal.DeviceHAL,
         mod: hal.ModuleHandle,
@@ -1796,6 +1820,10 @@ pub const Fitq2Kernels = struct {
             .gemv_a8_cta_sk8_t2_m8_unrot128 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk8_t2_m8_unrot128") catch null,
             .gemv_a8_t1_sk8 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_t1_sk8") catch null,
             .gemv_a8_r8_sk8 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_r8_sk8") catch null,
+            .gemv_a8_r8_sk8_m4 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_r8_sk8_m4") catch null,
+            .gemv_a8_r8_sk8_m8 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_r8_sk8_m8") catch null,
+            .gemv_a8_m4_cta_sk8_u4 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_m4_cta_sk8_u4") catch null,
+            .gemv_a8_m8_cta_sk8_u4 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_m8_cta_sk8_u4") catch null,
             .gemv_a8_t1_sk8_unrot128 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_t1_sk8_unrot128") catch null,
             .gemv_a8_t1_sk16 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_t1_sk16") catch null,
             .gemv_a8_t1_sk16_unrot128 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_t1_sk16_unrot128") catch null,
@@ -2296,4 +2324,19 @@ test "Fitq2Kernels.forCodeSk4U4 falls back to v4_lo for FQ2..FQ4" {
     try t.expectEqual(@as(?u64, 0x3333), if (fk.forCodeGroupedM4U4(abi.HIX2_FITQ_CODE_FQ4)) |k| k.symbol_ptr else null);
     try t.expectEqual(@as(?u64, 0x3333), if (fk.forCodeGroupedM4U4(abi.HIX2_FITQ_CODE_FQ2)) |k| k.symbol_ptr else null);
     try t.expectEqual(@as(?hal.KernelDesc, null), fk.forCodeGroupedM4U4(abi.HIX2_FITQ_CODE_FQ5));
+
+    var m4_u4_k = std.mem.zeroes(hal.KernelDesc);
+    m4_u4_k.symbol_ptr = 0x4444;
+    var m8_u4_k = std.mem.zeroes(hal.KernelDesc);
+    m8_u4_k.symbol_ptr = 0x5555;
+    var hi_m4_k = std.mem.zeroes(hal.KernelDesc);
+    hi_m4_k.symbol_ptr = 0x6666;
+    fk.v4_lo.gemv_a8_m4_cta_sk8_u4 = m4_u4_k;
+    fk.v4_lo.gemv_a8_m8_cta_sk8_u4 = m8_u4_k;
+    fk.by_code[abi.HIX2_FITQ_CODE_FQ6 - abi.HIX2_FITQ_CODE_V2_BASE].gemv_a8_m4_cta_sk8_u4 = hi_m4_k;
+    try t.expectEqual(@as(?u64, 0x4444), if (fk.forCodeM4Sk8U4(abi.HIX2_FITQ_CODE_FQ3)) |k| k.symbol_ptr else null);
+    try t.expectEqual(@as(?u64, 0x5555), if (fk.forCodeM8Sk8U4(abi.HIX2_FITQ_CODE_FQ4)) |k| k.symbol_ptr else null);
+    try t.expectEqual(@as(?u64, 0x6666), if (fk.forCodeM4Sk8U4(abi.HIX2_FITQ_CODE_FQ6)) |k| k.symbol_ptr else null);
+    try t.expectEqual(@as(?hal.KernelDesc, null), fk.forCodeM4Sk8U4(abi.HIX2_FITQ_CODE_FQ1P75));
+    try t.expectEqual(@as(?hal.KernelDesc, null), fk.forCodeM8Sk8U4(abi.HIX2_FITQ_CODE_FQ5));
 }
