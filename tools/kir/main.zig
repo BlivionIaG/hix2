@@ -17,6 +17,7 @@ pub const lint_sched = @import("lint_sched.zig");
 pub const gen_harness = @import("gen_harness.zig");
 pub const sim_mega = @import("sim_mega.zig");
 pub const probe_hw = @import("probe_hw.zig");
+pub const bench_l3 = @import("bench_l3.zig");
 pub const vulkan_bundle = @import("ir/vulkan_bundle.zig");
 
 fn writeJsonStr(w: anytype, s: []const u8) !void {
@@ -57,6 +58,7 @@ fn printUsage(w: anytype) !void {
         \\  sim-mega      Pure-host Zig reference VM stepping Hix2MegaTapeOp tapes to bisect megakernel bugs by phase index
         \\  probe-hw      Probe Linux KFD/DRM/PCIe/IOMMU/ACS/P2PDMA/ACP topology, kernel config, and hardware probe .hsaco metadata
         \\  probe-lds     Analyze LDS bank-conflict wayness, minimal padding, row stride, and CU residency for RDNA tiles
+        \\  bench-l3      Plan, emit, or evaluate the coupled <10s L3/MALL residency probe (0.25x L3 warm -> stream -> reread)
         \\
     );
 }
@@ -906,6 +908,8 @@ pub fn main(init: std.process.Init) !u8 {
         return probe_hw.runCli(allocator, io, &arg_it, out, err_w);
     } else if (std.mem.eql(u8, sub, "probe-lds")) {
         return probe_hw.runLdsCli(&arg_it, out, err_w);
+    } else if (std.mem.eql(u8, sub, "bench-l3")) {
+        return bench_l3.runCli(allocator, io, &arg_it, out, err_w);
     } else {
         try err_w.print("Unknown subcommand: {s}\n", .{sub});
         try printUsage(err_w);
