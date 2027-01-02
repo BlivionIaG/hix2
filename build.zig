@@ -1952,10 +1952,11 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_mistral5_gdp_norm_gate_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_kv_commit_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_kv_commit_i8", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        // idx_scores: b128-vectorized LDS tiles keep 8 Q rows in flight (~66 VGPRs). The CTA is LDS-limited to
-        // 2 CTAs/CU (16 waves/CU = 8 waves/SIMD), so any budget <= 128 VGPRs costs no occupancy.
-        .{ .name = "hix2_mistral5_dsa_idx_scores_f16", .max_vgprs = "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_mistral5_dsa_idx_scores_i8", .max_vgprs = "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        // idx_scores: prefill reads each wave's 4 Q rows directly (no sQ LDS staging, zero barriers inside
+        // the h loop) -> 19.5 KiB LDS (3 CTAs/CU on RDNA1/2). RDNA1/2 = 74 VGPRs (<= 80 -> 3 CTAs/CU);
+        // RDNA3 = 86 VGPRs (<= 96 -> 3 CTAs/CU, zero occupancy loss).
+        .{ .name = "hix2_mistral5_dsa_idx_scores_f16", .max_vgprs = if (is_rdna3) "96" else "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_dsa_idx_scores_i8", .max_vgprs = if (is_rdna3) "96" else "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_idx_scores_i8_sdot4", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_idx_topk_select", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_mqa_decode_splitk_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
@@ -1963,9 +1964,10 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_mistral5_dsa_mqa_decode_4h_f16", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_mqa_decode_4h_i8", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_mqa_reduce_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        // Unrolled all-valid direct-V loop keeps 16 uint4 V loads in flight (82.6% HBM2 BW, 0 spills).
-        .{ .name = "hix2_mistral5_dsa_mqa_prefill_f16", .max_vgprs = "144", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_mistral5_dsa_mqa_prefill_i8", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        // Hoisted shared tile (8.25 KiB LDS vs 16.3 KiB), SGPR-hoisted scores + fast_exp2f, and batched
+        // direct-V loop drop f16 130 -> 98 VGPRs (under 128-VGPR cliff) and i8 77 -> 53 VGPRs (0 spills).
+        .{ .name = "hix2_mistral5_dsa_mqa_prefill_f16", .max_vgprs = "104", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_dsa_mqa_prefill_i8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_kv_resolve_meta", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_kv_copy_misses", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_sigmoid_topk_route", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },

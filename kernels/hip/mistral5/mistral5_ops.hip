@@ -1233,12 +1233,13 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
     if (k0 > q_abs_max) return;
 
     // Tiled prefill & decode path: BM=32 x BN=64, D=128 (64 uint32_t words), H<=8.
-    // Row-major [row][word] tiles with a 68-word (272 B, 16 B-aligned) pitch so the inner loop can use
-    // ds_read_b128 (K: one row per lane, bank-conflict-free per 8-lane phase; Q: wave-uniform broadcast)
-    // instead of one scalar LDS load per dot2 pair.
-    // sK[64][68] (17 KiB) + sQ[32][68] (8.5 KiB) + sW[32][8] (1 KiB) + sBlk[4] (16 B) < 32 KiB -> 2 CTAs/CU.
+    // Row-major [row][word] K tile with a 68-word (272 B, 16 B-aligned) pitch so the inner loop uses
+    // ds_read_b128 (one row per lane, bank-conflict-free per 8-lane phase). Prefill reads each wave's
+    // 4 Q rows directly via global/L1 uint4 loads (no sQ LDS staging, zero barriers inside the h loop
+    // vs 2*H previously), keeping sQ[4][68] solely for the m_rem==1 (H<=4) decode fast path.
+    // sK[64][68] (17 KiB) + sQ[4][68] (1.1 KiB) + sW[32][8] (1 KiB) + sBlk[4] (16 B) = 19.1 KiB -> 3 CTAs/CU.
     __shared__ __attribute__((aligned(16))) uint32_t sK[64][68];
-    __shared__ __attribute__((aligned(16))) uint32_t sQ[32][68];
+    __shared__ __attribute__((aligned(16))) uint32_t sQ[4][68];
     __shared__ float sW[32][8];
     __shared__ uint32_t sBlk[4];
 
@@ -1403,12 +1404,15 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
         const uint32_t hi = idx - mi * H;
         sW[mi][hi] = hix2_h_bits2f(w_proj[static_cast<uint64_t>(t0 + mi) * H + hi]) * args.scale;
     }
+    hix2_kir::kir_lds_barrier();
 
     // 8 waves, each owning 4 rows (R=4) x 2 keys per lane (C=2: keys `lane` and `lane+32` of the 64-key tile).
-    // Per 4-word chunk a thread issues 2 K + 4 Q ds_read_b128 for 32 dot2 (vs 1 + 8 for 8 rows x 1 key), cutting
-    // LDS instructions per dot2 by 1.5x. Out-of-range keys are zero-filled in sK, so their dot is 0 and the
-    // final store masks them exactly as before.
+    // Each wave loads its own 4 Q rows directly via wave-uniform L1-cached uint4 reads (zero sQ LDS traffic
+    // and zero barriers inside the h loop). Out-of-range keys are zero-filled in sK, so their dot is 0 and
+    // the final store masks them exactly as before.
     const uint32_t m_base = wave * 4u;
+    if (m_base >= m_rem) return;
+
     const uint32_t kl0 = lane;
     const uint32_t kl1 = lane + 32u;
     const uint32_t kp0 = k0 + kl0;
@@ -1422,40 +1426,38 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
         total1[r] = 0.0f;
     }
 
-    #pragma unroll 1
-    for (uint32_t h = 0u; h < H; ++h) {
-        // Load head h of Q[t0..t0+m_rem-1, h, 0..127] (512 uint4s = 2 uint4s/thread)
-        for (uint32_t idx = tid; idx < 32u * 16u; idx += 256u) {
-            const uint32_t mi = idx >> 4;
-            const uint32_t c = idx & 15u;
-            uint4 qv = make_uint4(0u, 0u, 0u, 0u);
-            if (mi < m_rem) {
-                qv = reinterpret_cast<G_CPTR(uint4)>(
-                    q_idx + (static_cast<uint64_t>(t0 + mi) * H + h) * 128u)[c];
+    const bool k0_live = (kp0 < args.scores_stride) && (kp0 <= q_abs_max);
+    const bool k1_live = (kp1 < args.scores_stride) && (kp1 <= q_abs_max);
+    if (k0_live || k1_live) {
+        #pragma unroll 1
+        for (uint32_t h = 0u; h < H; ++h) {
+            G_CPTR(uint4) qp[4];
+            #pragma unroll
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                const uint32_t mi = (m_base + r < m_rem) ? (m_base + r) : m_base;
+                qp[r] = reinterpret_cast<G_CPTR(uint4)>(
+                    q_idx + (static_cast<uint64_t>(t0 + mi) * H + h) * 128u);
             }
-            *reinterpret_cast<uint4*>(&sQ[mi][c * 4u]) = qv;
-        }
-        hix2_kir::kir_lds_barrier();
 
-        float dot0[4];
-        float dot1[4];
-        #pragma unroll
-        for (uint32_t r = 0u; r < 4u; ++r) {
-            dot0[r] = 0.0f;
-            dot1[r] = 0.0f;
-        }
+            float dot0[4];
+            float dot1[4];
+            #pragma unroll
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                dot0[r] = 0.0f;
+                dot1[r] = 0.0f;
+            }
 
-        const bool k0_live = (kp0 < args.scores_stride) && (kp0 <= q_abs_max);
-        const bool k1_live = (kp1 < args.scores_stride) && (kp1 <= q_abs_max);
-        if (m_base < m_rem && (k0_live || k1_live)) {
             // Per (row, key, head) the dot2 chain stays strictly ascending in the word index.
-            #pragma unroll 1
+            #pragma unroll 2
             for (uint32_t c4 = 0u; c4 < 16u; ++c4) {
                 const uint4 ka = *reinterpret_cast<const uint4*>(&sK[kl0][c4 * 4u]);
                 const uint4 kb = *reinterpret_cast<const uint4*>(&sK[kl1][c4 * 4u]);
+                uint4 qw[4];
+                #pragma unroll
+                for (uint32_t r = 0u; r < 4u; ++r) qw[r] = qp[r][c4];
                 #pragma unroll
                 for (uint32_t r = 0u; r < 4u; ++r) {
-                    const uint4 qw4 = *reinterpret_cast<const uint4*>(&sQ[m_base + r][c4 * 4u]);
+                    const uint4 qw4 = qw[r];
                     float a = dot0[r];
                     a = hix2_kir::kir_dot2_f16(qw4.x, ka.x, a);
                     a = hix2_kir::kir_dot2_f16(qw4.y, ka.y, a);
@@ -1476,7 +1478,6 @@ __device__ __forceinline__ void m5_dsa_idx_scores_impl(Hix2Mistral5DsaIdxScoresA
                 if (dot1[r] > 0.0f) total1[r] += dot1[r] * sW[m_base + r][h];
             }
         }
-        hix2_kir::kir_lds_barrier();
     }
 
     #pragma unroll
@@ -2146,7 +2147,12 @@ void hix2_mistral5_dsa_mqa_reduce_f16(Hix2Mistral5DsaMqaReduceArgs args) {
 }
 
 template <bool INT8_KV, bool STREAMING>
-__device__ __forceinline__ void m5_dsa_mqa_prefill_tile16(Hix2Mistral5DsaMqaPrefillArgs args) {
+__device__ __forceinline__ void m5_dsa_mqa_prefill_tile16(
+    Hix2Mistral5DsaMqaPrefillArgs args,
+    uint32_t (&sK)[16][128],
+    int32_t (&s_ids)[16],
+    uint64_t (&s_v_va)[16],
+    uint32_t (&s_v_off)[16]) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -2177,13 +2183,9 @@ __device__ __forceinline__ void m5_dsa_mqa_prefill_tile16(Hix2Mistral5DsaMqaPref
         ? (reinterpret_cast<G_CPTR(int32_t)>(args.topk_ids_va) + static_cast<uint64_t>(m) * args.topk)
         : nullptr;
 
-    // BK=16 tile with K-only LDS (8 KiB -> 8 CTAs/CU = 32 waves/CU) and direct cached uint4 V
-    // loads: 1 barrier/tile (vs 2 for separate sK/sV and 4 per 16 keys for BK=8), 4x fewer online
+    // BK=16 tile with K-only LDS (shared from caller -> 8.25 KiB vs 16.3 KiB when duplicated across
+    // streaming/non-streaming branches) and direct cached uint4 V loads: 1 barrier/tile, 4x fewer online
     // softmax rescales, and zero sV LDS traffic.
-    __shared__ __attribute__((aligned(16))) uint32_t sK[16][128];
-    __shared__ int32_t s_ids[16];
-    __shared__ uint64_t s_v_va[STREAMING ? 16 : 1];
-    __shared__ uint32_t s_v_off[STREAMING ? 16 : 1];
 
     constexpr float kLog2e = 1.4426950408889634f;
     const float scale_log2 = args.scale * kLog2e;
@@ -2272,16 +2274,33 @@ __device__ __forceinline__ void m5_dsa_mqa_prefill_tile16(Hix2Mistral5DsaMqaPref
                 float d2 = dot_key(g + 2u);
                 float d3 = dot_key(g + 3u);
                 hix2_kir::wave_sum4_f32(d0, d1, d2, d3);
-                sc[g + 0u] = (s_ids[g + 0u] >= 0) ? (d0 * scale_log2) : -1.0e30f;
-                sc[g + 1u] = (s_ids[g + 1u] >= 0) ? (d1 * scale_log2) : -1.0e30f;
-                sc[g + 2u] = (s_ids[g + 2u] >= 0) ? (d2 * scale_log2) : -1.0e30f;
-                sc[g + 3u] = (s_ids[g + 3u] >= 0) ? (d3 * scale_log2) : -1.0e30f;
+                // wave_sum4_f32 broadcasts identical sums to all lanes; hoist into SGPRs so the
+                // 16 scores (and sc[r] - new_max) don't occupy 32 VGPRs and cross the 128-VGPR cliff.
+                auto to_sgpr_f32 = [](float v) __attribute__((always_inline)) -> float {
+                    return __builtin_bit_cast(float, hix2_readfirst_u32(__builtin_bit_cast(uint32_t, v)));
+                };
+                sc[g + 0u] = (s_ids[g + 0u] >= 0) ? to_sgpr_f32(d0 * scale_log2) : -1.0e30f;
+                sc[g + 1u] = (s_ids[g + 1u] >= 0) ? to_sgpr_f32(d1 * scale_log2) : -1.0e30f;
+                sc[g + 2u] = (s_ids[g + 2u] >= 0) ? to_sgpr_f32(d2 * scale_log2) : -1.0e30f;
+                sc[g + 3u] = (s_ids[g + 3u] >= 0) ? to_sgpr_f32(d3 * scale_log2) : -1.0e30f;
                 const float gmax = fmaxf(fmaxf(sc[g + 0u], sc[g + 1u]), fmaxf(sc[g + 2u], sc[g + 3u]));
                 bmax = (gmax > bmax) ? gmax : bmax;
             }
             if (bmax > -1.0e20f) {
-                const float new_max = (bmax > max_l) ? bmax : max_l;
-                const float rescale = (max_l > -1.0e20f) ? exp2f(max_l - new_max) : 0.0f;
+                auto to_sgpr_f32 = [](float v) __attribute__((always_inline)) -> float {
+                    return __builtin_bit_cast(float, hix2_readfirst_u32(__builtin_bit_cast(uint32_t, v)));
+                };
+                const float new_max = to_sgpr_f32((bmax > max_l) ? bmax : max_l);
+                // Hardware v_exp_f32 flushes subnormal softmax tails (< 2^-126) directly to 0, matching
+                // dsv41_rkv_mla.hip and avoiding libdevice's 16-way subnormal fixup (+18 VGPRs/wave).
+                auto fast_exp2f = [](float x) __attribute__((always_inline)) -> float {
+#if defined(__HIP_DEVICE_COMPILE__)
+                    return __builtin_amdgcn_exp2f(x);
+#else
+                    return exp2f(x);
+#endif
+                };
+                const float rescale = (max_l > -1.0e20f) ? to_sgpr_f32(fast_exp2f(max_l - new_max)) : 0.0f;
                 sum_exp *= rescale;
                 acc0 *= rescale; acc1 *= rescale; acc2 *= rescale; acc3 *= rescale;
                 acc4 *= rescale; acc5 *= rescale; acc6 *= rescale; acc7 *= rescale;
@@ -2291,24 +2310,33 @@ __device__ __forceinline__ void m5_dsa_mqa_prefill_tile16(Hix2Mistral5DsaMqaPref
                         const bool has_bt = (args.block_table_va != 0ull);
                         G_CPTR(uint32_t) bt = reinterpret_cast<G_CPTR(uint32_t)>(args.block_table_va);
                         G_CPTR(uint4) v_base_u4 = reinterpret_cast<G_CPTR(uint4)>(args.v_cache_va);
+                        // Batch 4 direct uint4 V loads at a time (full unroll -> compile-time sc[] indices,
+                        // zero v_movrel) to keep latency hidden while staying well under the 128-VGPR cliff.
                         #pragma unroll
-                        for (uint32_t r = 0u; r < 16u; ++r) {
-                            const float w = exp2f(sc[r] - new_max);
-                            sum_exp += w;
-                            const uint32_t kp = static_cast<uint32_t>(s_ids[r]);
-                            const uint64_t phys = has_bt
-                                ? (static_cast<uint64_t>(bt[kp >> 4]) * 16ull + (kp & 15u))
-                                : static_cast<uint64_t>(kp);
-                            const uint4 vv = v_base_u4[phys * 32ull + lane];
-                            float v0, v1, v2, v3, v4, v5, v6, v7;
-                            hix2_kir::unpack_h2_word(vv.x, v0, v1);
-                            hix2_kir::unpack_h2_word(vv.y, v2, v3);
-                            hix2_kir::unpack_h2_word(vv.z, v4, v5);
-                            hix2_kir::unpack_h2_word(vv.w, v6, v7);
-                            acc0 = fmaf(w, v0, acc0); acc1 = fmaf(w, v1, acc1);
-                            acc2 = fmaf(w, v2, acc2); acc3 = fmaf(w, v3, acc3);
-                            acc4 = fmaf(w, v4, acc4); acc5 = fmaf(w, v5, acc5);
-                            acc6 = fmaf(w, v6, acc6); acc7 = fmaf(w, v7, acc7);
+                        for (uint32_t b = 0u; b < 16u; b += 4u) {
+                            uint4 vv[4];
+                            #pragma unroll
+                            for (uint32_t j = 0u; j < 4u; ++j) {
+                                const uint32_t kp = static_cast<uint32_t>(s_ids[b + j]);
+                                const uint64_t phys = has_bt
+                                    ? (static_cast<uint64_t>(bt[kp >> 4]) * 16ull + (kp & 15u))
+                                    : static_cast<uint64_t>(kp);
+                                vv[j] = v_base_u4[phys * 32ull + lane];
+                            }
+                            #pragma unroll
+                            for (uint32_t j = 0u; j < 4u; ++j) {
+                                const float w = fast_exp2f(sc[b + j] - new_max);
+                                sum_exp += w;
+                                float v0, v1, v2, v3, v4, v5, v6, v7;
+                                hix2_kir::unpack_h2_word(vv[j].x, v0, v1);
+                                hix2_kir::unpack_h2_word(vv[j].y, v2, v3);
+                                hix2_kir::unpack_h2_word(vv[j].z, v4, v5);
+                                hix2_kir::unpack_h2_word(vv[j].w, v6, v7);
+                                acc0 = fmaf(w, v0, acc0); acc1 = fmaf(w, v1, acc1);
+                                acc2 = fmaf(w, v2, acc2); acc3 = fmaf(w, v3, acc3);
+                                acc4 = fmaf(w, v4, acc4); acc5 = fmaf(w, v5, acc5);
+                                acc6 = fmaf(w, v6, acc6); acc7 = fmaf(w, v7, acc7);
+                            }
                         }
                         max_l = new_max;
                         if (k0 + 16u < eff_len) hix2_kir::kir_lds_barrier();
@@ -2319,7 +2347,7 @@ __device__ __forceinline__ void m5_dsa_mqa_prefill_tile16(Hix2Mistral5DsaMqaPref
                 for (uint32_t r = 0u; r < 16u; ++r) {
                     const int32_t idr = s_ids[r];
                     if (idr >= 0) {
-                        const float w = exp2f(sc[r] - new_max);
+                        const float w = fast_exp2f(sc[r] - new_max);
                         sum_exp += w;
                         uint64_t v_va;
                         uint32_t off;
@@ -2371,15 +2399,21 @@ __device__ __forceinline__ void m5_dsa_mqa_prefill_tile16(Hix2Mistral5DsaMqaPref
 
 template <bool INT8_KV>
 __device__ __forceinline__ void m5_dsa_mqa_prefill_impl(Hix2Mistral5DsaMqaPrefillArgs args) {
+    // Hoist shared buffers above the streaming branch so clang allocates one 8.25 KiB tile
+    // instead of duplicating sK/s_ids for both template instantiations (16.3 KiB -> 3 CTAs/CU cap).
+    __shared__ __attribute__((aligned(16))) uint32_t sK[16][128];
+    __shared__ int32_t s_ids[16];
+    __shared__ uint64_t s_v_va[16];
+    __shared__ uint32_t s_v_off[16];
     if (args.res_va == 0ull) {
-        m5_dsa_mqa_prefill_tile16<INT8_KV, false>(args);
+        m5_dsa_mqa_prefill_tile16<INT8_KV, false>(args, sK, s_ids, s_v_va, s_v_off);
     } else {
-        m5_dsa_mqa_prefill_tile16<INT8_KV, true>(args);
+        m5_dsa_mqa_prefill_tile16<INT8_KV, true>(args, sK, s_ids, s_v_va, s_v_off);
     }
 }
 
 // Grid: (ceil(n_q_heads / 4), m_tokens, 1), Block: (128) -> 4 waves share K/V & topk_ids per token
-extern "C" __global__ __launch_bounds__(128)
+extern "C" __global__ __launch_bounds__(128, 4)
 void hix2_mistral5_dsa_mqa_prefill_f16(Hix2Mistral5DsaMqaPrefillArgs args) {
     m5_dsa_mqa_prefill_impl<false>(args);
 }
