@@ -60,7 +60,26 @@ pub const LayerBlock = struct {
     moe_idx: u32,
 };
 
+pub fn countPairedBlocks(pattern: []const u8) u32 {
+    var count: u32 = 0;
+    var i: usize = 0;
+    while (i < pattern.len) {
+        const ch = pattern[i];
+        if ((ch == 'M' or ch == '*') and i + 1 < pattern.len and (pattern[i + 1] == 'E' or pattern[i + 1] == '-')) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+        count += 1;
+    }
+    return count;
+}
+
 pub fn parsePattern(allocator: std.mem.Allocator, pattern: []const u8) ![]LayerBlock {
+    return parsePatternWithMode(allocator, pattern, false);
+}
+
+pub fn parsePatternWithMode(allocator: std.mem.Allocator, pattern: []const u8, pair_dense: bool) ![]LayerBlock {
     if (pattern.len == 0) return error.InvalidLayerPattern;
     var list = std.ArrayList(LayerBlock).empty;
     errdefer list.deinit(allocator);
@@ -72,7 +91,7 @@ pub fn parsePattern(allocator: std.mem.Allocator, pattern: []const u8) ![]LayerB
     while (i < pattern.len) {
         const ch = pattern[i];
         const bidx: u32 = @intCast(list.items.len);
-        const src_idx: u32 = @intCast(i);
+        const src_idx: u32 = if (pair_dense) bidx else @intCast(i);
         switch (ch) {
             'M', '*' => {
                 const attn: AttnKind = if (ch == 'M') .gdp else .dsa;
@@ -80,6 +99,9 @@ pub fn parsePattern(allocator: std.mem.Allocator, pattern: []const u8) ![]LayerB
                 var step: usize = 1;
                 if (i + 1 < pattern.len and pattern[i + 1] == 'E') {
                     ffn = .shortcut_moe;
+                    step = 2;
+                } else if (pair_dense and i + 1 < pattern.len and pattern[i + 1] == '-') {
+                    ffn = .dense;
                     step = 2;
                 }
                 const g_i = if (attn == .gdp) blk: {
@@ -169,4 +191,42 @@ test "parsePattern decodes Mistral-5-Nano 72-slot pattern into 44 populated bloc
     try std.testing.expectEqual(AttnKind.dsa, blocks[5].attn_kind);
     try std.testing.expectEqual(FfnKind.shortcut_moe, blocks[5].ffn_kind);
     try std.testing.expectEqual(@as(u32, 7), blocks[6].src_layer_index);
+}
+
+test "parsePatternWithMode pairs M- blocks into 40 HF layers matching NemoChonk" {
+    const allocator = std.testing.allocator;
+    const pat = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+    try std.testing.expectEqual(@as(u32, 40), countPairedBlocks(pat));
+    const blocks = try parsePatternWithMode(allocator, pat, true);
+    defer allocator.free(blocks);
+
+    try std.testing.expectEqual(@as(usize, 40), blocks.len);
+    var gdp_cnt: usize = 0;
+    var dsa_cnt: usize = 0;
+    var dense_cnt: usize = 0;
+    var moe_cnt: usize = 0;
+    for (blocks, 0..) |b, i| {
+        try std.testing.expectEqual(@as(u32, @intCast(i)), b.block_index);
+        try std.testing.expectEqual(@as(u32, @intCast(i)), b.src_layer_index);
+        if (b.attn_kind == .gdp) gdp_cnt += 1;
+        if (b.attn_kind == .dsa) dsa_cnt += 1;
+        if (b.ffn_kind == .dense) dense_cnt += 1;
+        if (b.ffn_kind == .shortcut_moe) moe_cnt += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 32), gdp_cnt);
+    try std.testing.expectEqual(@as(usize, 8), dsa_cnt);
+    try std.testing.expectEqual(@as(usize, 4), dense_cnt);
+    try std.testing.expectEqual(@as(usize, 28), moe_cnt);
+    try std.testing.expectEqual(AttnKind.gdp, blocks[0].attn_kind);
+    try std.testing.expectEqual(FfnKind.dense, blocks[0].ffn_kind);
+    try std.testing.expectEqual(AttnKind.gdp, blocks[1].attn_kind);
+    try std.testing.expectEqual(FfnKind.dense, blocks[1].ffn_kind);
+    try std.testing.expectEqual(AttnKind.gdp, blocks[2].attn_kind);
+    try std.testing.expectEqual(FfnKind.none, blocks[2].ffn_kind);
+    try std.testing.expectEqual(AttnKind.dsa, blocks[3].attn_kind);
+    try std.testing.expectEqual(FfnKind.shortcut_moe, blocks[3].ffn_kind);
+    try std.testing.expectEqual(AttnKind.gdp, blocks[38].attn_kind);
+    try std.testing.expectEqual(FfnKind.dense, blocks[38].ffn_kind);
+    try std.testing.expectEqual(AttnKind.gdp, blocks[39].attn_kind);
+    try std.testing.expectEqual(FfnKind.dense, blocks[39].ffn_kind);
 }

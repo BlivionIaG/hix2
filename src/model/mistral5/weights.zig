@@ -1232,10 +1232,49 @@ const M5FitqNames = struct {
     }
 
     fn formatLayerPrefix(self: M5FitqNames, buf: []u8, layer_idx: u32) ![]const u8 {
+        if (std.mem.indexOf(u8, self.layers_pfx, "{layer}")) |pos| {
+            const pre = self.layers_pfx[0..pos];
+            const post = self.layers_pfx[pos + "{layer}".len ..];
+            return std.fmt.bufPrint(buf, "{s}{d}{s}", .{ pre, layer_idx, post });
+        }
         if (std.mem.endsWith(u8, self.layers_pfx, ".")) {
             return std.fmt.bufPrint(buf, "{s}{d}", .{ self.layers_pfx, layer_idx });
         }
         return std.fmt.bufPrint(buf, "{s}.{d}", .{ self.layers_pfx, layer_idx });
+    }
+
+    fn formatExpertRec(self: M5FitqNames, buf: []u8, layer_idx: u32, expert_idx: usize, proj: []const u8) !?[]const u8 {
+        if (std.mem.indexOf(u8, self.experts_name, "{layer}") == null and
+            std.mem.indexOf(u8, self.experts_name, "{expert}") == null and
+            std.mem.indexOf(u8, self.experts_name, "{proj}") == null)
+        {
+            return null;
+        }
+        var len: usize = 0;
+        var i: usize = 0;
+        const tpl = self.experts_name;
+        while (i < tpl.len) {
+            if (std.mem.startsWith(u8, tpl[i..], "{layer}")) {
+                const s = try std.fmt.bufPrint(buf[len..], "{d}", .{layer_idx});
+                len += s.len;
+                i += "{layer}".len;
+            } else if (std.mem.startsWith(u8, tpl[i..], "{expert}")) {
+                const s = try std.fmt.bufPrint(buf[len..], "{d}", .{expert_idx});
+                len += s.len;
+                i += "{expert}".len;
+            } else if (std.mem.startsWith(u8, tpl[i..], "{proj}")) {
+                if (len + proj.len > buf.len) return error.NoSpaceLeft;
+                @memcpy(buf[len..][0..proj.len], proj);
+                len += proj.len;
+                i += "{proj}".len;
+            } else {
+                if (len + 1 > buf.len) return error.NoSpaceLeft;
+                buf[len] = tpl[i];
+                len += 1;
+                i += 1;
+            }
+        }
+        return buf[0..len];
     }
 };
 
@@ -1248,6 +1287,7 @@ fn isM5FitqReplicated(blocks_meta: []const cfgm.LayerBlock, name: []const u8) bo
         std.mem.endsWith(u8, name, ".gate") or
         std.mem.indexOf(u8, name, "router_biases") != null or
         std.mem.indexOf(u8, name, ".indexer.") != null or
+        std.mem.indexOf(u8, name, ".indexer_") != null or
         std.mem.indexOf(u8, name, ".idx.") != null or
         std.mem.indexOf(u8, name, "norm") != null or
         std.mem.indexOf(u8, name, "connection") != null or
@@ -1259,7 +1299,9 @@ fn isM5FitqReplicated(blocks_meta: []const cfgm.LayerBlock, name: []const u8) bo
     {
         return true;
     }
-    if (std.mem.indexOf(u8, name, ".wk") != null or std.mem.indexOf(u8, name, ".wv") != null) {
+    if (std.mem.indexOf(u8, name, ".wk") != null or std.mem.indexOf(u8, name, ".wv") != null or
+        std.mem.indexOf(u8, name, ".k_proj") != null or std.mem.indexOf(u8, name, ".v_proj") != null)
+    {
         if (std.mem.indexOf(u8, name, "layers.") != null) {
             const p = std.mem.indexOf(u8, name, "layers.").? + 7;
             const rest = name[p..];
@@ -1287,6 +1329,13 @@ fn findM5ExpertRecName(
 ) ![]const u8 {
     var pbuf1: [96]u8 = undefined;
     var pbuf2: [96]u8 = undefined;
+    if (try nm.formatExpertRec(buf, bm.src_layer_index, e, which)) |tpl_name| {
+        if (idx.find(tpl_name)) |rec| return rec.name;
+        const tpl_w = try std.fmt.bufPrint(buf2, "{s}.weight", .{tpl_name});
+        if (idx.find(tpl_w)) |rec| return rec.name;
+        const tpl_pm = try std.fmt.bufPrint(buf2, "{s}.pre_mask", .{tpl_name});
+        if (idx.find(tpl_pm)) |rec| return rec.name;
+    }
     const lp_src = try nm.formatLayerPrefix(&pbuf1, bm.src_layer_index);
     const lp_blk = try std.fmt.bufPrint(&pbuf2, "blk.{d}", .{bm.block_index});
     const c1 = try std.fmt.bufPrint(buf, "{s}.{s}.{d}.{s}.weight", .{ lp_src, nm.experts_name, e, which });
@@ -1302,6 +1351,15 @@ fn findM5ExpertRecName(
     const c4pm = try std.fmt.bufPrint(buf, "{s}.pre_mask", .{c4});
     if (idx.find(c4pm)) |rec| return rec.name;
     return error.MissingFitqTensor;
+}
+
+fn parseM5FitqBlocks(allocator: std.mem.Allocator, idx: fitq2.Index, mc: *const model_config.ModelConfig) ![]cfgm.LayerBlock {
+    const pat = mc.hybridLayerPatternSlice();
+    const paired_cnt = cfgm.countPairedBlocks(pat);
+    const pair_dense = (idx.find("model.language_model.layers.0.mixer.conv1d.weight") != null) or
+        (idx.find("model.language_model.layers.0.mixer.conv1d") != null) or
+        (mc.num_hidden_layers == paired_cnt and paired_cnt != 0);
+    return cfgm.parsePatternWithMode(allocator, pat, pair_dense);
 }
 
 fn measureFitq2MoePageBytesPerLayerFromSource(
@@ -1360,7 +1418,7 @@ fn readFitq2VramInfo(
     defer opened.hdr.deinit();
     const mc = opened.mc;
     if (tp_world == 0) return error.UnsupportedTpWorld;
-    const blocks_meta = try cfgm.parsePattern(allocator, mc.hybridLayerPatternSlice());
+    const blocks_meta = try parseM5FitqBlocks(allocator, opened.hdr.head.index(), &mc);
     defer allocator.free(blocks_meta);
     var n_gdp: u32 = 0;
     var n_dsa: u32 = 0;
@@ -1420,30 +1478,68 @@ fn readFitq2VramInfo(
     };
 }
 
-fn findM5Rec(idx: fitq2.Index, lp_src: []const u8, lp_blk: []const u8, rel_a: []const u8, rel_b: ?[]const u8) ![]const u8 {
-    var b1: [256]u8 = undefined;
-    var b2: [256]u8 = undefined;
-    var b3: [256]u8 = undefined;
-    var b4: [256]u8 = undefined;
-    var b5: [256]u8 = undefined;
-    var b6: [256]u8 = undefined;
-    var cands: [6]?[]const u8 = .{ null, null, null, null, null, null };
+fn findM5RecAny(idx: fitq2.Index, lp_src: []const u8, lp_blk: []const u8, rels: []const []const u8) ![]const u8 {
+    var bufs: [12][256]u8 = undefined;
+    var cands: [12]?[]const u8 = @splat(null);
     var n: usize = 0;
-    cands[n] = try std.fmt.bufPrint(&b1, "{s}.{s}.weight", .{ lp_src, rel_a });
-    n += 1;
-    cands[n] = try std.fmt.bufPrint(&b2, "{s}.{s}", .{ lp_src, rel_a });
-    n += 1;
-    if (rel_b) |rb| {
-        cands[n] = try std.fmt.bufPrint(&b3, "{s}.{s}.weight", .{ lp_src, rb });
+    for (rels) |rel| {
+        if (n + 2 > cands.len) return error.TooManyCandidates;
+        cands[n] = try std.fmt.bufPrint(&bufs[n], "{s}.{s}.weight", .{ lp_src, rel });
         n += 1;
-        cands[n] = try std.fmt.bufPrint(&b4, "{s}.{s}", .{ lp_src, rb });
+        cands[n] = try std.fmt.bufPrint(&bufs[n], "{s}.{s}", .{ lp_src, rel });
         n += 1;
     }
-    cands[n] = try std.fmt.bufPrint(&b5, "{s}.{s}.weight", .{ lp_blk, rel_a });
-    n += 1;
-    cands[n] = try std.fmt.bufPrint(&b6, "{s}.{s}", .{ lp_blk, rel_a });
-    n += 1;
+    if (rels.len > 0 and n + 2 <= cands.len) {
+        cands[n] = try std.fmt.bufPrint(&bufs[n], "{s}.{s}.weight", .{ lp_blk, rels[0] });
+        n += 1;
+        cands[n] = try std.fmt.bufPrint(&bufs[n], "{s}.{s}", .{ lp_blk, rels[0] });
+        n += 1;
+    }
     return fitq_loader_common.findFirstRecordName(idx, cands[0..n]);
+}
+
+fn findM5Rec(idx: fitq2.Index, lp_src: []const u8, lp_blk: []const u8, rel_a: []const u8, rel_b: ?[]const u8) ![]const u8 {
+    if (rel_b) |rb| {
+        const rels = [_][]const u8{ rel_a, rb };
+        return findM5RecAny(idx, lp_src, lp_blk, &rels);
+    }
+    const rels = [_][]const u8{rel_a};
+    return findM5RecAny(idx, lp_src, lp_blk, &rels);
+}
+
+const FusedConv1dSlices = struct {
+    q: []f32,
+    k: []f32,
+    v: []f32,
+};
+
+fn sliceFusedConv1d(
+    vals: []const f32,
+    n_h: usize,
+    dqk: usize,
+    dv: usize,
+    nhh: usize,
+    conv_k: usize,
+    h_off: usize,
+    h_loc: usize,
+) !FusedConv1dSlices {
+    const q_rows = n_h * dqk;
+    const k_rows = n_h * nhh * dqk;
+    const v_rows = n_h * nhh * dv;
+    const total_rows = q_rows + k_rows + v_rows;
+    if (vals.len != total_rows * conv_k) return error.ShapeMismatch;
+    if (h_off + h_loc > n_h) return error.ShapeMismatch;
+    const q_off = (h_off * dqk) * conv_k;
+    const q_len = (h_loc * dqk) * conv_k;
+    const k_off = (q_rows + h_off * nhh * dqk) * conv_k;
+    const k_len = (h_loc * nhh * dqk) * conv_k;
+    const v_off = (q_rows + k_rows + h_off * nhh * dv) * conv_k;
+    const v_len = (h_loc * nhh * dv) * conv_k;
+    return .{
+        .q = @constCast(vals[q_off..][0..q_len]),
+        .k = @constCast(vals[k_off..][0..k_len]),
+        .v = @constCast(vals[v_off..][0..v_len]),
+    };
 }
 
 fn uploadF32AsF16(allocator: std.mem.Allocator, device: hal.DeviceHAL, arena: *Arena, vals: []const f32) !u64 {
@@ -1905,7 +2001,7 @@ pub fn loadWeightsFromFitq2Ex(
     var sign_cache = fitq_loader_common.SignCache.init(allocator);
     defer sign_cache.deinit();
 
-    const blocks_meta = try cfgm.parsePattern(allocator, mc.hybridLayerPatternSlice());
+    const blocks_meta = try parseM5FitqBlocks(allocator, idx, &mc);
     errdefer allocator.free(blocks_meta);
     const blocks = try allocator.alloc(types.BlockWeights, blocks_meta.len);
     errdefer allocator.free(blocks);
@@ -1952,12 +2048,14 @@ pub fn loadWeightsFromFitq2Ex(
 
     const readout_name = try fitq_loader_common.findFirstRecordName(idx, &.{
         "wide_residual_readout.read_logit",
+        "model.language_model.wide_residual_readout.read_logit",
         "wide_readout.read_logit.f32",
     });
     const readout_va = try loadFitq2FullF32(allocator, device, arena, &src, readout_name);
     const final_norm_name = try fitq_loader_common.findFirstRecordName(idx, &.{
         "norm.weight",
         "norm",
+        "model.language_model.norm.weight",
         "model.norm.weight",
         "final_norm.f16",
     });
@@ -2037,24 +2135,41 @@ pub fn loadWeightsFromFitq2Ex(
                 const nhh: usize = mc.gdp_num_householder;
                 const conv_k: usize = mc.gdp_conv_kernel_size;
 
+                var q_conv1d_va: u64 = 0;
+                var k_conv1d_va: u64 = 0;
+                var v_conv1d_va: u64 = 0;
+                if (findM5Rec(idx, lp_src, lp_blk, "attention.q_conv1d", "attn.q_conv1d")) |q_cname| {
+                    q_conv1d_va = try loadFitq2RowSliceF16(allocator, device, arena, &src, q_cname, h_off * dqk, h_loc * dqk, conv_k);
+                    k_conv1d_va = try loadFitq2RowSliceF16(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention.k_conv1d", "attn.k_conv1d"), h_off * nhh * dqk, h_loc * nhh * dqk, conv_k);
+                    v_conv1d_va = try loadFitq2RowSliceF16(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention.v_conv1d", "attn.v_conv1d"), h_off * nhh * dv, h_loc * nhh * dv, conv_k);
+                } else |_| {
+                    const fused_cname = try findM5Rec(idx, lp_src, lp_blk, "mixer.conv1d", "conv1d");
+                    const fused_vals = try src.decodeToF32Alloc(allocator, fused_cname);
+                    defer allocator.free(fused_vals);
+                    const sl = try sliceFusedConv1d(fused_vals, n_h, dqk, dv, nhh, conv_k, h_off, h_loc);
+                    q_conv1d_va = try uploadF32AsF16(allocator, device, arena, sl.q);
+                    k_conv1d_va = try uploadF32AsF16(allocator, device, arena, sl.k);
+                    v_conv1d_va = try uploadF32AsF16(allocator, device, arena, sl.v);
+                }
+
                 bw.gdp = .{
                     .attn_norm_va = try loadFitq2FullF16(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention_norm", "attn_norm")),
                     .conn_read_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention_connection.reader.read_logit", "attn_conn.read.f32")),
-                    .conn_ret_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention_connection.writer.discount.retention_logit", "attn_conn.ret.f32")),
+                    .conn_ret_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention_connection.writer.discount.retention_logit", "attention_connection.writer.retention_logit", "attn_conn.ret.f32" })),
                     .conn_write_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention_connection.writer.write_logit", "attn_conn.write.f32")),
-                    .wq = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5Rec(idx, lp_src, lp_blk, "attention.wq", "attn.wq"), n_h * dqk, H, tp_world, tp_rank, false),
-                    .wk = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5Rec(idx, lp_src, lp_blk, "attention.wk", "attn.wk"), n_h * nhh * dqk, H, tp_world, tp_rank, false),
-                    .wv = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5Rec(idx, lp_src, lp_blk, "attention.wv", "attn.wv"), n_h * nhh * dv, H, tp_world, tp_rank, false),
-                    .wo_gate = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5Rec(idx, lp_src, lp_blk, "attention.wo_gate", "attn.wo_gate"), n_h * dv, H, tp_world, tp_rank, false),
-                    .wo = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5Rec(idx, lp_src, lp_blk, "attention.wo", "attn.wo"), H, n_h * dv, tp_world, tp_rank, true),
-                    .w_decay = try loadFitq2F16MatRowSharded(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention.w_decay", "attn.w_decay"), n_h, H, tp_world, tp_rank),
-                    .w_beta = try loadFitq2F16MatRowSharded(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention.w_beta", "attn.w_beta"), n_h * nhh, H, tp_world, tp_rank),
-                    .q_conv1d_va = try loadFitq2RowSliceF16(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention.q_conv1d", "attn.q_conv1d"), h_off * dqk, h_loc * dqk, conv_k),
-                    .k_conv1d_va = try loadFitq2RowSliceF16(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention.k_conv1d", "attn.k_conv1d"), h_off * nhh * dqk, h_loc * nhh * dqk, conv_k),
-                    .v_conv1d_va = try loadFitq2RowSliceF16(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention.v_conv1d", "attn.v_conv1d"), h_off * nhh * dv, h_loc * nhh * dv, conv_k),
-                    .a_log_va = try loadFitq2RowSliceF32(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention.decay.A_log", "attn.a_log.f32"), h_off, h_loc, 1),
-                    .dt_bias_va = try loadFitq2RowSliceF32(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention.decay.dt_bias", "attn.dt_bias.f32"), h_off, h_loc, 1),
-                    .o_norm_va = try loadFitq2RowSliceF16(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention.o_norm", "attn.o_norm"), h_off * dv, h_loc * dv, 1),
+                    .wq = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.wq", "mixer.q_proj", "attn.wq" }), n_h * dqk, H, tp_world, tp_rank, false),
+                    .wk = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.wk", "mixer.k_proj", "attn.wk" }), n_h * nhh * dqk, H, tp_world, tp_rank, false),
+                    .wv = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.wv", "mixer.v_proj", "attn.wv" }), n_h * nhh * dv, H, tp_world, tp_rank, false),
+                    .wo_gate = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.wo_gate", "mixer.o_gate_proj", "attn.wo_gate" }), n_h * dv, H, tp_world, tp_rank, false),
+                    .wo = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.wo", "mixer.o_proj", "attn.wo" }), H, n_h * dv, tp_world, tp_rank, true),
+                    .w_decay = try loadFitq2F16MatRowSharded(allocator, device, arena, &src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.w_decay", "mixer.decay_proj", "attn.w_decay" }), n_h, H, tp_world, tp_rank),
+                    .w_beta = try loadFitq2F16MatRowSharded(allocator, device, arena, &src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.w_beta", "mixer.beta_proj", "attn.w_beta" }), n_h * nhh, H, tp_world, tp_rank),
+                    .q_conv1d_va = q_conv1d_va,
+                    .k_conv1d_va = k_conv1d_va,
+                    .v_conv1d_va = v_conv1d_va,
+                    .a_log_va = try loadFitq2RowSliceF32(allocator, device, arena, &src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.decay.A_log", "mixer.A_log", "attn.a_log.f32" }), h_off, h_loc, 1),
+                    .dt_bias_va = try loadFitq2RowSliceF32(allocator, device, arena, &src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.decay.dt_bias", "mixer.dt_bias", "attn.dt_bias.f32" }), h_off, h_loc, 1),
+                    .o_norm_va = try loadFitq2RowSliceF16(allocator, device, arena, &src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.o_norm", "mixer.o_norm", "attn.o_norm" }), h_off * dv, h_loc * dv, 1),
                     .n_heads_local = @intCast(h_loc),
                     .wo_col_off = @intCast(h_off * dv),
                 };
@@ -2072,19 +2187,19 @@ pub fn loadWeightsFromFitq2Ex(
                 bw.dsa = .{
                     .attn_norm_va = try loadFitq2FullF16(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention_norm", "attn_norm")),
                     .conn_read_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention_connection.reader.read_logit", "attn_conn.read.f32")),
-                    .conn_ret_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention_connection.writer.discount.retention_logit", "attn_conn.ret.f32")),
+                    .conn_ret_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention_connection.writer.discount.retention_logit", "attention_connection.writer.retention_logit", "attn_conn.ret.f32" })),
                     .conn_write_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention_connection.writer.write_logit", "attn_conn.write.f32")),
-                    .wq = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5Rec(idx, lp_src, lp_blk, "attention.wq", "attn.wq"), n_q * hd, H, tp_world, tp_rank, false),
-                    .wk = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5Rec(idx, lp_src, lp_blk, "attention.wk", "attn.wk"), n_kv * hd, H, 1, 0, false),
-                    .wv = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5Rec(idx, lp_src, lp_blk, "attention.wv", "attn.wv"), n_kv * hd, H, 1, 0, false),
-                    .wo = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5Rec(idx, lp_src, lp_blk, "attention.wo", "attn.wo"), H, n_q * hd, tp_world, tp_rank, true),
-                    .idx_wq_b = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5Rec(idx, lp_src, lp_blk, "attention.indexer.wq_b", "idx.wq_b"), idx_nh * idx_hd, H, 1, 0, false),
-                    .idx_wk = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5Rec(idx, lp_src, lp_blk, "attention.indexer.wk", "idx.wk"), idx_hd, H, 1, 0, false),
-                    .idx_q_norm_w_va = try loadFitq2FullF16(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention.indexer.q_input_norm.weight", "idx.q_norm_w.f16")),
-                    .idx_q_norm_b_va = try loadFitq2FullF16(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention.indexer.q_input_norm.bias", "idx.q_norm_b.f16")),
-                    .idx_k_norm_w_va = try loadFitq2FullF16(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention.indexer.k_norm.weight", "idx.k_norm_w.f16")),
-                    .idx_k_norm_b_va = try loadFitq2FullF16(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention.indexer.k_norm.bias", "idx.k_norm_b.f16")),
-                    .idx_weights_proj = try loadFitq2F16MatRowSharded(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "attention.indexer.weights_proj", "idx.weights_proj"), idx_nh, H, 1, 0),
+                    .wq = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.wq", "mixer.q_proj", "attn.wq" }), n_q * hd, H, tp_world, tp_rank, false),
+                    .wk = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.wk", "mixer.k_proj", "attn.wk" }), n_kv * hd, H, 1, 0, false),
+                    .wv = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.wv", "mixer.v_proj", "attn.wv" }), n_kv * hd, H, 1, 0, false),
+                    .wo = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.wo", "mixer.o_proj", "attn.wo" }), H, n_q * hd, tp_world, tp_rank, true),
+                    .idx_wq_b = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.indexer.wq_b", "mixer.indexer_wq_b", "idx.wq_b" }), idx_nh * idx_hd, H, 1, 0, false),
+                    .idx_wk = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.indexer.wk", "mixer.indexer_wk", "idx.wk" }), idx_hd, H, 1, 0, false),
+                    .idx_q_norm_w_va = try loadFitq2FullF16(allocator, device, arena, &src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.indexer.q_input_norm.weight", "mixer.indexer_q_input_norm.weight", "idx.q_norm_w.f16" })),
+                    .idx_q_norm_b_va = try loadFitq2FullF16(allocator, device, arena, &src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.indexer.q_input_norm.bias", "mixer.indexer_q_input_norm.bias", "idx.q_norm_b.f16" })),
+                    .idx_k_norm_w_va = try loadFitq2FullF16(allocator, device, arena, &src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.indexer.k_norm.weight", "mixer.indexer_k_norm.weight", "idx.k_norm_w.f16" })),
+                    .idx_k_norm_b_va = try loadFitq2FullF16(allocator, device, arena, &src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.indexer.k_norm.bias", "mixer.indexer_k_norm.bias", "idx.k_norm_b.f16" })),
+                    .idx_weights_proj = try loadFitq2F16MatRowSharded(allocator, device, arena, &src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "attention.indexer.weights_proj", "mixer.indexer_weights_proj", "idx.weights_proj" }), idx_nh, H, 1, 0),
                     .n_q_local = @intCast(n_q_loc),
                     .wo_col_off = @intCast(tp_rank * n_q_loc * hd),
                 };
@@ -2100,7 +2215,7 @@ pub fn loadWeightsFromFitq2Ex(
                 bw.dense = .{
                     .ffn_norm_va = try loadFitq2FullF16(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "ffn_norm", "ffn_norm.f16")),
                     .conn_read_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "ffn_connection.reader.read_logit", "ffn_conn.read.f32")),
-                    .conn_ret_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "ffn_connection.writer.discount.retention_logit", "ffn_conn.ret.f32")),
+                    .conn_ret_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "ffn_connection.writer.discount.retention_logit", "ffn_connection.writer.retention_logit", "ffn_conn.ret.f32" })),
                     .conn_write_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "ffn_connection.writer.write_logit", "ffn_conn.write.f32")),
                     .w1 = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5Rec(idx, lp_src, lp_blk, "ffn.ffn.w1", "ffn.w1"), d_dense, H, tp_world, tp_rank, false),
                     .w2 = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5Rec(idx, lp_src, lp_blk, "ffn.ffn.w2", "ffn.w2"), H, d_dense, tp_world, tp_rank, true),
@@ -2118,17 +2233,17 @@ pub fn loadWeightsFromFitq2Ex(
                 bw.moe = .{
                     .ffn_norm_va = try loadFitq2FullF16(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "ffn_norm", "ffn_norm.f16")),
                     .conn_read_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "ffn_connection.reader.read_logit", "ffn_conn.read.f32")),
-                    .conn_ret_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "ffn_connection.writer.discount.retention_logit", "ffn_conn.ret.f32")),
+                    .conn_ret_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "ffn_connection.writer.discount.retention_logit", "ffn_connection.writer.retention_logit", "ffn_conn.ret.f32" })),
                     .conn_write_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "ffn_connection.writer.write_logit", "ffn_conn.write.f32")),
-                    .shortcut_read_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "shortcut_moe_reader.read_logit", "shortcut_read.f32")),
-                    .shortcut_norm_va = try loadFitq2FullF16(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "shortcut_moe_pre_norm", "shortcut_norm")),
-                    .gate = try loadFitq2F16MatRowSharded(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "gate", "gate.f16"), n_exp, H, 1, 0),
-                    .router_biases_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "router_biases", "router_biases.f32")),
-                    .shared_w1 = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5Rec(idx, lp_src, lp_blk, "shared_experts.w1", "shared.w1"), e_sh, H, tp_world, tp_rank, false),
-                    .shared_w2 = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5Rec(idx, lp_src, lp_blk, "shared_experts.w2", "shared.w2"), H, e_sh, tp_world, tp_rank, true),
-                    .routed_down = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5Rec(idx, lp_src, lp_blk, "routed_expert_down_proj", "routed_down"), l_lat, H, 1, 0, false),
-                    .routed_norm_va = try loadFitq2FullF16(allocator, device, arena, &src, try findM5Rec(idx, lp_src, lp_blk, "routed_expert_norm", "routed_norm")),
-                    .routed_up = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5Rec(idx, lp_src, lp_blk, "routed_expert_up_proj", "routed_up"), H, l_lat, 1, 0, false),
+                    .shortcut_read_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "shortcut_moe_reader.read_logit", "ffn.shortcut_moe_reader.read_logit", "shortcut_read.f32" })),
+                    .shortcut_norm_va = try loadFitq2FullF16(allocator, device, arena, &src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "shortcut_moe_pre_norm", "ffn.shortcut_moe_pre_norm", "shortcut_norm" })),
+                    .gate = try loadFitq2F16MatRowSharded(allocator, device, arena, &src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "gate", "ffn.gate", "gate.f16" }), n_exp, H, 1, 0),
+                    .router_biases_va = try loadFitq2FullF32(allocator, device, arena, &src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "router_biases", "ffn.router_biases", "router_biases.f32" })),
+                    .shared_w1 = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "shared_experts.w1", "ffn.shared_w1", "shared.w1" }), e_sh, H, tp_world, tp_rank, false),
+                    .shared_w2 = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "shared_experts.w2", "ffn.shared_w2", "shared.w2" }), H, e_sh, tp_world, tp_rank, true),
+                    .routed_down = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "routed_expert_down_proj", "ffn.routed_expert_down_proj", "routed_down" }), l_lat, H, 1, 0, false),
+                    .routed_norm_va = try loadFitq2FullF16(allocator, device, arena, &src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "routed_expert_norm", "ffn.routed_expert_norm", "routed_norm" })),
+                    .routed_up = try loadFitq2Linear(allocator, device, arena, &src, &sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "routed_expert_up_proj", "ffn.routed_expert_up_proj", "routed_up" }), H, l_lat, 1, 0, false),
                     .experts = try loadFitq2Experts(allocator, device, arena, &src, &sign_cache, nm, bm, n_exp, e_hid, l_lat, tp_world, tp_rank, pager_ptr, n_moe),
                     .shared_inter_local = @intCast(sh_loc),
                     .shared_w2_col_off = @intCast(tp_rank * sh_loc),
@@ -3157,4 +3272,64 @@ test "Mistral5ShardPlan supports non-power-of-2 TP=3 and rejects indivisible dim
     try t.expectError(error.UnsupportedTpSharding, Mistral5ShardPlan.init(&mc, 3, 0));
     try t.expectError(error.InvalidTpWorld, Mistral5ShardPlan.init(&mc, 0, 0));
     try t.expectError(error.InvalidTpWorld, Mistral5ShardPlan.init(&mc, 9, 0));
+}
+
+test "M5FitqNames formats HF NemoChonk templates and preserves legacy prefixes" {
+    const t = std.testing;
+    var buf: [256]u8 = undefined;
+
+    const hf = M5FitqNames{
+        .layers_pfx = "model.language_model.layers.{layer}",
+        .experts_name = "model.language_model.layers.{layer}.ffn.experts.{expert}.{proj}",
+        .embedding = null,
+        .head = null,
+    };
+    try t.expectEqualStrings("model.language_model.layers.12", try hf.formatLayerPrefix(&buf, 12));
+    try t.expectEqualStrings(
+        "model.language_model.layers.10.ffn.experts.37.w1",
+        (try hf.formatExpertRec(&buf, 10, 37, "w1")).?,
+    );
+
+    const legacy = M5FitqNames{
+        .layers_pfx = "layers.",
+        .experts_name = "experts",
+        .embedding = null,
+        .head = null,
+    };
+    try t.expectEqualStrings("layers.7", try legacy.formatLayerPrefix(&buf, 7));
+    try t.expect((try legacy.formatExpertRec(&buf, 7, 3, "w2")) == null);
+}
+
+test "sliceFusedConv1d partitions [q, k, v] across TP=1 and TP=4 with bounds checks" {
+    const t = std.testing;
+    const n_h: usize = 4;
+    const dqk: usize = 2;
+    const dv: usize = 1;
+    const nhh: usize = 3;
+    const conv_k: usize = 4;
+    const q_rows = n_h * dqk; // 8
+    const k_rows = n_h * nhh * dqk; // 24
+    const v_rows = n_h * nhh * dv; // 12
+    const total_rows = q_rows + k_rows + v_rows; // 44
+    var vals: [total_rows * conv_k]f32 = undefined;
+    for (0..vals.len) |i| vals[i] = @floatFromInt(i);
+
+    const s1 = try sliceFusedConv1d(&vals, n_h, dqk, dv, nhh, conv_k, 0, n_h);
+    try t.expectEqual(q_rows * conv_k, s1.q.len);
+    try t.expectEqual(k_rows * conv_k, s1.k.len);
+    try t.expectEqual(v_rows * conv_k, s1.v.len);
+    try t.expectEqual(@as(f32, 0), s1.q[0]);
+    try t.expectEqual(@as(f32, @floatFromInt(q_rows * conv_k)), s1.k[0]);
+    try t.expectEqual(@as(f32, @floatFromInt((q_rows + k_rows) * conv_k)), s1.v[0]);
+
+    const s4 = try sliceFusedConv1d(&vals, n_h, dqk, dv, nhh, conv_k, 2, 1);
+    try t.expectEqual(@as(usize, 2 * conv_k), s4.q.len);
+    try t.expectEqual(@as(usize, 6 * conv_k), s4.k.len);
+    try t.expectEqual(@as(usize, 3 * conv_k), s4.v.len);
+    try t.expectEqual(@as(f32, @floatFromInt(4 * conv_k)), s4.q[0]);
+    try t.expectEqual(@as(f32, @floatFromInt((q_rows + 12) * conv_k)), s4.k[0]);
+    try t.expectEqual(@as(f32, @floatFromInt((q_rows + k_rows + 6) * conv_k)), s4.v[0]);
+
+    try t.expectError(error.ShapeMismatch, sliceFusedConv1d(vals[0 .. vals.len - 1], n_h, dqk, dv, nhh, conv_k, 0, n_h));
+    try t.expectError(error.ShapeMismatch, sliceFusedConv1d(&vals, n_h, dqk, dv, nhh, conv_k, 3, 2));
 }

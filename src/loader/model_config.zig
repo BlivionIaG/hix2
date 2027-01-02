@@ -1053,7 +1053,9 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
             {
                 detected_arch = .deepseek41;
             } else if (std.mem.eql(u8, mt.string, "mistral5") or
-                std.mem.eql(u8, mt.string, "mistral5_nano"))
+                std.mem.eql(u8, mt.string, "mistral5_nano") or
+                std.mem.eql(u8, mt.string, "nemochonk") or
+                std.mem.eql(u8, mt.string, "nemochonk_text"))
             {
                 detected_arch = .mistral5;
             } else if (std.mem.eql(u8, mt.string, "hy_v4_flash")) {
@@ -1091,7 +1093,9 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                     std.mem.eql(u8, a.string, "DeepseekV4ForCausalLM"))
                 {
                     detected_arch = .deepseek41;
-                } else if (std.mem.eql(u8, a.string, "Mistral5ForCausalLM")) {
+                } else if (std.mem.eql(u8, a.string, "Mistral5ForCausalLM") or
+                    std.mem.eql(u8, a.string, "NemoChonkForConditionalGeneration"))
+                {
                     detected_arch = .mistral5;
                 } else if (std.mem.eql(u8, a.string, "MuseGlimmerForConditionalGeneration") or
                     std.mem.eql(u8, a.string, "MuseGlimmerForCausalLM"))
@@ -1988,10 +1992,9 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
     }
 
     if (arch == .mistral5) {
-        const m5_src: std.json.ObjectMap = if (obj.get("mistral5_params")) |mp| blk_mp: {
-            if (mp == .object) break :blk_mp mp.object;
-            break :blk_mp obj;
-        } else obj;
+        const has_m5_params = if (obj.get("mistral5_params")) |mp| (mp == .object) else false;
+        const m5_src: std.json.ObjectMap = if (has_m5_params) obj.get("mistral5_params").?.object else text_obj;
+        const text_num_layers: ?u32 = if (text_obj.get("num_hidden_layers")) |v| jsonIntU32(v) else null;
 
         if (m5_src.get("dim")) |v| if (jsonIntU32(v)) |x| {
             mc.hidden_size = x;
@@ -1999,6 +2002,9 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
         };
         if (m5_src.get("hidden_dim")) |v| if (jsonIntU32(v)) |x| {
             mc.d_rel = x; // Dense `-` block intermediate_size (12288)
+        };
+        if (m5_src.get("intermediate_size")) |v| if (jsonIntU32(v)) |x| {
+            if (x > 4096 or !has_m5_params) mc.d_rel = x;
         };
         if (obj.get("intermediate_size")) |v| if (jsonIntU32(v)) |x| {
             if (x > 4096) mc.d_rel = x;
@@ -2016,21 +2022,27 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
             if (pv.string.len > mc.hybrid_layer_pattern_buf.len) return error.UnsupportedModelDimensions;
             @memcpy(mc.hybrid_layer_pattern_buf[0..pv.string.len], pv.string);
             mc.hybrid_layer_pattern_len = @intCast(pv.string.len);
-            var pop: u32 = 0;
+            var pop_split: u32 = 0;
+            var pop_paired: u32 = 0;
             var idx: usize = 0;
             while (idx < pv.string.len) {
                 const c = pv.string[idx];
-                if (c == '*' and idx + 1 < pv.string.len and pv.string[idx + 1] == 'E') {
-                    pop += 1;
+                if ((c == '*' or c == 'M') and idx + 1 < pv.string.len and pv.string[idx + 1] == 'E') {
+                    pop_split += 1;
+                    pop_paired += 1;
                     idx += 2;
-                } else if (c == 'M' and idx + 1 < pv.string.len and pv.string[idx + 1] == 'E') {
-                    pop += 1;
+                } else if ((c == '*' or c == 'M') and idx + 1 < pv.string.len and pv.string[idx + 1] == '-') {
+                    pop_split += 2;
+                    pop_paired += 1;
                     idx += 2;
                 } else {
-                    pop += 1;
+                    pop_split += 1;
+                    pop_paired += 1;
                     idx += 1;
                 }
             }
+            const use_paired = (!has_m5_params and text_num_layers != null and text_num_layers.? == pop_paired and pop_paired != pop_split);
+            const pop = if (use_paired) pop_paired else pop_split;
             mc.num_populated_layers = pop;
             mc.num_hidden_layers = pop;
         };
@@ -2040,6 +2052,24 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
         };
         if (m5_src.get("squared_relu_tanh_clamp_scale")) |v| if (jsonFloatF32(v)) |x| {
             mc.squared_relu_clamp_scale = x;
+        };
+        if (m5_src.get("gdp_n_qk_heads")) |v| if (jsonIntU32(v)) |x| {
+            mc.gdp_n_qk_heads = x;
+        };
+        if (m5_src.get("gdp_n_v_heads")) |v| if (jsonIntU32(v)) |x| {
+            mc.gdp_n_v_heads = x;
+        };
+        if (m5_src.get("gdp_qk_head_dim")) |v| if (jsonIntU32(v)) |x| {
+            mc.gdp_qk_head_dim = x;
+        };
+        if (m5_src.get("gdp_v_head_dim")) |v| if (jsonIntU32(v)) |x| {
+            mc.gdp_v_head_dim = x;
+        };
+        if (m5_src.get("gdp_conv_kernel_size")) |v| if (jsonIntU32(v)) |x| {
+            mc.gdp_conv_kernel_size = x;
+        };
+        if (m5_src.get("gdp_num_householder")) |v| if (jsonIntU32(v)) |x| {
+            mc.gdp_num_householder = x;
         };
         if (m5_src.get("gdp")) |gv| if (gv == .object) {
             const go = gv.object;
@@ -2062,6 +2092,21 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                 mc.gdp_num_householder = x;
             };
         };
+        if (m5_src.get("dsa_topk")) |v| if (jsonIntU32(v)) |x| {
+            mc.dsa_topk = x;
+            mc.indexer_budget = x;
+        };
+        if (m5_src.get("dsa_n_heads")) |v| if (jsonIntU32(v)) |x| {
+            mc.dsa_n_heads = x;
+            mc.indexer_n_heads = x;
+        };
+        if (m5_src.get("dsa_head_dim")) |v| if (jsonIntU32(v)) |x| {
+            mc.dsa_head_dim = x;
+            mc.indexer_head_dim = x;
+        };
+        if (m5_src.get("dsa_norm_eps")) |v| if (jsonFloatF32(v)) |x| {
+            mc.dsa_norm_eps = x;
+        };
         if (m5_src.get("dsa")) |dv| if (dv == .object) {
             const do = dv.object;
             if (do.get("topk")) |v| if (jsonIntU32(v)) |x| {
@@ -2079,6 +2124,24 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
             if (do.get("norm_eps")) |v| if (jsonFloatF32(v)) |x| {
                 mc.dsa_norm_eps = x;
             };
+        };
+        if (m5_src.get("moe_num_experts")) |v| if (jsonIntU32(v)) |x| {
+            mc.n_routed_experts = x;
+        };
+        if (m5_src.get("moe_num_experts_per_tok")) |v| if (jsonIntU32(v)) |x| {
+            mc.num_experts_per_tok = x;
+        };
+        if (m5_src.get("moe_routed_scale")) |v| if (jsonFloatF32(v)) |x| {
+            mc.route_scale = x;
+            mc.routed_scaling_factor = x;
+        };
+        if (m5_src.get("moe_expert_hidden_dim")) |v| if (jsonIntU32(v)) |x| {
+            mc.intermediate_size = x;
+            mc.shared_expert_intermediate_size = x;
+            mc.mtp_intermediate_size = x;
+        };
+        if (m5_src.get("moe_expert_latent_dim")) |v| if (jsonIntU32(v)) |x| {
+            mc.moe_latent_dim = x;
         };
         if (m5_src.get("moe")) |mv| if (mv == .object) {
             const mo = mv.object;
@@ -2107,6 +2170,12 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                 };
             }
         };
+        if (m5_src.get("wide_residual_num_streams")) |v| if (jsonIntU32(v)) |x| {
+            mc.wide_residual_streams = x;
+        };
+        if (m5_src.get("wide_residual_max_forget")) |v| if (jsonFloatF32(v)) |x| {
+            mc.wide_residual_max_forget = x;
+        };
         if (m5_src.get("residual")) |rv| if (rv == .object) {
             if (rv.object.get("wide_residual")) |wrv| if (wrv == .object) {
                 const wr = wrv.object;
@@ -2119,6 +2188,12 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
                     };
                 };
             };
+        };
+        if (m5_src.get("mtp_num_hidden_layers")) |v| if (jsonIntU32(v)) |x| {
+            mc.mtp_num_hidden_layers = x;
+        };
+        if (m5_src.get("mtp_depth")) |v| if (jsonIntU32(v)) |x| {
+            mc.mtp_depth = x;
         };
         if (m5_src.get("mtp")) |mtpv| if (mtpv == .object) {
             if (mtpv.object.get("n_layers")) |v| if (jsonIntU32(v)) |x| {
@@ -3027,6 +3102,69 @@ test "parseConfigJson supports Mistral-5-Nano HI2 v6.2 config.json and raw MXFP4
     try std.testing.expectEqual(QuantFormat.mxfp4, mc_mx.quant_format);
     try std.testing.expectEqual(@as(u32, 6), mc_mx.num_hidden_layers);
     try std.testing.expectEqual(@as(u32, 3), mc_mx.mtp_depth);
+}
+
+test "parseConfigJson supports HF NemoChonkForConditionalGeneration 40-layer config.json" {
+    const nc_cfg =
+        \\{
+        \\  "architectures": ["NemoChonkForConditionalGeneration"],
+        \\  "model_type": "nemochonk",
+        \\  "num_hidden_layers": 40,
+        \\  "vocab_size": 262144,
+        \\  "hidden_size": 3072,
+        \\  "max_position_embeddings": 1048576,
+        \\  "tie_word_embeddings": false,
+        \\  "quantization_config": {"manifest": "fitq_manifest.json", "quant_method": "fitq", "tile_order": "input_major", "version": "2.0-dev"},
+        \\  "text_config": {
+        \\    "model_type": "nemochonk_text",
+        \\    "hidden_size": 3072,
+        \\    "intermediate_size": 12288,
+        \\    "num_hidden_layers": 40,
+        \\    "num_attention_heads": 16,
+        \\    "num_key_value_heads": 1,
+        \\    "head_dim": 256,
+        \\    "rms_norm_eps": 0.00001,
+        \\    "hybrid_layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+        \\    "squared_relu_tanh_clamp_scale": 16.0,
+        \\    "gdp_n_qk_heads": 24,
+        \\    "gdp_n_v_heads": 24,
+        \\    "gdp_qk_head_dim": 128,
+        \\    "gdp_v_head_dim": 64,
+        \\    "gdp_conv_kernel_size": 4,
+        \\    "gdp_num_householder": 3,
+        \\    "dsa_topk": 2048,
+        \\    "dsa_n_heads": 4,
+        \\    "dsa_head_dim": 128,
+        \\    "dsa_norm_eps": 0.000001,
+        \\    "moe_num_experts": 512,
+        \\    "moe_num_experts_per_tok": 10,
+        \\    "moe_routed_scale": 3.16,
+        \\    "moe_expert_hidden_dim": 4096,
+        \\    "moe_expert_latent_dim": 768,
+        \\    "mtp_num_hidden_layers": 1,
+        \\    "mtp_depth": 3,
+        \\    "wide_residual_num_streams": 3,
+        \\    "wide_residual_max_forget": 0.1
+        \\  }
+        \\}
+    ;
+    const mc = try parseConfigJson(std.testing.allocator, nc_cfg);
+    try mc.validateKernelSupport();
+    try std.testing.expectEqual(ModelArch.mistral5, mc.arch);
+    try std.testing.expectEqual(QuantFormat.fitq, mc.quant_format);
+    try std.testing.expectEqual(@as(u32, 40), mc.num_hidden_layers);
+    try std.testing.expectEqual(@as(u32, 40), mc.num_populated_layers);
+    try std.testing.expectEqual(@as(u32, 12288), mc.d_rel);
+    try std.testing.expectEqual(@as(u32, 4096), mc.intermediate_size);
+    try std.testing.expectEqual(@as(u32, 4096), mc.shared_expert_intermediate_size);
+    try std.testing.expectEqual(@as(u32, 768), mc.moe_latent_dim);
+    try std.testing.expectEqual(@as(u32, 512), mc.n_routed_experts);
+    try std.testing.expectEqual(@as(u32, 10), mc.num_experts_per_tok);
+    try std.testing.expectEqual(@as(u32, 24), mc.gdp_n_v_heads);
+    try std.testing.expectEqual(@as(u32, 3), mc.gdp_num_householder);
+    try std.testing.expectEqual(@as(u32, 2048), mc.dsa_topk);
+    try std.testing.expectEqual(@as(u32, 3), mc.wide_residual_streams);
+    try std.testing.expectEqual(@as(u32, 3), mc.mtp_depth);
 }
 
 test "parseConfigJson extracts DeepSeek-V4.1-Flash HI2 v6.2 checkpoint schema" {
