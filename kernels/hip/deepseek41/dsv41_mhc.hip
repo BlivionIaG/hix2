@@ -246,9 +246,9 @@ void hix2_ds41_mhc_gates(Hix2Ds41MhcGatesArgs a) {
     sq = hix2_kir::wave_sum_f32(sq);
     if (lane == 0u) s_red[wave][24] = sq;
     #pragma unroll
-    for (int r = 0; r < 24; ++r) {
-        const float s = hix2_kir::wave_sum_f32(p[r]);
-        if (lane == 0u) s_red[wave][r] = s;
+    for (int g = 0; g < 3; ++g) {
+        const float s = hix2_kir::kir_tsum<8>(&p[g * 8]);
+        if (lane < 8u) s_red[wave][static_cast<uint32_t>(g * 8) + lane] = s;
     }
     hix2_kir::kir_lds_barrier();
 
@@ -420,9 +420,9 @@ void hix2_ds41_mhc_gates_p1(Hix2Ds41MhcGatesSplitArgs a) {
     sq = hix2_kir::wave_sum_f32(sq);
     if (lane == 0u) s_red[wave][24] = sq;
     #pragma unroll
-    for (int r = 0; r < 24; ++r) {
-        const float s = hix2_kir::wave_sum_f32(p[r]);
-        if (lane == 0u) s_red[wave][r] = s;
+    for (int g = 0; g < 3; ++g) {
+        const float s = hix2_kir::kir_tsum<8>(&p[g * 8]);
+        if (lane < 8u) s_red[wave][static_cast<uint32_t>(g * 8) + lane] = s;
     }
     hix2_kir::kir_lds_barrier();
 
@@ -549,11 +549,8 @@ __device__ __forceinline__ void ds41_mhc_p1_tile_impl(Hix2Ds41MhcGatesSplitArgs 
             const float s = hix2_kir::wave_sum_f32(sq[t]);
             if (lane == 0u) s_red[wave][t][8] = s;
         }
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            const float s = hix2_kir::wave_sum_f32(p[t][r]);
-            if (lane == 0u) s_red[wave][t][r] = s;
-        }
+        const float s = hix2_kir::kir_tsum<8>(p[t]);
+        if (lane < 8u) s_red[wave][t][lane] = s;
     }
     hix2_kir::kir_lds_barrier();
     if (tid < m_cnt * 8u) {
@@ -875,9 +872,9 @@ void hix2_ds41_mhc_gates_p1_pre_mix(Hix2Ds41MhcGatesPreMixArgs a) {
             sq = hix2_kir::wave_sum_f32(sq);
             if (lane == 0u) s_red[wave][24] = sq;
             #pragma unroll
-            for (int r = 0; r < 24; ++r) {
-                const float sm = hix2_kir::wave_sum_f32(p[r]);
-                if (lane == 0u) s_red[wave][r] = sm;
+            for (int g = 0; g < 3; ++g) {
+                const float sm = hix2_kir::kir_tsum<8>(&p[g * 8]);
+                if (lane < 8u) s_red[wave][static_cast<uint32_t>(g * 8) + lane] = sm;
             }
             hix2_kir::kir_lds_barrier();
             if (wave == 0u && active) {
@@ -985,9 +982,9 @@ void hix2_ds41_mhc_gates_p1_pre_mix(Hix2Ds41MhcGatesPreMixArgs a) {
     sq = hix2_kir::wave_sum_f32(sq);
     if (lane == 0u) s_red[wave][24] = sq;
     #pragma unroll
-    for (int r = 0; r < 24; ++r) {
-        const float s = hix2_kir::wave_sum_f32(p[r]);
-        if (lane == 0u) s_red[wave][r] = s;
+    for (int g = 0; g < 3; ++g) {
+        const float s = hix2_kir::kir_tsum<8>(&p[g * 8]);
+        if (lane < 8u) s_red[wave][static_cast<uint32_t>(g * 8) + lane] = s;
     }
     hix2_kir::kir_lds_barrier();
 

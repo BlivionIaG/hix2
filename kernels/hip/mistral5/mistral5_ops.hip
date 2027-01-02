@@ -770,28 +770,22 @@ void hix2_mistral5_gdp_prefill_prep_f32(Hix2Mistral5GdpPrepArgs args) {
             return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
         };
         if (wave == 0u) {
-            float qk0 = dot4(vq, vk0);
-            float qk1 = dot4(vq, vk1);
-            hix2_kir::wave_sum2_f32(qk0, qk1);
-            if (lane == 0u) {
-                s_meta[7] = qk0;
-                s_meta[8] = qk1;
+            const float vals[2] = {dot4(vq, vk0), dot4(vq, vk1)};
+            const float s = hix2_kir::kir_tsum<2>(vals);
+            if (lane < 2u) {
+                s_meta[7u + lane] = s;
             }
         } else if (wave == 1u) {
-            float qk2 = dot4(vq, vk2);
-            float d01 = dot4(vk0, vk1);
-            hix2_kir::wave_sum2_f32(qk2, d01);
-            if (lane == 0u) {
-                s_meta[9] = qk2;
-                s_meta[4] = s_meta[2] * d01;
+            const float vals[2] = {dot4(vq, vk2), dot4(vk0, vk1)};
+            const float s = hix2_kir::kir_tsum<2>(vals);
+            if (lane < 2u) {
+                s_meta[(lane == 0u) ? 9u : 4u] = (lane == 0u) ? s : (s_meta[2] * s);
             }
         } else {
-            float d02 = dot4(vk0, vk2);
-            float d12 = dot4(vk1, vk2);
-            hix2_kir::wave_sum2_f32(d02, d12);
-            if (lane == 0u) {
-                s_meta[5] = s_meta[3] * d02;
-                s_meta[6] = s_meta[3] * d12;
+            const float vals[2] = {dot4(vk0, vk2), dot4(vk1, vk2)};
+            const float s = hix2_kir::kir_tsum<2>(vals);
+            if (lane < 2u) {
+                s_meta[5u + lane] = s_meta[3] * s;
             }
         }
     }
