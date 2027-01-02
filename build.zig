@@ -504,11 +504,15 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_softcap_argmax_part_f32", .max_vgprs = "32" },
         .{ .name = "hix2_softcap_argmax_final_f32", .max_vgprs = "32" },
         .{ .name = "hix2_sample_logits_f32", .max_vgprs = "64" },
+        .{ .name = "hix2_sample_logits_part_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_sample_logits_final_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_softcap_argmax_f32_chain", .max_vgprs = "48", .require_insns = &.{ "s_dcache_inv", "s_sleep" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_batched_softcap_argmax_chain", .max_vgprs = "48", .require_insns = &.{ "s_dcache_inv", "s_sleep" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_softcap_argmax_part_f32_chain", .max_vgprs = "48", .require_insns = &.{ "s_dcache_inv", "s_sleep" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_softcap_argmax_final_f32_chain", .max_vgprs = "48", .require_insns = &.{ "s_dcache_inv", "s_sleep" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_sample_logits_f32_chain", .max_vgprs = "72", .require_insns = &.{ "s_dcache_inv", "s_sleep" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_sample_logits_part_f32_chain", .max_vgprs = "72", .require_insns = &.{ "s_dcache_inv", "s_sleep" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_sample_logits_final_f32_chain", .max_vgprs = "72", .require_insns = &.{ "s_dcache_inv", "s_sleep" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/solospec_emit.hip", "solospec_kir", isa_audit_step, &.{

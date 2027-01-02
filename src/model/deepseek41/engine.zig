@@ -2498,8 +2498,9 @@ pub const DeepSeek41Engine = struct {
 
     fn pickNextTokenAtRow(self: *DeepSeek41Engine, sl: *Slot, greedy_tok: u32, row_idx: usize) !u32 {
         if (util.sampling.isGreedy(sl.sampling)) return greedy_tok;
-        try self.rn.readLogitRow(row_idx, self.logits_host);
         const u: f32 = @floatCast(util.sampling.nextPrngU01(&sl.prng_state, sl.sampling.seed));
+        if (try self.rn.trySampleTokenAtRow(row_idx, sl.sampling, u)) |tok| return tok;
+        try self.rn.readLogitRow(row_idx, self.logits_host);
         return util.sampling.sampleFromLogits(self.logits_host, sl.sampling, 0.0, u);
     }
 

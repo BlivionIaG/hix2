@@ -209,6 +209,48 @@ struct Hix2SampleLogitsArgs {
     float rand_u01;
 };
 
+enum {
+    HIX2_SAMPLE_PART_MAX_PARTS = 64u,
+    HIX2_SAMPLE_PART_MAX_K     = 64u,
+};
+
+struct Hix2SampleLogitsPartArgs {
+    uint64_t logits_va;
+    uint64_t part_max_va;
+    uint64_t part_idx_va;
+    uint64_t part_min_va;
+    uint64_t part_sum_va;
+    uint64_t cand_val_va;
+    uint64_t cand_idx_va;
+    uint64_t cand_cnt_va;
+    uint32_t vocab_size;
+    uint32_t top_k;
+    float softcap;
+    float temperature;
+    float top_p;
+    uint32_t k_cap;
+};
+
+struct Hix2SampleLogitsFinalArgs {
+    uint64_t logits_va;
+    uint64_t part_max_va;
+    uint64_t part_idx_va;
+    uint64_t part_min_va;
+    uint64_t part_sum_va;
+    uint64_t cand_val_va;
+    uint64_t cand_idx_va;
+    uint64_t cand_cnt_va;
+    uint64_t out_tok_va;
+    uint32_t vocab_size;
+    uint32_t num_parts;
+    uint32_t top_k;
+    uint32_t k_cap;
+    float temperature;
+    float top_p;
+    float rand_u01;
+    uint32_t pad;
+};
+
 /* -------------------------------------------------------------------------
  * Bare-Metal Single-Process TP=2,4 Push-Only P2P Collective ABI
  * ------------------------------------------------------------------------- */
