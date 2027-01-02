@@ -561,6 +561,8 @@ pub fn selectMlaSplitK(live_cus: u32, n_heads_loc: u32, m_tokens: u32, selected_
         @max(@as(u32, 1), (live_cus + 1) / 2)
     else if (m_tokens == 1)
         @max(live_cus, base_ctas)
+    else if ((m_tokens == 7 or m_tokens == 8) and selected_k <= 512)
+        @max(live_cus * 4, base_ctas)
     else if (selected_k <= 512)
         @max(live_cus * 2, base_ctas)
     else
@@ -18620,6 +18622,18 @@ test "C1 nine requires TP4 and wide scratch" {
     try std.testing.expect(!Runner.allowSoloNine(true, 2, 9, 24, true));
     try std.testing.expect(!Runner.allowSoloNine(true, 4, 9, 8, true));
     try std.testing.expect(!Runner.allowSoloNine(true, 4, 9, 24, false));
+}
+
+test "selectMlaSplitK scales m=8 K=512 occupancy from live_cus" {
+    const t = std.testing;
+    // Exact measured m=8 K=512 split-KV target (SK=18 vs old SK=9 at 72 CUs) scaled by live_cus.
+    try t.expectEqual(@as(u32, 18), selectMlaSplitK(72, 16, 8, 512, 36));
+    try t.expectEqual(@as(u32, 9), selectMlaSplitK(36, 16, 8, 512, 36));
+    try t.expectEqual(@as(u32, 24), selectMlaSplitK(96, 16, 8, 512, 36));
+    try t.expectEqual(@as(u32, 21), selectMlaSplitK(72, 16, 7, 512, 36));
+    // m=1..6 unchanged (preserves JointMlaRange capacity).
+    try t.expectEqual(@as(u32, 18), selectMlaSplitK(72, 16, 1, 512, 36));
+    try t.expectEqual(@as(u32, 12), selectMlaSplitK(72, 16, 6, 512, 36));
 }
 
 test "ds41ShouldBypassIndexer matches score-free topk_radix identity exits" {
