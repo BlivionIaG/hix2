@@ -33,6 +33,7 @@ const glp_runtime = @import("../glp_runtime.zig");
 
 const Arena = arena_mod.VramArena;
 const pipe_opts: hal.DispatchOpts = .{ .flush_doorbell = false };
+const q_par_opts: hal.DispatchOpts = .{ .barrier = false, .flush_doorbell = false };
 const q_sys: hal.DispatchOpts = .{ .barrier = true, .acquire = .system, .release = .system, .flush_doorbell = false };
 const MAX_DSA_SPLITS: u32 = 64;
 pub const MAX_LOGIT_ROWS: u32 = 16;
@@ -1885,6 +1886,10 @@ pub const Runner = struct {
         try self.device.submitKernelEx(rk.q, kern, grid, block, 0, std.mem.asBytes(args), null, pipe_opts);
     }
 
+    fn submitKernelOpts(self: *Runner, rk: *RankState, kern: hal.KernelDesc, grid: [3]u32, block: [3]u32, args: anytype, opts: hal.DispatchOpts) !void {
+        try self.device.submitKernelEx(rk.q, kern, grid, block, 0, std.mem.asBytes(args), null, opts);
+    }
+
     fn submitKernelLds(self: *Runner, rk: *RankState, kern: hal.KernelDesc, grid: [3]u32, block: [3]u32, lds_bytes: u32, args: anytype) !void {
         try self.device.submitKernelEx(rk.q, kern, grid, block, lds_bytes, std.mem.asBytes(args), null, pipe_opts);
     }
@@ -1928,6 +1933,10 @@ pub const Runner = struct {
     }
 
     fn submitF16Mat(self: *Runner, rk: *RankState, m: types.F16Mat, x_va: u64, out_va: u64, m_tokens: u32, out_f32: bool) !void {
+        return self.submitF16MatOpts(rk, m, x_va, out_va, m_tokens, out_f32, pipe_opts);
+    }
+
+    fn submitF16MatOpts(self: *Runner, rk: *RankState, m: types.F16Mat, x_va: u64, out_va: u64, m_tokens: u32, out_f32: bool, opts: hal.DispatchOpts) !void {
         if (m_tokens == 0 or m.rows == 0) return;
         const use_tiled_dense = (m_tokens > 8) and (m.rows >= 32) and ((m.cols & 7) == 0);
         if (!use_tiled_dense) {
@@ -1947,7 +1956,7 @@ pub const Runner = struct {
                 m.rows,
                 m.cols,
                 out_f32,
-                pipe_opts,
+                opts,
             );
             return;
         }
@@ -1963,7 +1972,7 @@ pub const Runner = struct {
             .out_f32 = if (out_f32) 1 else 0,
         }};
         const pbuf = dense_gemm.PartialBuf{ .va = rk.scratch.gemm_partial.va, .bytes = rk.scratch.gemm_partial.size };
-        _ = try dense_gemm.submitExWithSplitK(self.device, rk.q, rk.dev_idx, rk.k.dense_gemm, m_tokens, m.cols, &seg, false, pbuf, null, pipe_opts);
+        _ = try dense_gemm.submitExWithSplitK(self.device, rk.q, rk.dev_idx, rk.k.dense_gemv, m_tokens, m.cols, &seg, false, pbuf, null, opts);
     }
 
     fn quantizeInputFwhtInto(self: *Runner, rk: *RankState, x_va: u64, out_i8_va: u64, out_sc_va: u64, m_tokens: u32, k_cols: u32, col_off: u32) !void {
@@ -2075,10 +2084,26 @@ pub const Runner = struct {
         clamp_scale: f32,
         x_prequantized: bool,
     ) !void {
+        return self.submitFitq2W1Relu2W2Opts(rk, w1, w2, x_va, h_va, out_va, m_tokens, clamp_scale, x_prequantized, pipe_opts);
+    }
+
+    fn submitFitq2W1Relu2W2Opts(
+        self: *Runner,
+        rk: *RankState,
+        w1: types.FitqMat,
+        w2: types.FitqMat,
+        x_va: u64,
+        h_va: u64,
+        out_va: u64,
+        m_tokens: u32,
+        clamp_scale: f32,
+        x_prequantized: bool,
+        w1_opts: hal.DispatchOpts,
+    ) !void {
         if (!x_prequantized) {
             try self.quantizeInputFitq2(rk, x_va, m_tokens, w1.desc.k_cols, w1.desc.rot_in, w1.desc.sign_in_va);
         }
-        const left_rot = try self.submitFitq2MatOpts(rk, w1, h_va, m_tokens, false, pipe_opts, true);
+        const left_rot = try self.submitFitq2MatOpts(rk, w1, h_va, m_tokens, false, if (x_prequantized) w1_opts else pipe_opts, true);
         const k_cols = w2.desc.k_cols;
         const k_blk = (k_cols + 127) / 128;
         const has_mask = (w1.desc.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0;
@@ -2783,7 +2808,8 @@ pub const Runner = struct {
             .eps = mc.dsa_norm_eps,
             .pad = 0,
         };
-        try self.submitKernel(rk, rk.k.layernorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &q_ln);
+        // q_ln writes ffn_h from x_in (disjoint from dsa_q/k/v/idx_k and their unrot_out).
+        try self.submitKernelOpts(rk, rk.k.layernorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &q_ln, q_par_opts);
         try self.submitMat(rk, dsa.idx_wq_b, rk.scratch.ffn_h.va, rk.scratch.dsa_idx_q.va, m_tokens, 0, false);
 
         const k_ln = abi.Hix2Mistral5LayerNormArgs{
@@ -2797,7 +2823,8 @@ pub const Runner = struct {
             .pad = 0,
         };
         try self.submitKernel(rk, rk.k.layernorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &k_ln);
-        try self.submitF16Mat(rk, dsa.idx_weights_proj, x_in_va, rk.scratch.dsa_idx_w.va, m_tokens, false);
+        // idx_weights_proj writes dsa_idx_w from x_in (disjoint from dsa_idx_k and dsa_idx_q).
+        try self.submitF16MatOpts(rk, dsa.idx_weights_proj, x_in_va, rk.scratch.dsa_idx_w.va, m_tokens, false, q_par_opts);
 
         const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
         const idx_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(idx_hd * idx_nh)));
@@ -3389,7 +3416,10 @@ pub const Runner = struct {
         for (self.ranks, 0..) |*rk, ri| {
             const moe = if (is_mtp) rk.w.mtp.?.moe else rk.w.blocks[block_idx].moe.?;
             if (moe.shared_w1 == .fitq2 and moe.shared_w2 == .fitq2 and canFuseUnrotRelu2Quant(rk, moe.shared_w1.fitq2, moe.shared_w2.fitq2, m_tokens)) {
-                try self.submitFitq2W1Relu2W2(rk, moe.shared_w1.fitq2, moe.shared_w2.fitq2, ffn_in_va[ri], rk.scratch.ffn_h.va, shared_out_va[ri], m_tokens, mc0.squared_relu_clamp_scale, ffn_prequantized);
+                // When resident (!emit_router_sig) and x_i8 is already prepared, shared_w1
+                // writes ffn_h and overlaps directly with sigmoid_topk_route (moe_ids/moe_wts).
+                const sh_w1_opts: hal.DispatchOpts = if (!emit_router_sig and ffn_prequantized) q_par_opts else pipe_opts;
+                try self.submitFitq2W1Relu2W2Opts(rk, moe.shared_w1.fitq2, moe.shared_w2.fitq2, ffn_in_va[ri], rk.scratch.ffn_h.va, shared_out_va[ri], m_tokens, mc0.squared_relu_clamp_scale, ffn_prequantized, sh_w1_opts);
             } else {
                 try self.submitMat(rk, moe.shared_w1, ffn_in_va[ri], rk.scratch.ffn_h.va, m_tokens, 0, ffn_prequantized and (moe.shared_w1 == .hi2v6 or moe.shared_w1 == .fitq2));
                 const can_fuse_sh = (moe.shared_w2 == .hi2v6) and
@@ -4687,6 +4717,7 @@ pub const Runner = struct {
                     _ = moe0;
                 }
 
+                const attn_norm_opts: hal.DispatchOpts = if (blk0.moe != null) q_par_opts else pipe_opts;
                 switch (blk0.attn_kind) {
                     .gdp => {
                         for (self.ranks) |*rk| {
@@ -4709,7 +4740,7 @@ pub const Runner = struct {
                                     .seed = rk.w.hi2_col_seed,
                                     .eps = mc0.rms_norm_eps,
                                 };
-                                try self.submitKernel(rk, rk.k.wide_read_rmsnorm_fwht, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wrf);
+                                try self.submitKernelOpts(rk, rk.k.wide_read_rmsnorm_fwht, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wrf, attn_norm_opts);
                             } else if (fuse_gdp_fq) {
                                 const wq_fm = g.wq.fitq2;
                                 const wrq = abi.Hix2Mistral5WideWriteReadNormFitq2QuantArgs{
@@ -4732,7 +4763,7 @@ pub const Runner = struct {
                                     .max_forget = 0.0,
                                     .eps = mc0.rms_norm_eps,
                                 };
-                                try self.submitKernel(rk, rk.k.wide_read_rmsnorm_fitq2_quant.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wrq);
+                                try self.submitKernelOpts(rk, rk.k.wide_read_rmsnorm_fitq2_quant.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wrq, attn_norm_opts);
                             } else {
                                 const wr = abi.Hix2Mistral5WideReadNormArgs{
                                     .streams_va = rk.scratch.streams.va,
@@ -4744,7 +4775,7 @@ pub const Runner = struct {
                                     .num_streams = S,
                                     .eps = mc0.rms_norm_eps,
                                 };
-                                try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr);
+                                try self.submitKernelOpts(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr, attn_norm_opts);
                             }
 
                             const can_gdp_quad = m_tokens <= 4 and g.wq == .fitq2 and g.wk == .fitq2 and g.wv == .fitq2 and g.wo_gate == .fitq2 and
@@ -4758,8 +4789,9 @@ pub const Runner = struct {
                                 try self.submitMat(rk, g.wv, rk.scratch.x_in.va, rk.scratch.gdp_v.va, m_tokens, 0, q_reused or canShareMatQuant(g.wk, g.wv));
                                 try self.submitMat(rk, g.wo_gate, rk.scratch.x_in.va, rk.scratch.gdp_z.va, m_tokens, 0, q_reused or canShareMatQuant(g.wv, g.wo_gate));
                             }
-                            try self.submitF16Mat(rk, g.w_decay, rk.scratch.x_in.va, rk.scratch.gdp_a.va, m_tokens, false);
-                            try self.submitF16Mat(rk, g.w_beta, rk.scratch.x_in.va, rk.scratch.gdp_b.va, m_tokens, false);
+                            // w_decay (gdp_a) and w_beta (gdp_b) read x_in and are disjoint from q/k/v/z + unrot_out.
+                            try self.submitF16MatOpts(rk, g.w_decay, rk.scratch.x_in.va, rk.scratch.gdp_a.va, m_tokens, false, q_par_opts);
+                            try self.submitF16MatOpts(rk, g.w_beta, rk.scratch.x_in.va, rk.scratch.gdp_b.va, m_tokens, false, q_par_opts);
 
                             const q_ch = g.n_heads_local * 128;
                             const k_ch = g.n_heads_local * 3 * 128;
@@ -4945,8 +4977,9 @@ pub const Runner = struct {
                                             gs_b.state_bank_vas[bi_b] = st.gdp_state_banks[gi][bi_b];
                                         }
                                         try self.submitKernel(rk, rk.k.gdp_conv4_silu_banked, .{ (q_ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &cq_b);
-                                        try self.submitKernel(rk, rk.k.gdp_conv4_silu_banked, .{ (k_ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &ck_b);
-                                        try self.submitKernel(rk, rk.k.gdp_conv4_silu_banked, .{ (v_ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &cv_b);
+                                        // q/k/v buffers and conv state banks are strictly disjoint.
+                                        try self.submitKernelOpts(rk, rk.k.gdp_conv4_silu_banked, .{ (k_ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &ck_b, q_par_opts);
+                                        try self.submitKernelOpts(rk, rk.k.gdp_conv4_silu_banked, .{ (v_ch + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &cv_b, q_par_opts);
                                         try self.submitKernel(rk, rk.k.gdp_step_banked, .{ g.n_heads_local, 1, 1 }, .{ 128, 1, 1 }, &gs_b);
                                     } else if (!is_decode and sm >= 16) {
                                         const work_qc_bytes = std.mem.alignForward(usize, @as(usize, sm) * q_ch * 2, 256);
@@ -5146,7 +5179,7 @@ pub const Runner = struct {
                                     .seed = rk.w.hi2_col_seed,
                                     .eps = mc0.rms_norm_eps,
                                 };
-                                try self.submitKernel(rk, rk.k.wide_read_rmsnorm_fwht, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wrf);
+                                try self.submitKernelOpts(rk, rk.k.wide_read_rmsnorm_fwht, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wrf, attn_norm_opts);
                             } else if (fuse_dsa_fq) {
                                 const wq_fm = d.wq.fitq2;
                                 const wrq = abi.Hix2Mistral5WideWriteReadNormFitq2QuantArgs{
@@ -5169,7 +5202,7 @@ pub const Runner = struct {
                                     .max_forget = 0.0,
                                     .eps = mc0.rms_norm_eps,
                                 };
-                                try self.submitKernel(rk, rk.k.wide_read_rmsnorm_fitq2_quant.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wrq);
+                                try self.submitKernelOpts(rk, rk.k.wide_read_rmsnorm_fitq2_quant.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wrq, attn_norm_opts);
                             } else {
                                 const wr = abi.Hix2Mistral5WideReadNormArgs{
                                     .streams_va = rk.scratch.streams.va,
@@ -5181,7 +5214,7 @@ pub const Runner = struct {
                                     .num_streams = S,
                                     .eps = mc0.rms_norm_eps,
                                 };
-                                try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr);
+                                try self.submitKernelOpts(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr, attn_norm_opts);
                             }
                             try self.submitDsaAttention(rk, d, blk0.dsa_idx, rk.scratch.x_in.va, seqs, toks_per_seq, m_tokens, is_decode, false, fuse_dsa_wr or fuse_dsa_fq, rk.scratch.moe_shared_out.va);
                         }
