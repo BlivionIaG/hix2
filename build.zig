@@ -3309,7 +3309,7 @@ fn buildAllHipModulesForArch(
         "hix2_fitq2_fq6_gemv_a8_m4_cta_sk8",
     };
     inline for (sk8_names, 0..) |sk8_name, sk8_i| {
-        fitq2_audit_specs[fitq2_audit_specs.len - 7 + sk8_i] = .{
+        fitq2_audit_specs[fitq2_audit_specs.len - 9 + sk8_i] = .{
             .name = sk8_name,
             .max_vgprs = "64",
             .max_sgprs = "80",
