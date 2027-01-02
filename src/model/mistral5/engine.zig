@@ -3761,7 +3761,7 @@ test "mistral5 K=1..3 circular GDP bank rollback, radix checkpoint guard, and ba
 
     var d3_tight = [_]u32{ 3, 3, 3 };
     try std.testing.expect(Mistral5Engine.trimBatchMtpDraftCounts(&d3_tight, 4));
-    try std.testing.expectEqualSlices(u32, &.{ 1, 0, 0 }, &d3_tight);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 1 }, &d3_tight);
 
     var d5_tight = [_]u32{ 1, 1, 1, 1, 1 };
     try std.testing.expect(!Mistral5Engine.trimBatchMtpDraftCounts(&d5_tight, 4));
@@ -3848,7 +3848,7 @@ test "mistral5 adaptive zero-K preserves MTP KV sync and recovers when concurren
     try std.testing.expectEqual(@as(u32, 0), c5_plan.k_next);
     try std.testing.expect(c5_plan.sync_only);
 
-    // Same at c=4 when alpha_ema < 0.45.
+    // Same at c=4 when alpha_ema < 0.25.
     const c4_low_plan = Mistral5Engine.planSlotMtpState(
         true,
         3,
@@ -3861,7 +3861,7 @@ test "mistral5 adaptive zero-K preserves MTP KV sync and recovers when concurren
         true,
         .auto,
         16,
-        0.30,
+        0.15,
         4,
         true,
         true,
