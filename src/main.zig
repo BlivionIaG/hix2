@@ -1729,6 +1729,8 @@ test {
     _ = @import("cpu/tmac_lut.zig");
     _ = moe_expert;
     _ = cpu_hal;
+    _ = @import("quant/unified_mat.zig");
+    _ = @import("loader/gguf_model_adapter.zig");
     _ = @import("loader/glp.zig");
     _ = @import("model/glp_runtime.zig");
     _ = vektor1_config;

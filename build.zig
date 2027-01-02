@@ -4641,6 +4641,33 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const gguf_model_adapter_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/loader/gguf_model_adapter.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "abi", .module = abi_mod },
+                .{ .name = "codebooks", .module = codebooks_mod },
+                .{ .name = "util", .module = util_mod },
+            },
+        }),
+    });
+    const unified_mat_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/unified_mat_unit_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "abi", .module = abi_mod },
+                .{ .name = "build_options", .module = build_options_mod },
+                .{ .name = "codebooks", .module = codebooks_mod },
+                .{ .name = "util", .module = util_mod },
+            },
+        }),
+    });
     const iq4_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/loader/iq4.zig"),
@@ -5056,6 +5083,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(vocab_head_tests).step);
     test_step.dependOn(&b.addRunArtifact(gguf_tests).step);
     test_step.dependOn(&b.addRunArtifact(ggml_quant_tests).step);
+    test_step.dependOn(&b.addRunArtifact(gguf_model_adapter_tests).step);
+    test_step.dependOn(&b.addRunArtifact(unified_mat_tests).step);
     test_step.dependOn(&b.addRunArtifact(iq4_tests).step);
     test_step.dependOn(&b.addRunArtifact(fitq_tests).step);
     test_step.dependOn(&b.addRunArtifact(fitq2_tests).step);
