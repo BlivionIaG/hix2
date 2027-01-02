@@ -5130,7 +5130,14 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                         #pragma unroll
                         for (uint32_t kb = 0u; kb < 4u; kb += 2u) {
                             uint32_t w_lo[2], w_hi[2];
-                            v7_load_cid10_batch<2u>(codes, view, is_soa, use_slc, n_words, kt0 + kb, b_rt, n_rt, lane, w_lo, w_hi);
+                            if constexpr (P3TriOnly) {
+                                v7_load_cid10_batch<2u>(codes, view, is_soa, use_slc, n_words, kt0 + kb, b_rt, n_rt, lane, w_lo, w_hi);
+                            } else {
+                                #pragma unroll
+                                for (uint32_t j = 0u; j < 2u; ++j) {
+                                    v7_load_tile_words_var(codes, view, is_soa, use_slc, n_words, kt0 + kb + j, b_rt, n_rt, lane, w_lo[j], w_hi[j]);
+                                }
+                            }
                             #pragma unroll
                             for (uint32_t j = 0u; j < 2u; ++j) {
                                 uint32_t q03 = 0u, q47 = 0u;
@@ -5140,7 +5147,14 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                         }
                     } else {
                         uint32_t w_lo[4], w_hi[4];
-                        v7_load_cid10_batch<4u>(codes, view, is_soa, use_slc, n_words, kt0, b_rt, n_rt, lane, w_lo, w_hi);
+                        if constexpr (P3TriOnly) {
+                            v7_load_cid10_batch<4u>(codes, view, is_soa, use_slc, n_words, kt0, b_rt, n_rt, lane, w_lo, w_hi);
+                        } else {
+                            #pragma unroll
+                            for (uint32_t j = 0u; j < 4u; ++j) {
+                                v7_load_tile_words_var(codes, view, is_soa, use_slc, n_words, kt0 + j, b_rt, n_rt, lane, w_lo[j], w_hi[j]);
+                            }
+                        }
                         #pragma unroll
                         for (uint32_t j = 0u; j < 4u; ++j) {
                             uint32_t q03 = 0u, q47 = 0u;
@@ -5205,7 +5219,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
             if (active_m_wave != 0u) {
                 #pragma unroll 1
                 for (uint32_t k4 = 0u; k4 < 4u; ++k4) {
-                    const uint32_t kt = hix2_readfirst_u32(kt0 + k4);
+                    const uint32_t kt = P3TriOnly ? hix2_readfirst_u32(kt0 + k4) : (kt0 + k4);
                     const uint32_t kw0 = k4 << 2;
                     uint4 av[4];
                     #pragma unroll
@@ -5232,7 +5246,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                 if (active_m_wave1 != 0u) {
                     #pragma unroll 1
                     for (uint32_t k4 = 0u; k4 < 4u; ++k4) {
-                        const uint32_t kt = hix2_readfirst_u32(kt0 + k4);
+                        const uint32_t kt = P3TriOnly ? hix2_readfirst_u32(kt0 + k4) : (kt0 + k4);
                         const uint32_t kw0 = k4 << 2;
                         uint4 av[4];
                         #pragma unroll
