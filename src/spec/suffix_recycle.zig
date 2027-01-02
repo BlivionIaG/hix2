@@ -767,12 +767,46 @@ pub const TokenRecycler = struct {
 
 /// Multi-slot zero-VRAM cascade pool combining per-slot online Suffix Automata
 /// with a shared rejected-token adjacency BFS Token Recycler.
+/// Per-slot streak lock for bursty copy/edit/code stretches: once a slot hits
+/// `streak_lock_threshold` consecutive suffix-accepted tokens, locks the lookup
+/// window into `[locked_min_draft, locked_max_draft]` (always clamped to the
+/// active captured verify graph capacity `m <= 32`). Resets immediately on miss.
+pub const SuffixStreakLock = struct {
+    accepted_streak: u32 = 0,
+    streak_lock_threshold: u32 = 12,
+    locked_min_draft: usize = 8,
+    locked_max_draft: usize = 16,
+
+    pub fn reset(self: *SuffixStreakLock) void {
+        self.accepted_streak = 0;
+    }
+
+    pub fn isLocked(self: *const SuffixStreakLock) bool {
+        return self.accepted_streak >= self.streak_lock_threshold;
+    }
+
+    pub fn observe(self: *SuffixStreakLock, from_suffix_cascade: bool, n_accepted: usize, n_drafted: usize) void {
+        if (!from_suffix_cascade or n_accepted == 0) {
+            self.accepted_streak = 0;
+            return;
+        }
+        self.accepted_streak +|= @intCast(@min(n_accepted, n_drafted));
+    }
+
+    pub fn effectiveDraftCap(self: *const SuffixStreakLock, captured_verify_m: usize, requested_max_draft: usize) usize {
+        if (!self.isLocked()) return clampDraftCap(captured_verify_m, requested_max_draft);
+        const target_window = @max(self.locked_min_draft, @min(self.locked_max_draft, @max(requested_max_draft, self.locked_max_draft)));
+        return clampDraftCap(captured_verify_m, target_window);
+    }
+};
+
 /// When `mode == .off`, callers skip initializing this pool (`0 B` host RAM overhead).
 pub const SuffixRecyclePool = struct {
     allocator: std.mem.Allocator,
     mode: SuffixSpecMode,
     slots: []SuffixAutomaton,
     recycler: TokenRecycler,
+    slot_streak: []SuffixStreakLock,
     slot_proposals: []u64,
     slot_accepted: []u64,
     slot_steps: []u64,
@@ -804,6 +838,9 @@ pub const SuffixRecyclePool = struct {
         var recycler = try TokenRecycler.init(allocator, recycler_sets);
         errdefer recycler.deinit();
 
+        const slot_streak = try allocator.alloc(SuffixStreakLock, num_slots);
+        errdefer allocator.free(slot_streak);
+        @memset(slot_streak, .{});
         const slot_proposals = try allocator.alloc(u64, num_slots);
         errdefer allocator.free(slot_proposals);
         @memset(slot_proposals, 0);
@@ -822,6 +859,7 @@ pub const SuffixRecyclePool = struct {
             .mode = mode,
             .slots = slots,
             .recycler = recycler,
+            .slot_streak = slot_streak,
             .slot_proposals = slot_proposals,
             .slot_accepted = slot_accepted,
             .slot_steps = slot_steps,
@@ -832,6 +870,7 @@ pub const SuffixRecyclePool = struct {
     pub fn deinit(self: *SuffixRecyclePool) void {
         for (self.slots) |*s| s.deinit();
         self.allocator.free(self.slots);
+        self.allocator.free(self.slot_streak);
         self.allocator.free(self.slot_proposals);
         self.allocator.free(self.slot_accepted);
         self.allocator.free(self.slot_steps);
@@ -841,7 +880,15 @@ pub const SuffixRecyclePool = struct {
     }
 
     pub fn resetSlot(self: *SuffixRecyclePool, slot: usize) void {
-        if (slot < self.slots.len) self.slots[slot].reset();
+        if (slot < self.slots.len) {
+            self.slots[slot].reset();
+            self.slot_streak[slot].reset();
+        }
+    }
+
+    pub fn effectiveDraftCapForSlot(self: *const SuffixRecyclePool, slot: usize, captured_verify_m: usize, requested_max_draft: usize) usize {
+        if (slot >= self.slot_streak.len) return clampDraftCap(captured_verify_m, requested_max_draft);
+        return self.slot_streak[slot].effectiveDraftCap(captured_verify_m, requested_max_draft);
     }
 
     pub fn observePrompt(self: *SuffixRecyclePool, slot: usize, prompt_tokens: []const u32) void {
@@ -1112,6 +1159,7 @@ pub const SuffixRecyclePool = struct {
             self.suffix_accepted += acc;
             self.slot_accepted[slot] += acc;
         }
+        self.slot_streak[slot].observe(from_suffix_cascade, acc, drafted.len);
         var sam = &self.slots[slot];
         for (drafted[0..acc]) |tok| {
             sam.observe(tok);
@@ -1891,4 +1939,26 @@ test "suffix_recycle stripLineNumberPrefixesAlloc strips monotonic editor prefix
     try std.testing.expectEqual(@as(usize, 0), sam.observeSliceLineStripped(&non_mono_toks, mono_filter));
     sam.reset();
     try std.testing.expectEqual(@as(usize, 10), sam.observeSliceLineStripped(&prompt, mono_filter));
+}
+
+test "SuffixStreakLock locks lookup window at streak>=12 and respects verify graph cap" {
+    var lock: SuffixStreakLock = .{};
+    lock.observe(true, 11, 11);
+    try std.testing.expect(!lock.isLocked());
+    try std.testing.expectEqual(@as(usize, 4), lock.effectiveDraftCap(17, 4));
+    lock.observe(true, 1, 1);
+    try std.testing.expect(lock.isLocked());
+    try std.testing.expectEqual(@as(usize, 16), lock.effectiveDraftCap(17, 4));
+    try std.testing.expectEqual(@as(usize, 11), lock.effectiveDraftCap(12, 4));
+    lock.observe(false, 4, 4);
+    try std.testing.expect(!lock.isLocked());
+    try std.testing.expectEqual(@as(usize, 4), lock.effectiveDraftCap(17, 4));
+
+    var pool = try SuffixRecyclePool.init(std.testing.allocator, .on, 2, .{ .max_seq_tokens = 64, .edge_cap = 256 }, 64);
+    defer pool.deinit();
+    const d12 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    pool.observeVerify(0, 0, &d12, 12, 13, true);
+    try std.testing.expectEqual(@as(usize, 16), pool.effectiveDraftCapForSlot(0, 17, 4));
+    pool.resetSlot(0);
+    try std.testing.expectEqual(@as(usize, 4), pool.effectiveDraftCapForSlot(0, 17, 4));
 }

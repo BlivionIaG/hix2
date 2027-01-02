@@ -1148,7 +1148,37 @@ static_assert(sizeof(struct Hix2FitqSwigluQuantA8Args) == 72, "Hix2FitqSwigluQua
 static_assert(sizeof(struct Hix2FitqClampedSwigluQuantA8Args) == 80, "Hix2FitqClampedSwigluQuantA8Args size");
 static_assert(sizeof(struct Hix2FitqUnrotOutArgs) == 56, "Hix2FitqUnrotOutArgs size");
 static_assert(sizeof(struct Hix2FitqMoeUnrotReduceArgs) == 88, "Hix2FitqMoeUnrotReduceArgs size");
+struct Hix2Q2ProxyLmScoreArgs {
+    uint64_t x_va;        /* fp16[H] */
+    uint64_t w_q2_va;     /* uint32_t[vocab_local, H/16] (2-bit codes in {0..3} -> {-3,-1,+1,+3}) */
+    uint64_t w_scale_va;  /* fp16[vocab_local, H/128] */
+    uint64_t part_val_va; /* float[grid_x * k_per] */
+    uint64_t part_idx_va; /* uint32_t[grid_x * k_per] */
+    uint32_t vocab_local;
+    uint32_t hidden_size;
+    uint32_t col_off;
+    uint32_t seed;
+    uint32_t rot_in;      /* 0 or 128 */
+    uint32_t k_per;       /* shortlist candidates per CTA, 1..8 */
+};
+
+struct Hix2Q2ProxyLmFinalArgs {
+    uint64_t x_va;                 /* fp16[H] */
+    uint64_t exact_w_va;           /* fp16 or fp32 [vocab_local, H] */
+    uint64_t part_idx_va;          /* uint32_t[num_cands] */
+    uint64_t out_tok_va;           /* uint32_t[1] */
+    uint64_t out_val_va;           /* float[1], or 0 */
+    uint64_t out_shortlist_val_va; /* float[out_k], or 0 */
+    uint64_t out_shortlist_idx_va; /* uint32_t[out_k], or 0 */
+    uint32_t num_cands;            /* <= 1024 */
+    uint32_t hidden_size;
+    uint32_t exact_is_f32;         /* 0=fp16, 1=fp32 */
+    uint32_t out_k;                /* <= 8 */
+};
+
 static_assert(sizeof(struct Hix2FitqGemvA8Args) == 72, "Hix2FitqGemvA8Args size");
+static_assert(sizeof(struct Hix2Q2ProxyLmScoreArgs) == 64, "Hix2Q2ProxyLmScoreArgs size");
+static_assert(sizeof(struct Hix2Q2ProxyLmFinalArgs) == 72, "Hix2Q2ProxyLmFinalArgs size");
 static_assert(sizeof(struct Hix2FitqGemvA8GroupedArgs) == 72, "Hix2FitqGemvA8GroupedArgs size");
 static_assert(sizeof(struct Hix2FitqGemmA8Args) == 88, "Hix2FitqGemmA8Args size");
 static_assert(sizeof(struct Hix2FitqSplitKReduceUnrotArgs) == 56, "Hix2FitqSplitKReduceUnrotArgs size");

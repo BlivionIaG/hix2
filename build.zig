@@ -525,6 +525,12 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_solospec_litetree_score_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/q2_proxy_lm_emit.hip", "q2_proxy_lm", isa_audit_step, &.{
+        .{ .name = "hix2_q2_proxy_lm_score_part", .max_vgprs = "72", .max_sgprs = "64", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_q2_proxy_lm_score_part_h8k", .max_vgprs = "72", .max_sgprs = "64", .require_insns = &.{DOT4_I8}, .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_q2_proxy_lm_final_exact", .max_vgprs = "64", .max_sgprs = "64", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+    });
+
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/kir_spec_ops.hip", "kir_spec_ops", isa_audit_step, &.{
         .{
             .name = "hix2_kir_spec_verify_greedy",

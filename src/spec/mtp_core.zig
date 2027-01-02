@@ -172,6 +172,237 @@ pub fn q4LmDotRowRef(x_i8: []const i8, x_sc: f32, q4_row: []const u8, sc_row: []
     return acc * x_sc;
 }
 
+/// Metadata for a draft-only 2-bit proxy shadow LM head (`H` multiple of 128).
+/// Uses 32 B weights + 2 B FP16 scale per 128-element group (1.94x–2.0x smaller than Q4_LM).
+pub const Q2LmHeadSpec = struct {
+    vocab_local: u32,
+    hidden_size: u32,
+    col_off: u32 = 0,
+    rot_in: u32 = 0,
+};
+
+/// Host-owned 2-bit proxy shadow LM head buffers (`w_q2`: `[vocab_local, hidden/16]` u32 words,
+/// `w_scale`: fp16 `[vocab_local, hidden/128]`).
+pub const Q2LmHeadHost = struct {
+    w_q2: []u32,
+    w_scale: []u16,
+    spec: Q2LmHeadSpec,
+
+    pub fn deinit(self: *Q2LmHeadHost, allocator: std.mem.Allocator) void {
+        allocator.free(self.w_q2);
+        allocator.free(self.w_scale);
+        self.* = undefined;
+    }
+
+    pub fn totalBytes(self: Q2LmHeadHost) usize {
+        return self.w_q2.len * @sizeOf(u32) + self.w_scale.len * @sizeOf(u16);
+    }
+};
+
+/// Quantizes one 128-element FP32 group into symmetric 2-bit codes `{0,1,2,3} -> {-3,-1,+1,+3}`
+/// packed 16 codes per `u32` matching `hix2_kir_q2_proxy_lm.h`:
+///   `p in 0..3`: `(word >> (2*p)) & 0x03030303` holds elements `[p, p+4, p+8, p+12]`.
+pub fn quantizeQ2LmGroup(vals_f: *const [Q4_LM_GROUP]f32, dst_q2_grp: *[Q4_LM_GROUP / 16]u32, dst_sc: *u16) void {
+    var g_amax: f32 = 0.0;
+    for (vals_f) |wf| {
+        const av = @abs(wf);
+        if (av > g_amax) g_amax = av;
+    }
+    const g_sc_h: f16 = @floatCast(if (g_amax > 0.0) g_amax / 3.0 else 0.0);
+    dst_sc.* = @bitCast(g_sc_h);
+    const g_sc_f: f32 = @floatCast(g_sc_h);
+    const inv_g: f32 = if (g_sc_f != 0.0) (1.0 / g_sc_f) else 0.0;
+
+    for (0..(Q4_LM_GROUP / 16)) |w_idx| {
+        const base = w_idx * 16;
+        var word: u32 = 0;
+        for (0..4) |p| {
+            var lane_word: u32 = 0;
+            for (0..4) |b| {
+                const v = vals_f[base + b * 4 + p] * inv_g;
+                const code: u32 = if (v >= 2.0) 3 else if (v >= 0.0) 2 else if (v >= -2.0) 1 else 0;
+                lane_word |= code << @intCast(b * 8);
+            }
+            word |= lane_word << @intCast(p * 2);
+        }
+        dst_q2_grp[w_idx] = word;
+    }
+}
+
+/// Quantizes a full row of length `H` (multiple of 128) into packed Q2 + FP16 group scales.
+pub fn quantizeQ2LmRow(row_f: []const f32, dst_q2_row: []u32, dst_sc_row: []u16) void {
+    const h = row_f.len;
+    std.debug.assert(h > 0 and (h & (Q4_LM_GROUP - 1)) == 0);
+    const n_groups = h >> 7;
+    std.debug.assert(dst_q2_row.len == (h >> 4) and dst_sc_row.len == n_groups);
+    for (0..n_groups) |grp| {
+        quantizeQ2LmGroup(
+            row_f[grp * Q4_LM_GROUP ..][0..Q4_LM_GROUP],
+            dst_q2_row[grp * 8 ..][0..8],
+            &dst_sc_row[grp],
+        );
+    }
+}
+
+/// Pure-Zig dot-product reference matching `hix2_q2_proxy_lm_score_part`
+/// using the exact zero-borrow identity `sum((2*c - 3) * x) = 2 * sum(c * x) - 3 * sum_x`.
+pub fn q2LmDotRowRef(x_i8: []const i8, x_sc: f32, q2_row: []const u32, sc_row: []const u16) f32 {
+    const h = x_i8.len;
+    const n_groups = h >> 7;
+    std.debug.assert(q2_row.len == (h >> 4) and sc_row.len == n_groups);
+    var acc: f32 = 0.0;
+    for (0..n_groups) |grp| {
+        var g_dot: i32 = 0;
+        var g_sum: i32 = 0;
+        const g_q2 = q2_row[grp * 8 ..][0..8];
+        const g_x = x_i8[grp * 128 ..][0..128];
+        for (0..8) |w_idx| {
+            const word = g_q2[w_idx];
+            const base = w_idx * 16;
+            for (0..4) |p| {
+                const c_word = (word >> @intCast(p * 2)) & 0x03030303;
+                for (0..4) |b| {
+                    const c: i32 = @intCast((c_word >> @intCast(b * 8)) & 0x03);
+                    const xv: i32 = g_x[base + b * 4 + p];
+                    g_dot += c * xv;
+                    g_sum += xv;
+                }
+            }
+        }
+        const g_sc: f32 = @floatCast(@as(f16, @bitCast(sc_row[grp])));
+        acc += @as(f32, @floatFromInt(2 * g_dot - 3 * g_sum)) * g_sc;
+    }
+    return acc * x_sc;
+}
+
+/// Streams row-independent original-basis FP32 rows from a FITQ 2.0 source and builds
+/// a 2-bit proxy shadow LM head (~2x smaller than `Q4LmHeadHost`).
+pub fn buildQ2LmHeadFromSource(
+    allocator: std.mem.Allocator,
+    src: anytype,
+    tensor_name: []const u8,
+    row_start: usize,
+    vocab_local: usize,
+    hidden_size: usize,
+    max_hidden: usize,
+) !?Q2LmHeadHost {
+    const SrcT = @TypeOf(src.*);
+    if (comptime !@hasDecl(SrcT, "decodeLmHeadRowsF32")) return null;
+    if (hidden_size == 0 or hidden_size > max_hidden or (hidden_size & (Q4_LM_GROUP - 1)) != 0) return null;
+    if (!src.hasRecord(tensor_name)) return null;
+    if (vocab_local == 0 or (row_start % Q4_LM_STRIP_ROWS) != 0 or (vocab_local % Q4_LM_STRIP_ROWS) != 0) return null;
+    const meta = src.lookupMeta(tensor_name) catch return null;
+    if (meta.rank != 2 or meta.shape[1] != hidden_size or row_start + vocab_local > meta.shape[0]) return null;
+
+    const n_groups: usize = hidden_size >> 7;
+    const k_words: usize = hidden_size >> 4;
+    const w_q2 = try allocator.alloc(u32, vocab_local * k_words);
+    errdefer allocator.free(w_q2);
+    const w_scale = try allocator.alloc(u16, vocab_local * n_groups);
+    errdefer allocator.free(w_scale);
+    const strip_f32 = try allocator.alloc(f32, Q4_LM_STRIP_ROWS * hidden_size);
+    defer allocator.free(strip_f32);
+
+    var r_off: usize = 0;
+    while (r_off < vocab_local) : (r_off += Q4_LM_STRIP_ROWS) {
+        const ok = try src.decodeLmHeadRowsF32(tensor_name, row_start + r_off, Q4_LM_STRIP_ROWS, strip_f32);
+        if (!ok) {
+            allocator.free(w_q2);
+            allocator.free(w_scale);
+            return null;
+        }
+        for (0..Q4_LM_STRIP_ROWS) |dr| {
+            quantizeQ2LmRow(
+                strip_f32[dr * hidden_size ..][0..hidden_size],
+                w_q2[(r_off + dr) * k_words ..][0..k_words],
+                w_scale[(r_off + dr) * n_groups ..][0..n_groups],
+            );
+        }
+    }
+
+    return .{
+        .w_q2 = w_q2,
+        .w_scale = w_scale,
+        .spec = .{
+            .vocab_local = @intCast(vocab_local),
+            .hidden_size = @intCast(hidden_size),
+            .col_off = 0,
+            .rot_in = 0,
+        },
+    };
+}
+
+/// Pure-Zig reference matching `hix2_q2_proxy_lm_score_part` -> `hix2_q2_proxy_lm_final_exact`:
+/// scores all vocab rows via 2-bit proxy dot product, keeps top-`shortlist_k`, then
+/// re-evaluates exact full-precision logits on the shortlist and returns top-1 `(idx, val)`.
+pub fn q2ProxyShortlistRef(
+    x_f: []const f32,
+    x_i8: []const i8,
+    x_sc: f32,
+    exact_w: []const f32,
+    q2: *const Q2LmHeadHost,
+    shortlist_k: usize,
+    out_idx: []u32,
+    out_val: []f32,
+) struct { top_idx: u32, top_val: f32, n_out: usize } {
+    const v: usize = q2.spec.vocab_local;
+    const h: usize = q2.spec.hidden_size;
+    const k_words: usize = h >> 4;
+    const n_groups: usize = h >> 7;
+    const k_lim = @min(@min(shortlist_k, v), 64);
+    var cand_idx: [64]u32 = @splat(std.math.maxInt(u32));
+    var cand_val: [64]f32 = @splat(-1.0e30);
+
+    for (0..v) |row| {
+        const s = q2LmDotRowRef(
+            x_i8,
+            x_sc,
+            q2.w_q2[row * k_words ..][0..k_words],
+            q2.w_scale[row * n_groups ..][0..n_groups],
+        );
+        if (k_lim == 0) continue;
+        const r_u32: u32 = @intCast(row);
+        if (s > cand_val[k_lim - 1] or (s == cand_val[k_lim - 1] and r_u32 < cand_idx[k_lim - 1])) {
+            var pos: usize = k_lim - 1;
+            while (pos > 0 and (s > cand_val[pos - 1] or (s == cand_val[pos - 1] and r_u32 < cand_idx[pos - 1]))) : (pos -= 1) {
+                cand_val[pos] = cand_val[pos - 1];
+                cand_idx[pos] = cand_idx[pos - 1];
+            }
+            cand_val[pos] = s;
+            cand_idx[pos] = r_u32;
+        }
+    }
+
+    const ok_lim = @min(out_idx.len, @min(out_val.len, k_lim));
+    var best_i: u32 = std.math.maxInt(u32);
+    var best_v: f32 = -1.0e30;
+    for (0..ok_lim) |j| {
+        out_idx[j] = std.math.maxInt(u32);
+        out_val[j] = -1.0e30;
+    }
+    for (0..k_lim) |j| {
+        const row = cand_idx[j];
+        if (row == std.math.maxInt(u32)) continue;
+        const w_row = exact_w[@as(usize, row) * h ..][0..h];
+        var exact_dot: f32 = 0.0;
+        for (0..h) |c| exact_dot += x_f[c] * w_row[c];
+        if (exact_dot > best_v or (exact_dot == best_v and row < best_i)) {
+            best_v = exact_dot;
+            best_i = row;
+        }
+        if (ok_lim > 0 and (exact_dot > out_val[ok_lim - 1] or (exact_dot == out_val[ok_lim - 1] and row < out_idx[ok_lim - 1]))) {
+            var pos: usize = ok_lim - 1;
+            while (pos > 0 and (exact_dot > out_val[pos - 1] or (exact_dot == out_val[pos - 1] and row < out_idx[pos - 1]))) : (pos -= 1) {
+                out_val[pos] = out_val[pos - 1];
+                out_idx[pos] = out_idx[pos - 1];
+            }
+            out_val[pos] = exact_dot;
+            out_idx[pos] = row;
+        }
+    }
+    return .{ .top_idx = best_i, .top_val = best_v, .n_out = ok_lim };
+}
+
 /// Renewal-identity adaptive draft-depth tracker shared by MTP runtimes.
 pub const MtpDepthState = struct {
     token_alpha_ema: f64 = 0.72,
@@ -565,6 +796,64 @@ test "mtp_core buildQ4LmHeadFromSource streams strips cleanly up to max_hidden" 
     try std.testing.expectEqual(@as(u32, 7168), built.spec.hidden_size);
     try std.testing.expectEqual(@as(usize, 32 * 3584), built.w_q4.len);
     try std.testing.expectEqual(@as(usize, 32 * 56), built.w_scale.len);
+}
+
+test "mtp_core Q2 proxy shadow lm_head halves Q4 bytes and recovers exact shortlist logits" {
+    const MockSrc = struct {
+        shape: [2]usize,
+        weights: []const f32,
+        pub fn hasRecord(_: *const @This(), name: []const u8) bool {
+            return std.mem.eql(u8, name, "head.weight");
+        }
+        pub fn lookupMeta(self: *const @This(), _: []const u8) !struct { rank: usize, shape: [2]usize } {
+            return .{ .rank = 2, .shape = self.shape };
+        }
+        pub fn decodeLmHeadRowsF32(self: *@This(), _: []const u8, row_start: usize, row_count: usize, out_rk: []f32) !bool {
+            const h = self.shape[1];
+            @memcpy(out_rk[0 .. row_count * h], self.weights[row_start * h ..][0 .. row_count * h]);
+            return true;
+        }
+    };
+
+    const V: usize = 32;
+    const H: usize = 256;
+    var weights: [V * H]f32 = undefined;
+    var x_f: [H]f32 = undefined;
+    var x_i8: [H]i8 = undefined;
+    for (0..H) |c| {
+        const s: f32 = if ((c & 1) == 0) 1.0 else -1.0;
+        x_f[c] = s * (@as(f32, @floatFromInt(c % 7 + 1)) * 0.125);
+        x_i8[c] = @intFromFloat(@round(x_f[c] * 127.0));
+    }
+    var prng = std.Random.DefaultPrng.init(0x2027);
+    const rng = prng.random();
+    for (0..V) |r| {
+        for (0..H) |c| {
+            weights[r * H + c] = (rng.float(f32) * 2.0 - 1.0) * 0.25;
+        }
+    }
+    for (0..H) |c| {
+        weights[9 * H + c] += x_f[c] * 1.45;
+        weights[17 * H + c] += x_f[c] * 1.55;
+    }
+
+    var src = MockSrc{ .shape = .{ V, H }, .weights = &weights };
+    var q4 = (try buildQ4LmHeadFromSource(std.testing.allocator, &src, "head.weight", 0, V, H, 4096)).?;
+    defer q4.deinit(std.testing.allocator);
+    var q2 = (try buildQ2LmHeadFromSource(std.testing.allocator, &src, "head.weight", 0, V, H, 4096)).?;
+    defer q2.deinit(std.testing.allocator);
+
+    try std.testing.expect(q2.totalBytes() * 19 < q4.totalBytes() * 10);
+
+    var out_idx: [4]u32 = undefined;
+    var out_val: [4]f32 = undefined;
+    const res = q2ProxyShortlistRef(&x_f, &x_i8, 1.0 / 127.0, &weights, &q2, 4, &out_idx, &out_val);
+    try std.testing.expectEqual(@as(u32, 17), res.top_idx);
+    var exact_17: f32 = 0.0;
+    for (0..H) |c| exact_17 += x_f[c] * weights[17 * H + c];
+    try std.testing.expectEqual(exact_17, res.top_val);
+    try std.testing.expectEqual(@as(u32, 17), out_idx[0]);
+    try std.testing.expectEqual(exact_17, out_val[0]);
 }
 
 test "mtp_core MtpDepthState adaptive K, bypass backoff, argmax tie-break, stop trim, and pool index" {
