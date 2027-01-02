@@ -237,6 +237,9 @@ pub const Runner = struct {
     steer: ?types.GlimmerSteerRuntime = null,
     steer_sum_f32: ?arena_mod.VramSlice = null,
     arena_steer: ?Arena = null,
+    capture_path: ?[:0]u8 = null,
+    capture_fd: ?util.common.Fd = null,
+    capture_host: ?[]u16 = null,
 
     last_decode_mode: ?aql_graph.DecodeDispatchMode = null,
     spotlight: ?SpotlightHook = null,
@@ -455,6 +458,7 @@ pub const Runner = struct {
         if (ecfg.steer_file) |sf| {
             try rn.attachSteer(io, sf, ecfg.steer_alpha, ecfg.steer_layers, ecfg.steer_allow_hook_mismatch);
         }
+        try rn.initCapture(allocator);
         if (ecfg.kv_o1) |ko_opts| {
             if (ko_opts.mode != .off) {
                 var global_layers: std.ArrayList(usize) = .empty;
@@ -613,6 +617,9 @@ pub const Runner = struct {
         }
         self.graph_cache.deinit();
         if (self.kv_o1) |*ko| ko.deinit();
+        if (self.capture_fd) |fd| util.common.closeFd(fd);
+        if (self.capture_path) |p| self.allocator.free(p);
+        if (self.capture_host) |host| self.allocator.free(host);
         if (self.steer) |*sr| sr.deinit();
         if (self.arena_steer) |*as| as.deinit(self.device);
         self.allocator.free(self.host_embed_stage);
@@ -1868,6 +1875,31 @@ pub const Runner = struct {
         }
     }
 
+    fn initCapture(self: *Runner, allocator: std.mem.Allocator) !void {
+        const env_c = std.c.getenv("HIX2_GLP_CAPTURE") orelse return;
+        const env = std.mem.span(env_c);
+        if (env.len == 0) return;
+        const path_z = try allocator.allocSentinel(u8, env.len, 0);
+        errdefer allocator.free(path_z);
+        @memcpy(path_z, env);
+        const fd = try util.common.openFd(path_z.ptr, .write_trunc, 0o644);
+        errdefer util.common.closeFd(fd);
+        const host = try allocator.alloc(u16, self.w.mc.hidden_size);
+        self.capture_path = path_z;
+        self.capture_fd = fd;
+        self.capture_host = host;
+    }
+
+    fn captureLayer(self: *Runner, m_tokens: u32) void {
+        const fd = self.capture_fd orelse return;
+        const host = self.capture_host orelse return;
+        if (m_tokens <= 1) return;
+        const H: usize = self.w.mc.hidden_size;
+        const off = self.scratch.h_resid.offset + @as(usize, m_tokens - 1) * H * 2;
+        self.device.copyD2H(std.mem.sliceAsBytes(host), self.arena_scratch.buf, off) catch return;
+        util.common.writeAllFd(fd, std.mem.sliceAsBytes(host)) catch return;
+    }
+
     fn submitSteerSite(
         self: *Runner,
         steer_ctx_opt: ?glp_runtime.GlpStepCtx,
@@ -2917,6 +2949,7 @@ pub const Runner = struct {
 
             // 8) residual_stream_post_layer GLP hook (not fused with next layer norm!)
             try self.submitSteerSite(steer_ctx_opt, active_graph, capturing, .residual_stream_post_layer, li, m_tokens, self.scratch.h_resid.va, .f16);
+            self.captureLayer(m_tokens);
 
             // 9) Optional DFlash-2 hidden state capture after target layers
             if (capture_aux_vas) |auxs| {
