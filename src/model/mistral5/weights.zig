@@ -1850,7 +1850,7 @@ fn loadFitq2Experts(
         _ = try w2_sign_guard.checkOrRecord(src, &w2_plan);
         d2_arr[e] = try fitq_loader_common.buildSingleMatrixDesc(fitq_loader_common.Fitq2Source, allocator, device, arena, src, sign_cache, fitq_loader_common.v2_codec_opts, w2_meta, w2_shard, null);
         w2_code_mask |= @as(u32, 1) << @intCast(d2_arr[e].code);
-        if (d2_arr[e].rot_out > 1) w2_has_out_rot = true;
+        if (d2_arr[e].rot_out > 1 or (d2_arr[e].flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0) w2_has_out_rot = true;
     }
 
     const w1_descs_va = try uploadSlice(device, arena, std.mem.sliceAsBytes(d1_arr), 64);
