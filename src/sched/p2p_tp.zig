@@ -342,6 +342,8 @@ pub const TpGroup = struct {
     allow_wide_mailbox_mhc: bool = false,
     ar_oneshot_mhc: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     ar_hier_mhc_f16: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
+    ar_tp4_wide_wr_norm_q: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
+    ar_tp4_dual_norm_q: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     hier_mode: util.env.AutoToggle = .auto,
     hier_prefill_mode: util.env.HierPrefillMode = .auto,
     hier_group_size: u32 = 0,
@@ -551,6 +553,10 @@ pub const TpGroup = struct {
             self.sigs[r] = try device.allocSignal(dev);
             const mod = try device.loadHsacoFile(allocator, io, dev, hsaco_dir, "p2p_allreduce.hsaco");
             if (oneshot_mhc) self.ar_oneshot_mhc[r] = try device.getKernel(mod, "hix2_p2p_tp4_oneshot_mhc_f16");
+            if (w == 4) {
+                self.ar_tp4_wide_wr_norm_q[r] = device.getKernel(mod, "hix2_p2p_tp4_ar_wide_wr_rmsnorm_fitq2_quant_f16") catch null;
+                self.ar_tp4_dual_norm_q[r] = device.getKernel(mod, "hix2_p2p_tp4_dual_ar_rmsnorm_fitq2_quant_f16") catch null;
+            }
             self.ar_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_f16");
             self.ar_ti8_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_ti8_f16");
             if (load_ti8_3k) {
@@ -1672,6 +1678,116 @@ pub const TpGroup = struct {
         released = true;
         try self.releaseAllLinks(ext_queues, held_n);
         return true;
+    }
+
+    pub const Tp4FusedNormQuantRank = struct {
+        y0_va: u64,
+        streams_va: u64 = 0,
+        ret_logit_va: u64 = 0,
+        write_logit_va: u64 = 0,
+        read_logit_va: u64 = 0,
+        norm_w_va: u64,
+        sign_in_va: u64 = 0,
+        out_f16_va: u64 = 0,
+        out_i8_va: u64,
+        out_sc_va: u64,
+        out_sum_va: u64,
+    };
+
+    fn submitTp4FusedNormQuantAsync(
+        self: *TpGroup,
+        kerns: *const [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc,
+        ranks: []const Tp4FusedNormQuantRank,
+        m_tokens: u32,
+        hidden_size: u32,
+        extra_elems: u32,
+        num_streams: u32,
+        rot_in: u32,
+        max_forget: f32,
+        eps: f32,
+        ext_queues: []const hal.QueueHandle,
+    ) !bool {
+        const is_dual = (extra_elems != 0);
+        const norm_dim: u32 = if (is_dual) extra_elems else hidden_size;
+        if (self.world != 4 or kerns[0] == null or m_tokens == 0 or m_tokens > 8 or
+            self.max_bytes % 16 != 0 or self.has_asymmetric_shards or self.coded_mode != .off) return false;
+        if (hidden_size == 0 or (hidden_size & 7) != 0) return false;
+        if (!is_dual and (hidden_size > 3072 or (hidden_size & 127) != 0 or num_streams == 0 or num_streams > 8)) return false;
+        if (is_dual and (extra_elems > 3072 or (extra_elems & 127) != 0)) return false;
+        if (rot_in > 1 and rot_in != 128) return false;
+        const tot_elems: usize = @as(usize, m_tokens) * (@as(usize, hidden_size) + @as(usize, extra_elems));
+        if (tot_elems > self.max_bytes / 2 or self.hierWireModeIfActive(.f16, tot_elems) != null) return false;
+        if (ranks.len < 4 or ext_queues.len < 4) return error.InvalidArgs;
+        for (0..4) |r| {
+            const rk = ranks[r];
+            if (kerns[r] == null) return false;
+            if (((rk.y0_va | rk.streams_va | rk.out_f16_va) & 15) != 0) return false;
+            if (!is_dual and rk.streams_va == 0) return false;
+            if (rk.out_i8_va == 0 or rk.out_sc_va == 0 or rk.out_sum_va == 0) return false;
+            _ = norm_dim;
+        }
+        const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
+        self.handoff_seq +%= 1;
+        const held_n = try self.holdAllLinks(ext_queues, false);
+        var released = false;
+        errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
+        for (0..4) |r| {
+            const rk = ranks[r];
+            const args = abi.Hix2P2pTp4WideWriteReadNormQuantArgs{
+                .p2p_state_va = self.state_vas[r],
+                .y0_va = rk.y0_va,
+                .streams_va = rk.streams_va,
+                .ret_logit_va = rk.ret_logit_va,
+                .write_logit_va = rk.write_logit_va,
+                .read_logit_va = rk.read_logit_va,
+                .norm_w_va = rk.norm_w_va,
+                .sign_in_va = rk.sign_in_va,
+                .out_f16_va = rk.out_f16_va,
+                .out_i8_va = rk.out_i8_va,
+                .out_sc_va = rk.out_sc_va,
+                .out_sum_va = rk.out_sum_va,
+                .m_tokens = m_tokens,
+                .hidden_size = hidden_size,
+                .extra_elems = extra_elems,
+                .num_streams = num_streams,
+                .rot_in = rot_in,
+                .max_forget = max_forget,
+                .eps = eps,
+                .pad = 0,
+            };
+            _ = try self.dispatchCollectiveKernel(r, kerns[r].?, 1, std.mem.asBytes(&args), ext_queues, null, false, slot_idx);
+        }
+        released = true;
+        try self.releaseAllLinks(ext_queues, held_n);
+        return true;
+    }
+
+    pub fn tryAllReduceTp4WideWrNormFitq2QuantF16Async(
+        self: *TpGroup,
+        ranks: []const Tp4FusedNormQuantRank,
+        m_tokens: u32,
+        hidden_size: u32,
+        num_streams: u32,
+        rot_in: u32,
+        max_forget: f32,
+        eps: f32,
+        ext_queues: []const hal.QueueHandle,
+    ) !bool {
+        return self.submitTp4FusedNormQuantAsync(&self.ar_tp4_wide_wr_norm_q, ranks, m_tokens, hidden_size, 0, num_streams, rot_in, max_forget, eps, ext_queues);
+    }
+
+    pub fn tryAllReduceTp4DualArNormFitq2QuantF16Async(
+        self: *TpGroup,
+        ranks: []const Tp4FusedNormQuantRank,
+        m_tokens: u32,
+        hidden_size: u32,
+        latent_dim: u32,
+        rot_in: u32,
+        eps: f32,
+        ext_queues: []const hal.QueueHandle,
+    ) !bool {
+        if (latent_dim == 0) return false;
+        return self.submitTp4FusedNormQuantAsync(&self.ar_tp4_dual_norm_q, ranks, m_tokens, hidden_size, latent_dim, 0, rot_in, 0.0, eps, ext_queues);
     }
 
     fn allReduceMhcCombineF16AsyncImpl(
