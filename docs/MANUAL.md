@@ -237,6 +237,8 @@ On DeepSeek V4.1 Flash FITQ2 TP4 with FP16 or `hi2-8b` KV, use `--speculator dsp
 
 The first proposal always goes to the target if the token budget allows. For each later proposal, multiply the running product by the winning softmax probability over its 1,024 corrected candidates. Stop before the first proposal that would take the product below the requested percentage. These estimates guide how many proposals to check. The target still decides all output tokens. Higher thresholds can increase the number of verification turns.
 
+For FP16 KV only, set `"hix2_d7_ordered_pairs": true` on each concurrent greedy request to try ordered pairs with `HIX2_DS41_FITQ2_GREEDY_ORDER=1`. Each turn checks two clients in rotation with at most three proposals plus one anchor per client. These pairs are an exception to the default joint budget. Each client can specify its own confidence threshold. Individual turns can still use up to seven proposals. If only some eligible clients opt in, or ordered verification is unavailable, the engine uses individual DSpine2 turns for that cohort. When a pair leaves another eligible client waiting after a prefill chunk, the scheduler allows one more decode turn before the next chunk. A client with room for only one more token finishes separately so that other DSpine2 clients retain their draft history. Ordered pairs default to false. Prompt chunk sizes stay unchanged and approximate prefill remains off.
+
 #### `--kv-cache` Tiers: Tradeoffs & Benefits (`DeepSeek-V4.1` MLA `512/64`, `0` new `HIX2_*` env vars)
 
 Standalone `gfx1030` (`AMD Radeon Pro V620`, `sk=32`, 300 iters) + live `4× 175 W` V620 `TP=4` (`262K`, `ev_delta=0`, `zero_rocm_maps=true`, `joint_mla=true`):
