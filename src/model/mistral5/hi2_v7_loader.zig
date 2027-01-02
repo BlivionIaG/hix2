@@ -186,7 +186,15 @@ pub fn uploadHi2V7BlobSharded(
     const blob_name = try std.fmt.bufPrint(&nbuf, "{s}.hi2v7blob", .{base});
     const res = try st_dir_mod.getTensorReq(dir, blob_name);
     if (res.meta.dtype != .u8) return error.UnsupportedDType;
-    const hdr = try validateMistral5Hi2V7BlobHeader(res.bytes);
+    const aligned_src: ?[]align(64) u8 = if ((@intFromPtr(res.bytes.ptr) & 7) != 0) blk_al: {
+        const buf = try allocator.alignedAlloc(u8, .@"64", res.bytes.len);
+        @memcpy(buf, res.bytes);
+        break :blk_al buf;
+    } else null;
+    defer if (aligned_src) |b| allocator.free(b);
+    const src_bytes: []const u8 = if (aligned_src) |b| b else res.bytes;
+
+    const hdr = try validateMistral5Hi2V7BlobHeader(src_bytes);
     if (hdr.r_slice != glob_rows or hdr.k_pad != glob_cols) return error.ShapeMismatch;
 
     const is_row_shard = (row_lo != 0 or row_count != glob_rows);
@@ -194,13 +202,13 @@ pub fn uploadHi2V7BlobSharded(
     if (is_row_shard and is_col_shard) return error.UnsupportedTpSharding;
 
     const sliced_owned: ?[]align(64) u8 = if (is_row_shard)
-        try hi2_v7.sliceHi2V7BlobRowSharded(allocator, res.bytes, row_lo, row_count)
+        try hi2_v7.sliceHi2V7BlobRowSharded(allocator, src_bytes, row_lo, row_count)
     else if (is_col_shard)
-        try hi2_v7.sliceHi2V7BlobKShardPadded(allocator, res.bytes, col_lo, col_count)
+        try hi2_v7.sliceHi2V7BlobKShardPadded(allocator, src_bytes, col_lo, col_count)
     else
         null;
     defer if (sliced_owned) |b| allocator.free(b);
-    const upload_bytes: []const u8 = if (sliced_owned) |b| b else res.bytes;
+    const upload_bytes: []const u8 = if (sliced_owned) |b| b else src_bytes;
 
     const sm_opt = try loadScaleMultOpt(allocator, dir, base, row_lo, row_count, glob_rows);
     defer if (sm_opt) |sm| allocator.free(sm);
