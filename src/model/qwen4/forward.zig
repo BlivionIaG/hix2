@@ -1058,10 +1058,10 @@ fn submitFitqMoeMatmulEx(
                     );
                     continue;
                 }
-                const gk = if (!rk.k.is_metal and use_v4_lo and is_v2 and use_sk4 and m_tokens <= 4 and fk.gemv_a8_cta_sk4_grouped_m4_u4 != null)
-                    fk.gemv_a8_cta_sk4_grouped_m4_u4.?
+                const gk = (if (!rk.k.is_metal and is_v2 and use_sk4 and m_tokens <= 4)
+                    (if (use_v4_lo) rk.k.fitq2.v4_lo.gemv_a8_cta_sk4_grouped_m4_u4 else rk.k.fitq2.forCodeGroupedM4U4(fd0.code))
                 else
-                    fk.selectGroupedKernel(is_v2, use_sk4, m_tokens);
+                    null) orelse fk.selectGroupedKernel(is_v2, use_sk4, m_tokens);
                 std.debug.assert(gk.symbol_ptr != 0);
                 try self.device.submitKernelEx(
                     rk.q,
