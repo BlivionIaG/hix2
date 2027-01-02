@@ -58,6 +58,7 @@ pub const DsparkModelConfig = struct {
     head_dim: u32 = cfg.head_dim,
     num_layers: u32 = LAYERS,
     sliding_window: u32 = cfg.sliding_window_size,
+    local_layer_mask: u32 = 0b101,
     markov_rank: u32 = RANK,
     vocab_rows: u32 = VOCAB_SIZE,
     softcap: f32 = SOFTCAP,
@@ -65,6 +66,13 @@ pub const DsparkModelConfig = struct {
     rope_theta: f64 = 1_000_000.0,
     max_seq_len: usize = 16_512,
     max_reqs: usize = 2,
+
+    pub fn layerWindow(self: DsparkModelConfig, li: usize) u32 {
+        return if (li < 32 and (self.local_layer_mask & (@as(u32, 1) << @intCast(li))) != 0)
+            self.sliding_window
+        else
+            0;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -260,10 +268,10 @@ pub const DsparkModel = struct {
     ctx_mix_s: ArenaMod.VramSlice,
     ctx_kv_s: ArenaMod.VramSlice,
     ctx_pos_s: ArenaMod.VramSlice,
-    ctx_slot_s: ArenaMod.VramSlice,
+    ctx_slot_s: [LAYERS]ArenaMod.VramSlice,
     block_ids_s: ArenaMod.VramSlice,
     block_pos_s: ArenaMod.VramSlice,
-    block_slots_s: ArenaMod.VramSlice,
+    block_slots_s: [LAYERS]ArenaMod.VramSlice,
     seq_lens_s: ArenaMod.VramSlice,
     resid_s: ArenaMod.VramSlice,
     xn_s: ArenaMod.VramSlice,
@@ -454,7 +462,7 @@ pub const DsparkModel = struct {
         }
 
         for (0..LAYERS) |li| {
-            const win: u32 = if (li < 2) m_cfg.sliding_window else 0;
+            const win: u32 = m_cfg.layerWindow(li);
             const max_span: usize = if (win > 0) (win + BLOCK + 32) else (m_cfg.max_seq_len + BLOCK + 32);
             const max_l_blks: usize = (max_span + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
             const n_phys: usize = m_cfg.max_reqs * max_l_blks;
@@ -520,10 +528,10 @@ pub const DsparkModel = struct {
         self.ctx_mix_s = try self.arena.alloc(LAYERS * max_ctx_chunk * H * @sizeOf(u16), 64);
         self.ctx_kv_s = try self.arena.alloc(max_ctx_chunk * (2 * kv_ch) * @sizeOf(u16), 64);
         self.ctx_pos_s = try self.arena.alloc(max_ctx_chunk * @sizeOf(u32), 64);
-        self.ctx_slot_s = try self.arena.alloc(max_ctx_chunk * @sizeOf(i32), 64);
+        for (0..LAYERS) |li| self.ctx_slot_s[li] = try self.arena.alloc(max_ctx_chunk * @sizeOf(i32), 64);
         self.block_ids_s = try self.arena.alloc(max_rows * @sizeOf(u32), 64);
         self.block_pos_s = try self.arena.alloc(max_rows * @sizeOf(u32), 64);
-        self.block_slots_s = try self.arena.alloc(max_rows * @sizeOf(i32), 64);
+        for (0..LAYERS) |li| self.block_slots_s[li] = try self.arena.alloc(max_rows * @sizeOf(i32), 64);
         self.seq_lens_s = try self.arena.alloc(m_cfg.max_reqs * @sizeOf(u32), 64);
         self.resid_s = try self.arena.alloc(max_rows * H * @sizeOf(f32), 64);
         self.xn_s = try self.arena.alloc(max_rows * H * @sizeOf(u16), 64);
@@ -595,7 +603,7 @@ pub const DsparkModel = struct {
         }
         var kv_bytes: usize = 0;
         for (0..LAYERS) |li| {
-            const win: u32 = if (li < 2) m_cfg.sliding_window else 0;
+            const win: u32 = m_cfg.layerWindow(li);
             const max_span: usize = if (win > 0) (win + BLOCK + 32) else (m_cfg.max_seq_len + BLOCK + 32);
             const max_l_blks: usize = (max_span + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
             const n_phys = m_cfg.max_reqs * max_l_blks;
@@ -888,7 +896,7 @@ pub const DsparkModel = struct {
             for (0..inited_bt) |i| allocator.free(self.block_tables[i]);
         }
         for (0..LAYERS) |li| {
-            const win: u32 = if (li < 2) m_cfg.sliding_window else 0;
+            const win: u32 = m_cfg.layerWindow(li);
             const max_span: usize = if (win > 0) (win + BLOCK + 32) else (m_cfg.max_seq_len + BLOCK + 32);
             const max_l_blks: usize = (max_span + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
             const n_phys: usize = m_cfg.max_reqs * max_l_blks;
@@ -928,10 +936,10 @@ pub const DsparkModel = struct {
         self.ctx_mix_s = try self.arena.alloc(LAYERS * max_ctx_chunk * H * @sizeOf(u16), 64);
         self.ctx_kv_s = try self.arena.alloc(max_ctx_chunk * (2 * kv_ch) * @sizeOf(u16), 64);
         self.ctx_pos_s = try self.arena.alloc(max_ctx_chunk * @sizeOf(u32), 64);
-        self.ctx_slot_s = try self.arena.alloc(max_ctx_chunk * @sizeOf(i32), 64);
+        for (0..LAYERS) |li| self.ctx_slot_s[li] = try self.arena.alloc(max_ctx_chunk * @sizeOf(i32), 64);
         self.block_ids_s = try self.arena.alloc(max_rows * @sizeOf(u32), 64);
         self.block_pos_s = try self.arena.alloc(max_rows * @sizeOf(u32), 64);
-        self.block_slots_s = try self.arena.alloc(max_rows * @sizeOf(i32), 64);
+        for (0..LAYERS) |li| self.block_slots_s[li] = try self.arena.alloc(max_rows * @sizeOf(i32), 64);
         self.seq_lens_s = try self.arena.alloc(m_cfg.max_reqs * @sizeOf(u32), 64);
         self.resid_s = try self.arena.alloc(max_rows * H * @sizeOf(f32), 64);
         self.xn_s = try self.arena.alloc(max_rows * H * @sizeOf(u16), 64);
@@ -1094,7 +1102,7 @@ pub const DsparkModel = struct {
 
         for (0..LAYERS) |li| {
             self.computeContextSlots(li, req, positions, slots);
-            try self.arena.copyIn(self.device, .{ .va = self.ctx_slot_s.va, .offset = self.ctx_slot_s.offset, .size = n * @sizeOf(i32) }, std.mem.sliceAsBytes(slots));
+            try self.arena.copyIn(self.device, .{ .va = self.ctx_slot_s[li].va, .offset = self.ctx_slot_s[li].offset, .size = n * @sizeOf(i32) }, std.mem.sliceAsBytes(slots));
 
             const lin_args = abi.Hix2DsparkLinearArgs{
                 .x_va = self.ctx_mix_s.va + @as(u64, li) * n * H * @sizeOf(u16),
@@ -1113,7 +1121,7 @@ pub const DsparkModel = struct {
             const qp = abi.Hix2DsparkQkvPrepArgs{
                 .qkv_va = self.ctx_kv_s.va,
                 .positions_va = self.ctx_pos_s.va,
-                .slots_va = self.ctx_slot_s.va,
+                .slots_va = self.ctx_slot_s[li].va,
                 .q_norm_w_va = self.layer_vas[li].q_norm_w_va,
                 .k_norm_w_va = self.layer_vas[li].kctx_norm_w_va,
                 .inv_freq_va = self.inv_freq_va,
@@ -1318,7 +1326,7 @@ pub const DsparkModel = struct {
         for (0..LAYERS) |li| {
             const lv = &self.layer_vas[li];
             self.computeContextSlots(li, req, &block_pos, &slots);
-            try self.arena.copyIn(self.device, .{ .va = self.block_slots_s.va, .offset = self.block_slots_s.offset, .size = BLOCK * @sizeOf(i32) }, std.mem.sliceAsBytes(&slots));
+            try self.arena.copyIn(self.device, .{ .va = self.block_slots_s[li].va, .offset = self.block_slots_s[li].offset, .size = BLOCK * @sizeOf(i32) }, std.mem.sliceAsBytes(&slots));
 
             const qkv_lin = abi.Hix2DsparkLinearArgs{
                 .x_va = self.xn_s.va,
@@ -1337,7 +1345,7 @@ pub const DsparkModel = struct {
             const qp = abi.Hix2DsparkQkvPrepArgs{
                 .qkv_va = self.qkv_s.va,
                 .positions_va = self.block_pos_s.va,
-                .slots_va = self.block_slots_s.va,
+                .slots_va = self.block_slots_s[li].va,
                 .q_norm_w_va = lv.q_norm_w_va,
                 .k_norm_w_va = lv.k_norm_w_va,
                 .inv_freq_va = self.inv_freq_va,

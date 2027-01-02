@@ -595,6 +595,7 @@ pub const PrefillWorkspace = struct {
             (pairs * max_rot_cols + pairs * fitq2_k_blk * @sizeOf(f32) * 2 + pairs * inter * @sizeOf(u16) + 4096)
         else
             0;
+        const verify_taps_rows: usize = if (m.tp_rank == 0) @max(max_chunk, 8) else 8;
         const exact_bytes: usize =
             1_048_576 * @sizeOf(u32) +
             max_chunk * @sizeOf(u32) +
@@ -616,7 +617,7 @@ pub const PrefillWorkspace = struct {
             8 * v_size * @sizeOf(f32) +
             8 * (@sizeOf(f32) + @sizeOf(u32)) +
             8 * 64 * (@sizeOf(f32) + @sizeOf(u32)) +
-            8 * NUM_TAPS * H * @sizeOf(u16) +
+            verify_taps_rows * NUM_TAPS * H * @sizeOf(u16) +
             32 * 1024 * 1024;
         var arena = try ArenaMod.VramArena.init(device, m.dev_idx, exact_bytes, kind);
         errdefer arena.deinit(device);
@@ -689,7 +690,7 @@ pub const PrefillWorkspace = struct {
             .argmax_part_idx_s = try arena.alloc(8 * 64 * @sizeOf(u32), 64),
             .verify_out_toks_s = try arena.alloc(8 * @sizeOf(u32), 64),
             .verify_logits_s = try arena.alloc(8 * v_size * @sizeOf(f32), 64),
-            .verify_taps_s = try arena.alloc(8 * NUM_TAPS * H * @sizeOf(u16), 64),
+            .verify_taps_s = try arena.alloc(verify_taps_rows * NUM_TAPS * H * @sizeOf(u16), 64),
             .active_experts_s = try arena.alloc(emod * @sizeOf(u32), 64),
             .expert_offsets_s = try arena.alloc((emod + 1) * @sizeOf(u32), 64),
             .expert_pairs_s = try arena.alloc(pairs * @sizeOf(u32), 64),
@@ -2671,7 +2672,7 @@ fn runPrefillChunkMulti(
     }
     const v7_status = checkModelsV7GroupedOk(models[0..w], kernels[0..w], H);
     const strict_zero_eager = workspaces[0].enforce_zero_eager_decode and verify_all_logits;
-    const use_verify_graph = canUseVerifyGraph(
+    const use_verify_graph = (!verify_all_taps or verify_all_logits) and canUseVerifyGraph(
         workspaces[0].enable_graphs,
         cur_m,
         any_pager,
@@ -2800,7 +2801,7 @@ fn runPrefillChunkMulti(
 
     for (0..PagerMod.NUM_VISITS) |v| {
         const ve = PagerMod.VISIT_TABLE[v];
-        const wait_this_visit = (!capture_last and !verify_all_logits) and (v + 1 == PagerMod.NUM_VISITS);
+        const wait_this_visit = (!capture_last and !verify_all_logits and !verify_all_taps) and (v + 1 == PagerMod.NUM_VISITS);
         const sig_on_commit = (!use_verify_graph) and wait_this_visit and !want_phases;
 
         for (0..w) |r| {
@@ -3184,14 +3185,16 @@ fn runPrefillChunkMulti(
             const k = kernels[r];
             const v_loc: u32 = if (tp_group != null) m.vocab_local else m.vocab_size;
 
-            try submitFinalAttnResAndNorm(m, ws, queues[r], k, lst[r].n_blocks, cur_m, false, (r == 0) and want_last_taps, m.taps_bf16_slice.va);
+            const use_all_taps_final = (r == 0) and verify_all_taps;
+            try submitFinalAttnResAndNorm(m, ws, queues[r], k, lst[r].n_blocks, cur_m, use_all_taps_final, if (use_all_taps_final) true else ((r == 0) and want_last_taps), if (use_all_taps_final) ws.verify_taps_s.va else m.taps_bf16_slice.va);
+            const last_hq_va: u64 = if (use_all_taps_final) (ws.hq_s.va + @as(u64, cur_m - 1) * H * @sizeOf(u16)) else m.state_struct.hq_va;
 
             if (m.source_format == .fitq2_dir and m.fitq2_globals != null and m.fitq2_globals.?.lm_head.hasDesc()) {
-                try submitFitq2DenseMat(m, ws, queues[r], k, m.fitq2_globals.?.lm_head, m.state_struct.hq_va, m.out_logits_slice.va, 1, true, true, q_pipe);
+                try submitFitq2DenseMat(m, ws, queues[r], k, m.fitq2_globals.?.lm_head, last_hq_va, m.out_logits_slice.va, 1, true, true, q_pipe);
             } else if (m.lm_head_v7 != null and m.hi2_v7_k != null) {
-                try hi2_v7_pack.dispatchPlain8Mat(m.device, queues[r], m.hi2_v7_k.?, m.lm_head_v7.?, m.state_struct.hq_va, ws.x_i8_s.va, ws.x_sc_s.va, m.out_logits_slice.va, 1, true, true, q_pipe);
+                try hi2_v7_pack.dispatchPlain8Mat(m.device, queues[r], m.hi2_v7_k.?, m.lm_head_v7.?, last_hq_va, ws.x_i8_s.va, ws.x_sc_s.va, m.out_logits_slice.va, 1, true, true, q_pipe);
             } else {
-                try submitLmHeadGemv(m.device, queues[r], k, m.state_struct.hq_va, m.lm_head_w_va, m.out_logits_slice.va, 1, v_loc, H, q_pipe);
+                try submitLmHeadGemv(m.device, queues[r], k, last_hq_va, m.lm_head_w_va, m.out_logits_slice.va, 1, v_loc, H, q_pipe);
             }
 
             if (tp_group != null) {
@@ -3262,6 +3265,12 @@ fn runPrefillChunkMulti(
                 workspaces[r].verify_graph_captures += 1;
             }
         } else {
+            if (verify_all_taps) {
+                try submitFinalAttnResAndNorm(models[0], workspaces[0], queues[0], kernels[0], lst[0].n_blocks, cur_m, true, true, workspaces[0].verify_taps_s.va);
+                for (0..w) |r| {
+                    try models[r].device.submitBarrier(queues[r], &.{}, &sigs[r]);
+                }
+            }
             for (0..w) |r| {
                 try models[r].device.waitSignal(queues[r], &sigs[r], 60_000_000_000);
             }
@@ -3434,6 +3443,64 @@ pub fn runPrefillChunkTp(
     capture_last: bool,
 ) !void {
     return runPrefillChunkTpEx(models, workspaces, queues, sigs, kernels, tp_group, kv_mode, tokens, pos, capture_last, null, null, 0);
+}
+
+pub fn runPrefillSeqRange48VisitTpWithTaps(
+    models: []const *decode.MegaModel,
+    workspaces: []const *PrefillWorkspace,
+    queues: []const hal.QueueHandle,
+    sigs: []hal.Signal,
+    kernels: []const Phase3Kernels,
+    tp_group: *p2p_tp.TpGroup,
+    kv_mode: PagerMod.KvCacheMode,
+    seq_idx: usize,
+    start_pos: usize,
+    tokens: []const u32,
+    capture_last: bool,
+    vis_embeds_vas: ?[]const u64,
+    vis_pos_vas: ?[]const u64,
+    vis_count: u32,
+    capture_all_taps_to_ws: bool,
+    out_taps_bf16: ?[]u16,
+    out_token: ?*u32,
+) !void {
+    const w: usize = @intCast(tp_group.world);
+    if (tokens.len == 0 or tokens.len > workspaces[0].max_chunk) return error.InvalidArgs;
+    for (0..w) |r| {
+        try models[r].syncBlockTableForSeqRange(seq_idx, start_pos, tokens.len + 2);
+    }
+    try runPrefillChunkTpCore(
+        models,
+        workspaces,
+        queues,
+        sigs,
+        kernels,
+        tp_group,
+        kv_mode,
+        seq_idx,
+        tokens,
+        start_pos,
+        capture_last,
+        if (capture_all_taps_to_ws) false else (out_taps_bf16 != null),
+        false,
+        capture_all_taps_to_ws,
+        vis_embeds_vas,
+        vis_pos_vas,
+        vis_count,
+    );
+    if (out_taps_bf16) |ot| {
+        if (capture_all_taps_to_ws) {
+            const tap_row_bytes: usize = NUM_TAPS * cfg.hidden_size * @sizeOf(u16);
+            try models[0].device.copyD2H(std.mem.sliceAsBytes(ot), workspaces[0].arena.buf, workspaces[0].verify_taps_s.offset + (tokens.len - 1) * tap_row_bytes);
+        } else {
+            try models[0].device.copyD2H(std.mem.sliceAsBytes(ot), models[0].arena.buf, models[0].taps_bf16_slice.offset);
+        }
+    }
+    if (out_token) |otok| {
+        var tok_arr: [1]u32 = undefined;
+        try workspaces[0].arena.copyOut(models[0].device, std.mem.sliceAsBytes(&tok_arr), workspaces[0].out_tok_s);
+        otok.* = tok_arr[0];
+    }
 }
 
 pub fn runPrefillSeqRange48VisitTpEx(
