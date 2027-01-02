@@ -214,6 +214,63 @@ __device__ __forceinline__ float wave_sum_f32(float v) {
     }
 }
 
+// Intra-row DPP16 row_xmask (0x160 + Mask) with old=0 so LLVM folds into v_add_f32_dpp.
+template <int Mask>
+__device__ __forceinline__ float dpp_row_xmask_f32(float v) {
+    static_assert(Mask == 1 || Mask == 2 || Mask == 4 || Mask == 8, "Mask must be 1/2/4/8");
+#if defined(HIX2_RDNA)
+    return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(
+        0, __builtin_bit_cast(int, v), 0x160 + Mask,
+        dpp_ctrl::kRowMaskAll, dpp_ctrl::kBankMaskAll, false));
+#else
+    return v;
+#endif
+}
+
+template <int P, int M>
+__device__ __forceinline__ void kir_tsum_stage(float (&w)[P], uint32_t lane) {
+    if constexpr (P > M) {
+        constexpr int Half = P / (M * 2);
+        const bool hi = (lane & static_cast<uint32_t>(M)) != 0u;
+        #pragma unroll
+        for (int i = 0; i < Half; ++i) {
+            const float a = w[2 * i];
+            const float b = w[2 * i + 1];
+            const float send = hi ? a : b;
+            const float keep = hi ? b : a;
+            w[i] = keep + dpp_row_xmask_f32<M>(send);
+        }
+    }
+}
+
+// Transposed multi-value Wave32 butterfly sum (zero LDS, requires full active Wave32).
+// Lane l returns the exact full 32-lane sum of vals[l & (P - 1)].
+// Cross-lane ops: P=2 -> 5 (vs 10), P=4 -> 6 (vs 20), P=8 -> 9 (vs 40), P=16 -> 16 (vs 80).
+template <int P>
+__device__ __forceinline__ float kir_tsum(const float* vals) {
+    static_assert(P == 2 || P == 4 || P == 8 || P == 16, "kir_tsum supports P in {2,4,8,16}");
+#if defined(HIX2_RDNA)
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x) & 31u;
+    float w[P];
+    #pragma unroll
+    for (int i = 0; i < P; ++i) w[i] = vals[i];
+
+    kir_tsum_stage<P, 1>(w, lane);
+    kir_tsum_stage<P, 2>(w, lane);
+    kir_tsum_stage<P, 4>(w, lane);
+    kir_tsum_stage<P, 8>(w, lane);
+
+    float out = w[0];
+    if constexpr (P <= 2) out += dpp_row_xmask_f32<2>(out);
+    if constexpr (P <= 4) out += dpp_row_xmask_f32<4>(out);
+    if constexpr (P <= 8) out += dpp_row_xmask_f32<8>(out);
+    out += shfl_xor16_f32_permlane(out);
+    return out;
+#else
+    return vals[0];
+#endif
+}
+
 __device__ __forceinline__ int32_t wave_sum_i32_swz(int32_t v) {
     v += static_cast<int32_t>(shfl_xor_i32_swz<16>(v));
     v += static_cast<int32_t>(shfl_xor_i32_swz<8>(v));
@@ -243,14 +300,69 @@ __device__ __forceinline__ int32_t wave_sum_i32(int32_t v) {
     return wave_sum_i32_swz(v);
 }
 
+// Broadcast lanes 0..P-1 (for P <= 8) of t across each 16-lane row using a single
+// v_permlane16_b32 + full-rate dpp8 broadcasts on RDNA2 (row_share DPP16 elsewhere).
+template <int P>
+__device__ __forceinline__ void bcast_low_lanes_f32(float t, float (&out)[P]) {
+    static_assert(P >= 1 && P <= 8, "bcast_low_lanes_f32 requires 1 <= P <= 8");
+    const uint32_t bits = __builtin_bit_cast(uint32_t, t);
+#if defined(HIX2_RDNA2)
+    const uint32_t placed = dpp_place_half_u32<false>(bits);
+    if constexpr (P > 0) out[0] = __builtin_bit_cast(float, dpp8_bcast_u32<0>(placed));
+    if constexpr (P > 1) out[1] = __builtin_bit_cast(float, dpp8_bcast_u32<1>(placed));
+    if constexpr (P > 2) out[2] = __builtin_bit_cast(float, dpp8_bcast_u32<2>(placed));
+    if constexpr (P > 3) out[3] = __builtin_bit_cast(float, dpp8_bcast_u32<3>(placed));
+    if constexpr (P > 4) out[4] = __builtin_bit_cast(float, dpp8_bcast_u32<4>(placed));
+    if constexpr (P > 5) out[5] = __builtin_bit_cast(float, dpp8_bcast_u32<5>(placed));
+    if constexpr (P > 6) out[6] = __builtin_bit_cast(float, dpp8_bcast_u32<6>(placed));
+    if constexpr (P > 7) out[7] = __builtin_bit_cast(float, dpp8_bcast_u32<7>(placed));
+#elif defined(HIX2_RDNA)
+    if constexpr (P > 0) out[0] = __builtin_bit_cast(float, dpp_row_share_fast<0>(bits));
+    if constexpr (P > 1) out[1] = __builtin_bit_cast(float, dpp_row_share_fast<1>(bits));
+    if constexpr (P > 2) out[2] = __builtin_bit_cast(float, dpp_row_share_fast<2>(bits));
+    if constexpr (P > 3) out[3] = __builtin_bit_cast(float, dpp_row_share_fast<3>(bits));
+    if constexpr (P > 4) out[4] = __builtin_bit_cast(float, dpp_row_share_fast<4>(bits));
+    if constexpr (P > 5) out[5] = __builtin_bit_cast(float, dpp_row_share_fast<5>(bits));
+    if constexpr (P > 6) out[6] = __builtin_bit_cast(float, dpp_row_share_fast<6>(bits));
+    if constexpr (P > 7) out[7] = __builtin_bit_cast(float, dpp_row_share_fast<7>(bits));
+#else
+    #pragma unroll
+    for (int i = 0; i < P; ++i) out[i] = t;
+#endif
+}
+
 template <bool UseDpp = true>
 __device__ __forceinline__ void wave_sum2_f32(float& a, float& b) {
+#if defined(HIX2_RDNA)
+    if constexpr (UseDpp) {
+        const float vals[2] = {a, b};
+        const float t = kir_tsum<2>(vals);
+        float out[2];
+        bcast_low_lanes_f32<2>(t, out);
+        a = out[0];
+        b = out[1];
+        return;
+    }
+#endif
     a = wave_sum_f32<UseDpp>(a);
     b = wave_sum_f32<UseDpp>(b);
 }
 
 template <bool UseDpp = true>
 __device__ __forceinline__ void wave_sum4_f32(float& a0, float& a1, float& a2, float& a3) {
+#if defined(HIX2_RDNA)
+    if constexpr (UseDpp) {
+        const float vals[4] = {a0, a1, a2, a3};
+        const float t = kir_tsum<4>(vals);
+        float out[4];
+        bcast_low_lanes_f32<4>(t, out);
+        a0 = out[0];
+        a1 = out[1];
+        a2 = out[2];
+        a3 = out[3];
+        return;
+    }
+#endif
     a0 = wave_sum_f32<UseDpp>(a0);
     a1 = wave_sum_f32<UseDpp>(a1);
     a2 = wave_sum_f32<UseDpp>(a2);
