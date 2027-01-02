@@ -462,12 +462,29 @@ pub fn chooseGemvVariant(
     n_rows: u32,
     k_cols: u32,
 ) GemvVariant {
+    return chooseGemvVariantForCuCount(has_smalln, has_m8, x_va, w_va, m_tokens, n_rows, k_cols, 0);
+}
+
+pub fn chooseGemvVariantForCuCount(
+    has_smalln: bool,
+    has_m8: bool,
+    x_va: u64,
+    w_va: u64,
+    m_tokens: u32,
+    n_rows: u32,
+    k_cols: u32,
+    cu_count: u32,
+) GemvVariant {
     if (has_smalln and
         (k_cols >= 512) and ((k_cols & 7) == 0) and
-        ((w_va & 15) == 0) and ((x_va & 15) == 0) and
-        ((m_tokens >= 5 and n_rows <= 32) or (m_tokens >= 2 and m_tokens <= 4 and n_rows <= 4)))
+        ((w_va & 15) == 0) and ((x_va & 15) == 0))
     {
-        return .smalln;
+        const small_n_cu = (cu_count > 0) and (n_rows <= cu_count * 2);
+        const large_k_m1 = (cu_count > 0) and (m_tokens == 1) and (k_cols >= 4096) and (n_rows >= cu_count * 4);
+        const legacy_small = (m_tokens >= 5 and n_rows <= 32) or (m_tokens >= 2 and m_tokens <= 4 and n_rows <= 4);
+        if (small_n_cu or large_k_m1 or legacy_small) {
+            return .smalln;
+        }
     }
     if (has_m8 and ((m_tokens <= 1 and n_rows >= 512) or (m_tokens >= 2 and n_rows >= 4))) {
         return .m8;
@@ -493,6 +510,7 @@ pub fn submitGemv(
 ) !void {
     if (m_tokens == 0 or n_rows == 0) return;
     const spec = arch_spec.specForGfxTarget(device.gfxTarget(dev_idx));
+    const cu_count = cuCountForDevice(device, dev_idx);
     const use_slc: u32 = if (arch_spec.useSlcForMatrix(spec, m_tokens, 1, n_rows, k_cols, 256, m_tokens > 1)) 1 else 0;
     const ga = abi.Hix2DenseGemvArgs{
         .x_va = x_va,
@@ -504,8 +522,8 @@ pub fn submitGemv(
         .k_cols = k_cols,
         .use_slc = use_slc,
     };
-    switch (chooseGemvVariant(k.dense_gemv_smalln != null, k.dense_gemv_m8 != null, x_va, w_va, m_tokens, n_rows, k_cols)) {
-        .smalln => try device.submitKernelEx(q, k.dense_gemv_smalln.?, .{ n_rows, (m_tokens + 7) / 8, 1 }, .{ 512, 1, 1 }, 0, std.mem.asBytes(&ga), null, opts),
+    switch (chooseGemvVariantForCuCount(k.dense_gemv_smalln != null, k.dense_gemv_m8 != null, x_va, w_va, m_tokens, n_rows, k_cols, cu_count)) {
+        .smalln => try device.submitKernelEx(q, k.dense_gemv_smalln.?, .{ n_rows, (m_tokens + 7) / 8, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&ga), null, opts),
         .m8 => try device.submitKernelEx(q, k.dense_gemv_m8.?, .{ (n_rows + 3) / 4, (m_tokens + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ga), null, opts),
         .standard => try device.submitKernelEx(q, k.dense_gemv, .{ (n_rows + 1) / 2, m_tokens, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&ga), null, opts),
     }
@@ -710,4 +728,16 @@ test "selectConfig dynamically adapts tile and split_k across CU counts and shap
     try std.testing.expectEqual(GemvVariant.smalln, chooseGemvVariant(true, true, 0x1000, 0x2000, 3, 4, 2048));
     try std.testing.expectEqual(GemvVariant.m8, chooseGemvVariant(true, true, 0x1004, 0x2000, 5, 32, 2048));
     try std.testing.expectEqual(GemvVariant.m8, chooseGemvVariant(false, true, 0x1000, 0x2000, 5, 32, 2048));
+
+    // Dynamic CU-scaled smalln selection (36 CU V520 and 72 CU V620).
+    try std.testing.expectEqual(GemvVariant.smalln, chooseGemvVariantForCuCount(true, true, 0x1000, 0x2000, 1, 6, 3072, 36));
+    try std.testing.expectEqual(GemvVariant.smalln, chooseGemvVariantForCuCount(true, true, 0x1000, 0x2000, 1, 72, 3072, 36));
+    try std.testing.expectEqual(GemvVariant.standard, chooseGemvVariantForCuCount(true, true, 0x1000, 0x2000, 1, 128, 2304, 36));
+    try std.testing.expectEqual(GemvVariant.smalln, chooseGemvVariantForCuCount(true, true, 0x1000, 0x2000, 1, 128, 2304, 72));
+    try std.testing.expectEqual(GemvVariant.m8, chooseGemvVariantForCuCount(true, true, 0x1000, 0x2000, 1, 512, 3072, 72));
+    try std.testing.expectEqual(GemvVariant.smalln, chooseGemvVariantForCuCount(true, true, 0x1000, 0x2000, 1, 3072, 6144, 72));
+    try std.testing.expectEqual(GemvVariant.m8, chooseGemvVariantForCuCount(true, true, 0x1000, 0x2000, 8, 512, 3072, 72));
+    try std.testing.expectEqual(GemvVariant.m8, chooseGemvVariantForCuCount(true, true, 0x1000, 0x2000, 8, 3072, 6144, 72));
+    try std.testing.expectEqual(GemvVariant.m8, chooseGemvVariantForCuCount(false, true, 0x1000, 0x2000, 1, 3072, 6144, 72));
+    try std.testing.expectEqual(GemvVariant.standard, chooseGemvVariantForCuCount(false, true, 0x1000, 0x2000, 1, 18, 3072, 72));
 }

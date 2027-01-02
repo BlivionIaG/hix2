@@ -622,7 +622,8 @@ __device__ __forceinline__ void hix2_gemv_m8_dot_step(
         acc[0] = hix2_dot_u4_f16(xa, wv, acc[0]);
     } else if constexpr (NM > 6u) {
         // Uniform SGPR row bases hoisted outside the K-loop (1 shared v_off VGPR instead of 8x 64-bit
-        // VGPR pairs) + 2-row batched loads overlapping DRAM/L2 latency inside <=80 VGPRs on all arches.
+        // VGPR pairs) + 4-row batched loads with a single sched barrier per half so DRAM/L2 latency
+        // overlaps cleanly within <=80 VGPRs on gfx1011/gfx1030/gfx1100.
         const uint32_t v_off = p * 16u;
         const uint64_t x_base_va = reinterpret_cast<uint64_t>(x4);
         const uint64_t row_bytes = static_cast<uint64_t>(n_v4) * 16ull;
@@ -634,15 +635,21 @@ __device__ __forceinline__ void hix2_gemv_m8_dot_step(
             return *reinterpret_cast<G_CPTR(uint4)>(sva + v_off);
         };
         #pragma unroll
-        for (uint32_t m = 0u; m < NM; m += 2u) {
-            const bool ok0 = ExactM || (m < rem_m);
-            const bool ok1 = (m + 1u < NM) && (ExactM || (m + 1u) < rem_m);
-            const uint4 xa = ok0 ? load_x_row(m) : make_uint4(0u, 0u, 0u, 0u);
-            const uint4 xb = ok1 ? load_x_row(m + 1u) : make_uint4(0u, 0u, 0u, 0u);
-            __builtin_amdgcn_sched_barrier(0);
-            if (ok0) acc[m] = hix2_dot_u4_f16(xa, wv, acc[m]);
-            if (ok1) acc[m + 1u] = hix2_dot_u4_f16(xb, wv, acc[m + 1u]);
-            __builtin_amdgcn_sched_barrier(0);
+        for (uint32_t m0 = 0u; m0 < NM; m0 += 4u) {
+            const bool ok0 = ExactM || (m0 < rem_m);
+            const bool ok1 = (m0 + 1u < NM) && (ExactM || (m0 + 1u) < rem_m);
+            const bool ok2 = (m0 + 2u < NM) && (ExactM || (m0 + 2u) < rem_m);
+            const bool ok3 = (m0 + 3u < NM) && (ExactM || (m0 + 3u) < rem_m);
+            const uint4 x0 = ok0 ? load_x_row(m0) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 x1 = ok1 ? load_x_row(m0 + 1u) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 x2 = ok2 ? load_x_row(m0 + 2u) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 x3 = ok3 ? load_x_row(m0 + 3u) : make_uint4(0u, 0u, 0u, 0u);
+            hix2_kir::kir_sched_barrier<0>();
+            if (ok0) acc[m0] = hix2_dot_u4_f16(x0, wv, acc[m0]);
+            if (ok1) acc[m0 + 1u] = hix2_dot_u4_f16(x1, wv, acc[m0 + 1u]);
+            if (ok2) acc[m0 + 2u] = hix2_dot_u4_f16(x2, wv, acc[m0 + 2u]);
+            if (ok3) acc[m0 + 3u] = hix2_dot_u4_f16(x3, wv, acc[m0 + 3u]);
+            hix2_kir::kir_sched_barrier<0>();
         }
     } else {
         uint4 xa = x4[p];
@@ -716,6 +723,7 @@ __device__ __forceinline__ void hix2_dense_gemv_f16_m8_v4(
             const uint4 wv0 = hix2_load_uint4_nt_view(w4 + k + lane, w_view, eff_slc);
             hix2_gemv_m8_dot_step<NM, ExactM>(wv0, x4, k + lane, n_v4, rem_m, acc0, x_sva_ptr);
         }
+        if constexpr (NM > 6u) hix2_kir::kir_sched_barrier<0>();
         {
             const uint4 wv1 = hix2_load_uint4_nt_view(w4 + k + lane + 32u, w_view, eff_slc);
             hix2_gemv_m8_dot_step<NM, ExactM>(wv1, x4, k + lane + 32u, n_v4, rem_m, acc1, x_sva_ptr);
@@ -894,7 +902,7 @@ __device__ __forceinline__ void hix2_dense_gemv_f16_smalln_v4(
     uint32_t wave,
     uint32_t lane,
     uint32_t row,
-    float (&s_red)[16][9]) {
+    float (&s_red)[8][9]) {
     const uint32_t n_v4 = k_cols >> 3;
     G_CPTR(uint4) x4 = reinterpret_cast<G_CPTR(uint4)>(x_base_g);
     G_CPTR(uint4) w4 = reinterpret_cast<G_CPTR(uint4)>(w_row_g);
@@ -906,7 +914,7 @@ __device__ __forceinline__ void hix2_dense_gemv_f16_smalln_v4(
     float acc[NM];
     #pragma unroll
     for (uint32_t m = 0u; m < NM; ++m) acc[m] = 0.0f;
-    for (uint32_t p = tid; p < n_v4; p += 512u) {
+    for (uint32_t p = tid; p < n_v4; p += 256u) {
         const uint4 wv = hix2_load_uint4_nt_view(w4 + p, w_view, eff_slc);
         hix2_gemv_m8_dot_step<NM, ExactM>(wv, x4, p, n_v4, rem_m, acc);
     }
@@ -925,7 +933,7 @@ __device__ __forceinline__ void hix2_dense_gemv_f16_smalln_v4(
         float wsum[NM];
         #pragma unroll
         for (uint32_t m = 0u; m < NM; ++m) {
-            wsum[m] = (lane < 16u && (ExactM || m < rem_m)) ? s_red[lane][m] : 0.0f;
+            wsum[m] = (lane < 8u && (ExactM || m < rem_m)) ? s_red[lane][m] : 0.0f;
         }
         hix2_wave_sum_arr(wsum);
         if (lane == 0u) {
@@ -941,9 +949,9 @@ __device__ __forceinline__ void hix2_dense_gemv_f16_smalln_v4(
 
 } // namespace
 
-// Small-N F16 GEMV: 1 CTA per output row, 16 Wave32s splitting K across 512 threads.
-// Grid: (n_rows, ceil(m_tokens / 8), 1), Block: (512, 1, 1)
-extern "C" __global__ __launch_bounds__(512)
+// Small-N F16 GEMV: 1 CTA per output row, 8 Wave32s splitting K across 256 threads.
+// Grid: (n_rows, ceil(m_tokens / 8), 1), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256)
 void hix2_dense_gemv_f16_smalln(Hix2DenseGemvArgs args) {
     const uint32_t m_base = static_cast<uint32_t>(blockIdx.y) * 8u;
     const uint32_t row = static_cast<uint32_t>(blockIdx.x);
@@ -955,7 +963,7 @@ void hix2_dense_gemv_f16_smalln(Hix2DenseGemvArgs args) {
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-    __shared__ float s_red[16][9];
+    __shared__ float s_red[8][9];
 
     const uint32_t eff_slc = (args.use_slc != 0u || static_cast<uint32_t>(gridDim.y) == 1u) ? 1u : 0u;
     G_CPTR(uint16_t) x_base_g = reinterpret_cast<G_CPTR(uint16_t)>(args.x_va) + static_cast<uint64_t>(m_base) * args.k_cols;
@@ -995,7 +1003,7 @@ void hix2_dense_gemv_f16_smalln(Hix2DenseGemvArgs args) {
     float acc[8];
     #pragma unroll
     for (uint32_t m = 0u; m < 8u; ++m) acc[m] = 0.0f;
-    for (uint32_t p = tid; p < args.k_cols; p += 512u) {
+    for (uint32_t p = tid; p < args.k_cols; p += 256u) {
         const float wv = hix2_kir::f16_bits_to_f32(w_row_g[p]);
         #pragma unroll
         for (uint32_t m = 0u; m < 8u; ++m) {
@@ -1016,7 +1024,7 @@ void hix2_dense_gemv_f16_smalln(Hix2DenseGemvArgs args) {
         float wsum[8];
         #pragma unroll
         for (uint32_t m = 0u; m < 8u; ++m) {
-            wsum[m] = (lane < 16u && m < rem_m) ? s_red[lane][m] : 0.0f;
+            wsum[m] = (lane < 8u && m < rem_m) ? s_red[lane][m] : 0.0f;
         }
         hix2_wave_sum_arr(wsum);
         if (lane == 0u) {
