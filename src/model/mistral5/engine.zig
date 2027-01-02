@@ -327,7 +327,16 @@ pub fn estimateVramBreakdown(
     const has_mtp_eff = effectiveHasMtp(info, cfg);
     const n_banks = effectiveGdpBanks(cfg, &info.mc, has_mtp_eff);
     const gdp_per = estimateGdpBytesPerSlotWithBanks(&info.mc, info.n_gdp, has_mtp_eff, cfg.max_seq_len, tp_world, n_banks);
-    const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
+    const sc_base = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
+    const sc: u64 = if (info.quant_mode == .hi2_v7) blk_v7: {
+        const H_v7: u64 = info.mc.hidden_size;
+        const d_dense_loc: u64 = info.mc.d_rel / tp_world;
+        const dsa_qh_v7: u64 = info.mc.num_attention_heads / tp_world;
+        const sh_hid_loc: u64 = info.mc.shared_expert_intermediate_size / tp_world;
+        const gdp_h_v7: u64 = info.mc.gdp_n_v_heads / tp_world;
+        const max_k_v7: u64 = @max(H_v7, @max(d_dense_loc, @max(dsa_qh_v7 * info.mc.head_dim, @max(sh_hid_loc, @max(gdp_h_v7 * 64, info.mc.moe_latent_dim)))));
+        break :blk_v7 sc_base + std.mem.alignForward(u64, @as(u64, cfg.max_chunk) * max_k_v7 * 2, 256);
+    } else sc_base;
     const vis_sc = estimateVisionScratchBytes(info, cfg);
     const pool_blks = effectivePoolBlocksWithO1(cfg.max_seq_len, cfg.max_active_seqs, cfg.kv_pool_blocks, cfg.kv_o1, cfg.max_chunk);
     const n_dsa_all: usize = @as(usize, info.n_dsa) + @as(usize, if (has_mtp_eff) 1 else 0);
@@ -400,7 +409,16 @@ pub fn computePoolBlocksForBudget(
     const has_mtp_eff = effectiveHasMtp(info, cfg);
     const n_banks = effectiveGdpBanks(cfg, &info.mc, has_mtp_eff);
     const gdp_per = estimateGdpBytesPerSlotWithBanks(&info.mc, info.n_gdp, has_mtp_eff, cfg.max_seq_len, tp_world, n_banks);
-    const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
+    const sc_base = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
+    const sc: u64 = if (info.quant_mode == .hi2_v7) blk_v7: {
+        const H_v7: u64 = info.mc.hidden_size;
+        const d_dense_loc: u64 = info.mc.d_rel / tp_world;
+        const dsa_qh_v7: u64 = info.mc.num_attention_heads / tp_world;
+        const sh_hid_loc: u64 = info.mc.shared_expert_intermediate_size / tp_world;
+        const gdp_h_v7: u64 = info.mc.gdp_n_v_heads / tp_world;
+        const max_k_v7: u64 = @max(H_v7, @max(d_dense_loc, @max(dsa_qh_v7 * info.mc.head_dim, @max(sh_hid_loc, @max(gdp_h_v7 * 64, info.mc.moe_latent_dim)))));
+        break :blk_v7 sc_base + std.mem.alignForward(u64, @as(u64, cfg.max_chunk) * max_k_v7 * 2, 256);
+    } else sc_base;
     const vis_sc = estimateVisionScratchBytes(info, cfg);
     const wb = effectiveWeightsBytes(info, cfg);
     const sb = steerVramBytes(info, cfg);

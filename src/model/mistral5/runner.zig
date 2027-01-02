@@ -135,6 +135,10 @@ pub const Scratch = struct {
     gemm_partial: arena_mod.VramSlice,
 
     pub fn init(arena: *Arena, mc: *const model_config.ModelConfig, max_m: u32, max_seq_len: u32, tp_world: u32, cu_count: u32) !Scratch {
+        return initEx(arena, mc, max_m, max_seq_len, tp_world, cu_count, false);
+    }
+
+    pub fn initEx(arena: *Arena, mc: *const model_config.ModelConfig, max_m: u32, max_seq_len: u32, tp_world: u32, cu_count: u32, alloc_hi2v7_clean: bool) !Scratch {
         const idx_batch: u32 = dsaIdxBatchForCuCount(cu_count, max_m);
         const m: usize = max_m;
         const H: usize = mc.hidden_size;
@@ -168,6 +172,10 @@ pub const Scratch = struct {
         const x_i8 = try arena.alloc(@max(m * dense_i8_k, m * top_k * moe_i8_k), 256);
         const x_sc = try arena.alloc(x_sc_elems * 4, 256);
         const x_sum = try arena.alloc(x_sc_elems * 4, 256);
+        const hi2v7_x_clean: arena_mod.VramSlice = if (alloc_hi2v7_clean)
+            try arena.alloc(m * dense_i8_k * 2, 256)
+        else
+            .{ .va = 0, .offset = 0, .size = 0 };
         const moe_routed_out = try arena.alloc(m * H * 2, 256);
         const moe_shared_out = try arena.alloc(m * (H + l_lat) * 2, 256);
         const final_h = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * H * 2, 256);
@@ -252,6 +260,7 @@ pub const Scratch = struct {
             .x_i8 = x_i8,
             .x_sc = x_sc,
             .x_sum = x_sum,
+            .hi2v7_x_clean = hi2v7_x_clean,
             .gdp_q = gdp_q,
             .gdp_k = gdp_k,
             .gdp_v = gdp_v,
@@ -1088,7 +1097,7 @@ pub const Runner = struct {
                 try weights.loadWeightsExStage(allocator, device, &aw, &pack_opt.?, &mc, tp_world, @intCast(ri), load_vision, load_mtp, rank_offload_cfg, qc_opt, stage_opt);
             errdefer w.deinit(allocator);
             const cu_count = dense_gemm.cuCountForDevice(device, dev_i);
-            const sc = try Scratch.init(&as, &mc, max_m, max_seq_len, tp_world, cu_count);
+            const sc = try Scratch.initEx(&as, &mc, max_m, max_seq_len, tp_world, cu_count, is_hi2v7);
 
             const n_dsa_all: usize = @as(usize, w.n_dsa) + @as(usize, if (w.mtp != null) 1 else 0);
             const pool_k = try allocator.alloc(u64, n_dsa_all);
@@ -2611,6 +2620,7 @@ pub const Runner = struct {
         switch (mat) {
             .f16 => |fm| try self.submitF16Mat(rk, fm, x_va, out_va, m_tokens, false),
             .hi2v7 => |vm| {
+                if (col_off != vm.col_off) return error.Hi2V7ColOffMismatch;
                 const v7k = rk.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
                 if (!already_quantized) {
                     try hi2_v7_loader.launchStripAndFwhtQuantI8WithColOffAndStride(
@@ -3817,54 +3827,34 @@ pub const Runner = struct {
                 };
                 try self.submitKernel(rk, moe_gemv_k, .{ (eb.w1_rows_local + 63) / 64, sub_pairs, 1 }, .{ 128, 1, 1 }, &g1);
 
-                if (eb.w2_cols_local >= 128 and eb.w2_cols_local <= 3072 and (eb.w2_cols_local & 127) == 0) {
-                    const fq_m = abi.Hix2FwhtQuantI8Args{
-                        .x_va = rk.scratch.moe_slot_w1.va,
-                        .inv_col_scale_va = 0,
-                        .experts_desc_va = 0,
-                        .router_ids_va = ids_sub_va,
-                        .out_i8_va = rk.scratch.x_i8.va,
-                        .out_sc_va = rk.scratch.x_sc.va,
-                        .n_rows = sub_pairs,
-                        .x_src_div = 1,
-                        .expert_mod = n_exp,
-                        .k_cols = eb.w2_cols_local,
-                        .rot_in = 128,
-                        .swiglu_mode = 0,
-                        .gate_cap = mc0.squared_relu_clamp_scale,
-                        .up_cap = 0.0,
-                        .col_off = eb.w2_col_off,
-                        .seed = rk.w.hi2_col_seed,
-                    };
-                    try self.submitKernel(rk, rk.k.clamped_relu2_fwht, .{ sub_pairs, 1, 1 }, .{ 256, 1, 1 }, &fq_m);
-                } else {
-                    const act_m = abi.Hix2Mistral5ActArgs{
-                        .x_va = rk.scratch.moe_slot_w1.va,
-                        .out_va = rk.scratch.moe_slot_w1.va,
-                        .n_elems = sub_pairs * eb.w1_rows_local,
-                        .clamp_scale = mc0.squared_relu_clamp_scale,
-                    };
-                    try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act_m.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act_m);
-                    const fq2 = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
-                        .x_va = rk.scratch.moe_slot_w1.va,
-                        .expert_tbl_va = eb.w2_tbl_va,
-                        .router_ids_va = ids_sub_va,
-                        .out_i8_va = rk.scratch.x_i8.va,
-                        .out_sc_va = rk.scratch.x_sc.va,
-                        .pairs = sub_pairs,
-                        .x_src_div = 1,
-                        .x_stride = eb.w2_cols_local,
-                        .k_cols = eb.w2_cols_local,
-                        .expert_mod = n_exp,
-                        .swiglu_mode = 0,
-                    };
-                    try self.submitKernel(rk, moe_fwht_k, .{ sub_pairs, 1, 1 }, .{ 256, 1, 1 }, &fq2);
-                }
+                // Always run clamped_relu2 + per-expert moe_fwht_i8 (w2_tbl_va) so per-expert
+                // inv_col_scale, col_off, and k_out outlier stripping are never dropped on TP=2/4.
+                const act_m = abi.Hix2Mistral5ActArgs{
+                    .x_va = rk.scratch.moe_slot_w1.va,
+                    .out_va = rk.scratch.moe_slot_w1.va,
+                    .n_elems = sub_pairs * eb.w1_rows_local,
+                    .clamp_scale = mc0.squared_relu_clamp_scale,
+                };
+                try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act_m.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act_m);
+                const fq2 = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
+                    .x_va = rk.scratch.moe_slot_w1.va,
+                    .expert_tbl_va = eb.w2_tbl_va,
+                    .router_ids_va = ids_sub_va,
+                    .out_i8_va = rk.scratch.x_i8.va,
+                    .out_sc_va = rk.scratch.x_sc.va,
+                    .pairs = sub_pairs,
+                    .x_src_div = 1,
+                    .x_stride = eb.w2_cols_local,
+                    .k_cols = eb.w2_cols_local,
+                    .expert_mod = n_exp,
+                    .swiglu_mode = 0,
+                };
+                try self.submitKernel(rk, moe_fwht_k, .{ sub_pairs, 1, 1 }, .{ 256, 1, 1 }, &fq2);
 
                 const g2 = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeGemvArgs{
                     .x_i8_va = rk.scratch.x_i8.va,
                     .x_sc_va = rk.scratch.x_sc.va,
-                    .x_raw_va = 0,
+                    .x_raw_va = rk.scratch.moe_slot_w1.va,
                     .expert_tbl_va = eb.w2_tbl_va,
                     .router_ids_va = ids_sub_va,
                     .out_va = rk.scratch.moe_slot_w2.va,

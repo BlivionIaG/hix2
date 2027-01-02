@@ -223,7 +223,24 @@ fn isBlobForMoe(name: []const u8) bool {
     return std.mem.indexOf(u8, name, ".experts.") != null;
 }
 
-fn isShardedForTp(name: []const u8) bool {
+fn isGdpLayerTensor(blocks_meta: []const cfgm.LayerBlock, name: []const u8) bool {
+    if (!std.mem.startsWith(u8, name, "layers.")) return false;
+    const rest = name["layers.".len..];
+    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return false;
+    const src_l = std.fmt.parseInt(u32, rest[0..dot], 10) catch return false;
+    for (blocks_meta) |bm| {
+        if (bm.src_layer_index == src_l and bm.attn_kind == .gdp) return true;
+    }
+    return false;
+}
+
+fn isShardedForTp(blocks_meta: []const cfgm.LayerBlock, name: []const u8) bool {
+    if ((std.mem.indexOf(u8, name, ".attention.wk.") != null or
+        std.mem.indexOf(u8, name, ".attention.wv.") != null) and
+        isGdpLayerTensor(blocks_meta, name))
+    {
+        return true;
+    }
     return std.mem.startsWith(u8, name, "output.") or
         std.mem.startsWith(u8, name, "tok_embeddings.") or
         std.mem.indexOf(u8, name, ".experts.") != null or
@@ -290,7 +307,7 @@ pub fn readHi2V7VramInfo(
             mtp_bytes += raw_b;
             continue;
         }
-        const sh_b: u64 = if (isShardedForTp(name))
+        const sh_b: u64 = if (isShardedForTp(blocks_meta, name))
             std.mem.alignForward(u64, (raw_b + tp_world - 1) / tp_world, 256)
         else
             std.mem.alignForward(u64, raw_b, 256);
@@ -673,9 +690,17 @@ test "mistral5 hi2_v7_loader rejects forbidden cid=2 and verifies TP sharding ru
         try std.testing.expectEqual(@as(u32, 0), (4096 / tp) % 128); // shared/expert w2
     }
 
-    try std.testing.expect(isShardedForTp("output.hi2v7blob"));
-    try std.testing.expect(isShardedForTp("layers.12.experts.0.w1.hi2v7blob"));
+    const bm_test = [_]cfgm.LayerBlock{
+        .{ .block_index = 0, .src_layer_index = 0, .attn_kind = .gdp, .ffn_kind = .none, .gdp_idx = 0, .dsa_idx = 0, .moe_idx = 0 },
+        .{ .block_index = 1, .src_layer_index = 5, .attn_kind = .dsa, .ffn_kind = .shortcut_moe, .gdp_idx = 0, .dsa_idx = 0, .moe_idx = 0 },
+    };
+    try std.testing.expect(isShardedForTp(&bm_test, "output.hi2v7blob"));
+    try std.testing.expect(isShardedForTp(&bm_test, "layers.0.attention.wk.hi2v7blob"));
+    try std.testing.expect(isShardedForTp(&bm_test, "layers.0.attention.wv.hi2v7blob"));
+    try std.testing.expect(!isShardedForTp(&bm_test, "layers.5.attention.wk.hi2v7blob"));
+    try std.testing.expect(!isShardedForTp(&bm_test, "layers.5.attention.wv.hi2v7blob"));
+    try std.testing.expect(isShardedForTp(&bm_test, "layers.12.experts.0.w1.hi2v7blob"));
     try std.testing.expect(isBlobForMoe("layers.12.experts.0.w1.hi2v7blob"));
     try std.testing.expect(!isBlobForMoe("layers.12.shared_experts.w1.hi2v7blob"));
-    try std.testing.expect(!isShardedForTp("layers.12.routed_expert_down_proj.hi2v7blob"));
+    try std.testing.expect(!isShardedForTp(&bm_test, "layers.12.routed_expert_down_proj.hi2v7blob"));
 }
