@@ -317,6 +317,30 @@ __device__ __forceinline__ void ds41_mhc_finish_gates_wave32(
     }
 }
 
+template <bool USE_SLC>
+__device__ __forceinline__ void ds41_mhc_load_fn_batch2(
+    G_CPTR(uint4)& fn_p, uint32_t dim4_v, uint4 (&fv)[2]) {
+    if constexpr (USE_SLC) {
+        asm volatile("");
+        const v4u32 v0 = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(v4u32)>(fn_p));
+        fn_p += dim4_v;
+        const v4u32 v1 = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(v4u32)>(fn_p));
+        fn_p += dim4_v;
+        fv[0] = hix2_v4u32_to_uint4(v0);
+        fv[1] = hix2_v4u32_to_uint4(v1);
+        asm volatile(""
+                     : "+v"(fv[0].x), "+v"(fv[0].y), "+v"(fv[0].z), "+v"(fv[0].w),
+                       "+v"(fv[1].x), "+v"(fv[1].y), "+v"(fv[1].z), "+v"(fv[1].w));
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            fv[j] = *fn_p;
+            fn_p += dim4_v;
+        }
+    }
+}
+
+template <bool USE_SLC>
 __device__ __forceinline__ void ds41_mhc_p1_vec4_loop(
     G_CPTR(uint16_t) res16,
     G_CPTR(float) res32,
@@ -327,7 +351,6 @@ __device__ __forceinline__ void ds41_mhc_p1_vec4_loop(
     uint32_t cv1,
     uint32_t tid,
     uint32_t res_is_f32,
-    uint32_t use_slc_fn,
     float& sq,
     float (&p)[24]) {
     for (uint32_t cv = cv0 + tid; cv < cv1; cv += 128u) {
@@ -345,14 +368,35 @@ __device__ __forceinline__ void ds41_mhc_p1_vec4_loop(
         }
         sq = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3, sq))));
         G_CPTR(uint4) fn_p = reinterpret_cast<G_CPTR(uint4)>(fn + static_cast<uint64_t>(cv) * 4u);
-        // Batch 4 row loads at a time so LLVM keeps ~16 VGPRs in flight (<=64 total VGPRs, 4x MLP).
+        // Batch 4 row loads at a time with hoisted USE_SLC and one deferred pin for true 4x MLP.
         #pragma unroll
         for (int grp = 0; grp < 6; ++grp) {
             uint4 fv[4];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                fv[j] = hix2_load_uint4_slc(fn_p, use_slc_fn);
+            if constexpr (USE_SLC) {
+                asm volatile("");
+                const v4u32 t0 = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(v4u32)>(fn_p));
                 fn_p += dim4_v;
+                const v4u32 t1 = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(v4u32)>(fn_p));
+                fn_p += dim4_v;
+                const v4u32 t2 = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(v4u32)>(fn_p));
+                fn_p += dim4_v;
+                const v4u32 t3 = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(v4u32)>(fn_p));
+                fn_p += dim4_v;
+                fv[0] = hix2_v4u32_to_uint4(t0);
+                fv[1] = hix2_v4u32_to_uint4(t1);
+                fv[2] = hix2_v4u32_to_uint4(t2);
+                fv[3] = hix2_v4u32_to_uint4(t3);
+                asm volatile(""
+                             : "+v"(fv[0].x), "+v"(fv[0].y), "+v"(fv[0].z), "+v"(fv[0].w),
+                               "+v"(fv[1].x), "+v"(fv[1].y), "+v"(fv[1].z), "+v"(fv[1].w),
+                               "+v"(fv[2].x), "+v"(fv[2].y), "+v"(fv[2].z), "+v"(fv[2].w),
+                               "+v"(fv[3].x), "+v"(fv[3].y), "+v"(fv[3].z), "+v"(fv[3].w));
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    fv[j] = *fn_p;
+                    fn_p += dim4_v;
+                }
             }
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -398,8 +442,11 @@ void hix2_ds41_mhc_gates_p1(Hix2Ds41MhcGatesSplitArgs a) {
         const uint32_t rem = dim4_v % a.n_chunks;
         const uint32_t cv0 = ch * q + ((ch < rem) ? ch : rem);
         const uint32_t cv1 = cv0 + q + ((ch < rem) ? 1u : 0u);
-        const uint32_t use_slc_fn = (a.m_tokens <= 1u) ? 1u : 0u;
-        ds41_mhc_p1_vec4_loop(res16, res32, fn, dim4, dim4_v, cv0, cv1, tid, a.res_is_f32, use_slc_fn, sq, p);
+        if (a.m_tokens <= 1u) {
+            ds41_mhc_p1_vec4_loop<true>(res16, res32, fn, dim4, dim4_v, cv0, cv1, tid, a.res_is_f32, sq, p);
+        } else {
+            ds41_mhc_p1_vec4_loop<false>(res16, res32, fn, dim4, dim4_v, cv0, cv1, tid, a.res_is_f32, sq, p);
+        }
     } else {
         const uint32_t q = dim4 / a.n_chunks;
         const uint32_t rem = dim4 % a.n_chunks;
@@ -853,10 +900,10 @@ void hix2_ds41_mhc_gates_p1_pre_mix(Hix2Ds41MhcGatesPreMixArgs a) {
                 #pragma unroll
                 for (int grp = 0; grp < 12; ++grp) {
                     uint4 fv[2];
-                    #pragma unroll
-                    for (int j = 0; j < 2; ++j) {
-                        fv[j] = hix2_load_uint4_slc(fn_p, use_slc_fn);
-                        fn_p += dim4_v;
+                    if (use_slc_fn != 0u) {
+                        ds41_mhc_load_fn_batch2<true>(fn_p, dim4_v, fv);
+                    } else {
+                        ds41_mhc_load_fn_batch2<false>(fn_p, dim4_v, fv);
                     }
                     #pragma unroll
                     for (int j = 0; j < 2; ++j) {
@@ -929,10 +976,10 @@ void hix2_ds41_mhc_gates_p1_pre_mix(Hix2Ds41MhcGatesPreMixArgs a) {
                 #pragma unroll
                 for (int grp = 0; grp < 12; ++grp) {
                     uint4 fv[2];
-                    #pragma unroll
-                    for (int j = 0; j < 2; ++j) {
-                        fv[j] = hix2_load_uint4_slc(fn_p, use_slc_fn);
-                        fn_p += dim4_v;
+                    if (use_slc_fn != 0u) {
+                        ds41_mhc_load_fn_batch2<true>(fn_p, dim4_v, fv);
+                    } else {
+                        ds41_mhc_load_fn_batch2<false>(fn_p, dim4_v, fv);
                     }
                     #pragma unroll
                     for (int j = 0; j < 2; ++j) {
