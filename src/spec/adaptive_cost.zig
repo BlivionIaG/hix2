@@ -375,6 +375,24 @@ pub const ColdCostEstimator = struct {
     prev_step_ms: f64 = 0.0,
     has_slope: bool = false,
     observations: u32 = 0,
+    retry_interval_rounds: u32 = 16,
+    rounds_since_retry: u32 = 0,
+
+    /// Cold-round window-cost retry: prevents a cold initial round from permanently
+    /// overpricing wider speculation windows. After `retry_interval_rounds` (default 16)
+    /// consecutive capped rounds (`chosen_k < max_k`), returns `true` for one probe round.
+    pub fn shouldRetryWindow(self: *ColdCostEstimator, chosen_k: u32, max_k: u32) bool {
+        if (chosen_k >= max_k or self.retry_interval_rounds == 0) {
+            self.rounds_since_retry = 0;
+            return false;
+        }
+        self.rounds_since_retry +|= 1;
+        if (self.rounds_since_retry >= self.retry_interval_rounds) {
+            self.rounds_since_retry = 0;
+            return true;
+        }
+        return false;
+    }
 
     pub fn isCalibrated(self: *const ColdCostEstimator) bool {
         return self.observations >= self.min_observations and
@@ -530,6 +548,21 @@ pub fn selectColdCostCap(
     return best_k;
 }
 
+/// Wrapper around `selectColdCostCap` that retries `hi_bound` once every
+/// `est.retry_interval_rounds` (default 16) consecutive cold-capped rounds.
+pub fn selectColdCostCapWithRetry(
+    est: *ColdCostEstimator,
+    probs_q16: []const u32,
+    emp_first: f64,
+    emp_rest: f64,
+    cfg: ColdCapConfig,
+) u32 {
+    const hi_bound = @min(cfg.max_k, @as(u32, @intCast(probs_q16.len + 1)));
+    const k = selectColdCostCap(est, probs_q16, emp_first, emp_rest, cfg);
+    if (est.shouldRetryWindow(k, hi_bound)) return hi_bound;
+    return k;
+}
+
 test "ColdCostEstimator stays neutral until calibrated and ignores invalid samples" {
     var est: ColdCostEstimator = .{};
     const probs = [_]u32{ 10000, 10000, 10000, 10000, 10000, 10000 };
@@ -585,4 +618,15 @@ test "selectColdCostCap shortens weak speculative tails under high cold DMA and 
     const occ_ms = cold_est.expectedStepMs(6, 16).?;
     try std.testing.expect(occ_ms < lin_ms);
     try std.testing.expect(occ_ms >= cold_est.expectedStepMs(0, 16).?);
+
+    // Cold-round window-cost retry fires once every 16 consecutive capped rounds.
+    cold_est.rounds_since_retry = 0;
+    for (0..15) |_| {
+        const k_cap = selectColdCostCapWithRetry(&cold_est, &probs, 0.90, 0.80, .{ .min_k = 1, .max_k = 7 });
+        try std.testing.expect(k_cap < 7);
+    }
+    try std.testing.expectEqual(@as(u32, 7), selectColdCostCapWithRetry(&cold_est, &probs, 0.90, 0.80, .{ .min_k = 1, .max_k = 7 }));
+    // Counter resets cleanly after the retry round.
+    try std.testing.expect(selectColdCostCapWithRetry(&cold_est, &probs, 0.90, 0.80, .{ .min_k = 1, .max_k = 7 }) < 7);
+    try std.testing.expectEqual(@as(u32, 1), cold_est.rounds_since_retry);
 }
