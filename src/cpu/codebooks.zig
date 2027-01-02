@@ -72,6 +72,20 @@ pub const KVALUES_IQ4NL = [16]i8{
     1,    13,   25,  38,  53,  69,  89,  113,
 };
 
+pub const ggml_iq_tables = @import("ggml_iq_tables.zig");
+pub const KVALUES_MXFP4 = ggml_iq_tables.KVALUES_MXFP4;
+pub const KMASK_IQ2XS = ggml_iq_tables.KMASK_IQ2XS;
+pub const KSIGNS_IQ2XS = ggml_iq_tables.KSIGNS_IQ2XS;
+pub const IQ2XXS_GRID = ggml_iq_tables.IQ2XXS_GRID;
+pub const IQ2XS_GRID = ggml_iq_tables.IQ2XS_GRID;
+pub const IQ2S_GRID = ggml_iq_tables.IQ2S_GRID;
+pub const IQ3XXS_GRID = ggml_iq_tables.IQ3XXS_GRID;
+pub const IQ3S_GRID = ggml_iq_tables.IQ3S_GRID;
+pub const IQ1S_GRID = ggml_iq_tables.IQ1S_GRID;
+pub const IQ1S_GRID_GPU = ggml_iq_tables.IQ1S_GRID_GPU;
+pub const IQ1S_DELTA = ggml_iq_tables.IQ1S_DELTA;
+pub const IQ1M_DELTA = ggml_iq_tables.IQ1M_DELTA;
+
 // ---------------------------------------------------------------------------
 // HI2 v6.0 / v6.1 tile codebook specs and 16x16 reference decoder
 // ---------------------------------------------------------------------------

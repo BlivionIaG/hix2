@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
+const abi = @import("abi");
 const util = @import("util");
 const st = @import("../../loader/safetensors.zig");
 const gguf = @import("../../loader/gguf.zig");
@@ -2784,4 +2785,306 @@ test "validateShardGroup rejects ambiguous directory with multiple standalone gg
     }
     const paths = [_][]u8{ p0, p1 };
     try std.testing.expectError(error.AmbiguousGgufDirectory, validateShardGroup(&paths));
+}
+
+test "mixed-quant Unsloth UD helpers: per-layer quant blob packing, sizing, and GDN untile across IQ/Q2_K/Q3_K/MXFP4" {
+    const alloc = std.testing.allocator;
+    const kinds = [_]ggml_quant.GgmlKind{
+        .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s,
+        .iq1_s,   .iq1_m,  .q2_k,  .q3_k,    .q4_k,
+        .q6_k,    .q8_0,   .mxfp4,
+    };
+    const rows: usize = 64;
+    const cols: usize = 256;
+    const src = try alloc.alloc(f32, rows * cols);
+    defer alloc.free(src);
+    for (src, 0..) |*v, i| {
+        v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 19) % 41)) - 20)) * 0.025;
+    }
+
+    for (kinds) |kind| {
+        const rb = try kind.rowRawBytes(cols);
+        const raw = try alloc.alloc(u8, rows * rb);
+        defer alloc.free(raw);
+        for (0..rows) |r| {
+            try ggml_quant.quantizeRow(kind, src[r * cols ..][0..cols], raw[r * rb ..][0..rb]);
+        }
+
+        const expected_len = try measureSingleQuantBlobBytes(kind.toGgufType(), rows, cols);
+        const blob = try buildSingleQuantBlobFromRaw(alloc, kind.toGgufType(), raw, rows, cols);
+        defer alloc.free(blob);
+        try std.testing.expectEqual(expected_len, blob.len);
+
+        var descs: [1]abi.Hix2GgmlDesc = undefined;
+        try std.testing.expectEqual(@as(u32, 1), try ggml_quant.fillGgmlDescsFromBlob(blob, 0, &descs));
+        try std.testing.expectEqual(@intFromEnum(kind), descs[0].kind);
+    }
+
+    // Verify mixed-type MoE pair fallback (gate=IQ2_XXS, up=Q2_K -> Q8_0) vs matching native (IQ2_XXS)
+    try std.testing.expectEqual(gguf.GgmlType.iq2_xxs, resolveEffectiveMoePairType(.iq2_xxs, .iq2_xxs));
+    try std.testing.expectEqual(gguf.GgmlType.q2_k, resolveEffectiveMoePairType(.q2_k, .q2_k));
+    try std.testing.expectEqual(gguf.GgmlType.q3_k, resolveEffectiveMoePairType(.q3_k, .q3_k));
+    try std.testing.expectEqual(gguf.GgmlType.q8_0, resolveEffectiveMoePairType(.iq2_xxs, .q2_k));
+}
+
+test "packQwen4GgufCheckpointAtomicOpts end-to-end mixed-quant Unsloth UD GGUF (per-layer IQ/Q2_K/Q3_K/Q4_K/Q6_K/Q8_0/MXFP4)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const tmp_dir = try util.common.createPrivateTmpDir(alloc, "/tmp/hix2_qwen4_ud_mixed_test");
+    defer {
+        cleanupTestTmpDir(alloc, tmp_dir);
+        alloc.free(tmp_dir);
+    }
+
+    // Build a 3-layer synthetic Unsloth UD GGUF (H=256, inter=256, sh_inter=256) with DIFFERENT quant types
+    // across layers & projections:
+    //   - embed: Q8_0, lm_head: Q6_K
+    //   - L0 (GDN+PLE): qkv_gate=IQ3_XXS, ssm_out=Q3_K, w13=IQ2_XXS, w2=Q2_K, sh_gate=IQ2_XS, sh_up=IQ2_S, sh_down=IQ3_S
+    //   - L1 (GDN):     qkv=IQ1_S, z=IQ1_M, ssm_out=MXFP4, w13=Q4_K, w2=IQ2_XXS, sh_gate=Q2_K, sh_up=Q3_K, sh_down=MXFP4
+    //   - L2 (QSA):     q=Q4_K, k=Q6_K, v=Q3_K, o=IQ3_S, w13=Q2_K, w2=Q3_K, sh_gate=IQ2_XXS, sh_up=IQ2_XXS, sh_down=Q8_0
+    const H: usize = 256;
+    const HC: usize = 4;
+    const HCH: usize = HC * H;
+    const R_hc: usize = 64;
+    const vocab_size: usize = 32;
+    const num_layers: usize = 3;
+    const n_exp: usize = 2;
+    const inter: usize = 256;
+    const sh_inter: usize = 256;
+    const h_k: usize = 2;
+    const d_k: usize = 64;
+    const h_v: usize = 4;
+    const d_v: usize = 64;
+    const c_gdn: usize = 2 * h_k * d_k + h_v * d_v;
+    const vdim: usize = h_v * d_v;
+    const conv_k: usize = 4;
+    const h_q: usize = 2;
+    const h_kv: usize = 1;
+    const D: usize = 128;
+    const i_h: usize = 2;
+    const i_d: usize = 32;
+    const ple_ng_size: usize = 3;
+    const ple_hpn: usize = 2;
+    const ple_row_dim: usize = 32;
+    const ple_dim: usize = ple_row_dim * (ple_ng_size - 1) * ple_hpn;
+    const ple_total_rows: usize = 512;
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var tensors = std.ArrayList(gguf.SyntheticTensorSpec).empty;
+
+    const addF16 = struct {
+        fn go(al: std.mem.Allocator, list: *std.ArrayList(gguf.SyntheticTensorSpec), name: []const u8, dims: []const u64, seed: f32, add_one: bool) !void {
+            var cnt: usize = 1;
+            for (dims) |d| cnt *= @intCast(d);
+            const bytes = try al.alloc(u8, cnt * 2);
+            fillDeterministicF16(bytes, seed, add_one);
+            try list.append(al, .{ .name = name, .dims = try al.dupe(u64, dims), .ggml_type = .f16, .data = bytes });
+        }
+    }.go;
+
+    const addQuant = struct {
+        fn go(al: std.mem.Allocator, list: *std.ArrayList(gguf.SyntheticTensorSpec), name: []const u8, dims: []const u64, kind: ggml_quant.GgmlKind, seed: f32) !void {
+            const cols: usize = @intCast(dims[0]);
+            var rows: usize = 1;
+            for (dims[1..]) |d| rows *= @intCast(d);
+            const row_f32 = try al.alloc(f32, cols);
+            const rb = try kind.rowRawBytes(@intCast(cols));
+            const raw = try al.alloc(u8, rows * rb);
+            for (0..rows) |r| {
+                for (0..cols) |c| {
+                    const pat: i32 = @intCast(((r * 23 + c * 11) ^ (r + c)) % 31);
+                    row_f32[c] = seed + @as(f32, @floatFromInt(pat - 15)) * 0.02;
+                }
+                try ggml_quant.quantizeRow(kind, row_f32, raw[r * rb ..][0..rb]);
+            }
+            try list.append(al, .{ .name = name, .dims = try al.dupe(u64, dims), .ggml_type = kind.toGgufType(), .data = raw });
+        }
+    }.go;
+
+    const kvs = [_]TestKvSpec{
+        .{ .key = "general.architecture", .value = .{ .str_v = "qwen4exp" } },
+        .{ .key = "qwen4exp.block_count", .value = .{ .u32_v = num_layers } },
+        .{ .key = "qwen4exp.embedding_length", .value = .{ .u32_v = H } },
+        .{ .key = "qwen4exp.vocab_size", .value = .{ .u32_v = vocab_size } },
+        .{ .key = "qwen4exp.context_length", .value = .{ .u32_v = 4096 } },
+        .{ .key = "qwen4exp.attention.head_count", .value = .{ .u32_v = h_q } },
+        .{ .key = "qwen4exp.attention.head_count_kv", .value = .{ .u32_v = h_kv } },
+        .{ .key = "qwen4exp.attention.key_length", .value = .{ .u32_v = D } },
+        .{ .key = "qwen4exp.attention.layer_norm_rms_epsilon", .value = .{ .f32_v = 1e-6 } },
+        .{ .key = "qwen4exp.expert_count", .value = .{ .u32_v = n_exp } },
+        .{ .key = "qwen4exp.expert_used_count", .value = .{ .u32_v = 1 } },
+        .{ .key = "qwen4exp.expert_feed_forward_length", .value = .{ .u32_v = inter } },
+        .{ .key = "qwen4exp.expert_shared_feed_forward_length", .value = .{ .u32_v = sh_inter } },
+        .{ .key = "qwen4exp.hyper_connection.count", .value = .{ .u32_v = HC } },
+        .{ .key = "qwen4exp.hyper_connection.low_rank", .value = .{ .u32_v = R_hc } },
+        .{ .key = "qwen4exp.full_attention_interval", .value = .{ .u32_v = 3 } },
+        .{ .key = "qwen4exp.attention.recurrent_layers", .value = .{ .arr_bool = &.{ true, true, false } } },
+        .{ .key = "qwen4exp.attention.compress_ratios", .value = .{ .arr_u32 = &.{ 0, 0, 4 } } },
+        .{ .key = "qwen4exp.attention.indexer.head_count", .value = .{ .u32_v = i_h } },
+        .{ .key = "qwen4exp.attention.indexer.key_length", .value = .{ .u32_v = i_d } },
+        .{ .key = "qwen4exp.attention.indexer.top_k", .value = .{ .u32_v = 16 } },
+        .{ .key = "qwen4exp.ssm.conv_kernel", .value = .{ .u32_v = conv_k } },
+        .{ .key = "qwen4exp.ssm.state_size", .value = .{ .u32_v = d_v } },
+        .{ .key = "qwen4exp.ssm.group_count", .value = .{ .u32_v = h_k } },
+        .{ .key = "qwen4exp.ssm.time_step_rank", .value = .{ .u32_v = h_v } },
+        .{ .key = "qwen4exp.rope.freq_base", .value = .{ .f32_v = 1_000_000.0 } },
+        .{ .key = "qwen4exp.rope.dimension_count", .value = .{ .u32_v = 32 } },
+        .{ .key = "qwen4exp.rope.dimension_sections", .value = .{ .arr_u32 = &.{ 8, 4, 4, 0 } } },
+        .{ .key = "qwen4exp.ple.layers", .value = .{ .arr_u32 = &.{0} } },
+        .{ .key = "qwen4exp.embedding_length_per_layer_input", .value = .{ .u32_v = ple_row_dim } },
+        .{ .key = "qwen4exp.ple.ngram_size", .value = .{ .u32_v = ple_ng_size } },
+        .{ .key = "qwen4exp.ple.heads_per_ngram", .value = .{ .u32_v = ple_hpn } },
+        .{ .key = "qwen4exp.ple.conv_kernel", .value = .{ .u32_v = 4 } },
+        .{ .key = "qwen4exp.ple.eos_token_id", .value = .{ .u32_v = 1 } },
+        .{ .key = "qwen4exp.ple.layer_multipliers", .value = .{ .arr_u64 = &.{ 101, 203, 307 } } },
+        .{ .key = "qwen4exp.ple.head_offsets", .value = .{ .arr_u64 = &.{ 0, 127, 254, 381 } } },
+        .{ .key = "qwen4exp.ple.head_vocab_sizes", .value = .{ .arr_u64 = &.{ 127, 127, 127, 131 } } },
+        .{ .key = "tokenizer.ggml.pre", .value = .{ .str_v = "qwen4" } },
+        .{ .key = "tokenizer.ggml.bos_token_id", .value = .{ .u32_v = 0 } },
+        .{ .key = "tokenizer.ggml.eos_token_id", .value = .{ .u32_v = 1 } },
+        .{ .key = "tokenizer.ggml.tokens", .value = .{ .arr_str = &.{
+            "<|bos|>", "<|endoftext|>", "a", "b", "c", "d", "e", "f", "g", "h",
+            "i", "j", "k", "l", "m", "n", "o", "p", "q", "r",
+            "s", "t", "u", "v", "w", "x", "y", "z", "0", "1", "2", "3",
+        } } },
+        .{ .key = "tokenizer.ggml.token_type", .value = .{ .arr_u32 = &.{
+            3, 3, 1, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        } } },
+        .{ .key = "tokenizer.ggml.merges", .value = .{ .arr_str = &.{ "a b", "c d" } } },
+    };
+
+    try addQuant(aa, &tensors, "token_embd.weight", &.{ H, vocab_size }, .q8_0, 0.1);
+    try addF16(aa, &tensors, "output_hc_norm.weight", &.{HCH}, 0.5, true);
+    try addF16(aa, &tensors, "output_hc_down.weight", &.{ HCH, R_hc }, 0.1, false);
+    try addF16(aa, &tensors, "output_hc_up.weight", &.{ R_hc, HCH }, -0.1, false);
+    try addQuant(aa, &tensors, "output.weight", &.{ H, vocab_size }, .q6_k, -0.1);
+    try addQuant(aa, &tensors, "per_layer_token_embd.weight", &.{ ple_row_dim, ple_total_rows }, .q8_0, 0.2);
+
+    // PLE on layer 0
+    try addF16(aa, &tensors, "blk.0.ple_key.weight", &.{ ple_dim, HCH }, 0.1, false);
+    try addF16(aa, &tensors, "blk.0.ple_value.weight", &.{ ple_dim, H }, 0.2, false);
+    try addF16(aa, &tensors, "blk.0.ple_norm_key.weight", &.{HCH}, 0.3, true);
+    try addF16(aa, &tensors, "blk.0.ple_norm_query.weight", &.{HCH}, 0.4, true);
+    try addF16(aa, &tensors, "blk.0.ple_norm_conv.weight", &.{HCH}, 0.5, true);
+    try addF16(aa, &tensors, "blk.0.ple_conv1d.weight", &.{ 4, 1, HCH }, 0.05, false);
+
+    // Layer 0 GDN: merged qkv_gate (IQ3_XXS) + ssm_out (Q3_K -> untiled to Q8_0 since d_v=64<256)
+    try addQuant(aa, &tensors, "blk.0.attn_qkv_gate.weight", &.{ H, c_gdn + vdim }, .iq3_xxs, 0.08);
+    try addQuant(aa, &tensors, "blk.0.ssm_out.weight", &.{ vdim, H }, .q3_k, 0.09);
+
+    // Layer 1 GDN: split qkv (IQ1_S), z (IQ1_M), ssm_out (MXFP4 -> native lossless untile since d_v=64%32==0!)
+    try addQuant(aa, &tensors, "blk.1.attn_qkv.weight", &.{ H, c_gdn }, .iq1_s, 0.07);
+    try addQuant(aa, &tensors, "blk.1.attn_gate.weight", &.{ H, vdim }, .iq1_m, 0.06);
+    try addQuant(aa, &tensors, "blk.1.ssm_out.weight", &.{ vdim, H }, .mxfp4, 0.05);
+
+    for (0..2) |l| {
+        try addF16(aa, &tensors, try std.fmt.allocPrint(aa, "blk.{d}.ssm_beta_alpha.weight", .{l}), &.{ H, 2 * h_v }, 0.08, false);
+        try addF16(aa, &tensors, try std.fmt.allocPrint(aa, "blk.{d}.ssm_conv1d.weight", .{l}), &.{ conv_k, c_gdn }, 0.04, false);
+        const sa = try aa.alloc(u8, h_v * 4);
+        const neg_exps = [_]f32{ -1.0, -2.0, -4.0, -8.0 };
+        for (neg_exps, 0..) |nv, i| std.mem.writeInt(u32, sa[i * 4 ..][0..4], @bitCast(nv), .little);
+        try tensors.append(aa, .{ .name = try std.fmt.allocPrint(aa, "blk.{d}.ssm_a", .{l}), .dims = try aa.dupe(u64, &.{h_v}), .ggml_type = .f32, .data = sa });
+        try addF16(aa, &tensors, try std.fmt.allocPrint(aa, "blk.{d}.ssm_dt.bias", .{l}), &.{h_v}, 0.02, false);
+        try addF16(aa, &tensors, try std.fmt.allocPrint(aa, "blk.{d}.ssm_norm.weight", .{l}), &.{d_v}, 0.75, false);
+    }
+
+    // Layer 2 QSA: mixed Q4_K / Q6_K / Q3_K / IQ3_S
+    try addQuant(aa, &tensors, "blk.2.attn_q.weight", &.{ H, 2 * h_q * D }, .q4_k, 0.12);
+    try addQuant(aa, &tensors, "blk.2.attn_k.weight", &.{ H, h_kv * D }, .q6_k, 0.13);
+    try addQuant(aa, &tensors, "blk.2.attn_v.weight", &.{ H, h_kv * D }, .q3_k, 0.14);
+    try addQuant(aa, &tensors, "blk.2.attn_output.weight", &.{ h_q * D, H }, .iq3_s, -0.11);
+    try addF16(aa, &tensors, "blk.2.attn_q_norm.weight", &.{D}, 0.5, true);
+    try addF16(aa, &tensors, "blk.2.attn_k_norm.weight", &.{D}, 0.6, true);
+    try addF16(aa, &tensors, "blk.2.indexer.q_proj.weight", &.{ H, i_h * i_d }, 0.1, false);
+    try addF16(aa, &tensors, "blk.2.indexer.k_proj.weight", &.{ H, i_d }, 0.2, false);
+    try addF16(aa, &tensors, "blk.2.indexer.q_norm.weight", &.{i_d}, 0.25, true);
+    try addF16(aa, &tensors, "blk.2.indexer.k_norm.weight", &.{i_d}, 0.35, true);
+
+    // Mixed per-layer MoE & shared-expert quant recipes (Unsloth UD style)
+    const LayerMoeRecipe = struct {
+        w13: ggml_quant.GgmlKind,
+        w2: ggml_quant.GgmlKind,
+        sh_gate: ggml_quant.GgmlKind,
+        sh_up: ggml_quant.GgmlKind,
+        sh_down: ggml_quant.GgmlKind,
+    };
+    const recipes = [num_layers]LayerMoeRecipe{
+        .{ .w13 = .iq2_xxs, .w2 = .q2_k, .sh_gate = .iq2_xs, .sh_up = .iq2_s, .sh_down = .iq3_s },
+        .{ .w13 = .q4_k, .w2 = .iq2_xxs, .sh_gate = .q2_k, .sh_up = .q3_k, .sh_down = .mxfp4 },
+        .{ .w13 = .q2_k, .w2 = .q3_k, .sh_gate = .iq2_xxs, .sh_up = .iq2_xxs, .sh_down = .q8_0 },
+    };
+    for (0..num_layers) |l| {
+        const rec = recipes[l];
+        try addF16(aa, &tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_attn_norm.weight", .{l}), &.{HCH}, 0.25, true);
+        try addF16(aa, &tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_attn_down_inject.weight", .{l}), &.{ HCH, R_hc + HC }, 0.1, false);
+        try addF16(aa, &tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_attn_up.weight", .{l}), &.{ R_hc, HCH }, -0.1, false);
+        try addF16(aa, &tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_ffn_norm.weight", .{l}), &.{HCH}, 0.25, true);
+        try addF16(aa, &tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_ffn_down_inject.weight", .{l}), &.{ HCH, R_hc + HC }, 0.15, false);
+        try addF16(aa, &tensors, try std.fmt.allocPrint(aa, "blk.{d}.hc_ffn_up.weight", .{l}), &.{ R_hc, HCH }, -0.15, false);
+        try addF16(aa, &tensors, try std.fmt.allocPrint(aa, "blk.{d}.ffn_gate_inp.weight", .{l}), &.{ H, n_exp }, 0.05, false);
+        try addF16(aa, &tensors, try std.fmt.allocPrint(aa, "blk.{d}.ffn_gate_inp_shexp.weight", .{l}), &.{H}, 0.07, false);
+        try addQuant(aa, &tensors, try std.fmt.allocPrint(aa, "blk.{d}.ffn_gate_exps.weight", .{l}), &.{ H, inter, n_exp }, rec.w13, 0.11);
+        try addQuant(aa, &tensors, try std.fmt.allocPrint(aa, "blk.{d}.ffn_up_exps.weight", .{l}), &.{ H, inter, n_exp }, rec.w13, 0.13);
+        try addQuant(aa, &tensors, try std.fmt.allocPrint(aa, "blk.{d}.ffn_down_exps.weight", .{l}), &.{ inter, H, n_exp }, rec.w2, -0.09);
+        try addQuant(aa, &tensors, try std.fmt.allocPrint(aa, "blk.{d}.ffn_gate_shexp.weight", .{l}), &.{ H, sh_inter }, rec.sh_gate, 0.06);
+        try addQuant(aa, &tensors, try std.fmt.allocPrint(aa, "blk.{d}.ffn_up_shexp.weight", .{l}), &.{ H, sh_inter }, rec.sh_up, 0.08);
+        try addQuant(aa, &tensors, try std.fmt.allocPrint(aa, "blk.{d}.ffn_down_shexp.weight", .{l}), &.{ sh_inter, H }, rec.sh_down, -0.05);
+    }
+
+    const gguf_bytes = try buildTestGgufEx(alloc, gguf.DEFAULT_ALIGNMENT, &kvs, tensors.items);
+    defer alloc.free(gguf_bytes);
+    const single_gguf_z = try std.fmt.allocPrintSentinel(alloc, "{s}/ud_mixed.gguf", .{tmp_dir}, 0);
+    defer {
+        _ = linux.unlink(single_gguf_z.ptr);
+        alloc.free(single_gguf_z);
+    }
+    try writeAtomicFile(alloc, single_gguf_z, gguf_bytes);
+
+    const pack_path = try std.fmt.allocPrint(alloc, "{s}/model.hix2pack", .{tmp_dir});
+    defer alloc.free(pack_path);
+    var sink: [4096]u8 = undefined;
+    var fw = std.Io.Writer.fixed(&sink);
+    const hdr = try packQwen4GgufCheckpointAtomicOpts(alloc, single_gguf_z, pack_path, false, &fw);
+    try std.testing.expectEqual(@as(u32, num_layers), hdr.meta.num_layers);
+
+    var stream = try hix2pack.Hix2PackStream.open(alloc, pack_path, false, false);
+    defer stream.deinit();
+
+    const expectKind = struct {
+        fn check(al: std.mem.Allocator, s: *hix2pack.Hix2PackStream, name: []const u8, want_n: u32, want: ggml_quant.GgmlKind) !void {
+            const blob = (try s.readEntryOptAlloc(al, name)).?;
+            defer al.free(blob);
+            try std.testing.expectEqual(want_n, try ggml_quant.parseGgmlBlobNumDescs(blob));
+            const descs = try al.alloc(abi.Hix2GgmlDesc, want_n);
+            defer al.free(descs);
+            _ = try ggml_quant.fillGgmlDescsFromBlob(blob, 0, descs);
+            for (descs) |d| try std.testing.expectEqual(@intFromEnum(want), d.kind);
+        }
+    }.check;
+
+    try expectKind(alloc, &stream, "lm_head.ggmlblob", 1, .q6_k);
+    try expectKind(alloc, &stream, "L0.gdn.qkv.ggmlblob", 1, .iq3_xxs);
+    try expectKind(alloc, &stream, "L0.gdn.out.ggmlblob", 1, .q8_0); // d_v=64 < 256 -> untile fallback to q8_0
+    try expectKind(alloc, &stream, "L1.gdn.qkv.ggmlblob", 1, .iq1_s);
+    try expectKind(alloc, &stream, "L1.gdn.z.ggmlblob", 1, .iq1_m);
+    try expectKind(alloc, &stream, "L1.gdn.out.ggmlblob", 1, .mxfp4); // d_v=64 % 32 == 0 -> native lossless untile!
+    try expectKind(alloc, &stream, "L2.qsa.q.ggmlblob", 1, .q4_k);
+    try expectKind(alloc, &stream, "L2.qsa.k.ggmlblob", 1, .q6_k);
+    try expectKind(alloc, &stream, "L2.qsa.v.ggmlblob", 1, .q3_k);
+    try expectKind(alloc, &stream, "L2.qsa.o.ggmlblob", 1, .iq3_s);
+    try expectKind(alloc, &stream, "L0.moe.w13.ggmlblob", n_exp, .iq2_xxs);
+    try expectKind(alloc, &stream, "L0.moe.w2.ggmlblob", n_exp, .q2_k);
+    try expectKind(alloc, &stream, "L1.moe.w13.ggmlblob", n_exp, .q4_k);
+    try expectKind(alloc, &stream, "L1.moe.w2.ggmlblob", n_exp, .iq2_xxs);
+    try expectKind(alloc, &stream, "L2.moe.w13.ggmlblob", n_exp, .q2_k);
+    try expectKind(alloc, &stream, "L2.moe.w2.ggmlblob", n_exp, .q3_k);
+    try expectKind(alloc, &stream, "L0.moe.sh_gate.ggmlblob", 1, .iq2_xs);
+    try expectKind(alloc, &stream, "L0.moe.sh_up.ggmlblob", 1, .iq2_s);
+    try expectKind(alloc, &stream, "L0.moe.sh_down.ggmlblob", 1, .iq3_s);
+    try expectKind(alloc, &stream, "L1.moe.sh_down.ggmlblob", 1, .mxfp4);
 }

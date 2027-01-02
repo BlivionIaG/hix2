@@ -502,15 +502,27 @@ struct Hix2Hi4GemmArgs {
 };
 
 /* -------------------------------------------------------------------------
- * Unified GGML Quantized ABI (R_GROUP=64 K-first: IQ4_NL/XS, Q4_K/Q5_K/Q6_K, Q8_0)
+ * Unified GGML Quantized ABI (R_GROUP=64 K-first: IQ4_NL/XS, Q2_K..Q6_K, Q8_0,
+ * IQ2_XXS/XS/S, IQ3_XXS/S, IQ1_S/M, MXFP4)
  * ------------------------------------------------------------------------- */
-#define HIX2_GGML_R_GROUP     64u
-#define HIX2_GGML_KIND_IQ4_NL 0u
-#define HIX2_GGML_KIND_IQ4_XS 1u
-#define HIX2_GGML_KIND_Q4_K   2u
-#define HIX2_GGML_KIND_Q5_K   3u
-#define HIX2_GGML_KIND_Q6_K   4u
-#define HIX2_GGML_KIND_Q8_0   5u
+#define HIX2_GGML_R_GROUP      64u
+#define HIX2_GGML_KIND_IQ4_NL  0u
+#define HIX2_GGML_KIND_IQ4_XS  1u
+#define HIX2_GGML_KIND_Q4_K    2u
+#define HIX2_GGML_KIND_Q5_K    3u
+#define HIX2_GGML_KIND_Q6_K    4u
+#define HIX2_GGML_KIND_Q8_0    5u
+#define HIX2_GGML_KIND_Q2_K    6u
+#define HIX2_GGML_KIND_Q3_K    7u
+#define HIX2_GGML_KIND_IQ2_XXS 8u
+#define HIX2_GGML_KIND_IQ2_XS  9u
+#define HIX2_GGML_KIND_IQ2_S   10u
+#define HIX2_GGML_KIND_IQ3_XXS 11u
+#define HIX2_GGML_KIND_IQ3_S   12u
+#define HIX2_GGML_KIND_IQ1_S   13u
+#define HIX2_GGML_KIND_IQ1_M   14u
+#define HIX2_GGML_KIND_MXFP4   15u
+#define HIX2_GGML_NUM_KINDS    16u
 
 #define HIX2_IQ4_R_GROUP 64u
 #define HIX2_IQ4_KIND_NL HIX2_GGML_KIND_IQ4_NL
@@ -521,11 +533,16 @@ struct Hix2Hi4GemmArgs {
 #define HIX2_IQ4_CB2 0x26190D01u /* [1, 13, 25, 38]        */
 #define HIX2_IQ4_CB3 0x71594535u /* [53, 69, 89, 113]      */
 
+#define HIX2_MXFP4_CB0 0x03020100u /* [0, 1, 2, 3]       */
+#define HIX2_MXFP4_CB1 0x0C080604u /* [4, 6, 8, 12]      */
+#define HIX2_MXFP4_CB2 0xFDFEFF00u /* [0, -1, -2, -3]    */
+#define HIX2_MXFP4_CB3 0xF4F8FAFCu /* [-4, -6, -8, -12]  */
+
 struct Hix2GgmlDesc {
-    uint64_t qs_va;     /* [rg][kb][w][64] u32: IQ4_NL w=4, Q8_0 w=8, IQ4_XS/Q4_K/Q5_K/Q6_K w=32 */
-    uint64_t d_va;      /* [rg][kb][64]: IQ4_NL/IQ4_XS/Q6_K/Q8_0 u16 d; Q4_K/Q5_K u32 {f16 d, f16 dmin} */
-    uint64_t scales_va; /* [rg][kb][w][64] u32: IQ4_XS w=2 (i8[8]); Q4_K/Q5_K w=4 (u8[8] sc,mn); Q6_K w=4 (i8[16]); else 0 */
-    uint64_t aux_va;    /* [rg][kb][w][64] u32: Q5_K w=8 (qh[32]); Q6_K w=16 (qh[64]); else 0 */
+    uint64_t qs_va;     /* [rg][kb][w][64] u32: per-kind repacked quant words */
+    uint64_t d_va;      /* [rg][kb][64]: u16 d (or raw E8M0 for MXFP4); Q2_K/Q4_K/Q5_K u32 {f16 d, f16 dmin} */
+    uint64_t scales_va; /* [rg][kb][w][64] u32: per-kind repacked scales; else 0 */
+    uint64_t aux_va;    /* [rg][kb][w][64] u32: per-kind high-bits/signs/qh plane; else 0 */
     uint32_t r_total;
     uint32_t k_cols;
     uint32_t kind;      /* HIX2_GGML_KIND_* */
@@ -537,7 +554,7 @@ struct Hix2GgmlQuantA8Args {
     uint64_t x_va;       /* uint16_t[n_rows, x_stride] (or [n_rows, 2*k_cols] when swiglu_mode!=0) */
     uint64_t out_i8_va;  /* int8_t[n_rows, k_cols] */
     uint64_t out_sc_va;  /* float[n_rows, k_cols/32] */
-    uint64_t out_sum_va; /* float[n_rows, k_cols/32] = float(sum_i8) * out_sc */
+    uint64_t out_sum_va; /* uint32_t[n_rows, k_cols/32] = packed (int16_t sum_lo16, int16_t sum_hi16) */
     uint32_t n_rows;
     uint32_t k_cols;
     uint32_t swiglu_mode;
@@ -547,7 +564,7 @@ struct Hix2GgmlQuantA8Args {
 struct Hix2GgmlGemvA8Args {
     uint64_t x_i8_va;       /* int8_t[m, k_cols] */
     uint64_t x_sc_va;       /* float[m, k_cols/32] */
-    uint64_t x_sum_va;      /* float[m, k_cols/32] */
+    uint64_t x_sum_va;      /* uint32_t[m, k_cols/32] = packed (int16_t sum_lo16, int16_t sum_hi16) */
     uint64_t desc_va;       /* Hix2GgmlDesc* (single or [expert_mod]) */
     uint64_t router_ids_va; /* int32_t[m_tokens], or 0 for dense */
     uint64_t out_va;        /* uint16_t or float [m_tokens, out_stride] */

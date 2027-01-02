@@ -204,7 +204,7 @@ pub const GgmlKindKernels = struct {
 pub const GgmlKernels = struct {
     loaded: bool = false,
     quant_a8: hal.KernelDesc = undefined,
-    by_kind: [6]GgmlKindKernels = undefined,
+    by_kind: [ggml_quant.NUM_KINDS]GgmlKindKernels = undefined,
 
     pub fn load(
         allocator: std.mem.Allocator,
@@ -218,7 +218,7 @@ pub const GgmlKernels = struct {
         try kernel_bundle.loadRequiredInto(&out, device, mod, .{
             .quant_a8 = "hix2_ggml_quant_a8",
         });
-        inline for (.{ "iq4_nl", "iq4_xs", "q4_k", "q5_k", "q6_k", "q8_0" }, 0..) |sfx, ki| {
+        inline for (ggml_quant.KERNEL_SUFFIXES, 0..) |sfx, ki| {
             out.by_kind[ki] = try kernel_bundle.loadRequired(GgmlKindKernels, device, mod, .{
                 .gemv_a8 = "hix2_ggml_" ++ sfx ++ "_gemv_a8",
                 .gemv_a8_cta_sk4 = "hix2_ggml_" ++ sfx ++ "_gemv_a8_cta_sk4",
