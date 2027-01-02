@@ -1,7 +1,9 @@
 #ifndef HIX2_RKV_ABI_H
 #define HIX2_RKV_ABI_H
 
+#ifndef __METAL_VERSION__
 #include <stdint.h>
+#endif
 
 /* Unified HI2-KV rotated KV-cache modes (0=FP16, 1=INT8_PER32, 2=INT8_PLANAR_SYM reserved in kv_o1). */
 #ifndef HIX2_KV_MODE_HI2_8B

@@ -4054,12 +4054,12 @@ kernel void hix2_ds41_kv_quant_rkv_8b(
     constant Hix2Ds41KvQuantRkvArgs& a [[buffer(0)]],
     uint3 bg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-    constant constexpr uint32_t kHeadDim = 512u;
-    constant constexpr uint32_t kRopeDim = 64u;
-    constant constexpr uint32_t kCDim = 448u;
-    constant constexpr uint32_t kCGrp = 14u;
-    constant constexpr uint32_t kPeOff = 480u;
-    constant constexpr uint32_t kRowBytes = 608u;
+    constexpr uint32_t kHeadDim = 512u;
+    constexpr uint32_t kRopeDim = 64u;
+    constexpr uint32_t kCDim = 448u;
+    constexpr uint32_t kCGrp = 14u;
+    constexpr uint32_t kPeOff = 480u;
+    constexpr uint32_t kRowBytes = 608u;
 
     const uint32_t row = bg.x;
     if (row >= a.n_rows || a.head_dim != kHeadDim || a.rope_dim != kRopeDim) return;
@@ -4083,16 +4083,25 @@ kernel void hix2_ds41_kv_quant_rkv_8b(
     }
 
     device uint8_t* dst_rec = reinterpret_cast<device uint8_t*>(a.dst_rkv_va) + uint64_t(row) * kRowBytes;
+    if (g >= kCGrp) {
+        const uint32_t pe_idx = (g - kCGrp) * 32u + t * 4u;
+        device uint16_t* pe_dst = reinterpret_cast<device uint16_t*>(dst_rec + kPeOff) + pe_idx;
+        pe_dst[0] = uint16_t(v.x & 0xFFFFu);
+        pe_dst[1] = uint16_t(v.x >> 16);
+        pe_dst[2] = uint16_t(v.y & 0xFFFFu);
+        pe_dst[3] = uint16_t(v.y >> 16);
+    }
+    // Keep all SIMD shuffles wave-uniform (lanes with g>=14 in wave 3 must participate).
+    float x0, x1, x2, x3;
+    hix2_unpack_h2_word(v.x, x0, x1);
+    hix2_unpack_h2_word(v.y, x2, x3);
+    hix2_metal::rkv_fwht32_fwd_b4(x0, x1, x2, x3, g, lane);
+    float am = metal::max(metal::max(metal::abs(x0), metal::abs(x1)),
+                          metal::max(metal::abs(x2), metal::abs(x3)));
+    am = metal::max(am, metal::simd_shuffle_xor(am, ushort(1u)));
+    am = metal::max(am, metal::simd_shuffle_xor(am, ushort(2u)));
+    am = metal::max(am, metal::simd_shuffle_xor(am, ushort(4u)));
     if (g < kCGrp) {
-        float x0, x1, x2, x3;
-        hix2_unpack_h2_word(v.x, x0, x1);
-        hix2_unpack_h2_word(v.y, x2, x3);
-        hix2_metal::rkv_fwht32_fwd_b4(x0, x1, x2, x3, g, lane);
-        float am = metal::max(metal::max(metal::abs(x0), metal::abs(x1)),
-                              metal::max(metal::abs(x2), metal::abs(x3)));
-        am = metal::max(am, metal::simd_shuffle_xor(am, ushort(1u)));
-        am = metal::max(am, metal::simd_shuffle_xor(am, ushort(2u)));
-        am = metal::max(am, metal::simd_shuffle_xor(am, ushort(4u)));
         const float sf = metal::min(metal::max(am * (1.0f / 127.0f), 1.0e-8f), 65504.0f / 127.0f);
         const half sh = half(sf);
         const float s = float(sh);
@@ -4102,8 +4111,6 @@ kernel void hix2_ds41_kv_quant_rkv_8b(
         if (t == 0u) {
             reinterpret_cast<device uint16_t*>(dst_rec + kCDim)[g] = as_type<uint16_t>(sh);
         }
-    } else {
-        *reinterpret_cast<device uint2*>(dst_rec + kPeOff + ((g - kCGrp) * 32u + t * 4u) * 2u) = v;
     }
 }
 

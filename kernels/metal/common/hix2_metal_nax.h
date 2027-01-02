@@ -526,13 +526,13 @@ static inline void nax_fa_32x32_d128_loop(
     }
     if (c0 < c1) {
         kv_loader.resolve_meta(c0, c1, tid);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     }
 
     for (uint32_t k0 = c0; k0 < c1; k0 += 32u) {
-        const uint32_t tile_len = min(32u, c1 - k0);
+        const uint32_t tile_len = metal::min(32u, c1 - k0);
         kv_loader.load_k(k0, tile_len, tid, tg_kv);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
         kv_loader.prefetch_v(tid);
 
@@ -544,7 +544,7 @@ static inline void nax_fa_32x32_d128_loop(
                 tg_s[uint32_t(cd[1]) * 32u + uint32_t(cd[0])] = qk_cT[i];
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
         if (all_win_ok && (k0 + 32u <= c1) && (first_pos >= 31u) && (k0 <= first_pos - 31u) && (t0 + chunk_br <= m_tokens)) {
             float sv[ROWS_PER_WAVE], mnew[ROWS_PER_WAVE], al[ROWS_PER_WAVE];
@@ -554,14 +554,14 @@ static inline void nax_fa_32x32_d128_loop(
             }
             #pragma unroll
             for (uint32_t g = 0u; g < ROWS_PER_WAVE; ++g) {
-                mnew[g] = fmax(m_cur[g], simd_max(sv[g]));
-                al[g] = exp2(m_cur[g] - mnew[g]);
+                mnew[g] = metal::fmax(m_cur[g], metal::simd_max(sv[g]));
+                al[g] = metal::exp2(m_cur[g] - mnew[g]);
             }
             #pragma unroll
             for (uint32_t g = 0u; g < ROWS_PER_WAVE; ++g) {
                 const uint32_t r = wave * ROWS_PER_WAVE + g;
-                const float pw = exp2(sv[g] - mnew[g]);
-                l_cur[g] = fma(l_cur[g], al[g], simd_sum(pw));
+                const float pw = metal::exp2(sv[g] - mnew[g]);
+                l_cur[g] = metal::fma(l_cur[g], al[g], metal::simd_sum(pw));
                 m_cur[g] = mnew[g];
                 tg_p[r * 32u + lane] = half(pw);
                 if (lane == 0u) tg_alpha[r] = al[g];
@@ -576,11 +576,11 @@ static inline void nax_fa_32x32_d128_loop(
                 const uint32_t row_lo = (window != 0u && pos + 1u > window) ? (pos + 1u - window) : 0u;
                 const bool vld = (r < active_rows) && (tok < m_tokens) && (lane < tile_len) && (kp_l <= pos) && (kp_l >= row_lo);
                 const float sv = vld ? (tg_s[r * 32u + lane] * scale_log2) : -INFINITY;
-                const float m_new = fmax(m_cur[g], simd_max(sv));
+                const float m_new = metal::fmax(m_cur[g], metal::simd_max(sv));
                 const bool live = (m_new != -INFINITY);
-                const float alpha = live ? exp2(m_cur[g] - m_new) : 1.0f;
-                const float pw = live ? exp2(sv - m_new) : 0.0f;
-                l_cur[g] = fma(l_cur[g], alpha, simd_sum(pw));
+                const float alpha = live ? metal::exp2(m_cur[g] - m_new) : 1.0f;
+                const float pw = live ? metal::exp2(sv - m_new) : 0.0f;
+                l_cur[g] = metal::fma(l_cur[g], alpha, metal::simd_sum(pw));
                 m_cur[g] = m_new;
                 tg_p[r * 32u + lane] = half(pw);
                 if (lane == 0u) tg_alpha[r] = alpha;
@@ -589,14 +589,14 @@ static inline void nax_fa_32x32_d128_loop(
 
         kv_loader.store_v(tid, tg_kv);
         if (k0 + 32u < c1) kv_loader.resolve_meta(k0 + 32u, c1, tid);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
         #pragma unroll
         for (uint16_t i = 0u; i < PV_CAP; ++i) {
             if (pv_cT.is_valid_element(i)) pv_cT[i] *= tg_alpha[pv_lm[i]];
         }
         pv_op.run(tP, tV, pv_cT);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     }
 }
 
