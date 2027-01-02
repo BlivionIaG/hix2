@@ -1948,7 +1948,7 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_mistral5_gdp_step_banked_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_gdp_step_split_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_gdp_prefill_prep_f32", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_mistral5_gdp_step_prefill_f32", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_gdp_step_prefill_f32", .max_vgprs = "60", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_gdp_norm_gate_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_kv_commit_f16", .max_vgprs = "24", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_kv_commit_i8", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },

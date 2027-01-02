@@ -840,65 +840,59 @@ __device__ __forceinline__ void m5_gdp_step_prefill_impl(Hix2Mistral5GdpStepPref
     };
 
     if constexpr (DV_ROWS == 1u) {
-        // Software-pipeline qk_norm[t+1] + v[t+1] + meta[t+1] loads across wave_sum4_f32
-        // to hide global latency inside the serial token recurrence (zero extra VRAM/LDS).
-        f32x4 nvq = qk_base[0u * 32u + lane];
-        f32x4 nk0 = qk_base[1u * 32u + lane];
-        f32x4 nk1 = qk_base[2u * 32u + lane];
-        f32x4 nk2 = qk_base[3u * 32u + lane];
-        uint16_t n_v0 = v_base[0u * 64u];
-        uint16_t n_v1 = v_base[1u * 64u];
-        uint16_t n_v2 = v_base[2u * 64u];
-        G_CPTR(float) mp_cur = meta_base;
+        // Ping-pong unroll-2 with dot4-first load scheduling and scalar K$ meta broadcasts
+        // (s_load_dwordx4): overlaps t+1 qk_norm/v/meta latency with t's wave_sum4 + s update
+        // without the end-of-loop vmcnt(0) copy barrier. Zero extra VRAM/LDS, lower VGPRs (60->55).
+        const uint64_t meta_head_va =
+            args.meta_va + static_cast<uint64_t>(hv) * args.m_tokens * 64ull;
+        const auto load_meta = [&](uint32_t tt, f32x4& m0, f32x4& m1, f32x4& m2)
+            __attribute__((always_inline)) {
+            const uint64_t addr = meta_head_va + static_cast<uint64_t>(tt) * 64ull;
+            // readfirstlane returns signed int32; cast via uint32_t to prevent sign extension.
+            const uint32_t lo = static_cast<uint32_t>(
+                __builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<uint32_t>(addr))));
+            const uint32_t hi = static_cast<uint32_t>(
+                __builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<uint32_t>(addr >> 32))));
+            const auto* mp = reinterpret_cast<const f32x4 __attribute__((address_space(4)))*>(
+                static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32));
+            m0 = mp[0];
+            m1 = mp[1];
+            m2 = mp[2];
+        };
+        const auto issue_tok = [&](uint32_t tt,
+                                   f32x4& vq, f32x4& vk0, f32x4& vk1, f32x4& vk2,
+                                   uint16_t& rv0, uint16_t& rv1, uint16_t& rv2,
+                                   f32x4& m0, f32x4& m1, f32x4& m2)
+            __attribute__((always_inline)) {
+            G_CPTR(f32x4) qkp = qk_base + static_cast<uint64_t>(tt) * 128u;
+            vq = qkp[0u * 32u + lane];
+            vk0 = qkp[1u * 32u + lane];
+            vk1 = qkp[2u * 32u + lane];
+            vk2 = qkp[3u * 32u + lane];
+            G_CPTR(uint16_t) vp = v_base + static_cast<uint64_t>(tt) * v_tok_stride;
+            rv0 = vp[0u * 64u];
+            rv1 = vp[1u * 64u];
+            rv2 = vp[2u * 64u];
+            load_meta(tt, m0, m1, m2);
+        };
+
         f32x4 s = s_reg[0];
-
-        for (uint32_t t = 0u; t < args.m_tokens; ++t) {
-            const f32x4 vq = nvq;
-            const f32x4 vk0 = nk0;
-            const f32x4 vk1 = nk1;
-            const f32x4 vk2 = nk2;
-            const float v0 = hix2_h_bits2f(n_v0);
-            const float v1 = hix2_h_bits2f(n_v1);
-            const float v2 = hix2_h_bits2f(n_v2);
-            const float decay = mp_cur[0];
-            const float b0 = mp_cur[1];
-            const float b1 = mp_cur[2];
-            const float b2 = mp_cur[3];
-            const float c01 = mp_cur[4];
-            const float c02 = mp_cur[5];
-            const float c12 = mp_cur[6];
-            const float qk0 = mp_cur[7];
-            const float qk1 = mp_cur[8];
-            const float qk2 = mp_cur[9];
-
-            float p0 = dot4(s, vk0);
-            float p1 = dot4(s, vk1);
-            float p2 = dot4(s, vk2);
-            float pq = dot4(s, vq);
-
-            if (t + 1u < args.m_tokens) {
-                G_CPTR(f32x4) qkn = qk_base + static_cast<uint64_t>(t + 1u) * 128u;
-                nvq = qkn[0u * 32u + lane];
-                nk0 = qkn[1u * 32u + lane];
-                nk1 = qkn[2u * 32u + lane];
-                nk2 = qkn[3u * 32u + lane];
-                G_CPTR(uint16_t) vn = v_base + static_cast<uint64_t>(t + 1u) * v_tok_stride;
-                n_v0 = vn[0u * 64u];
-                n_v1 = vn[1u * 64u];
-                n_v2 = vn[2u * 64u];
-                mp_cur = meta_base + static_cast<uint64_t>(t + 1u) * 16u;
-            }
-
+        const auto finish_tok = [&](uint32_t tt,
+                                    f32x4 vq, f32x4 vk0, f32x4 vk1, f32x4 vk2,
+                                    uint16_t rv0, uint16_t rv1, uint16_t rv2,
+                                    f32x4 m0, f32x4 m1, f32x4 m2,
+                                    float p0, float p1, float p2, float pq)
+            __attribute__((always_inline)) {
             hix2_kir::wave_sum4_f32(p0, p1, p2, pq);
             // Prevent LLVM from sinking pq's final permlanex16 under EXEC=(lane==0).
             asm volatile("" : "+v"(pq));
-
-            const float e0 = b0 * (v0 - decay * p0);
-            const float e1 = b1 * (v1 - decay * p1) - c01 * e0;
-            const float e2 = b2 * (v2 - decay * p2) - c02 * e0 - c12 * e1;
+            const float decay = m0[0];
+            const float e0 = m0[1] * (hix2_h_bits2f(rv0) - decay * p0);
+            const float e1 = m0[2] * (hix2_h_bits2f(rv1) - decay * p1) - m1[0] * e0;
+            const float e2 = m0[3] * (hix2_h_bits2f(rv2) - decay * p2) - m1[1] * e0 - m1[2] * e1;
             if (lane == 0u) {
-                y_base[static_cast<uint64_t>(t) * y_tok_stride] =
-                    decay * pq + qk0 * e0 + qk1 * e1 + qk2 * e2;
+                y_base[static_cast<uint64_t>(tt) * y_tok_stride] =
+                    decay * pq + m1[3] * e0 + m2[0] * e1 + m2[1] * e2;
             }
             s = f32x4{
                 fmaf(e2, vk2[0], fmaf(e1, vk1[0], fmaf(e0, vk0[0], decay * s[0]))),
@@ -906,6 +900,38 @@ __device__ __forceinline__ void m5_gdp_step_prefill_impl(Hix2Mistral5GdpStepPref
                 fmaf(e2, vk2[2], fmaf(e1, vk1[2], fmaf(e0, vk0[2], decay * s[2]))),
                 fmaf(e2, vk2[3], fmaf(e1, vk1[3], fmaf(e0, vk0[3], decay * s[3]))),
             };
+        };
+
+        f32x4 q_a, k0_a, k1_a, k2_a, m0_a, m1_a, m2_a;
+        uint16_t v0_a, v1_a, v2_a;
+        f32x4 q_b, k0_b, k1_b, k2_b, m0_b, m1_b, m2_b;
+        uint16_t v0_b, v1_b, v2_b;
+        issue_tok(0u, q_a, k0_a, k1_a, k2_a, v0_a, v1_a, v2_a, m0_a, m1_a, m2_a);
+
+        uint32_t t = 0u;
+        const uint32_t m_fast = (args.m_tokens >= 3u) ? (args.m_tokens - 2u) : 0u;
+        for (; t < m_fast; t += 2u) {
+            float p0 = dot4(s, k0_a);
+            float p1 = dot4(s, k1_a);
+            float p2 = dot4(s, k2_a);
+            float pq = dot4(s, q_a);
+            issue_tok(t + 1u, q_b, k0_b, k1_b, k2_b, v0_b, v1_b, v2_b, m0_b, m1_b, m2_b);
+            finish_tok(t, q_a, k0_a, k1_a, k2_a, v0_a, v1_a, v2_a, m0_a, m1_a, m2_a, p0, p1, p2, pq);
+
+            p0 = dot4(s, k0_b);
+            p1 = dot4(s, k1_b);
+            p2 = dot4(s, k2_b);
+            pq = dot4(s, q_b);
+            issue_tok(t + 2u, q_a, k0_a, k1_a, k2_a, v0_a, v1_a, v2_a, m0_a, m1_a, m2_a);
+            finish_tok(t + 1u, q_b, k0_b, k1_b, k2_b, v0_b, v1_b, v2_b, m0_b, m1_b, m2_b, p0, p1, p2, pq);
+        }
+        for (; t < args.m_tokens; ++t) {
+            issue_tok(t, q_a, k0_a, k1_a, k2_a, v0_a, v1_a, v2_a, m0_a, m1_a, m2_a);
+            float p0 = dot4(s, k0_a);
+            float p1 = dot4(s, k1_a);
+            float p2 = dot4(s, k2_a);
+            float pq = dot4(s, q_a);
+            finish_tok(t, q_a, k0_a, k1_a, k2_a, v0_a, v1_a, v2_a, m0_a, m1_a, m2_a, p0, p1, p2, pq);
         }
         s_reg[0] = s;
     } else {
