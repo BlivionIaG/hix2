@@ -1191,7 +1191,18 @@ pub fn planCheckpoint(
     var fbuf: [256]u8 = undefined;
 
     for (0..meta.num_layers) |l| {
+        const has_attn_q = gd.findTensor(try std.fmt.bufPrint(&gbuf, "blk.{d}.attn_q.weight", .{l})) != null or
+            gd.findTensor(try std.fmt.bufPrint(&gbuf, "blk.{d}.attn_q_a.weight", .{l})) != null;
+        const has_moe_router = gd.findTensor(try std.fmt.bufPrint(&gbuf, "blk.{d}.ffn_gate_inp.weight", .{l})) != null;
         for (spec.layer_tensors) |rule| {
+            const pred_ok = switch (rule.predicate) {
+                .all => true,
+                .attn_only => has_attn_q,
+                .gdn_only => !has_attn_q,
+                .moe_only => has_moe_router,
+                .dense_ffn_only => !has_moe_router,
+            };
+            if (!pred_ok) continue;
             const pname = try std.fmt.bufPrint(&pbuf, "L{d}.{s}", .{ l, rule.pack_suffix });
             const gname = try std.fmt.bufPrint(&gbuf, "blk.{d}.{s}", .{ l, rule.gguf_suffix });
             const aname: ?[]const u8 = if (rule.gguf_aux_suffix) |asfx|
@@ -1230,6 +1241,21 @@ pub fn planCheckpoint(
     };
 }
 
+fn canonicalHfModelType(arch: model_config.ModelArch) []const u8 {
+    return switch (arch) {
+        .qwen4_moe => "qwen4_moe",
+        .muse_glimmer => "muse_glimmer",
+        .mistral5 => "mistral5",
+        .deepseek41 => "deepseek41",
+        .lfm3 => "lfm3",
+        .lfm3_vl => "lfm3_vl",
+        .lfm3_omni => "lfm3_omni",
+        .inkling2_loop => "inkling2_loop",
+        .hy41 => "hy_v4_flash",
+        .modernbert => "modernbert",
+    };
+}
+
 /// Synthesizes minimal HF-compatible `config.json` bytes from GGUF metadata + `spec`.
 pub fn synthesizeConfigJson(allocator: std.mem.Allocator, gd: *const GgufDir, spec: *const ModelGgufSpec) ![]u8 {
     var meta = try extractMetadata(allocator, gd);
@@ -1238,7 +1264,7 @@ pub fn synthesizeConfigJson(allocator: std.mem.Allocator, gd: *const GgufDir, sp
         allocator,
         "{{\"model_type\":\"{s}\",\"num_hidden_layers\":{d},\"hidden_size\":{d},\"vocab_size\":{d},\"num_attention_heads\":{d},\"num_key_value_heads\":{d},\"head_dim\":{d},\"intermediate_size\":{d},\"num_experts\":{d},\"num_experts_per_tok\":{d},\"rms_norm_eps\":{d},\"rope_theta\":{d}}}",
         .{
-            spec.arch_key,
+            canonicalHfModelType(spec.model_arch),
             meta.num_layers,
             meta.hidden_size,
             meta.vocab_size,
@@ -1579,6 +1605,13 @@ test "declarative ModelGgufSpec packs mixed-quant Unsloth UD 3-layer MoE GGUF cr
     const hdr = try packFromSpec(alloc, &gd, spec, pack_path);
     try t.expectEqual(@as(u32, 3), hdr.meta.num_layers);
     try t.expect((hdr.meta.flags & hix2pack.PACK_FLAG_GGML) != 0);
+
+    // Synthesized config.json must round-trip through model_config.parseConfigJson!
+    const synth_cfg = try synthesizeConfigJson(alloc, &gd, spec);
+    defer alloc.free(synth_cfg);
+    const parsed_mc = try model_config.parseConfigJson(alloc, synth_cfg);
+    try t.expectEqual(model_config.ModelArch.mistral5, parsed_mc.arch);
+    try t.expectEqual(@as(u32, 3), parsed_mc.num_hidden_layers);
 
     // Re-open packed .hix2pack and verify per-layer mixed GGML descriptors!
     var pf = try hix2pack.Hix2PackStream.open(alloc, pack_path, false, true);

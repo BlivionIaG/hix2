@@ -1414,12 +1414,27 @@ pub const CpuHal = struct {
             break :blk buf.ptr;
         } else null;
 
+        const x_i8_stride: usize = if (a.x_stride != 0) a.x_stride else cols;
+        var x_i8_contig_buf: ?[]i8 = null;
+        defer if (x_i8_contig_buf) |b| self.allocator.free(b);
+        const x_i8_ptr: [*]const i8 = if (x_i8_stride == cols or m_tokens <= 1)
+            ptrFromVa([*]const i8, a.x_i8_va)
+        else blk: {
+            const buf = self.allocator.alloc(i8, m_tokens * cols) catch return error.OutOfMemory;
+            x_i8_contig_buf = buf;
+            const src_i8 = ptrFromVa([*]const i8, a.x_i8_va);
+            for (0..m_tokens) |m| {
+                @memcpy(buf[m * cols ..][0..cols], src_i8[m * x_i8_stride ..][0..cols]);
+            }
+            break :blk buf.ptr;
+        };
+
         const out_tmp = self.allocator.alloc(f32, m_tokens * rows) catch return error.OutOfMemory;
         defer self.allocator.free(out_tmp);
         cold_expert_v7.matmulHi2V7Dispatch(
             self.isa,
             v7_desc,
-            ptrFromVa([*]const i8, a.x_i8_va),
+            x_i8_ptr,
             ptrFromVa([*]const f32, a.x_sc_va),
             x_raw_ptr,
             m_tokens,
@@ -1510,43 +1525,63 @@ pub const CpuHal = struct {
     }
 
     fn opFitq2UnrotOut(self: *CpuHal, a: abi.Hix2FitqUnrotOutArgs) hal.Error!void {
-        if (a.n_rows == 0 or a.n_cols == 0 or a.rot_out <= 1) return;
+        if (a.n_rows == 0 or a.n_cols == 0) return;
         const n_cols: usize = a.n_cols;
         const out_stride: usize = if (a.out_stride != 0) a.out_stride else n_cols;
-        const rot_out: usize = a.rot_out;
-        const signs = optPtrFromVa([*]const u32, a.out_signs_va);
-        const buf = self.allocator.alloc(f32, rot_out) catch return error.OutOfMemory;
-        defer self.allocator.free(buf);
-        const inv_sqrt = 1.0 / @sqrt(@as(f32, @floatFromInt(rot_out)));
+        const per_row_desc = (a.descs_va != 0 and a.eids_va != 0);
+        if (!per_row_desc and a.rot_out <= 1) return;
+        const descs = optPtrFromVa([*]const abi.Hix2FitqDesc, a.descs_va);
+        const eids = optPtrFromVa([*]const i32, a.eids_va);
+        const dense_signs = optPtrFromVa([*]const u32, a.out_signs_va);
+        var buf: ?[]f32 = null;
+        defer if (buf) |b| self.allocator.free(b);
         for (0..a.n_rows) |m| {
+            var rot_out: usize = a.rot_out;
+            var signs = dense_signs;
+            if (per_row_desc) {
+                const raw_id = eids.?[m];
+                if (raw_id < 0) continue;
+                const u: usize = @intCast(raw_id);
+                const eid: usize = if (a.expert_mod > 0) (u % a.expert_mod) else u;
+                const d = &descs.?[eid];
+                rot_out = d.rot_out;
+                signs = optPtrFromVa([*]const u32, d.out_signs_va);
+            }
+            if (rot_out <= 1) continue;
+            if (buf == null or buf.?.len < rot_out) {
+                if (buf) |old| self.allocator.free(old);
+                buf = self.allocator.alloc(f32, rot_out) catch return error.OutOfMemory;
+            }
+            const work = buf.?[0..rot_out];
+            const inv_sqrt = 1.0 / @sqrt(@as(f32, @floatFromInt(rot_out)));
             var base: usize = 0;
             while (base + rot_out <= n_cols) : (base += rot_out) {
                 for (0..rot_out) |j| {
-                    buf[j] = if (a.is_f32 != 0)
+                    work[j] = if (a.is_f32 != 0)
                         ptrFromVa([*]const f32, a.y_va)[m * out_stride + base + j]
                     else
                         f16ToF32(ptrFromVa([*]const u16, a.y_va)[m * out_stride + base + j]);
                 }
                 if (rot_out == 128) {
-                    self.vt.fwht128_f32(buf.ptr, 1.0);
+                    self.vt.fwht128_f32(work.ptr, 1.0);
                 } else {
                     var step: usize = 1;
                     while (step < rot_out) : (step <<= 1) {
                         var i: usize = 0;
                         while (i < rot_out) : (i += step << 1) {
                             for (0..step) |j| {
-                                const u = buf[i + j];
-                                const v = buf[i + j + step];
-                                buf[i + j] = u + v;
-                                buf[i + j + step] = u - v;
+                                const u = work[i + j];
+                                const v = work[i + j + step];
+                                work[i + j] = u + v;
+                                work[i + j + step] = u - v;
                             }
                         }
                     }
-                    for (buf) |*v| v.* *= inv_sqrt;
+                    for (work) |*v| v.* *= inv_sqrt;
                 }
                 for (0..rot_out) |j| {
                     const col = base + j;
-                    var v = buf[j];
+                    var v = work[j];
                     if (signs) |sp| {
                         if (((sp[col >> 5] >> @as(u5, @intCast(col & 31))) & 1) != 0) v = -v;
                     }

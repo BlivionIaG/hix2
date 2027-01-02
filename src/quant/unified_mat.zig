@@ -752,7 +752,7 @@ pub fn submitMatmulPreQuanted(
 
     switch (mat) {
         .f16 => |fm| {
-            if (m_tokens <= 8 or kernels.dense_gemm == null) {
+            if ((m_tokens <= 8 or kernels.dense_gemm == null) and out_stride == fm.rows) {
                 const gv = kernels.dense_gemv orelse return error.MissingKernelModule;
                 try dense_gemm.submitGemv(
                     device,
@@ -768,7 +768,7 @@ pub fn submitMatmulPreQuanted(
                     opts.out_f32,
                     opts.dispatch,
                 );
-            } else {
+            } else if (kernels.dense_gemm) |dg| {
                 const seg = [_]abi.Hix2DenseGemmSeg{.{
                     .x_va = x_f16_va,
                     .w_va = fm.va,
@@ -784,7 +784,7 @@ pub fn submitMatmulPreQuanted(
                     device,
                     q,
                     dev_idx,
-                    kernels.dense_gemm.?,
+                    dg,
                     m_tokens,
                     fm.cols,
                     &seg,
@@ -793,6 +793,8 @@ pub fn submitMatmulPreQuanted(
                     null,
                     opts.dispatch,
                 );
+            } else {
+                return error.Unsupported;
             }
         },
         .bf16 => return error.Unsupported,
@@ -827,6 +829,7 @@ pub fn submitMatmulPreQuanted(
                 }
                 return;
             }
+            if (opts.skip_unrot and v7.rot_out > 1) return error.Unsupported;
             const tile_bm: u32 = if (m_tokens < 4) 4 else 16;
             const use_slc = !kernels.isMetal() and arch_spec.useSlcForMatrix(arch, m_tokens, tile_bm, v7.rows, v7.cols, 64, m_tokens > 1);
             try hi2_v7_loader.launchMatmulWithScratch(
@@ -841,7 +844,7 @@ pub fn submitMatmulPreQuanted(
                 bufs.partial_va,
                 bufs.partial_bytes,
                 m_tokens,
-                v7.rows,
+                out_stride,
                 v7.cols,
                 v7.cols,
                 opts.out_f32,
@@ -1106,6 +1109,10 @@ pub fn submitGroupedMoe(
 
     switch (bank) {
         .ggml => |gb| {
+            // Heterogeneous expert banks (mixed GGML kinds within one layer's expert slab)
+            // require per-expert dispatch; CpuHal reads desc[eid].kind per expert, while
+            // uniform GPU kernels specialize on a single Kind template parameter.
+            if (gb.mixed_kinds and !kernels.isCpu()) return error.Unsupported;
             const kk = try kernels.ggml.forKind(@intFromEnum(gb.kind));
             const g_r = (gb.rows + 63) / 64;
             if (args.groups_va != 0 and args.num_uniq_va != 0) {
@@ -1175,8 +1182,22 @@ pub fn submitGroupedMoe(
         },
         .fitq2 => |fb| {
             if (!kernels.fitq2.loaded) return error.MissingKernelModule;
-            const code: u32 = if (fb.code_mask != 0) @ctz(fb.code_mask) else abi.HIX2_FITQ_CODE_V2_PLAIN8;
-            const fk = kernels.fitq2.forCode(code);
+            const fk: fitq_loader_common.Fitq2CodeKernels = blk: {
+                if (fb.code_mask == 0) {
+                    break :blk kernels.fitq2.forCode(abi.HIX2_FITQ_CODE_V2_PLAIN8);
+                }
+                if (@popCount(fb.code_mask) == 1) {
+                    break :blk kernels.fitq2.forCode(@ctz(fb.code_mask));
+                }
+                if (kernels.isCpu()) {
+                    break :blk kernels.fitq2.forCode(31 - @clz(fb.code_mask));
+                }
+                if (kernels.fitq2.has_v4_split) {
+                    if ((fb.code_mask & ~fitq_loader_common.FITQ2_V4_LO_CODE_MASK) == 0) break :blk kernels.fitq2.v4_lo;
+                    if ((fb.code_mask & ~fitq_loader_common.FITQ2_V4_HI_CODE_MASK) == 0) break :blk kernels.fitq2.v4_hi;
+                }
+                return error.Unsupported;
+            };
             const g_r = (fb.rows + 63) / 64;
             if (args.cta_info_va != 0 and args.num_ctas_va != 0 and args.sorted_ids_va != 0) {
                 const ma = abi.Hix2FitqGemmA8Args{
@@ -1873,4 +1894,38 @@ test "UnifiedMat CpuHal end-to-end FITQ 2.0 plain8 and HI2 v7 plain8 parity" {
     }, &ref_i8, &ref_sc, &ref_sum, 1, 0, rows, &ref_out);
     const got: [*]const f32 = @ptrFromInt(@as(usize, @intCast(out_sl.va)));
     for (0..rows) |r| try t.expectApproxEqAbs(ref_out[r], got[r], 1e-6);
+
+    // Guard rails: GPU path must reject heterogeneous mixed-kind GGML banks & ambiguous multi-bit FITQ2 masks
+    var gpu_uk = uk;
+    gpu_uk.gfx_target = 1030;
+    const mixed_ggml_bank = UnifiedExpertBank{ .ggml = .{
+        .descs_va = fd_sl.va,
+        .n_experts = 4,
+        .rows = 64,
+        .cols = 256,
+        .kind = .iq2_xxs,
+        .mixed_kinds = true,
+    } };
+    try t.expectError(error.Unsupported, submitGroupedMoe(dev, q, 0, &gpu_uk, mixed_ggml_bank, .{
+        .x_i8_va = act_i8.va,
+        .x_sc_va = act_sc.va,
+        .out_va = out_sl.va,
+        .pairs = 2,
+    }));
+    const mixed_fitq_bank = UnifiedExpertBank{ .fitq2 = .{
+        .descs_va = fd_sl.va,
+        .n_experts = 4,
+        .rows = 64,
+        .cols = 128,
+        .code_mask = (@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ2) | (@as(u32, 1) << abi.HIX2_FITQ_CODE_V2_PLAIN8),
+        .rot_in = 1,
+        .rot_out = 1,
+    } };
+    try t.expectError(error.Unsupported, submitGroupedMoe(dev, q, 0, &gpu_uk, mixed_fitq_bank, .{
+        .x_i8_va = act_i8.va,
+        .x_sc_va = act_sc.va,
+        .x_sum_va = act_sum.va,
+        .out_va = out_sl.va,
+        .pairs = 2,
+    }));
 }
