@@ -1473,6 +1473,7 @@ pub const Fitq2CodeKernels = struct {
     verify_bytes: ?hal.KernelDesc = null,
     gemv_a8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_cta_sk4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    gemv_a8_cta_sk4_u4: ?hal.KernelDesc = null,
     gemv_a8_m4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_m8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_m4_cta_sk4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
@@ -1691,6 +1692,16 @@ pub const Fitq2Kernels = struct {
         return fk;
     }
 
+    /// Resolves `cta_sk4_u4` for `code_id`: prefers a per-code kernel (e.g. `fq4p5..fq6`),
+    /// falling back to the shared `v4_lo` suite for `FQ2..FQ4`.
+    pub fn forCodeSk4U4(self: *const Fitq2Kernels, code_id: u32) ?hal.KernelDesc {
+        if (self.forCode(code_id).gemv_a8_cta_sk4_u4) |k| return k;
+        if (self.has_v4_split and code_id >= abi.HIX2_FITQ_CODE_FQ2 and code_id <= abi.HIX2_FITQ_CODE_FQ4) {
+            return self.v4_lo.gemv_a8_cta_sk4_u4;
+        }
+        return null;
+    }
+
     fn loadCodeSuite(
         device: hal.DeviceHAL,
         mod: hal.ModuleHandle,
@@ -1703,6 +1714,7 @@ pub const Fitq2Kernels = struct {
         var out: Fitq2CodeKernels = .{
             .gemv_a8 = try device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8"),
             .gemv_a8_cta_sk4 = try device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4"),
+            .gemv_a8_cta_sk4_u4 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4_u4") catch null,
             .gemv_a8_m4 = try device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_m4"),
             .gemv_a8_m8 = try device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_m8"),
             .gemv_a8_cta_sk4_m4 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4_m4") catch null,
@@ -2136,4 +2148,28 @@ test "ResolvedMatrixPlan packs output_mask after out_signs with TP row sharding"
     // 4) Non-{0,1} mask byte fails closed
     mask[64] = 2;
     try t.expectError(error.InvalidFitqSigns, p_s2.copyOutSignsBytes(alloc, &buf_s2));
+}
+
+test "Fitq2Kernels.forCodeSk4U4 falls back to v4_lo for FQ2..FQ4" {
+    const t = std.testing;
+    var fk: Fitq2Kernels = .{ .has_v4_split = true };
+    var lo_k = std.mem.zeroes(hal.KernelDesc);
+    lo_k.symbol_ptr = 0x1111;
+    var fq5p5_k = std.mem.zeroes(hal.KernelDesc);
+    fq5p5_k.symbol_ptr = 0x2222;
+    fk.v4_lo.gemv_a8_cta_sk4_u4 = lo_k;
+    fk.by_code[abi.HIX2_FITQ_CODE_FQ5P5 - abi.HIX2_FITQ_CODE_V2_BASE].gemv_a8_cta_sk4_u4 = fq5p5_k;
+
+    for ([_]u32{
+        abi.HIX2_FITQ_CODE_FQ2,
+        abi.HIX2_FITQ_CODE_FQ2P5,
+        abi.HIX2_FITQ_CODE_FQ3,
+        abi.HIX2_FITQ_CODE_FQ3P5,
+        abi.HIX2_FITQ_CODE_FQ4,
+    }) |cid| {
+        try t.expectEqual(@as(?u64, 0x1111), if (fk.forCodeSk4U4(cid)) |k| k.symbol_ptr else null);
+    }
+    try t.expectEqual(@as(?u64, 0x2222), if (fk.forCodeSk4U4(abi.HIX2_FITQ_CODE_FQ5P5)) |k| k.symbol_ptr else null);
+    try t.expectEqual(@as(?hal.KernelDesc, null), fk.forCodeSk4U4(abi.HIX2_FITQ_CODE_FQ1P75));
+    try t.expectEqual(@as(?hal.KernelDesc, null), fk.forCodeSk4U4(abi.HIX2_FITQ_CODE_FQ6));
 }

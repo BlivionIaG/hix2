@@ -1919,6 +1919,13 @@ pub fn submitV5DenseMatmulGroupUnrot(
                     .out_f32 = @intFromBool(op.out_f32),
                     .use_slc = if (use_v2_m4_sk8 or use_v2_m4_sk4) 0 else fitqUseSlcForTarget(rk.k.is_metal, fitq_spec, is_v2, m_tokens, eff_tile_bm, fd0.r_total, fd0.k_cols, fd0.code, 1, false, model_vram_est),
                 };
+                const sk4_u4_kern: ?hal.KernelDesc = if (!rk.k.is_metal and !use_t2_sk8 and metal_sk4_multi_kern == null and
+                    !use_v2_multi and use_sk4 and m_tokens == 1 and is_v2 and
+                    fd0.code >= abi.HIX2_FITQ_CODE_FQ2 and fd0.code <= abi.HIX2_FITQ_CODE_FQ4 and
+                    g_r <= @max(@as(u32, 1), cu_count) * 6)
+                    rk.k.fitq2.forCodeSk4U4(fd0.code)
+                else
+                    null;
                 const dv_kern = if (use_plain8) rk.k.fitq2.plain8_wave32.? else if (metal_t2_sk8_kern) |tk|
                     tk
                 else if (metal_sk4_multi_kern) |mk|
@@ -1929,6 +1936,8 @@ pub fn submitV5DenseMatmulGroupUnrot(
                     multi_fk.gemv_a8_m4_cta_sk4
                 else if (use_v2_multi)
                     (if (m_tokens <= 4) fk.gemv_a8_m4 else fk.gemv_a8_m8)
+                else if (sk4_u4_kern) |uk|
+                    uk
                 else if (use_sk4)
                     fk.gemv_a8_cta_sk4
                 else

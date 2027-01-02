@@ -408,6 +408,10 @@ HIX2_FITQ2_DEFINE_DENSE_M4_SK8_KERNEL(fq5, HIX2_FITQ_CODE_FQ5)
 HIX2_FITQ2_DEFINE_DENSE_M4_SK8_KERNEL(fq6, HIX2_FITQ_CODE_FQ6)
 
 HIX2_FITQ2_DEFINE_CODE_KERNELS(v4_lo, hix2_kir::kFitq2V4LoId)
+extern "C" __global__ __launch_bounds__(256, 4)
+void hix2_fitq2_v4_lo_gemv_a8_cta_sk4_u4(Hix2FitqGemvA8Args args) {
+    hix2_kir::fitq2_v4_lo_gemv_a8_cta_sk4_u4_impl(args);
+}
 HIX2_FITQ2_DEFINE_GROUPED_M4_KERNELS(v4_lo, hix2_kir::kFitq2V4LoId)
 HIX2_FITQ2_DEFINE_DENSE_M4_SK4_KERNEL(v4_lo, hix2_kir::kFitq2V4LoId)
 HIX2_FITQ2_DEFINE_BM64_BN128_KERNELS(v4_lo, hix2_kir::kFitq2V4LoId)
