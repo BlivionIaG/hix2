@@ -331,6 +331,7 @@ pub const ModelConfig = struct {
     mtp_num_key_value_heads: u32 = cfg.num_key_value_heads,
     mtp_head_dim: u32 = cfg.head_dim,
     mtp_sliding_window_size: u32 = cfg.sliding_window_size,
+    mtp_local_layer_mask: u32 = 0b101,
     mtp_rope_theta: f32 = 1_000_000.0,
     mtp_rms_norm_eps: f32 = cfg.rms_norm_eps,
     dspark_noise_token_id: u32 = 128_799,
@@ -1939,6 +1940,15 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
             if (mo.get("sliding_window_size")) |v| if (jsonIntU32(v)) |x| {
                 mc.mtp_sliding_window_size = x;
             };
+            if (mo.get("local_layer_ids")) |llv| if (llv == .array) {
+                var mask: u32 = 0;
+                for (llv.array.items) |item| {
+                    if (jsonIntU32(item)) |lid| {
+                        if (lid < 32) mask |= (@as(u32, 1) << @intCast(lid));
+                    }
+                }
+                mc.mtp_local_layer_mask = mask;
+            };
             if (mo.get("rope_theta")) |v| if (jsonFloatF32(v)) |x| {
                 mc.mtp_rope_theta = x;
             };
@@ -2405,7 +2415,7 @@ test "parseConfigJson extracts Inkling-2-Mini text, mtp, vision, and generation 
         \\  "eos_token_id": 200006,
         \\  "model_type": "inkling2_loop",
         \\  "quantization_config": {"quant_method": "hi2", "version": "4.1"},
-        \\  "mtp_config": {"hidden_size": 2304, "intermediate_size": 9216, "markov_rank": 256, "num_hidden_layers": 3, "block_size": 8, "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128},
+        \\  "mtp_config": {"hidden_size": 2304, "intermediate_size": 9216, "markov_rank": 256, "num_hidden_layers": 3, "block_size": 8, "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128, "local_layer_ids": [0, 2]},
         \\  "text_config": {
         \\    "hidden_size": 2304,
         \\    "intermediate_size": 1152,
@@ -2444,6 +2454,7 @@ test "parseConfigJson extracts Inkling-2-Mini text, mtp, vision, and generation 
     try std.testing.expectEqual(@as(?u32, 200006), mc.eos_token_id);
     try std.testing.expectEqual(@as(?u32, 199999), mc.pad_token_id);
     try std.testing.expectEqual(@as(u32, 256), mc.mtp_markov_rank);
+    try std.testing.expectEqual(@as(u32, 0b101), mc.mtp_local_layer_mask);
     try std.testing.expectEqual(@as(u32, 23), mc.vis_num_hidden_layers);
 
     const bad_arch = "{\"architectures\":[\"LlamaForCausalLM\"],\"model_type\":\"llama\"}";

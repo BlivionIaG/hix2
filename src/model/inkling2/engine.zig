@@ -720,7 +720,7 @@ pub const ContinuousBatchEngine = struct {
         }
         var kv_bytes: usize = 0;
         for (0..dspark.LAYERS) |li| {
-            const win: u32 = if (li < 2) m_cfg.sliding_window else 0;
+            const win: u32 = m_cfg.layerWindow(li);
             const max_span: usize = if (win > 0) (win + dspark.BLOCK + 32) else (m_cfg.max_seq_len + dspark.BLOCK + 32);
             const max_l_blks: usize = (max_span + dspark.KV_BLOCK_SIZE - 1) / dspark.KV_BLOCK_SIZE;
             const n_phys = m_cfg.max_reqs * max_l_blks;
@@ -893,7 +893,7 @@ pub const ContinuousBatchEngine = struct {
         var inited_bt: usize = 0;
         errdefer for (0..inited_bt) |i| allocator.free(self.block_tables[i]);
         for (0..dspark.LAYERS) |li| {
-            const win: u32 = if (li < 2) m_cfg.sliding_window else 0;
+            const win: u32 = m_cfg.layerWindow(li);
             const max_span: usize = if (win > 0) (win + dspark.BLOCK + 32) else (m_cfg.max_seq_len + dspark.BLOCK + 32);
             const max_l_blks: usize = (max_span + dspark.KV_BLOCK_SIZE - 1) / dspark.KV_BLOCK_SIZE;
             const n_phys: usize = m_cfg.max_reqs * max_l_blks;
@@ -931,10 +931,10 @@ pub const ContinuousBatchEngine = struct {
         self.ctx_mix_s = try self.arena.alloc(dspark.LAYERS * max_ctx_chunk * H * @sizeOf(u16), 64);
         self.ctx_kv_s = try self.arena.alloc(max_ctx_chunk * (2 * kv_ch) * @sizeOf(u16), 64);
         self.ctx_pos_s = try self.arena.alloc(max_ctx_chunk * @sizeOf(u32), 64);
-        self.ctx_slot_s = try self.arena.alloc(max_ctx_chunk * @sizeOf(i32), 64);
+        for (0..dspark.LAYERS) |li| self.ctx_slot_s[li] = try self.arena.alloc(max_ctx_chunk * @sizeOf(i32), 64);
         self.block_ids_s = try self.arena.alloc(max_rows * @sizeOf(u32), 64);
         self.block_pos_s = try self.arena.alloc(max_rows * @sizeOf(u32), 64);
-        self.block_slots_s = try self.arena.alloc(max_rows * @sizeOf(i32), 64);
+        for (0..dspark.LAYERS) |li| self.block_slots_s[li] = try self.arena.alloc(max_rows * @sizeOf(i32), 64);
         self.seq_lens_s = try self.arena.alloc(m_cfg.max_reqs * @sizeOf(u32), 64);
         self.resid_s = try self.arena.alloc(max_rows * H * @sizeOf(f32), 64);
         self.xn_s = try self.arena.alloc(max_rows * H * @sizeOf(u16), 64);
@@ -1033,6 +1033,7 @@ pub const ContinuousBatchEngine = struct {
                                 &src,
                                 .{
                                     .vocab_rows = vocab_sz,
+                                    .local_layer_mask = opened.mc.mtp_local_layer_mask,
                                     .max_seq_len = ec.max_seq_len,
                                     .max_reqs = dspark_reqs,
                                 },
@@ -3613,10 +3614,10 @@ pub const ContinuousBatchEngine = struct {
         }
     }
 
-    fn finishPrefillSlot(self: *ContinuousBatchEngine, si: usize, first_tok: u32, want_taps: bool) !void {
+    fn finishPrefillSlot(self: *ContinuousBatchEngine, si: usize, first_tok: u32, want_taps: bool, prompt_kv_precomputed: bool) !void {
         var sl = &self.slots[si];
         self.releaseSlotVisPool(sl);
-        if (want_taps and sl.last_taps_bf16.len == decode.NUM_TAPS * cfg.hidden_size) {
+        if (!prompt_kv_precomputed and want_taps and sl.last_taps_bf16.len == decode.NUM_TAPS * cfg.hidden_size) {
             var dm = &(self.dm.?);
             if (self.dk) |dk| {
                 const last_p = [1]u32{@intCast(sl.seq_pos - 1)};
@@ -4121,7 +4122,7 @@ pub const ContinuousBatchEngine = struct {
                     psl.seq_pos = @intCast(psl.prefill_cursor);
                     try self.savePrefillCheckpointIfReached(pref_si);
                     if (is_prompt_end) {
-                        try self.finishPrefillSlot(pref_si, first_tok, want_taps);
+                        try self.finishPrefillSlot(pref_si, first_tok, want_taps, false);
                     }
                     self.finishProfStep(prof_t0_ns, prof_dec0, prof_pf0, prof_mega0, prof_spec0, prof_rag0, prof_ghit0, n_dec, 1);
                     return true;
@@ -4433,6 +4434,7 @@ pub const ContinuousBatchEngine = struct {
             var vis_p_vas: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
             const v_cnt = try self.preparePrefillVisChunk(sl, cur_m, &vis_positions, &vis_e_vas, &vis_p_vas);
 
+            const want_prompt_taps = (self.tp != null) and (self.dm != null) and (self.dk != null) and (si < self.dm.?.cfg_m.max_reqs) and self.enable_dspark;
             const want_taps = is_prompt_end and self.dm != null and (si < self.dm.?.cfg_m.max_reqs);
             if (want_taps and sl.last_taps_bf16.len == 0) {
                 sl.last_taps_bf16 = try self.allocator.alloc(u16, decode.NUM_TAPS * cfg.hidden_size);
@@ -4443,26 +4445,69 @@ pub const ContinuousBatchEngine = struct {
             if (self.tp) |tp| {
                 var h = try self.gatherExecHandles(false);
                 _ = self.hazards.recordWrite(self.p_ws.hidden_s.va, cur_m * cfg.hidden_size * 4);
-                try prefill.runPrefillSeqRange48VisitTpEx(
-                    h.m_ptrs[0..h.w],
-                    h.p_ws_ptrs[0..h.w],
-                    h.queues[0..h.w],
-                    h.sigs[0..h.w],
-                    h.kernels[0..h.w],
-                    &tp.group,
-                    self.kv_mode,
-                    si,
-                    sl.prefill_cursor,
-                    sl.prompt_tokens[sl.prefill_cursor..][0..cur_m],
-                    is_prompt_end,
-                    if (v_cnt > 0) vis_e_vas[0..h.w] else null,
-                    if (v_cnt > 0) vis_p_vas[0..h.w] else null,
-                    v_cnt,
-                    if (want_taps) sl.last_taps_bf16 else null,
-                    if (is_prompt_end) &first_tok else null,
-                );
+                if (want_prompt_taps) {
+                    try prefill.runPrefillSeqRange48VisitTpWithTaps(
+                        h.m_ptrs[0..h.w],
+                        h.p_ws_ptrs[0..h.w],
+                        h.queues[0..h.w],
+                        h.sigs[0..h.w],
+                        h.kernels[0..h.w],
+                        &tp.group,
+                        self.kv_mode,
+                        si,
+                        sl.prefill_cursor,
+                        sl.prompt_tokens[sl.prefill_cursor..][0..cur_m],
+                        is_prompt_end,
+                        if (v_cnt > 0) vis_e_vas[0..h.w] else null,
+                        if (v_cnt > 0) vis_p_vas[0..h.w] else null,
+                        v_cnt,
+                        true,
+                        if (want_taps) sl.last_taps_bf16 else null,
+                        if (is_prompt_end) &first_tok else null,
+                    );
+                } else {
+                    try prefill.runPrefillSeqRange48VisitTpEx(
+                        h.m_ptrs[0..h.w],
+                        h.p_ws_ptrs[0..h.w],
+                        h.queues[0..h.w],
+                        h.sigs[0..h.w],
+                        h.kernels[0..h.w],
+                        &tp.group,
+                        self.kv_mode,
+                        si,
+                        sl.prefill_cursor,
+                        sl.prompt_tokens[sl.prefill_cursor..][0..cur_m],
+                        is_prompt_end,
+                        if (v_cnt > 0) vis_e_vas[0..h.w] else null,
+                        if (v_cnt > 0) vis_p_vas[0..h.w] else null,
+                        v_cnt,
+                        if (want_taps) sl.last_taps_bf16 else null,
+                        if (is_prompt_end) &first_tok else null,
+                    );
+                }
                 self.hazards.flushBarrier();
                 try self.commitExecSignals(&h);
+
+                if (want_prompt_taps) {
+                    var dm = &(self.dm.?);
+                    const dk = self.dk.?;
+                    const tap_row_bytes: usize = decode.NUM_TAPS * cfg.hidden_size * @sizeOf(u16);
+                    var off: usize = 0;
+                    var pos_buf: [64]u32 = undefined;
+                    while (off < cur_m) {
+                        const sub = @min(cur_m - off, 64);
+                        for (0..sub) |j| pos_buf[j] = @intCast(sl.prefill_cursor + off + j);
+                        try dm.precomputeContextKvAtVa(
+                            self.q,
+                            &self.sig,
+                            dk,
+                            self.p_ws.verify_taps_s.va + @as(u64, off) * tap_row_bytes,
+                            pos_buf[0..sub],
+                            si,
+                        );
+                        off += sub;
+                    }
+                }
 
                 if (is_prompt_end and sl.sampling.temperature > 0.0) {
                     const full_lg = try self.allocator.alloc(f32, self.m.vocab_size);
@@ -4512,7 +4557,7 @@ pub const ContinuousBatchEngine = struct {
             sl.seq_pos = @intCast(sl.prefill_cursor);
             try self.savePrefillCheckpointIfReached(si);
             if (is_prompt_end) {
-                try self.finishPrefillSlot(si, first_tok, want_taps);
+                try self.finishPrefillSlot(si, first_tok, want_taps, want_prompt_taps);
             }
         }
         var dec_cnt: usize = 0;

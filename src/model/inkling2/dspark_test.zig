@@ -205,7 +205,7 @@ fn evalDsparkCpuF64(
 
     for (0..LAYERS) |li| {
         const L = &m.layers[li];
-        const win: usize = if (li < 2) m.cfg_m.sliding_window else 0;
+        const win: usize = m.cfg_m.layerWindow(li);
         for (0..BLOCK) |bi| {
             const xrow = xn[bi * H ..][0..H];
             for (0..((nh + 2 * nkv) * D)) |r| {
