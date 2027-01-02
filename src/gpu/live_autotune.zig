@@ -393,6 +393,68 @@ pub fn queryKfdCacheTopologyFromRoots(
     return result;
 }
 
+/// Converts a live-probed `SkuKey` into an `ArchSpec` with live L2/L3 cache sizes applied.
+pub fn specFromSku(sku: SkuKey) arch_spec.ArchSpec {
+    return arch_spec.specFor(sku.arch_id).withLiveCache(sku.l2_kb, sku.l3_kb);
+}
+
+const LIVE_CACHE_SLOTS: usize = 16;
+const LIVE_CACHE_VALID_BIT: u64 = 1 << 63;
+var g_live_cache: [LIVE_CACHE_SLOTS]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0));
+
+/// Records live KFD/Metal probed L2/L3 cache sizes (KiB) for logical device slot `dev_idx`.
+/// Lock-free and allocation-free so every runner queries exact live SKU cache sizes.
+pub fn registerLiveCache(dev_idx: u32, l2_kb: u32, l3_kb: u32) void {
+    if (dev_idx >= LIVE_CACHE_SLOTS) return;
+    const packed_val: u64 = LIVE_CACHE_VALID_BIT |
+        (@as(u64, l2_kb & 0x7FFF_FFFF) << 32) |
+        @as(u64, l3_kb);
+    g_live_cache[dev_idx].store(packed_val, .release);
+}
+
+pub fn liveCacheForDevice(dev_idx: u32) ?struct { l2_kb: u32, l3_kb: u32 } {
+    if (dev_idx >= LIVE_CACHE_SLOTS) return null;
+    const v = g_live_cache[dev_idx].load(.acquire);
+    if ((v & LIVE_CACHE_VALID_BIT) == 0) return null;
+    return .{
+        .l2_kb = @intCast((v >> 32) & 0x7FFF_FFFF),
+        .l3_kb = @intCast(v & 0xFFFF_FFFF),
+    };
+}
+
+/// Returns `ArchSpec` for `(dev_idx, gfx_target)` with live probed L2/L3 cache overrides
+/// when registered (e.g. via KFD topology discovery), falling back to arch defaults otherwise.
+pub fn liveSpecForGfxTarget(dev_idx: u32, gfx_target: u32) arch_spec.ArchSpec {
+    const base = arch_spec.specForGfxTarget(gfx_target);
+    if (liveCacheForDevice(dev_idx)) |c| {
+        return base.withLiveCache(c.l2_kb, c.l3_kb);
+    }
+    return base;
+}
+
+test "registerLiveCache overrides ArchSpec L2/L3 sizes without hardcoded SKU assumptions" {
+    const t = std.testing;
+    const slot: u32 = 15;
+    g_live_cache[slot].store(0, .release);
+    const fallback = liveSpecForGfxTarget(slot, 100300);
+    try t.expect(!fallback.hasLiveCache());
+    try t.expectEqual(@as(u64, 128 * 1024 * 1024), fallback.l3Bytes());
+
+    registerLiveCache(slot, 4096, 32768);
+    const live_32 = liveSpecForGfxTarget(slot, 100300);
+    try t.expect(live_32.hasLiveCache());
+    try t.expectEqual(@as(u64, 4 * 1024 * 1024), live_32.l2Bytes());
+    try t.expectEqual(@as(u64, 32 * 1024 * 1024), live_32.l3Bytes());
+    try t.expect(live_32.hasMall());
+
+    registerLiveCache(slot, 2048, 0);
+    const live_0 = liveSpecForGfxTarget(slot, 100300);
+    try t.expectEqual(@as(u64, 2 * 1024 * 1024), live_0.l2Bytes());
+    try t.expectEqual(@as(u64, 0), live_0.l3Bytes());
+    try t.expect(!live_0.hasMall());
+    g_live_cache[slot].store(0, .release);
+}
+
 pub fn defaultCandidateCounts() [OpKind.COUNT][MBucket.COUNT]u8 {
     return @splat(@splat(4));
 }
@@ -510,9 +572,9 @@ pub const LiveAutotuner = struct {
         var bandits: [OpKind.COUNT][MBucket.COUNT]BucketBandit = undefined;
 
         for (0..OpKind.COUNT) |oi| {
-            const op: OpKind = @enumFromInt(oi);
+            const op: OpKind = @fromBackingInt(@intCast(oi));
             for (0..MBucket.COUNT) |bi| {
-                const mb: MBucket = @enumFromInt(bi);
+                const mb: MBucket = @fromBackingInt(@intCast(bi));
                 const cnt: u8 = @intCast(std.math.clamp(counts[oi][bi], 1, MAX_CANDIDATES));
                 counts[oi][bi] = cnt;
                 const def_c = analyticalDefaultCandidate(opts.sku, op, mb) % cnt;
@@ -580,8 +642,8 @@ pub const LiveAutotuner = struct {
     /// Select a pre-compiled variant ID for `(op, m_bucket)`.
     /// `.off` and `.calibrate` (plus converged `.bandit` cells) execute in O(1) with zero locks and zero probes.
     pub fn selectVariant(self: *LiveAutotuner, op: OpKind, m_bucket: MBucket) u8 {
-        const oi = @intFromEnum(op);
-        const bi = @intFromEnum(m_bucket);
+        const oi = @backingInt(op);
+        const bi = @backingInt(m_bucket);
         if (self.mode != .bandit) {
             return self.selected[oi][bi];
         }
@@ -635,8 +697,8 @@ pub const LiveAutotuner = struct {
     /// Record an observed kernel latency sample for online `.bandit` exploration/convergence.
     pub fn recordLatencyNs(self: *LiveAutotuner, op: OpKind, m_bucket: MBucket, cand_id: u8, latency_ns: u64) void {
         if (self.mode != .bandit or latency_ns == 0) return;
-        const oi = @intFromEnum(op);
-        const bi = @intFromEnum(m_bucket);
+        const oi = @backingInt(op);
+        const bi = @backingInt(m_bucket);
         if (cand_id >= self.candidate_counts[oi][bi]) return;
         if (self.locked_flags[oi][bi].load(.acquire)) return;
 
@@ -694,7 +756,7 @@ pub const LiveAutotuner = struct {
     }
 
     pub fn isLocked(self: *const LiveAutotuner, op: OpKind, m_bucket: MBucket) bool {
-        return self.locked_flags[@intFromEnum(op)][@intFromEnum(m_bucket)].load(.acquire);
+        return self.locked_flags[@backingInt(op)][@backingInt(m_bucket)].load(.acquire);
     }
 
     /// Re-open converged bandit buckets when thermal/power cap changes at runtime.
@@ -728,9 +790,9 @@ pub const LiveAutotuner = struct {
         if (self.mode != .calibrate) return;
 
         for (0..OpKind.COUNT) |oi| {
-            const op: OpKind = @enumFromInt(oi);
+            const op: OpKind = @fromBackingInt(@intCast(oi));
             for (0..MBucket.COUNT) |bi| {
-                const mb: MBucket = @enumFromInt(bi);
+                const mb: MBucket = @fromBackingInt(@intCast(bi));
                 const cnt: usize = self.candidate_counts[oi][bi];
                 var best_cand: u8 = self.selected[oi][bi];
                 var best_ns: u64 = 0;
@@ -793,9 +855,9 @@ pub const LiveAutotuner = struct {
 
         var first = true;
         for (0..OpKind.COUNT) |oi| {
-            const op: OpKind = @enumFromInt(oi);
+            const op: OpKind = @fromBackingInt(@intCast(oi));
             for (0..MBucket.COUNT) |bi| {
-                const mb: MBucket = @enumFromInt(bi);
+                const mb: MBucket = @fromBackingInt(@intCast(bi));
                 if (!first) try buf.appendSlice(a, ",\n");
                 first = false;
                 const cell = self.bandits[oi][bi];
@@ -852,8 +914,8 @@ pub const LiveAutotuner = struct {
             const mb_s = jsonStr(eobj, "m_bucket") orelse continue;
             const op = OpKind.parse(op_s) orelse continue;
             const mb = MBucket.parse(mb_s) orelse continue;
-            const oi = @intFromEnum(op);
-            const bi = @intFromEnum(mb);
+            const oi = @backingInt(op);
+            const bi = @backingInt(mb);
 
             const sel_raw = jsonU32(eobj, "selected") orelse continue;
             if (sel_raw >= self.candidate_counts[oi][bi]) continue;
@@ -1146,7 +1208,7 @@ test "calibrate mode probes once, hits JSON cache on reload, and misses on L3 or
         fn probe(ctx: *anyopaque, op: OpKind, mb: MBucket, cand: u8) ?u64 {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.calls += 1;
-            const target: u8 = @intCast((@intFromEnum(op) + @intFromEnum(mb)) % 4);
+            const target: u8 = @intCast((@backingInt(op) + @backingInt(mb)) % 4);
             return if (cand == target) 10_000 else 50_000 + @as(u64, cand) * 1000;
         }
     };

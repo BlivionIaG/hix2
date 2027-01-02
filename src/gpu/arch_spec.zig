@@ -67,6 +67,9 @@ pub const ArchSpec = struct {
         out.live_l3_kb = l3_kb;
         return out;
     }
+    pub fn hasLiveCache(self: ArchSpec) bool {
+        return self.live_l2_kb != null or self.live_l3_kb != null;
+    }
     pub fn vgprBudgetForWaves(self: ArchSpec, min_waves: u32) u32 {
         if (min_waves == 0 or min_waves > self.max_waves_per_simd) return 0;
         const gran = @max(@as(u32, 1), self.vgpr_granule);
@@ -147,6 +150,102 @@ pub fn archIdFromGfxTarget(gfx_target: u32) ArchId {
 
 pub fn specForGfxTarget(gfx_target: u32) ArchSpec {
     return specFor(archIdFromGfxTarget(gfx_target));
+}
+
+pub fn specForGfxTargetLive(gfx_target: u32, l2_kb: u32, l3_kb: u32) ArchSpec {
+    return specForGfxTarget(gfx_target).withLiveCache(l2_kb, l3_kb);
+}
+
+/// Role-typed L2/L3 (MALL) cache hint matching `tools/kir/abi_emit.zig`,
+/// `kernels/hip/common/hix2_kir_mall.h`, and `kernels/metal/common/hix2_metal_common.h`.
+pub const KirCacheHint = enum(u32) {
+    cached = 0,
+    stream_weight = 1,
+    stream_store_nt = 2,
+    cached_coherent = 3,
+
+    pub fn toLegacyUseSlcFlags(self: KirCacheHint, has_mall: bool) u32 {
+        if (!has_mall) return 0;
+        return switch (self) {
+            .stream_weight => 3,
+            .cached, .stream_store_nt, .cached_coherent => 0,
+        };
+    }
+};
+comptime {
+    if (@intFromEnum(KirCacheHint.cached) != 0) @compileError("KirCacheHint.cached");
+    if (@intFromEnum(KirCacheHint.stream_weight) != 1) @compileError("KirCacheHint.stream_weight");
+    if (@intFromEnum(KirCacheHint.stream_store_nt) != 2) @compileError("KirCacheHint.stream_store_nt");
+    if (@intFromEnum(KirCacheHint.cached_coherent) != 3) @compileError("KirCacheHint.cached_coherent");
+}
+
+pub const KirL3BudgetInputs = struct {
+    m_tokens: u32,
+    tile_bm: u32,
+    kv_hot_bytes: u64,
+    state_bytes: u64,
+    act_bytes: u64,
+    step_active_weight_bytes: u64,
+    write_only_scratch_bytes: u64 = 0,
+    bytes_per_prefill_token: u64 = 0,
+};
+
+pub const KirL3Budget = struct {
+    llc_bytes: u64,
+    reserved_hot_bytes: u64,
+    remaining_l3_bytes: u64,
+    weight_hint: KirCacheHint,
+    scratch_hint: KirCacheHint,
+    rast_m: u32,
+    prefill_chunk: u32,
+
+    pub fn hintForWeight(self: KirL3Budget, spec: ArchSpec, tensor_bytes: u64) KirCacheHint {
+        if (tensor_bytes <= spec.l1Bytes() / 2) return .cached;
+        return self.weight_hint;
+    }
+};
+
+/// Whole-step L3/MALL budget planner derived purely from `spec.l3Bytes()` / `spec.l2Bytes()`
+/// (including live KFD/Metal cache probes via `ArchSpec.withLiveCache`).
+pub fn planStepL3Budget(spec: ArchSpec, in: KirL3BudgetInputs) KirL3Budget {
+    const l3_b = spec.l3Bytes();
+    const l2_b = spec.l2Bytes();
+    const llc_bytes: u64 = if (l3_b > 0) l3_b else l2_b;
+    const reserved = in.kv_hot_bytes +| in.state_bytes +| in.act_bytes;
+    const remaining = llc_bytes -| reserved;
+    const single_wave_or_decode = (in.m_tokens <= @max(@as(u32, 1), in.tile_bm));
+    const weights_thrash_llc = (in.step_active_weight_bytes > remaining);
+    const weight_hint: KirCacheHint = if (weights_thrash_llc and (single_wave_or_decode or !spec.hasMall()))
+        if (spec.hasMall() or in.m_tokens <= 1) .stream_weight else .cached
+    else
+        .cached;
+    const scratch_hint: KirCacheHint = if (spec.hasMall() and in.write_only_scratch_bytes > remaining / 2 and in.write_only_scratch_bytes > l2_b)
+        .stream_store_nt
+    else
+        .cached;
+    const rast_m: u32 = if (!spec.hasMall() or l2_b <= 2 * 1024 * 1024)
+        2
+    else if (remaining >= l3_b / 2 and l3_b >= 64 * 1024 * 1024)
+        8
+    else
+        4;
+    const prefill_chunk: u32 = if (in.bytes_per_prefill_token == 0)
+        0
+    else blk: {
+        const usable = @max(l2_b, remaining / 2);
+        const raw = usable / in.bytes_per_prefill_token;
+        const clamped = std.math.clamp(raw, @as(u64, 128), @as(u64, 4096));
+        break :blk @intCast((clamped / 64) * 64);
+    };
+    return .{
+        .llc_bytes = llc_bytes,
+        .reserved_hot_bytes = reserved,
+        .remaining_l3_bytes = remaining,
+        .weight_hint = weight_hint,
+        .scratch_hint = scratch_hint,
+        .rast_m = rast_m,
+        .prefill_chunk = prefill_chunk,
+    };
 }
 
 /// Exact packed byte footprint of an `[rows, cols]` matrix given `bpw_x16 = bpw * 16`

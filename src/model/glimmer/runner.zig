@@ -9,6 +9,7 @@ const p2p_pp = @import("../../hal/p2p_pp.zig");
 const pp_plan = @import("../../sched/pp_plan.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
+const live_autotune = @import("../../gpu/live_autotune.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const kv_pager = @import("../../mem/kv_pager.zig");
@@ -930,7 +931,7 @@ pub const Runner = struct {
         skip_unrot: bool,
         opts: hal.DispatchOpts,
     ) !void {
-        const arch = arch_spec.specForGfxTarget(self.device.gfxTarget(self.dev_idx));
+        const arch = live_autotune.liveSpecForGfxTarget(self.dev_idx, self.device.gfxTarget(self.dev_idx));
         switch (mat) {
             .fq4 => |d| {
                 if (self.k.is_metal) return error.UnsupportedFormatOnMetal;
@@ -1078,7 +1079,7 @@ pub const Runner = struct {
                     } else {
                         const is_bm16 = (m_tokens <= 16);
                         const is_bm64 = (m_tokens > 32);
-                        const gl_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(self.q.dev_idx));
+                        const gl_spec = live_autotune.liveSpecForGfxTarget(self.q.dev_idx, self.device.gfxTarget(self.q.dev_idx));
                         var did_twopass = false;
                         if (self.k.fitq2.has_metal_nax_twopass and m_tokens >= fitq2_twopass.METAL_NAX_MIN_M) {
                             if (self.k.fitq2.forCodeDecodeToI8(fd.code)) |dec_kern| {
@@ -1847,7 +1848,7 @@ pub const Runner = struct {
             args.t32_end[i] = cum_t32;
         }
         if (m_tokens <= 16) {
-            const arch = arch_spec.specForGfxTarget(self.device.gfxTarget(self.dev_idx));
+            const arch = live_autotune.liveSpecForGfxTarget(self.dev_idx, self.device.gfxTarget(self.dev_idx));
             const fq4_bpw_x16: u32 = 64 + 512 / @max(@as(u32, 32), descs[0].group_size);
             const tile_bm: u32 = if (m_tokens <= 8) 8 else 16;
             args.use_slc = if (arch_spec.useSlcForMatrix(arch, m_tokens, tile_bm, sum_n_rows, descs[0].k_cols, fq4_bpw_x16, m_tokens > 1)) 1 else 0;
@@ -1947,7 +1948,7 @@ pub const Runner = struct {
     }
 
     fn computeGlimmerAttnSplits(self: *const Runner, m_tokens: u32, kv_len_hint: u32, is_batched: bool) u32 {
-        const arch = arch_spec.specForGfxTarget(self.device.gfxTarget(self.dev_idx));
+        const arch = live_autotune.liveSpecForGfxTarget(self.dev_idx, self.device.gfxTarget(self.dev_idx));
         const cu_count = prefill_heuristics.cuCount(self.device, self.dev_idx);
         const mc = &self.w.mc;
         const q_heads = self.w.tp.q_heads_loc;

@@ -28,6 +28,7 @@ const step_pipeline = @import("../../sched/step_pipeline.zig");
 const sparse_bypass = @import("../../sched/sparse_bypass.zig");
 const pp_plan = @import("../../sched/pp_plan.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
+const live_autotune = @import("../../gpu/live_autotune.zig");
 const moe_adaptive_skip = @import("../moe_adaptive_skip.zig");
 const hi2_cache_hint = @import("../../gpu/hi2_cache_hint.zig");
 
@@ -588,8 +589,8 @@ fn fitqUseSlc(
     is_moe: bool,
     model_vram_bytes: u64,
 ) u32 {
-    // RDNA1 (gfx1011) has no Infinity Cache / MALL; keep use_slc=0 on FITQ 2.0.
-    if (is_v2 and spec.l3_infinity_cache_mb == 0) return 0;
+    // Respect live probed L3/MALL size (`hasMall()` covers RDNA1 and zero-L3 SKUs).
+    if (is_v2 and !spec.hasMall()) return 0;
     const bpw_x16 = if (is_v2) fitqCodeBpwX16(code) else 64;
     const stream = if (is_moe)
         arch_spec.useSlcForMoe(spec, m_tokens, expert_mod, r_total, k_cols, bpw_x16)
@@ -735,7 +736,7 @@ fn submitGgmlMoeMatmul(
     const k_cols = vh.kCols();
     const g_r: u32 = (r_total + 63) / 64;
     const use_sk4: bool = (k_cols >= 512 and r_total <= 16384);
-    const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+    const spec = live_autotune.liveSpecForGfxTarget(@intCast(rk.dev_idx), self.device.gfxTarget(@intCast(rk.dev_idx)));
     const ggml_slc: u32 = if (if (rids_va != 0)
         arch_spec.useSlcForMoe(spec, pairs / @max(@as(u32, 1), x_src_div), expert_mod, r_total, k_cols, 72)
     else
@@ -922,7 +923,7 @@ fn submitFitqMoeMatmulEx(
         (fd0.k_cols >= 512 and fd0.r_total <= 16384 and g_r >= 4)
     else
         canUseGgmlCtaSk4(m_tokens, fd0.r_total, fd0.k_cols);
-    const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+    const spec = live_autotune.liveSpecForGfxTarget(@intCast(rk.dev_idx), self.device.gfxTarget(@intCast(rk.dev_idx)));
     const gemv_m_tok = if (rids_va != 0) pairs / @max(@as(u32, 1), x_src_div) else pairs;
     const routed_expert_mod = if (rk.w.sh.moe_ep and rk.w.sh.moe_ep_world > 1)
         fitqPackedExpertMod(rk, rk.w.mc.n_routed_experts)
@@ -1559,7 +1560,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
     var any_twopass = false;
     var any_fq2_twopass = false;
     const cu_count = deviceCuCount(self.device, rk.dev_idx);
-    const fq2_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+    const fq2_spec = live_autotune.liveSpecForGfxTarget(@intCast(rk.dev_idx), self.device.gfxTarget(@intCast(rk.dev_idx)));
     const fq2_min_code = fitq2_twopass.minCodeForArch(fq2_spec.has_wmma_i8);
     const SelfT = std.meta.Child(@TypeOf(self));
     const tp_enabled = if (@hasField(SelfT, "twopass_pf_enabled")) self.twopass_pf_enabled else false;
@@ -1689,7 +1690,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
             const kk = rk.k.ggml.forKind(op.vh.ggml_kind);
             if (m_tokens <= 4) {
                 const use_sk4 = canUseGgmlCtaSk4(m_tokens, gd0.r_total, gd0.k_cols);
-                const ggml_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+                const ggml_spec = live_autotune.liveSpecForGfxTarget(@intCast(rk.dev_idx), self.device.gfxTarget(@intCast(rk.dev_idx)));
                 const dv_args = abi.Hix2GgmlGemvA8Args{
                     .x_i8_va = op.x_i8_va,
                     .x_sc_va = op.x_sc_va,
@@ -1873,7 +1874,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
                 (if (m_tokens <= 4) fk.gemv_a8_cta_sk4_m4 else fk.gemv_a8_cta_sk4_m8)
             else
                 null;
-            const fitq_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+            const fitq_spec = live_autotune.liveSpecForGfxTarget(@intCast(rk.dev_idx), self.device.gfxTarget(@intCast(rk.dev_idx)));
             const multi_fk = if (!rk.k.is_metal and is_v2) rk.k.fitq2.forCodeM4Sk4(fd0.code) else fk;
             const sk8_fk = if (!rk.k.is_metal and is_v2) rk.k.fitq2.forCodeM4Sk8(fd0.code) else fk;
             // Silicon-tuned HIP FITQ 2.0 M=2..8 dense dispatch:
@@ -4559,7 +4560,7 @@ pub fn submitRoutedMoeWave(
                 q_pipe,
             );
 
-            const moe_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+            const moe_spec = live_autotune.liveSpecForGfxTarget(@intCast(rk.dev_idx), self.device.gfxTarget(@intCast(rk.dev_idx)));
             const w13_bpw_x16: u32 = if (use_v6_grouped) arch_spec.hi2V6BpwX16(lw.moe.w13.v6_desc0.n_words) else 64;
             const w13_slc: u32 = if (use_v6_grouped)
                 hi2_cache_hint.hi2V6CacheHintBitsWithMode(
@@ -4671,7 +4672,7 @@ pub fn submitRoutedMoeWave(
         } else {
             const v6_hint: u32 = if (is_v6_moe)
                 hi2_cache_hint.hi2V6CacheHintBitsWithMode(
-                    arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx))),
+                    live_autotune.liveSpecForGfxTarget(@intCast(rk.dev_idx), self.device.gfxTarget(@intCast(rk.dev_idx))),
                     m_tokens,
                     m_tokens <= 1,
                     qwen4DlcBypassMode(),
@@ -5041,7 +5042,7 @@ pub fn computeQsaNumSplits(
     const simd_cnt = device.simdCount(dev_idx);
     const cu_count: u32 = if (simd_cnt > 0) @max(@as(u32, 1), simd_cnt / 2) else 72;
     const is_metal = (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET);
-    const spec = arch_spec.specForGfxTarget(device.gfxTarget(dev_idx));
+    const spec = live_autotune.liveSpecForGfxTarget(dev_idx, device.gfxTarget(dev_idx));
     const is_rdna3 = (spec.family == .rdna3 or spec.family == .rdna4);
     const min_items_per_split: u32 = if (is_metal) 16 else if (is_rdna3) 32 else 16;
     const concurrent_heads: u32 = @max(@as(u32, 1), @max(batch_n, 1) * @max(m_tokens, 1) * @max(h_kv, 1));
@@ -7946,7 +7947,7 @@ pub fn submitLayerGdn(
         };
         _ = try submitDenseExSplitK(self, rk, m_tot, H, &gdn_ab_segs, null, q_par);
     } else if (rk.k.dense_gemv_pair != null and m_tot > 0 and m_tot <= 8 and (rk.k.is_metal or m_tot <= 32)) {
-        const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+        const spec = live_autotune.liveSpecForGfxTarget(@intCast(rk.dev_idx), self.device.gfxTarget(@intCast(rk.dev_idx)));
         const use_slc: u32 = if (arch_spec.useSlcForMatrix(spec, m_tot, 1, h_v, H, 256, m_tot > 1)) 1 else 0;
         const PairArgs = extern struct {
             x_va: u64,
@@ -7978,7 +7979,7 @@ pub fn submitLayerGdn(
             try self.device.submitKernelEx(rk.q, rk.k.dense_gemv_pair.?, .{ (h_v + h_v + 1) / 2, m_tot, 1 }, .{ 64, 1, 1 }, 0, std.mem.asBytes(&pair_args), null, q_par);
         }
     } else if (rk.k.dense_gemv_pair != null and !rk.k.is_metal and m_tot > 0 and m_tot <= 32) {
-        const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+        const spec = live_autotune.liveSpecForGfxTarget(@intCast(rk.dev_idx), self.device.gfxTarget(@intCast(rk.dev_idx)));
         const use_slc: u32 = if (arch_spec.useSlcForMatrix(spec, m_tot, 1, h_v, H, 256, m_tot > 1)) 1 else 0;
         const PairArgs = extern struct {
             x_va: u64,
@@ -8078,7 +8079,7 @@ pub fn submitLayerGdn(
         } else {
             conv_vas[0] = rk.slots[items[0].sl.slot_idx].gdn_conv_state[lw.sub_idx].va;
         }
-        const qkv_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+        const qkv_spec = live_autotune.liveSpecForGfxTarget(@intCast(rk.dev_idx), self.device.gfxTarget(@intCast(rk.dev_idx)));
         const qkv_bpw_x16: u32 = arch_spec.hi2V6BpwX16(gw.qkv.v6_desc0.n_words);
         const qkv_conv_args = abi.Hix2V5GemvA8ConvSiluArgs{
             .x_i8_va = rk.scratch.x_i8.va,
@@ -9789,7 +9790,7 @@ pub fn submitLayerQsa(
                     const target_waves: u32 = if (span_i >= 512 and len_i <= self.max_split_toks) 2 else 1;
                     const qsa_rec_bytes: u64 = @intCast(KvPagerMod.headRecordBytes(self.cfg.kv_mode, D));
                     const kv_bytes_per_key: u64 = if (use_sparse_i == 0) 2 * @as(u64, h_kv) * qsa_rec_bytes else 0;
-                    const qsa_arch = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+                    const qsa_arch = live_autotune.liveSpecForGfxTarget(@intCast(rk.dev_idx), self.device.gfxTarget(@intCast(rk.dev_idx)));
                     const n_splits_pf = prefill_heuristics.computeAttnSplitsL3(
                         cu_count,
                         len_i,
@@ -9906,7 +9907,7 @@ pub fn submitLayerQsa(
                 const target_waves: u32 = if (span_i >= 512 and len_i <= self.max_split_toks) 2 else 1;
                 const qsa_rec_bytes: u64 = @intCast(KvPagerMod.headRecordBytes(self.cfg.kv_mode, D));
                 const kv_bytes_per_key: u64 = if (use_sparse_i == 0) 2 * @as(u64, h_kv) * qsa_rec_bytes else 0;
-                const qsa_arch = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+                const qsa_arch = live_autotune.liveSpecForGfxTarget(@intCast(rk.dev_idx), self.device.gfxTarget(@intCast(rk.dev_idx)));
                 const l3_stripe_bytes: u64 = if (use_sparse_i == 0) qsa_arch.l3StripeBytes() else 0;
                 const n_splits = prefill_heuristics.computeAttnSplitsL3(
                     cu_count,
@@ -10754,7 +10755,7 @@ fn trySubmitHybridCpuTailLayer(
                     q_pipe,
                 );
 
-                const cpu_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
+                const cpu_spec = live_autotune.liveSpecForGfxTarget(@intCast(rk.dev_idx), self.device.gfxTarget(@intCast(rk.dev_idx)));
                 const cpu_w13_bpw: u32 = if (is_v6_moe) arch_spec.hi2V6BpwX16(lw.moe.w13.v6_desc0.n_words) else 64;
                 const cpu_w13_hint: u32 = if (is_v6_moe)
                     hi2_cache_hint.hi2V6CacheHintBitsWithMode(cpu_spec, m_tot, arch_spec.useSlcForMoe(cpu_spec, m_tot, cold_n, 2 * inter, H, cpu_w13_bpw), qwen4DlcBypassMode())

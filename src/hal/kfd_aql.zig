@@ -22,6 +22,8 @@ comptime {
 }
 const hal = @import("hal.zig");
 const sdma = @import("sdma.zig");
+const arch_spec = @import("../gpu/arch_spec.zig");
+const live_autotune = @import("../gpu/live_autotune.zig");
 const step_pipeline = @import("../sched/step_pipeline.zig");
 pub const elf_hsaco = @import("elf_hsaco.zig");
 
@@ -1209,6 +1211,8 @@ const TopoGpu = struct {
     lds_size_bytes: u32 = 64 * 1024,
     wave_size: u32 = 32,
     array_count: u32 = 0,
+    live_l2_kb: u32 = 0,
+    live_l3_kb: u32 = 0,
 };
 
 /// True when a KFD GPU node's primary memory bank is unified system GTT rather than
@@ -1297,6 +1301,12 @@ fn discoverRdnaGpus(out: *[16]TopoGpu, arch_filter_gfx: ?u32) usize {
             effectiveApuGttBytes(bank0_bytes, readMemAvailableBytes(&text_buf))
         else
             bank0_bytes;
+        const cu_count_est = @max(@as(u32, 1), simd / @max(@as(u32, 1), simd_per_cu));
+        const live_sku = live_autotune.queryKfdCacheTopologyWithFallback(
+            drm,
+            arch_spec.archIdFromGfxTarget(gfx),
+            cu_count_est,
+        );
 
         if (count < out.len) {
             out[count] = .{
@@ -1314,6 +1324,8 @@ fn discoverRdnaGpus(out: *[16]TopoGpu, arch_filter_gfx: ?u32) usize {
                 .lds_size_bytes = lds_kb * 1024,
                 .wave_size = wave_sz,
                 .array_count = array_count,
+                .live_l2_kb = live_sku.l2_kb,
+                .live_l3_kb = live_sku.l3_kb,
             };
             count += 1;
         }
@@ -1910,6 +1922,7 @@ pub const KfdAql = struct {
         for (gpu_indices, 0..) |gidx, i| {
             if (gidx >= n_found) return error.InvalidGpu;
             const topo = discovered[gidx];
+            live_autotune.registerLiveCache(@intCast(i), topo.live_l2_kb, topo.live_l3_kb);
 
             const drm_path = bufPrintZ(&drm_path_buf, "/dev/dri/renderD{d}", .{topo.drm_render_minor}) catch return error.OpenFailed;
             const drm_rc = linux.open(drm_path.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);

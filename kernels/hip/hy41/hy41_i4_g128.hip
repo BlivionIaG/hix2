@@ -53,7 +53,7 @@ __device__ __forceinline__ float hy41_i4_g128_row_dot_wave(
             const uint32_t wi = (g << 4) + w_in_g;
             if (wi < n_words) {
                 const float sc = hix2_bf16_bits2f(w_scale_row[g]);
-                const uint32_t word = hix2_kir::kir_load_u32_slc(w_packed_row + wi);
+                const uint32_t word = hix2_kir::kir_load_stream_async<uint32_t>(w_packed_row + wi);
                 total = fmaf(hy41_i4_word_dot8(word, x_f16_row, wi << 3), sc, total);
             }
         }
@@ -317,7 +317,7 @@ __device__ __forceinline__ void hy41_i4_g128_grouped_2d(
             const uint32_t gn_w = n0 + tid;
             if (gn_w < n_out) {
                 G_CPTR(uint32_t) wr = w_e + static_cast<uint64_t>(row_off + gn_w) * n_words + (k_base >> 3);
-                const hix2_kir::kir_u32x4 wv = hix2_kir::kir_load_u32x4_slc(reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(wr));
+                const hix2_kir::kir_u32x4 wv = hix2_kir::kir_load_stream_async<hix2_kir::kir_u32x4>(reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(wr));
                 #pragma unroll
                 for (uint32_t ww = 0u; ww < 4u; ++ww) {
                     uint32_t a0, a1, a2, a3;
@@ -842,7 +842,7 @@ __device__ __forceinline__ void hy41_i4_g128_grouped_sdot4_64x64(
 
             uint2 wv = make_uint2(0u, 0u);
             if (gn_w < n_out && wi0 + 1u < n_words) {
-                const hix2_kir::kir_u32x2 tmp = hix2_kir::kir_load_u32x2_slc(
+                const hix2_kir::kir_u32x2 tmp = hix2_kir::kir_load_stream_async<hix2_kir::kir_u32x2>(
                     reinterpret_cast<G_CPTR(hix2_kir::kir_u32x2)>(w_e + static_cast<uint64_t>(row_off + gn_w) * n_words + wi0));
                 wv = make_uint2(tmp[0], tmp[1]);
             }
