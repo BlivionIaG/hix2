@@ -1972,7 +1972,7 @@ pub const Runner = struct {
             .out_f32 = if (out_f32) 1 else 0,
         }};
         const pbuf = dense_gemm.PartialBuf{ .va = rk.scratch.gemm_partial.va, .bytes = rk.scratch.gemm_partial.size };
-        _ = try dense_gemm.submitExWithSplitK(self.device, rk.q, rk.dev_idx, rk.k.dense_gemv, m_tokens, m.cols, &seg, false, pbuf, null, opts);
+        _ = try dense_gemm.submitExWithSplitK(self.device, rk.q, rk.dev_idx, rk.k.dense_gemm, m_tokens, m.cols, &seg, false, pbuf, null, opts);
     }
 
     fn quantizeInputFwhtInto(self: *Runner, rk: *RankState, x_va: u64, out_i8_va: u64, out_sc_va: u64, m_tokens: u32, k_cols: u32, col_off: u32) !void {
@@ -5401,7 +5401,8 @@ pub const Runner = struct {
                         (H >= 512) and (H >= 128) and (H <= 3072) and ((H & 127) == 0);
                     const fuse_sc_fq = !fuse_sc_wr and (attn_fused_to_ffn_quant or self.canFuseWideReadNormFitq2(&self.ranks[0], blk0.moe.?.shared_w1, H, S));
                     if (!seg_replayed) {
-                        if (!attn_fused_to_ffn_quant) for (self.ranks) |*rk| {
+                        if (!attn_fused_to_ffn_quant) {
+                            for (self.ranks) |*rk| {
                             const moe_r = rk.w.blocks[bi].moe.?;
                             if (fuse_sc_wr) {
                                 const wrf = abi.Hix2Mistral5WideReadNormFwhtArgs{
@@ -5458,6 +5459,7 @@ pub const Runner = struct {
                                     .eps = mc0.rms_norm_eps,
                                 };
                                 try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr);
+                            }
                             }
                         }
                         const emit_router_sig = (!use_split_graph and self.ranks[0].w.expert_pager != null);
