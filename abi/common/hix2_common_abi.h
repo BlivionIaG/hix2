@@ -262,6 +262,17 @@ struct Hix2P2pTi8PhaseArgs {
     uint64_t sc_off_b;    /* 16B-aligned offset of fp16 scales inside each slot */
 }; /* 80 bytes */
 
+struct Hix2P2pDualTi8Args {
+    uint64_t p2p_state_va;
+    uint64_t in0_va;      /* RS: shared_out[M, H]; AG_add: local slice shared_out[r*M/4, H] */
+    uint64_t in1_va;      /* RS: latent[M, l_lat]; AG_add: local routed_out[M/4, H] */
+    uint64_t out_va;      /* RS: unused (in-place at in0/in1); AG_add: full out[M, H] */
+    uint32_t n0_elems;    /* M * H (per-rank quarter must be multiple of 2048) */
+    uint32_t n1_elems;    /* RS: M * l_lat (per-rank quarter multiple of 2048, or 0); AG_add: 0 */
+    uint32_t n_blocks;
+    uint32_t pad;
+}; /* 48 bytes */
+
 struct Hix2P2pAllReduceMhcArgs {
     uint64_t p2p_state_va;
     uint64_t in_va;      /* uint16_t[n_elems] local partial delta (f16) */
