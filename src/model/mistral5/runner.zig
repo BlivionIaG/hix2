@@ -2099,18 +2099,20 @@ pub const Runner = struct {
                 .out_f32 = @intFromBool(out_f32),
                 .use_slc = use_slc,
             };
-            const use_sk4_u4 = !is_metal and !use_v2_multi and use_sk4 and m_tokens == 1 and
+            const sk4_u4_kern: ?hal.KernelDesc = if (!is_metal and !use_v2_multi and use_sk4 and m_tokens == 1 and
                 fd.code >= abi.HIX2_FITQ_CODE_FQ2 and fd.code <= abi.HIX2_FITQ_CODE_FQ4 and
-                g_r <= @max(@as(u32, 1), rk.cu_count) * 6 and
-                fk.gemv_a8_cta_sk4_u4 != null;
+                g_r <= @max(@as(u32, 1), rk.cu_count) * 6)
+                rk.k.fitq2.forCodeSk4U4(fd.code)
+            else
+                null;
             const dv_kern = if (use_v2_m4_sk8)
                 sk8_fk.gemv_a8_m4_cta_sk8
             else if (use_v2_m4_sk4)
                 multi_fk.gemv_a8_m4_cta_sk4
             else if (use_v2_multi)
                 (if (m_tokens <= 4) fk.gemv_a8_m4 else fk.gemv_a8_m8)
-            else if (use_sk4_u4)
-                fk.gemv_a8_cta_sk4_u4.?
+            else if (sk4_u4_kern) |uk|
+                uk
             else if (use_sk4)
                 fk.gemv_a8_cta_sk4
             else
