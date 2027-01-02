@@ -9,6 +9,7 @@ const FitqTrace = @import("fitq2_trace.zig");
 const abi = @import("abi");
 const util = @import("util");
 const hal = @import("../../hal/hal.zig");
+const arch_spec = @import("../../gpu/arch_spec.zig");
 const kernel_bundle = @import("../../hal/kernel_bundle.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
@@ -1567,6 +1568,7 @@ pub fn launchMxfpMatmul(
     m_tokens: u32,
     out_va: u64,
 ) !void {
+    const arch = arch_spec.specForGfxTarget(device.gfxTarget(q.dev_idx));
     if (is_mxfp4) {
         const args = abi.Hix2Mxfp4GemmArgs{
             .a_va = a_va,
@@ -1579,7 +1581,7 @@ pub fn launchMxfpMatmul(
             .k_cols = mat.k_cols,
             .ldc = mat.n_rows,
             .out_f32 = 0,
-            .use_slc = 0,
+            .use_slc = @intFromBool(arch_spec.useSlcForMatrix(arch, m_tokens, 8, mat.n_rows, mat.k_cols, 68, m_tokens > 8)),
             .layout_flags = abi.HIX2_MXFP_LAYOUT_N_MAJOR,
             .split_k = 1,
         };
@@ -1611,7 +1613,7 @@ pub fn launchMxfpMatmul(
         .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
         .a_scale_k_groups = 0,
         .out_f32 = 0,
-        .use_slc = 0,
+        .use_slc = @intFromBool(arch_spec.useSlcForMatrix(arch, m_tokens, 8, mat.n_rows, mat.k_cols, 132, m_tokens > 8)),
         .layout_flags = lflags,
     };
     const aligned_nm32 = mat.group_size == 32 and (mat.k_cols & 31) == 0 and (mat.q_va & 15) == 0 and (a_va & 15) == 0;
@@ -1655,6 +1657,7 @@ pub fn launchMxfp8W8a8Sdot4Matmul(
     }
     const lflags: u32 = abi.HIX2_MXFP_LAYOUT_N_MAJOR |
         (if (mat.scale_2d32) abi.HIX2_MXFP_LAYOUT_SCALE_2D32 else 0);
+    const arch = arch_spec.specForGfxTarget(device.gfxTarget(q.dev_idx));
     const args = abi.Hix2Mxfp8GemmArgs{
         .a_va = a_q_va,
         .a_scale_va = a_sc_va,
@@ -1669,7 +1672,7 @@ pub fn launchMxfp8W8a8Sdot4Matmul(
         .scale_mode = abi.HIX2_MXFP_SCALE_UE8M0_32,
         .a_scale_k_groups = mat.k_cols / 32,
         .out_f32 = 0,
-        .use_slc = 0,
+        .use_slc = @intFromBool(arch_spec.useSlcForMatrix(arch, m_tokens, 64, mat.n_rows, mat.k_cols, 132, true)),
         .layout_flags = lflags,
     };
     try device.submitKernelEx(q, k, .{ (mat.n_rows + 127) / 128, (m_tokens + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .flush_doorbell = false });
@@ -3136,6 +3139,10 @@ pub const MtpRuntime = struct {
         const w13_grid: [3]u32 = if (disp.use_16x128) .{ (inter + 127) / 128, disp.max_blocks, 1 } else .{ (inter + 1) / 2, disp.max_blocks, 1 };
         const w2_grid: [3]u32 = if (disp.use_16x128) .{ (h + 127) / 128, disp.max_blocks, 1 } else .{ (h + 1) / 2, disp.max_blocks, 1 };
         const moe_blk: [3]u32 = if (disp.use_16x128) .{ 256, 1, 1 } else .{ 64, 1, 1 };
+        const mtp_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rv.q.dev_idx));
+        const moe_bpw_x16: u32 = if (st_w.experts_is_mxfp4) 68 else 132;
+        const w13_slc: u32 = @intFromBool(arch_spec.useSlcForMoeInBatch(mtp_spec, b, 8, n_experts, inter, h, moe_bpw_x16));
+        const w2_slc: u32 = @intFromBool(arch_spec.useSlcForMoeInBatch(mtp_spec, b, 8, n_experts, h, inter, moe_bpw_x16));
         if (st_w.experts_is_mxfp4) {
             const kd = if (disp.use_16x128) rv.mk.mxfp4_moe_gemm_16x128.? else rv.mk.mxfp4_moe_gemv;
             const w1_moe_args = abi.Hix2Mxfp4MoeArgs{
@@ -3156,7 +3163,7 @@ pub const MtpRuntime = struct {
                 .expert_scales_stride = st_w.w13_scales_stride,
                 .mul_topk_weight = 0,
                 .output_topk = 0,
-                .use_slc = 0,
+                .use_slc = w13_slc,
                 .out_f32 = 0,
             };
             try rv.sub(self.device, kd, w13_grid, moe_blk, w1_moe_args);
@@ -3187,7 +3194,7 @@ pub const MtpRuntime = struct {
                 .expert_scales_stride = st_w.w13_scales_stride,
                 .mul_topk_weight = 0,
                 .output_topk = 0,
-                .use_slc = 0,
+                .use_slc = w13_slc,
                 .a_scale_k_groups = 0,
                 .out_f32 = 0,
                 .pad = 0,
@@ -3231,7 +3238,7 @@ pub const MtpRuntime = struct {
                 .expert_scales_stride = st_w.w2_scales_stride,
                 .mul_topk_weight = 0,
                 .output_topk = 0,
-                .use_slc = 0,
+                .use_slc = w2_slc,
                 .out_f32 = 0,
             };
             try rv.sub(self.device, kd, w2_grid, moe_blk, w2_moe_args);
@@ -3257,7 +3264,7 @@ pub const MtpRuntime = struct {
                 .expert_scales_stride = st_w.w2_scales_stride,
                 .mul_topk_weight = 0,
                 .output_topk = 0,
-                .use_slc = 0,
+                .use_slc = w2_slc,
                 .a_scale_k_groups = 0,
                 .out_f32 = 0,
                 .pad = 0,
@@ -5860,6 +5867,9 @@ test "deepseek41 launchMxfpMatmul prefers 4-wave mxfp8_gemv_m8 on RDNA over 1-wa
             self.gx = grid[0];
             self.bx = block[0];
         }
+        fn gfxTarget(_: *anyopaque, _: u32) u32 {
+            return hal.parseGfxTarget("gfx1030");
+        }
     };
     var cap: Cap = .{};
     const vt: hal.DeviceHAL.VTable = .{
@@ -5886,7 +5896,7 @@ test "deepseek41 launchMxfpMatmul prefers 4-wave mxfp8_gemv_m8 on RDNA over 1-wa
         .allocSignal = undefined,
         .freeSignal = undefined,
         .simdCount = undefined,
-        .gfxTarget = undefined,
+        .gfxTarget = Cap.gfxTarget,
         .beginGraphCapture = undefined,
         .endGraphCapture = undefined,
         .replayGraph = undefined,

@@ -7,6 +7,7 @@ const model_config = @import("../../loader/model_config.zig");
 const fitq = @import("../../loader/fitq_loader_common.zig");
 const prefill_heuristics = @import("../prefill_heuristics.zig");
 const hal = @import("../../hal/hal.zig");
+const arch_spec = @import("../../gpu/arch_spec.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const numa_pool = @import("../../hal/numa_pool.zig");
 const arena_mod = @import("../../mem/arena.zig");
@@ -2114,6 +2115,21 @@ pub const Forward = struct {
             const signal = bank.gate_ready orelse return error.InvalidFitq2ExpertPlacement;
             try device.submitBarrierEx(q, &.{signal}, null, .{ .acquire = .system, .flush_doorbell = false });
         }
+        const spec = arch_spec.specForGfxTarget(device.gfxTarget(q.dev_idx));
+        const gu_bpw_x16 = if (bank.gate_up_codes != 0) fitq.fitqBpwX16(true, @as(u32, 31) - @clz(bank.gate_up_codes)) else 64;
+        const dn_bpw_x16 = if (bank.down_codes != 0) fitq.fitqBpwX16(true, @as(u32, 31) - @clz(bank.down_codes)) else 64;
+        const gu_slc_on = (dispatch != .grouped_prefill) and arch_spec.useSlcForMoeInBatch(spec, tokens, 8, bank.n_experts_local, 2 * inter, hidden, gu_bpw_x16);
+        const dn_slc_on = (dispatch != .grouped_prefill) and arch_spec.useSlcForMoeInBatch(spec, tokens, 8, bank.n_experts_local, hidden, inter, dn_bpw_x16);
+        const gu_use_slc: u32 = switch (dispatch) {
+            .grouped_verify => arch_spec.fitq2MultiUseSlcFlag(spec, gu_slc_on),
+            .routed => @intFromBool(gu_slc_on),
+            .grouped_prefill => 0,
+        };
+        const dn_use_slc: u32 = switch (dispatch) {
+            .grouped_verify => arch_spec.fitq2MultiUseSlcFlag(spec, dn_slc_on),
+            .routed => @intFromBool(dn_slc_on),
+            .grouped_prefill => 0,
+        };
         try self.submitMixedMatmul(device, q, bank.gate_up_codes, hidden, tokens, .{
             .x_i8_va = self.input.activation.va,
             .x_sc_va = self.input.scales.va,
@@ -2126,7 +2142,7 @@ pub const Forward = struct {
             .expert_mod = bank.n_experts_local,
             .x_src_div = top_k,
             .out_f32 = 0,
-            .use_slc = 0,
+            .use_slc = gu_use_slc,
         }, dispatch, opts);
 
         // SwiGLU consumes the down matrix input signs, so acquire its copy here.
@@ -2162,7 +2178,7 @@ pub const Forward = struct {
             .expert_mod = bank.n_experts_local,
             .x_src_div = 1,
             .out_f32 = 0,
-            .use_slc = 0,
+            .use_slc = dn_use_slc,
         }, dispatch, opts);
         if (skip_unrot and bank.down_descs_va != 0 and eids_va != 0) {
             return .{

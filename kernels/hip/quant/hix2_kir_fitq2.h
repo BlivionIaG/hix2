@@ -332,19 +332,36 @@ __device__ __forceinline__ Fitq2V4Dyn fitq2_make_v4_dyn(uint32_t code) {
 
 using fitq2_u32x2 = uint32_t __attribute__((ext_vector_type(2)));
 
+// Async non-temporal load helpers:
+//   - Compile-time UseSlc=true (no branch to merge): bare __builtin_nontemporal_load keeps
+//     slc (slc dlc on RDNA3) and lets LLVM batch back-to-back loads with optimal vmcnt.
+//   - RuntimeSlc=true (runtime branch): direct global_load_* slc inline asm prevents LLVM 23/24
+//     branch merging/elision WITHOUT adding a trailing "+v" barrier that would force
+//     s_waitcnt vmcnt(0) after every single load.
 template <bool UseSlc, bool RuntimeSlc = false>
 __device__ __forceinline__ uint32_t fitq2_load_u32_slc_ex(
     G_CPTR(uint32_t) __restrict__ p, uint32_t use_slc_rt) {
     if constexpr (RuntimeSlc) {
         if (__builtin_expect(use_slc_rt != 0u, 0)) {
-            asm volatile("");
-            uint32_t v = __builtin_nontemporal_load(p);
-            asm volatile("" : "+v"(v));
+#if defined(HIX2_RDNA3)
+            uint32_t v;
+            asm volatile("global_load_b32 %0, %1, off slc dlc" : "=v"(v) : "v"(p));
             return v;
+#elif defined(HIX2_RDNA2)
+            uint32_t v;
+            asm volatile("global_load_dword %0, %1, off slc" : "=v"(v) : "v"(p));
+            return v;
+#else
+            return __builtin_nontemporal_load(p);
+#endif
         }
         return *p;
     } else if constexpr (UseSlc) {
+#if defined(HIX2_RDNA)
         return __builtin_nontemporal_load(p);
+#else
+        return *p;
+#endif
     } else {
         return *p;
     }
@@ -355,16 +372,27 @@ __device__ __forceinline__ uint2 fitq2_load_u2_slc_ex(
     G_CPTR(uint32_t) __restrict__ p, uint32_t use_slc_rt) {
     if constexpr (RuntimeSlc) {
         if (__builtin_expect(use_slc_rt != 0u, 0)) {
+#if defined(HIX2_RDNA3)
+            fitq2_u32x2 v;
+            asm volatile("global_load_b64 %0, %1, off slc dlc" : "=v"(v) : "v"(p));
+            return make_uint2(v[0], v[1]);
+#elif defined(HIX2_RDNA2)
+            fitq2_u32x2 v;
+            asm volatile("global_load_dwordx2 %0, %1, off slc" : "=v"(v) : "v"(p));
+            return make_uint2(v[0], v[1]);
+#else
             const fitq2_u32x2 v = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(fitq2_u32x2)>(p));
-            uint32_t x = v[0];
-            uint32_t y = v[1];
-            asm volatile("" : "+v"(x), "+v"(y));
-            return make_uint2(x, y);
+            return make_uint2(v[0], v[1]);
+#endif
         }
         return *reinterpret_cast<G_CPTR(uint2)>(p);
     } else if constexpr (UseSlc) {
+#if defined(HIX2_RDNA)
         const fitq2_u32x2 v = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(fitq2_u32x2)>(p));
         return make_uint2(v[0], v[1]);
+#else
+        return *reinterpret_cast<G_CPTR(uint2)>(p);
+#endif
     }
     return *reinterpret_cast<G_CPTR(uint2)>(p);
 }
@@ -528,22 +556,22 @@ struct Fitq2LoWords {
     uint32_t coarse1;
     uint32_t fine;
 };
-template <uint32_t SpecCode = kFitq2V4LoId>
+template <uint32_t SpecCode = kFitq2V4LoId, bool UseSlc = false, bool RuntimeSlc = false>
 __device__ __forceinline__ Fitq2LoWords fitq2_next_lo(
-    G_CPTR(uint32_t) tile, uint32_t r, const Fitq2V4Dyn& dyn) {
+    G_CPTR(uint32_t) tile, uint32_t r, const Fitq2V4Dyn& dyn, uint32_t use_slc_rt = 0u) {
     Fitq2LoWords words = {};
     if constexpr (SpecCode == HIX2_FITQ_CODE_FQ3) {
-        words.coarse0 = fitq2_load_u32_slc_ex<false, false>(tile + r, 0u);
-        if (r < 8u) words.fine = fitq2_load_u32_slc_ex<false, false>(tile + 16u + r, 0u);
+        words.coarse0 = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile + r, use_slc_rt);
+        if (r < 8u) words.fine = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile + 16u + r, use_slc_rt);
     } else if constexpr (SpecCode == HIX2_FITQ_CODE_FQ4) {
-        words.coarse0 = fitq2_load_u32_slc_ex<false, false>(tile + r, 0u);
-        words.fine = fitq2_load_u32_slc_ex<false, false>(tile + 16u + r, 0u);
+        words.coarse0 = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile + r, use_slc_rt);
+        words.fine = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile + 16u + r, use_slc_rt);
     } else {
         const uint32_t wc = dyn.wc();
-        if (r < wc) words.coarse0 = fitq2_load_u32_slc_ex<false, false>(tile + r, 0u);
-        if (r + 16u < wc) words.coarse1 = fitq2_load_u32_slc_ex<false, false>(tile + 16u + r, 0u);
+        if (r < wc) words.coarse0 = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile + r, use_slc_rt);
+        if (r + 16u < wc) words.coarse1 = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile + 16u + r, use_slc_rt);
         if (dyn.fbits() == 2u || (dyn.fbits() == 1u && r < 8u))
-            words.fine = fitq2_load_u32_slc_ex<false, false>(tile + wc + r, 0u);
+            words.fine = fitq2_load_u32_slc_ex<UseSlc, RuntimeSlc>(tile + wc + r, use_slc_rt);
     }
     return words;
 }
