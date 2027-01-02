@@ -17,6 +17,7 @@ pub const lint_sched = @import("lint_sched.zig");
 pub const gen_harness = @import("gen_harness.zig");
 pub const sim_mega = @import("sim_mega.zig");
 pub const probe_hw = @import("probe_hw.zig");
+pub const bench_l3 = @import("bench_l3.zig");
 pub const vulkan_bundle = @import("ir/vulkan_bundle.zig");
 
 fn writeJsonStr(w: anytype, s: []const u8) !void {
@@ -57,6 +58,7 @@ fn printUsage(w: anytype) !void {
         \\  sim-mega      Pure-host Zig reference VM stepping Hix2MegaTapeOp tapes to bisect megakernel bugs by phase index
         \\  probe-hw      Probe Linux KFD/DRM/PCIe/IOMMU/ACS/P2PDMA/ACP topology, kernel config, and hardware probe .hsaco metadata
         \\  probe-lds     Analyze LDS bank-conflict wayness, minimal padding, row stride, and CU residency for RDNA tiles
+        \\  bench-l3      Plan, emit, or evaluate the coupled <10s L3/MALL residency probe (0.25x L3 warm -> stream -> reread)
         \\
     );
 }
@@ -282,6 +284,8 @@ fn cmdCheckIsa(
     var min_waves: ?u32 = null;
     var expected_waves: ?u32 = null;
     var max_occ_delta: ?i32 = null;
+    var cache_role: verify_isa.KernelCacheRole = .unspecified;
+    var max_vmcnt0_per_slc: f64 = 1.0;
     var report_vopd = false;
     var json_mode = false;
 
@@ -323,12 +327,21 @@ fn cmdCheckIsa(
         } else if (std.mem.eql(u8, arg, "--max-occupancy-delta")) {
             const v = try nextArgVal(it, arg, err_w);
             max_occ_delta = std.fmt.parseInt(i32, v, 10) catch return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--cache-role")) {
+            const v = try nextArgVal(it, arg, err_w);
+            cache_role = verify_isa.KernelCacheRole.parse(v) orelse {
+                try err_w.print("Invalid --cache-role '{s}' (expected weight_stream|kv_attn|epilogue)\n", .{v});
+                return 2;
+            };
+        } else if (std.mem.eql(u8, arg, "--max-vmcnt0-per-slc")) {
+            const v = try nextArgVal(it, arg, err_w);
+            max_vmcnt0_per_slc = std.fmt.parseFloat(f64, v) catch return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--report-vopd")) {
             report_vopd = true;
         } else if (std.mem.eql(u8, arg, "--json")) {
             json_mode = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try out.writeAll("Usage: kir check-isa --hsaco <path> --kernel <name> --max-vgprs <n> [--max-sgprs <n>] [--mcpu <arch>] [--llvm-bin <dir> | --disasm <path>] [--require-insn <pat>] [--forbid-insn <pat>] [--threads-per-wg <n>] [--min-waves-per-simd <n>] [--expected-waves-per-simd <n>] [--max-occupancy-delta <n>] [--report-vopd] [--json]\n");
+            try out.writeAll("Usage: kir check-isa --hsaco <path> --kernel <name> --max-vgprs <n> [--max-sgprs <n>] [--mcpu <arch>] [--llvm-bin <dir> | --disasm <path>] [--require-insn <pat>] [--forbid-insn <pat>] [--cache-role <weight_stream|kv_attn|epilogue>] [--max-vmcnt0-per-slc <ratio>] [--threads-per-wg <n>] [--min-waves-per-simd <n>] [--expected-waves-per-simd <n>] [--max-occupancy-delta <n>] [--report-vopd] [--json]\n");
             return 0;
         } else {
             try err_w.print("Unknown check-isa flag: {s}\n", .{arg});
@@ -390,14 +403,28 @@ fn cmdCheckIsa(
     });
     defer report.deinit(allocator);
 
-    if (json_mode) {
-        try writeAuditReportJson(out, report);
-        return if (report.passed) 0 else 1;
+    var role_failed = false;
+    var role_report_opt: ?verify_isa.CacheRoleIsaReport = null;
+    defer if (role_report_opt) |*rr| rr.deinit(allocator);
+    if (cache_role != .unspecified) {
+        const rr = try verify_isa.checkCacheRoleIsaContract(allocator, mcpu, k_dis, cache_role, max_vmcnt0_per_slc);
+        role_failed = !rr.passed;
+        role_report_opt = rr;
     }
 
-    if (!report.passed) {
+    if (json_mode) {
+        try writeAuditReportJson(out, report);
+        return if (report.passed and !role_failed) 0 else 1;
+    }
+
+    if (!report.passed or role_failed) {
         for (report.errors) |e| {
             try err_w.print("[ISA-AUDIT FAIL] {s}\n", .{e});
+        }
+        if (role_report_opt) |rr| {
+            for (rr.errors) |e| {
+                try err_w.print("[CACHE-ROLE FAIL] {s}\n", .{e});
+            }
         }
         return 1;
     }
@@ -748,18 +775,51 @@ fn cmdVerifyGraph(
 ) !u8 {
     var root: []const u8 = ".";
     var json_mode = false;
+    var audit_fences_opt: ?[]const u8 = null;
     while (it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--root")) {
             root = try nextArgVal(it, arg, err_w);
+        } else if (std.mem.eql(u8, arg, "--audit-fences")) {
+            audit_fences_opt = try nextArgVal(it, arg, err_w);
         } else if (std.mem.eql(u8, arg, "--json")) {
             json_mode = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try out.writeAll("Usage: kir verify-graph [--root <dir>] [--json]\n");
+            try out.writeAll("Usage: kir verify-graph [--root <dir>] [--audit-fences <file>] [--json]\n");
             return 0;
         } else {
             try err_w.print("Unknown verify-graph flag: {s}\n", .{arg});
             return 2;
         }
+    }
+
+    if (audit_fences_opt) |fence_path| {
+        const src = try std.Io.Dir.cwd().readFileAlloc(io, fence_path, allocator, .limited(8 * 1024 * 1024));
+        defer allocator.free(src);
+        var fa = try graph_contract.auditGraphFenceScopes(allocator, fence_path, src);
+        defer fa.deinit(allocator);
+        if (json_mode) {
+            try out.print(
+                "{{\"passed\":{s},\"path\":",
+                .{if (fa.passed) "true" else "false"},
+            );
+            try writeJsonStr(out, fa.path);
+            try out.print(
+                ",\"total_system_fences\":{d},\"tagged_boundary_fences\":{d},\"violations\":{d}}}\n",
+                .{ fa.total_system_fences, fa.tagged_boundary_fences, fa.violations.len },
+            );
+        } else {
+            for (fa.violations) |v| {
+                try err_w.print("[FENCE-FAIL] {s}:{d}: untagged intra-rank .system fence: {s}\n", .{ fa.path, v.line_no, v.snippet });
+            }
+            try out.print("kir verify-graph --audit-fences {s}: {d} system ({d} tagged, {d} violations) ({s})\n", .{
+                fa.path,
+                fa.total_system_fences,
+                fa.tagged_boundary_fences,
+                fa.violations.len,
+                if (fa.passed) "PASS" else "FAIL",
+            });
+        }
+        return if (fa.passed) 0 else 1;
     }
 
     var report = try graph_contract.verifyRepo(allocator, io, root);
@@ -848,6 +908,8 @@ pub fn main(init: std.process.Init) !u8 {
         return probe_hw.runCli(allocator, io, &arg_it, out, err_w);
     } else if (std.mem.eql(u8, sub, "probe-lds")) {
         return probe_hw.runLdsCli(&arg_it, out, err_w);
+    } else if (std.mem.eql(u8, sub, "bench-l3")) {
+        return bench_l3.runCli(allocator, io, &arg_it, out, err_w);
     } else {
         try err_w.print("Unknown subcommand: {s}\n", .{sub});
         try printUsage(err_w);

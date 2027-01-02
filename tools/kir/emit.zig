@@ -4,6 +4,7 @@
 const std = @import("std");
 const targets = @import("targets.zig");
 const planner = @import("planner.zig");
+const abi_emit = @import("abi_emit.zig");
 
 pub const DENSE_GEMM_PROBLEMS = [_]planner.TileProblem{
     .{ .name = "hix2_dense_gemm_128x128", .bm = 128, .bn = 128, .bk = 32, .tm = 8, .tn = 16, .nbuf = 2, .pad = 0, .swizzle = true, .b_rot = 1, .srp_override = 0, .rast_m = 8, .split_k = false },
@@ -243,6 +244,8 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    l1_kb: u32,
         \\    l2_mb: u32,
         \\    l3_infinity_cache_mb: u32,
+        \\    live_l2_kb: ?u32 = null,
+        \\    live_l3_kb: ?u32 = null,
         \\    cache_line_bytes: u32,
         \\    has_dot4_i8: bool,
         \\    has_dot8_i4: bool,
@@ -255,9 +258,22 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    vcn: VcnSpec,
         \\
         \\    pub fn l1Bytes(self: ArchSpec) u64 { return @as(u64, self.l1_kb) * 1024; }
-        \\    pub fn l2Bytes(self: ArchSpec) u64 { return @as(u64, self.l2_mb) * 1024 * 1024; }
-        \\    pub fn l3Bytes(self: ArchSpec) u64 { return @as(u64, self.l3_infinity_cache_mb) * 1024 * 1024; }
+        \\    pub fn l2Bytes(self: ArchSpec) u64 {
+        \\        if (self.live_l2_kb) |kb| return @as(u64, kb) * 1024;
+        \\        return @as(u64, self.l2_mb) * 1024 * 1024;
+        \\    }
+        \\    pub fn l3Bytes(self: ArchSpec) u64 {
+        \\        if (self.live_l3_kb) |kb| return @as(u64, kb) * 1024;
+        \\        return @as(u64, self.l3_infinity_cache_mb) * 1024 * 1024;
+        \\    }
         \\    pub fn l3StripeBytes(self: ArchSpec) u64 { return self.l3Bytes(); }
+        \\    /// Overrides L2/L3 sizes from live KFD/Metal cache probes (`src/gpu/live_autotune.zig`).
+        \\    pub fn withLiveCache(self: ArchSpec, l2_kb: u32, l3_kb: u32) ArchSpec {
+        \\        var out = self;
+        \\        out.live_l2_kb = if (l2_kb > 0) l2_kb else null;
+        \\        out.live_l3_kb = l3_kb;
+        \\        return out;
+        \\    }
         \\    pub fn vgprBudgetForWaves(self: ArchSpec, min_waves: u32) u32 {
         \\        if (min_waves == 0 or min_waves > self.max_waves_per_simd) return 0;
         \\        const gran = @max(@as(u32, 1), self.vgpr_granule);
@@ -266,7 +282,7 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\        return @min(raw, hw_max);
         \\    }
         \\    pub fn defaultMaxVgprs(self: ArchSpec) u32 { return self.vgprBudgetForWaves(8); }
-        \\    pub fn hasMall(self: ArchSpec) bool { return self.l3_infinity_cache_mb > 0; }
+        \\    pub fn hasMall(self: ArchSpec) bool { return self.l3Bytes() > 0; }
         \\    pub fn supportsPortableSdot4(self: ArchSpec) bool { return self.wave_size == 32 and self.has_dot4_i8; }
         \\    pub fn supportsPortableFdot2(self: ArchSpec) bool { return self.wave_size == 32 and self.has_dot2_f16; }
         \\    pub fn llcThresholdBytes(self: ArchSpec) u64 {
@@ -3394,4 +3410,154 @@ pub fn writeOrCheck(
     }
 
     return drifts.toOwnedSlice(allocator);
+}
+
+pub const KirStepCacheHint = abi_emit.KirCacheHint;
+
+pub const KirL3BudgetInputs = struct {
+    m_tokens: u32,
+    tile_bm: u32,
+    kv_hot_bytes: u64,
+    state_bytes: u64,
+    act_bytes: u64,
+    step_active_weight_bytes: u64,
+    write_only_scratch_bytes: u64 = 0,
+    bytes_per_prefill_token: u64 = 0,
+};
+
+pub const KirL3Budget = struct {
+    llc_bytes: u64,
+    reserved_hot_bytes: u64,
+    remaining_l3_bytes: u64,
+    weight_hint: KirStepCacheHint,
+    scratch_hint: KirStepCacheHint,
+    rast_m: u32,
+    prefill_chunk: u32,
+
+    /// Classifies a specific tensor inside this step: tiny tensors (`<= l1Bytes() / 2`)
+    /// stay `.cached` even when the whole step streams weights.
+    pub fn hintForWeight(self: KirL3Budget, spec: targets.TargetSpec, tensor_bytes: u64) KirStepCacheHint {
+        if (tensor_bytes <= spec.l1Bytes() / 2) return .cached;
+        return self.weight_hint;
+    }
+};
+
+/// Whole-step L3/MALL budget planner derived purely from `spec.l3Bytes()` / `spec.l2Bytes()`
+/// (including live KFD-probed sizes via `TargetSpec.withLiveCache`).
+/// Reserves `kv_hot_bytes + state_bytes + act_bytes` first, then marks streaming weights
+/// `.stream_weight` whenever `step_active_weight_bytes > remaining_l3` (including `m = 2..8`
+/// decode/verify/batch when `m_tokens <= tile_bm`).
+pub fn planStepL3Budget(spec: targets.TargetSpec, in: KirL3BudgetInputs) KirL3Budget {
+    const l3_b = spec.l3Bytes();
+    const l2_b = spec.l2Bytes();
+    const llc_bytes: u64 = if (l3_b > 0) l3_b else l2_b;
+    const reserved = in.kv_hot_bytes +| in.state_bytes +| in.act_bytes;
+    const remaining = llc_bytes -| reserved;
+
+    const single_wave_or_decode = (in.m_tokens <= @max(@as(u32, 1), in.tile_bm));
+    const weights_thrash_llc = (in.step_active_weight_bytes > remaining);
+    const weight_hint: KirStepCacheHint = if (weights_thrash_llc and (single_wave_or_decode or !spec.hasMall()))
+        if (spec.hasMall() or in.m_tokens <= 1) .stream_weight else .cached
+    else
+        .cached;
+
+    const scratch_hint: KirStepCacheHint = if (spec.hasMall() and in.write_only_scratch_bytes > remaining / 2 and in.write_only_scratch_bytes > l2_b)
+        .stream_store_nt
+    else
+        .cached;
+
+    // Derive L3-swizzled rasterization width and prefill chunk size from remaining L3/L2.
+    const rast_m: u32 = if (!spec.hasMall() or l2_b <= 2 * 1024 * 1024)
+        2
+    else if (remaining >= l3_b / 2 and l3_b >= 64 * 1024 * 1024)
+        8
+    else
+        4;
+
+    const prefill_chunk: u32 = if (in.bytes_per_prefill_token == 0)
+        0
+    else blk: {
+        const usable = @max(l2_b, remaining / 2);
+        const raw = usable / in.bytes_per_prefill_token;
+        const clamped = std.math.clamp(raw, @as(u64, 128), @as(u64, 4096));
+        break :blk @intCast((clamped / 64) * 64);
+    };
+
+    return .{
+        .llc_bytes = llc_bytes,
+        .reserved_hot_bytes = reserved,
+        .remaining_l3_bytes = remaining,
+        .weight_hint = weight_hint,
+        .scratch_hint = scratch_hint,
+        .rast_m = rast_m,
+        .prefill_chunk = prefill_chunk,
+    };
+}
+
+test "KirL3Budget and TargetSpec.withLiveCache handle 0/32/96/128 MiB SKUs dynamically" {
+    const t = std.testing;
+    const base_r2 = targets.specFor(.gfx1030);
+    const no_l3 = base_r2.withLiveCache(4096, 0);
+    const l3_32 = base_r2.withLiveCache(4096, 32768);
+    const l3_128 = base_r2.withLiveCache(4096, 131072);
+    const l3_96 = targets.specFor(.gfx1100).withLiveCache(8192, 98304);
+
+    try t.expect(!no_l3.hasMall());
+    try t.expectEqual(@as(u64, 4 * 1024 * 1024), no_l3.l2Bytes());
+    try t.expectEqual(@as(u64, 0), no_l3.l3Bytes());
+    try t.expect(l3_32.hasMall());
+    try t.expectEqual(@as(u64, 32 * 1024 * 1024), l3_32.l3Bytes());
+    try t.expectEqual(@as(u64, 128 * 1024 * 1024), l3_128.l3Bytes());
+    try t.expectEqual(@as(u64, 8 * 1024 * 1024), l3_96.l2Bytes());
+    try t.expectEqual(@as(u64, 96 * 1024 * 1024), l3_96.l3Bytes());
+
+    // Mistral-5/DSv4.1 m=4 verify streams weights even when individual experts are small,
+    // pins tiny <= L1/2 vectors cached, and keeps large-M prefill (m=64 > tile_bm=8) cached.
+    const verify_128 = planStepL3Budget(l3_128, .{
+        .m_tokens = 4,
+        .tile_bm = 8,
+        .kv_hot_bytes = 48 * 1024 * 1024,
+        .state_bytes = 8 * 1024 * 1024,
+        .act_bytes = 4 * 1024 * 1024,
+        .step_active_weight_bytes = 925 * 1024 * 1024,
+        .write_only_scratch_bytes = 64 * 1024 * 1024,
+        .bytes_per_prefill_token = 32 * 1024,
+    });
+    try t.expectEqual(@as(u64, 68 * 1024 * 1024), verify_128.remaining_l3_bytes);
+    try t.expectEqual(KirStepCacheHint.stream_weight, verify_128.weight_hint);
+    try t.expectEqual(KirStepCacheHint.stream_store_nt, verify_128.scratch_hint);
+    try t.expectEqual(KirStepCacheHint.cached, verify_128.hintForWeight(l3_128, 16 * 1024));
+    try t.expectEqual(KirStepCacheHint.stream_weight, verify_128.hintForWeight(l3_128, 2 * 1024 * 1024));
+    try t.expectEqual(@as(u32, 8), verify_128.rast_m);
+    try t.expect(verify_128.prefill_chunk >= 128 and verify_128.prefill_chunk <= 4096);
+
+    const prefill_128 = planStepL3Budget(l3_128, .{
+        .m_tokens = 64,
+        .tile_bm = 8,
+        .kv_hot_bytes = 48 * 1024 * 1024,
+        .state_bytes = 8 * 1024 * 1024,
+        .act_bytes = 16 * 1024 * 1024,
+        .step_active_weight_bytes = 925 * 1024 * 1024,
+    });
+    try t.expectEqual(KirStepCacheHint.cached, prefill_128.weight_hint);
+
+    // 32 MiB SKU flips to .stream_weight for a 40 MiB step where 128 MiB SKU stays .cached.
+    const small_step_32 = planStepL3Budget(l3_32, .{
+        .m_tokens = 1,
+        .tile_bm = 8,
+        .kv_hot_bytes = 8 * 1024 * 1024,
+        .state_bytes = 2 * 1024 * 1024,
+        .act_bytes = 1 * 1024 * 1024,
+        .step_active_weight_bytes = 40 * 1024 * 1024,
+    });
+    const small_step_128 = planStepL3Budget(l3_128, .{
+        .m_tokens = 1,
+        .tile_bm = 8,
+        .kv_hot_bytes = 8 * 1024 * 1024,
+        .state_bytes = 2 * 1024 * 1024,
+        .act_bytes = 1 * 1024 * 1024,
+        .step_active_weight_bytes = 40 * 1024 * 1024,
+    });
+    try t.expectEqual(KirStepCacheHint.stream_weight, small_step_32.weight_hint);
+    try t.expectEqual(KirStepCacheHint.cached, small_step_128.weight_hint);
 }

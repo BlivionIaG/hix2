@@ -70,6 +70,8 @@ pub const TargetSpec = struct {
     l1_kb: u32,
     l2_mb: u32,
     l3_infinity_cache_mb: u32,
+    live_l2_kb: ?u32 = null,
+    live_l3_kb: ?u32 = null,
     cache_line_bytes: u32,
     has_dot4_i8: bool,
     has_dot8_i4: bool,
@@ -102,7 +104,16 @@ pub const TargetSpec = struct {
     }
 
     pub fn hasMall(self: TargetSpec) bool {
-        return self.l3_infinity_cache_mb > 0;
+        return self.l3Bytes() > 0;
+    }
+
+    /// Overrides L2/L3 sizes from live KFD/Metal cache probes (`src/gpu/live_autotune.zig`).
+    /// Pass `l3_kb == 0` for non-MALL SKUs sharing the same `gfx_target_version`.
+    pub fn withLiveCache(self: TargetSpec, l2_kb: u32, l3_kb: u32) TargetSpec {
+        var out = self;
+        out.live_l2_kb = if (l2_kb > 0) l2_kb else null;
+        out.live_l3_kb = l3_kb;
+        return out;
     }
 
     pub fn supportsPortableSdot4(self: TargetSpec) bool {
@@ -118,10 +129,12 @@ pub const TargetSpec = struct {
     }
 
     pub fn l2Bytes(self: TargetSpec) u64 {
+        if (self.live_l2_kb) |kb| return @as(u64, kb) * 1024;
         return @as(u64, self.l2_mb) * 1024 * 1024;
     }
 
     pub fn l3Bytes(self: TargetSpec) u64 {
+        if (self.live_l3_kb) |kb| return @as(u64, kb) * 1024;
         return @as(u64, self.l3_infinity_cache_mb) * 1024 * 1024;
     }
 

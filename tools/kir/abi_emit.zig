@@ -18,6 +18,81 @@ pub const EmitTarget = enum {
     all,
 };
 
+/// Role-typed L2/L3 (MALL) cache hint shared verbatim across Zig, HIP, and Metal.
+/// Replaces raw `use_slc: u32 = 0` defaults and ad-hoc bitmask checks (`& 1u` vs `& 2u`).
+pub const KirCacheHint = enum(u32) {
+    /// Keep resident in L1/L2/L3 (KV cache, attention Q/K/V, activations, hot state, tiny biases).
+    cached = 0,
+    /// Streaming read-once weight load (async `slc` on RDNA2, `slc dlc` on RDNA3/4).
+    stream_weight = 1,
+    /// Write-only streaming scratch store (non-temporal evict-first store).
+    stream_store_nt = 2,
+    /// Coherent cross-WG / P2P / host-visible load (`glc dlc` + explicit wait).
+    cached_coherent = 3,
+
+    /// Converts role-typed hint to legacy `use_slc` bitmask (`bit 0 | bit 1`) for kernels
+    /// awaiting full migration. Always returns `0` when `has_mall` is false.
+    pub fn toLegacyUseSlcFlags(self: KirCacheHint, has_mall: bool) u32 {
+        if (!has_mall) return 0;
+        return switch (self) {
+            .stream_weight => 3,
+            .cached, .stream_store_nt, .cached_coherent => 0,
+        };
+    }
+};
+
+/// Emits identical `KirCacheHint` definitions for C/HIP, Metal MSL, or Zig.
+pub fn emitCacheHintDefs(w: anytype, target: EmitTarget) !void {
+    switch (target) {
+        .c => try w.writeAll(
+            \\enum class KirCacheHint : uint32_t {
+            \\    Cached = 0u,
+            \\    StreamWeight = 1u,
+            \\    StreamStoreNt = 2u,
+            \\    CachedCoherent = 3u,
+            \\};
+            \\static_assert(static_cast<uint32_t>(KirCacheHint::Cached) == 0u, "KirCacheHint::Cached");
+            \\static_assert(static_cast<uint32_t>(KirCacheHint::StreamWeight) == 1u, "KirCacheHint::StreamWeight");
+            \\static_assert(static_cast<uint32_t>(KirCacheHint::StreamStoreNt) == 2u, "KirCacheHint::StreamStoreNt");
+            \\static_assert(static_cast<uint32_t>(KirCacheHint::CachedCoherent) == 3u, "KirCacheHint::CachedCoherent");
+            \\
+        ),
+        .metal => try w.writeAll(
+            \\enum class KirCacheHint : uint32_t {
+            \\    Cached = 0u,
+            \\    StreamWeight = 1u,
+            \\    StreamStoreNt = 2u,
+            \\    CachedCoherent = 3u,
+            \\};
+            \\static_assert(static_cast<uint32_t>(KirCacheHint::Cached) == 0u, "KirCacheHint::Cached");
+            \\static_assert(static_cast<uint32_t>(KirCacheHint::StreamWeight) == 1u, "KirCacheHint::StreamWeight");
+            \\static_assert(static_cast<uint32_t>(KirCacheHint::StreamStoreNt) == 2u, "KirCacheHint::StreamStoreNt");
+            \\static_assert(static_cast<uint32_t>(KirCacheHint::CachedCoherent) == 3u, "KirCacheHint::CachedCoherent");
+            \\
+        ),
+        .zig => try w.writeAll(
+            \\pub const KirCacheHint = enum(u32) {
+            \\    cached = 0,
+            \\    stream_weight = 1,
+            \\    stream_store_nt = 2,
+            \\    cached_coherent = 3,
+            \\};
+            \\comptime {
+            \\    if (@intFromEnum(KirCacheHint.cached) != 0) @compileError("KirCacheHint.cached");
+            \\    if (@intFromEnum(KirCacheHint.stream_weight) != 1) @compileError("KirCacheHint.stream_weight");
+            \\    if (@intFromEnum(KirCacheHint.stream_store_nt) != 2) @compileError("KirCacheHint.stream_store_nt");
+            \\    if (@intFromEnum(KirCacheHint.cached_coherent) != 3) @compileError("KirCacheHint.cached_coherent");
+            \\}
+            \\
+        ),
+        .all => {
+            try emitCacheHintDefs(w, .c);
+            try emitCacheHintDefs(w, .metal);
+            try emitCacheHintDefs(w, .zig);
+        },
+    }
+}
+
 pub const DriftKind = enum {
     missing,
     mismatch,
@@ -1303,4 +1378,25 @@ test "emitted C header passes C++17 static_assert syntax check and Metal 4.0 MSL
         error.FileNotFound => {},
         else => return err,
     }
+}
+
+test "KirCacheHint emits identical C/HIP, Metal, and Zig enums and maps legacy flags" {
+    const t = std.testing;
+    var aw_c: std.Io.Writer.Allocating = .init(t.allocator);
+    defer aw_c.deinit();
+    try emitCacheHintDefs(&aw_c.writer, .c);
+    var aw_m: std.Io.Writer.Allocating = .init(t.allocator);
+    defer aw_m.deinit();
+    try emitCacheHintDefs(&aw_m.writer, .metal);
+    var aw_z: std.Io.Writer.Allocating = .init(t.allocator);
+    defer aw_z.deinit();
+    try emitCacheHintDefs(&aw_z.writer, .zig);
+
+    try t.expectEqualStrings(aw_c.written(), aw_m.written());
+    try t.expect(std.mem.indexOf(u8, aw_c.written(), "StreamWeight = 1u") != null);
+    try t.expect(std.mem.indexOf(u8, aw_z.written(), "stream_weight = 1") != null);
+    try t.expectEqual(@as(u32, 3), KirCacheHint.stream_weight.toLegacyUseSlcFlags(true));
+    try t.expectEqual(@as(u32, 0), KirCacheHint.stream_weight.toLegacyUseSlcFlags(false));
+    try t.expectEqual(@as(u32, 0), KirCacheHint.cached.toLegacyUseSlcFlags(true));
+    try t.expectEqual(@as(u32, 0), KirCacheHint.cached_coherent.toLegacyUseSlcFlags(true));
 }

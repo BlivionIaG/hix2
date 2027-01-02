@@ -15,7 +15,153 @@ pub const NT_AMDGPU_METADATA: u32 = 32;
 
 pub const DEFAULT_FORBID_INSNS = planner.DEFAULT_FORBID_INSNS;
 pub const MALL_LOAD_SLC_PATTERN = "global_load_.*slc";
+pub const MALL_LOAD_SLC_DLC_PATTERN = "global_load_.*slc.*dlc";
 pub const MALL_STORE_SLC_PATTERN = "global_store_.*slc";
+pub const MALL_LOAD_DLC_PATTERN = "global_load_.*dlc";
+
+/// Cache-role contract tag for `kir check-isa --cache-role <role>`.
+pub const KernelCacheRole = enum {
+    unspecified,
+    weight_stream,
+    kv_attn,
+    epilogue,
+
+    pub fn parse(raw: []const u8) ?KernelCacheRole {
+        if (std.mem.eql(u8, raw, "weight_stream")) return .weight_stream;
+        if (std.mem.eql(u8, raw, "kv_attn")) return .kv_attn;
+        if (std.mem.eql(u8, raw, "epilogue")) return .epilogue;
+        return null;
+    }
+};
+
+pub const CacheRoleIsaReport = struct {
+    role: KernelCacheRole,
+    slc_load_count: u32,
+    dlc_load_count: u32,
+    store_slc_count: u32,
+    vmcnt0_count: u32,
+    vmcnt0_per_slc: f64,
+    passed: bool,
+    errors: [][]u8,
+
+    pub fn deinit(self: *CacheRoleIsaReport, allocator: std.mem.Allocator) void {
+        for (self.errors) |e| allocator.free(e);
+        allocator.free(self.errors);
+    }
+};
+
+fn countDisasmPattern(k_dis: []const u8, pattern: []const u8) u32 {
+    var count: u32 = 0;
+    var lines = std.mem.splitScalar(u8, k_dis, '\n');
+    while (lines.next()) |line| {
+        if (matchDisasmPattern(line, pattern)) count += 1;
+    }
+    return count;
+}
+
+fn isRdna3Or4Mcpu(mcpu: []const u8) bool {
+    return std.mem.startsWith(u8, mcpu, "gfx11") or std.mem.startsWith(u8, mcpu, "gfx12");
+}
+
+fn hasMallForMcpu(mcpu: []const u8) bool {
+    inline for (std.enums.values(targets.ArchId)) |id| {
+        if (std.mem.eql(u8, mcpu, id.name())) {
+            return targets.specFor(id).hasMall();
+        }
+    }
+    return !std.mem.startsWith(u8, mcpu, "gfx101");
+}
+
+/// Enforces `kir check-isa` L3/MALL cache-role contracts:
+///   - `weight_stream`: requires `global_load_* ... slc` (RDNA2, L0/L1/L2 streaming — note RDNA2
+///     has no per-load MALL read-bypass bit) / `slc dlc` (RDNA3/4, L2/MALL streaming) on
+///     MALL-capable GPUs and checks `vmcnt(0) / slc_load <= max_vmcnt0_per_slc` when
+///     `slc_load_count >= 4` to catch per-load serialization regressions.
+///   - `kv_attn`: forbids any `slc` or `dlc` loads on KV/Q/V.
+///   - `epilogue`: forbids unexpected `slc` loads while permitting NT/SLC stores.
+pub fn checkCacheRoleIsaContract(
+    allocator: std.mem.Allocator,
+    mcpu: []const u8,
+    k_dis: []const u8,
+    role: KernelCacheRole,
+    max_vmcnt0_per_slc: f64,
+) !CacheRoleIsaReport {
+    var errors: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (errors.items) |e| allocator.free(e);
+        errors.deinit(allocator);
+    }
+
+    const slc_loads = countDisasmPattern(k_dis, MALL_LOAD_SLC_PATTERN);
+    const dlc_loads = countDisasmPattern(k_dis, MALL_LOAD_DLC_PATTERN);
+    const store_slc = countDisasmPattern(k_dis, MALL_STORE_SLC_PATTERN);
+    const vmcnt0 = countDisasmPattern(k_dis, "s_waitcnt.*vmcnt\\(0\\)");
+    const ratio: f64 = if (slc_loads > 0)
+        @as(f64, @floatFromInt(vmcnt0)) / @as(f64, @floatFromInt(slc_loads))
+    else
+        0.0;
+
+    const has_mall = hasMallForMcpu(mcpu);
+    switch (role) {
+        .unspecified => {},
+        .weight_stream => {
+            if (has_mall) {
+                if (isRdna3Or4Mcpu(mcpu)) {
+                    const slc_dlc_loads = countDisasmPattern(k_dis, MALL_LOAD_SLC_DLC_PATTERN);
+                    if (slc_dlc_loads == 0) {
+                        try errors.append(allocator, try std.fmt.allocPrint(
+                            allocator,
+                            "{s} weight_stream: missing required RDNA3/4 load matching '{s}'",
+                            .{ mcpu, MALL_LOAD_SLC_DLC_PATTERN },
+                        ));
+                    }
+                } else if (slc_loads == 0) {
+                    try errors.append(allocator, try std.fmt.allocPrint(
+                        allocator,
+                        "{s} weight_stream: missing required RDNA2 load matching '{s}'",
+                        .{ mcpu, MALL_LOAD_SLC_PATTERN },
+                    ));
+                }
+                if (slc_loads >= 4 and ratio > max_vmcnt0_per_slc) {
+                    try errors.append(allocator, try std.fmt.allocPrint(
+                        allocator,
+                        "{s} weight_stream: vmcnt(0)/slc_load ratio {d:.3} ({d}/{d}) exceeds ratchet {d:.3}",
+                        .{ mcpu, ratio, vmcnt0, slc_loads, max_vmcnt0_per_slc },
+                    ));
+                }
+            }
+        },
+        .kv_attn => {
+            if (slc_loads > 0 or dlc_loads > 0) {
+                try errors.append(allocator, try std.fmt.allocPrint(
+                    allocator,
+                    "{s} kv_attn: forbidden non-temporal loads found (slc={d}, dlc={d})",
+                    .{ mcpu, slc_loads, dlc_loads },
+                ));
+            }
+        },
+        .epilogue => {
+            if (slc_loads > 0) {
+                try errors.append(allocator, try std.fmt.allocPrint(
+                    allocator,
+                    "{s} epilogue: unexpected streaming weight load(s) found (slc={d})",
+                    .{ mcpu, slc_loads },
+                ));
+            }
+        },
+    }
+
+    return .{
+        .role = role,
+        .slc_load_count = slc_loads,
+        .dlc_load_count = dlc_loads,
+        .store_slc_count = store_slc,
+        .vmcnt0_count = vmcnt0,
+        .vmcnt0_per_slc = ratio,
+        .passed = errors.items.len == 0,
+        .errors = try errors.toOwnedSlice(allocator),
+    };
+}
 
 /// Hardware VGPR allocation granule for `mcpu` (16 on RDNA1/2, 24 on RDNA3).
 pub fn archVgprGranule(mcpu: []const u8) u32 {
@@ -3153,4 +3299,76 @@ test "extractKernelDisasmStrict rejects empty, missing label, and empty body" {
     try std.testing.expect(extractKernelDisasmStrict("unrelated text\n    s_endpgm\n", "target") == null);
     try std.testing.expect(extractKernelDisasmStrict("0000 <target>:\n", "target") == null);
     try std.testing.expect(extractKernelDisasmStrict("0000 <target>:\n   \n0010 <next>:\n    s_endpgm\n", "target") == null);
+}
+
+test "checkCacheRoleIsaContract enforces weight_stream, kv_attn, epilogue, and vmcnt0/slc ratchet" {
+    const a = std.testing.allocator;
+    const t = std.testing;
+
+    // RDNA2 batched weight_stream passes (4 slc loads, 2 vmcnt0 -> ratio 0.5 <= 1.0).
+    const r2_ok_dis =
+        \\    global_load_dword v0, v[2:3], off slc
+        \\    global_load_dword v1, v[2:3], off offset:64 slc
+        \\    global_load_dword v2, v[4:5], off slc
+        \\    global_load_dword v3, v[4:5], off offset:64 slc
+        \\    s_waitcnt vmcnt(0)
+        \\    s_waitcnt vmcnt(0)
+    ;
+    var r2_ok = try checkCacheRoleIsaContract(a, "gfx1030", r2_ok_dis, .weight_stream, 1.0);
+    defer r2_ok.deinit(a);
+    try t.expect(r2_ok.passed);
+    try t.expectEqual(@as(u32, 4), r2_ok.slc_load_count);
+
+    // RDNA2 serialized weight_stream fails vmcnt0/slc ratchet (5/4 = 1.25 > 1.0).
+    const r2_ser_dis =
+        \\    global_load_dword v0, v[2:3], off slc
+        \\    s_waitcnt vmcnt(0)
+        \\    global_load_dword v1, v[2:3], off slc
+        \\    s_waitcnt vmcnt(0)
+        \\    global_load_dword v2, v[2:3], off slc
+        \\    s_waitcnt vmcnt(0)
+        \\    global_load_dword v3, v[2:3], off slc
+        \\    s_waitcnt vmcnt(0)
+        \\    s_waitcnt vmcnt(0)
+    ;
+    var r2_ser = try checkCacheRoleIsaContract(a, "gfx1030", r2_ser_dis, .weight_stream, 1.0);
+    defer r2_ser.deinit(a);
+    try t.expect(!r2_ser.passed);
+
+    // RDNA3 requires `slc dlc`, rejects `slc` alone.
+    var r3_bad = try checkCacheRoleIsaContract(a, "gfx1100", r2_ok_dis, .weight_stream, 1.0);
+    defer r3_bad.deinit(a);
+    try t.expect(!r3_bad.passed);
+
+    const r3_ok_dis =
+        \\    global_load_b32 v0, v[2:3], off slc dlc
+        \\    global_load_b32 v1, v[2:3], off slc dlc
+        \\    global_load_b32 v2, v[2:3], off slc dlc
+        \\    global_load_b32 v3, v[2:3], off slc dlc
+        \\    s_waitcnt vmcnt(0)
+    ;
+    var r3_ok = try checkCacheRoleIsaContract(a, "gfx1100", r3_ok_dis, .weight_stream, 1.0);
+    defer r3_ok.deinit(a);
+    try t.expect(r3_ok.passed);
+
+    // Non-MALL gfx1011 skips weight_stream SLC requirement.
+    var g1_ok = try checkCacheRoleIsaContract(a, "gfx1011", "    global_load_dword v0, v[2:3], off\n", .weight_stream, 1.0);
+    defer g1_ok.deinit(a);
+    try t.expect(g1_ok.passed);
+
+    // kv_attn forbids slc/dlc loads; clean cached load passes.
+    var kv_bad = try checkCacheRoleIsaContract(a, "gfx1030", r2_ok_dis, .kv_attn, 1.0);
+    defer kv_bad.deinit(a);
+    try t.expect(!kv_bad.passed);
+    var kv_ok = try checkCacheRoleIsaContract(a, "gfx1030", "    global_load_dword v0, v[2:3], off\n", .kv_attn, 1.0);
+    defer kv_ok.deinit(a);
+    try t.expect(kv_ok.passed);
+
+    // epilogue allows global_store_* slc but rejects unexpected slc loads.
+    var ep_ok = try checkCacheRoleIsaContract(a, "gfx1030", "    global_store_dword v[2:3], v0, off slc\n", .epilogue, 1.0);
+    defer ep_ok.deinit(a);
+    try t.expect(ep_ok.passed);
+    var ep_bad = try checkCacheRoleIsaContract(a, "gfx1030", r2_ok_dis, .epilogue, 1.0);
+    defer ep_bad.deinit(a);
+    try t.expect(!ep_bad.passed);
 }
