@@ -2526,6 +2526,7 @@ __device__ __forceinline__ void rkv_sparse_mla_u8rel_512_64_impl(const Hix2Ds41S
 
                     uint32_t kw_c[4];
                     float sc_c[4];
+                    uint32_t pe_y_bits = 0u;
                     float c_dot = 0.0f;
                     float pe_dot = 0.0f;
                     #pragma unroll
@@ -2553,10 +2554,12 @@ __device__ __forceinline__ void rkv_sparse_mla_u8rel_512_64_impl(const Hix2Ds41S
                                 : (static_cast<float>(d4) * q_sc[b]);
                             c_dot = fmaf(rel_s, qt, c_dot);
                         } else {
-                            const uint32_t pe_off_u32 = (kPeOff >> 2) + (g - kCGrp) * 8u + t * 2u;
+                            // Each g in {14, 15} spans 8 lanes x 2 u32/lane = 16 u32 (32 FP16 elements).
+                            const uint32_t pe_off_u32 = (kPeOff >> 2) + (g - kCGrp) * 16u + t * 2u;
                             const uint2 kv_pe = make_uint2(s_m.k_rkv[kt][pe_off_u32], s_m.k_rkv[kt][pe_off_u32 + 1u]);
                             kw_c[b] = kv_pe.x;
-                            sc_c[b] = __uint_as_float(kv_pe.y);
+                            sc_c[b] = 0.0f;
+                            pe_y_bits = kv_pe.y;
                             pe_dot = rkv_dot2_h2(qp[b].x, kv_pe.x, pe_dot);
                             pe_dot = rkv_dot2_h2(qp[b].y, kv_pe.y, pe_dot);
                         }
@@ -2588,7 +2591,7 @@ __device__ __forceinline__ void rkv_sparse_mla_u8rel_512_64_impl(const Hix2Ds41S
                         } else {
                             float k0, k1, k2, k3;
                             hix2_unpack_h2_word(kw_c[b], k0, k1);
-                            hix2_unpack_h2_word(__float_as_uint(sc_c[b]), k2, k3);
+                            hix2_unpack_h2_word(pe_y_bits, k2, k3);
                             acc[b * 4 + 0] = fmaf(p, k0, acc[b * 4 + 0]);
                             acc[b * 4 + 1] = fmaf(p, k1, acc[b * 4 + 1]);
                             acc[b * 4 + 2] = fmaf(p, k2, acc[b * 4 + 2]);
