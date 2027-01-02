@@ -15,6 +15,7 @@ comptime {
     if (@sizeOf(abi.Hix2P2pState) != 200) @compileError("Hix2P2pState size mismatch");
     if (@sizeOf(abi.Hix2P2pAllReduceArgs) != 40) @compileError("Hix2P2pAllReduceArgs size mismatch");
     if (@sizeOf(abi.Hix2P2pTi8PhaseArgs) != 80) @compileError("Hix2P2pTi8PhaseArgs size mismatch");
+    if (@sizeOf(abi.Hix2P2pDualTi8Args) != 48) @compileError("Hix2P2pDualTi8Args size mismatch");
     if (@sizeOf(abi.Hix2P2pAllReducePipeArgs) != 88) @compileError("Hix2P2pAllReducePipeArgs size mismatch");
     if (@sizeOf(abi.Hix2P2pArgmaxArgs) != 48) @compileError("Hix2P2pArgmaxArgs size mismatch");
 }
@@ -333,6 +334,8 @@ pub const TpGroup = struct {
     ar_f32_rs: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     ar_f32_ag: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     ar_f32_unp: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
+    ar_rs_dual_ti8_f16: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
+    ag_add_ti8_f16: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     ar_f32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_pipe_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_pipe_f32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
@@ -572,6 +575,8 @@ pub const TpGroup = struct {
             }
             self.ar_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_f16");
             self.ar_ti8_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_ti8_f16");
+            self.ar_rs_dual_ti8_f16[r] = device.getKernel(mod, "hix2_p2p_reduce_scatter_dual_ti8_f16") catch null;
+            self.ag_add_ti8_f16[r] = device.getKernel(mod, "hix2_p2p_allgather_add_ti8_f16") catch null;
             if (load_ti8_3k) {
                 self.ar_ti8_rs[r] = device.getKernel(mod, "hix2_p2p_ti8_rs_f16") catch null;
                 self.ar_ti8_ag[r] = device.getKernel(mod, "hix2_p2p_ti8_ag_f16") catch null;
@@ -2108,6 +2113,109 @@ pub const TpGroup = struct {
         ext_queues: ?[]const hal.QueueHandle,
     ) !void {
         try self.submitAllReduceTyped(in_vas, out_vas, n_elems, .f32, ext_queues, null, false);
+    }
+
+    pub const TI8_DUAL_ALIGN_ELEMS: usize = 2048;
+    const TI8_PKT_BYTES: usize = 8 * 198;
+
+    pub fn canUseSplitMoeTi8(
+        self: *const TpGroup,
+        n0_elems: usize,
+        n1_elems: usize,
+        ext_queues: []const hal.QueueHandle,
+    ) bool {
+        if (self.world != 4 or !self.use_ti8 or self.host_mailbox or self.has_asymmetric_shards) return false;
+        if (self.ti8_3k_ok) return false; // keep RDNA1 .device_cached 3-kernel fast path
+        if (self.coded_mode != .auto or self.piecewise_mode == .on) return false;
+        if (self.hier_mode == .on or self.hier_group_size >= 2) return false;
+        if (ext_queues.len < 4 or n0_elems == 0) return false;
+        if (self.ar_rs_dual_ti8_f16[0] == null or self.ag_add_ti8_f16[0] == null) return false;
+        if ((n0_elems % (4 * TI8_DUAL_ALIGN_ELEMS)) != 0) return false;
+        if ((n1_elems % (4 * TI8_DUAL_ALIGN_ELEMS)) != 0) return false;
+        const sg_total = (n0_elems / 4 + n1_elems / 4) / 256;
+        if ((sg_total / 8) * TI8_PKT_BYTES > self.max_bytes) return false;
+        for (0..4) |r| {
+            if (self.ar_rs_dual_ti8_f16[r] == null or self.ag_add_ti8_f16[r] == null) return false;
+            if (self.device.isCapturingQueue(ext_queues[r])) return false;
+        }
+        return true;
+    }
+
+    /// Single-barrier TP=4 in-place dual reduce-scatter over `in0` (+ optional `in1`).
+    /// Advances P2P `seq` by 1; safe to interleave with `allReduceF16Async` and `allGatherAddTi8F16Async`.
+    pub fn reduceScatterDualTi8F16Async(
+        self: *TpGroup,
+        in0_vas: []const u64,
+        in1_vas: []const u64,
+        n0_elems: usize,
+        n1_elems: usize,
+        ext_queues: []const hal.QueueHandle,
+    ) !void {
+        if (!self.canUseSplitMoeTi8(n0_elems, n1_elems, ext_queues)) return error.UnsupportedTopology;
+        for (0..4) |r| {
+            if ((in0_vas[r] & 15) != 0 or (n1_elems > 0 and (in1_vas[r] & 15) != 0)) return error.InvalidArgs;
+        }
+        const nblocks = @min(pickBlocks((n0_elems + n1_elems) * 2, 4), self.max_ar_blocks);
+        const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
+        self.handoff_seq +%= 1;
+        const held_n = try self.holdAllLinks(ext_queues, false);
+        var released = false;
+        errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
+        for (0..4) |r| {
+            const args = abi.Hix2P2pDualTi8Args{
+                .p2p_state_va = self.state_vas[r],
+                .in0_va = in0_vas[r],
+                .in1_va = if (n1_elems > 0) in1_vas[r] else 0,
+                .out_va = 0,
+                .n0_elems = @intCast(n0_elems),
+                .n1_elems = @intCast(n1_elems),
+                .n_blocks = nblocks,
+                .pad = 0,
+            };
+            _ = try self.dispatchCollectiveKernel(r, self.ar_rs_dual_ti8_f16[r].?, nblocks, std.mem.asBytes(&args), ext_queues, null, false, slot_idx);
+        }
+        released = true;
+        try self.releaseAllLinks(ext_queues, held_n);
+    }
+
+    /// Single-barrier TP=4 fused `(in0 + optional in1)` ti8 all-gather into `out_vas[0..n0_elems]`.
+    /// Each rank supplies its quarter slice of size `n0_elems/4` and decodes from its own ti8 packet.
+    pub fn allGatherAddTi8F16Async(
+        self: *TpGroup,
+        in0_vas: []const u64,
+        add_vas: ?[]const u64,
+        out_vas: []const u64,
+        n0_elems: usize,
+        ext_queues: []const hal.QueueHandle,
+    ) !void {
+        if (!self.canUseSplitMoeTi8(n0_elems, 0, ext_queues)) return error.UnsupportedTopology;
+        for (0..4) |r| {
+            if (((in0_vas[r] | out_vas[r]) & 15) != 0) return error.InvalidArgs;
+            if (add_vas) |av| {
+                if ((av[r] & 15) != 0) return error.InvalidArgs;
+            }
+        }
+        const nblocks = @min(pickBlocks(n0_elems * 2, 4), self.max_ar_blocks);
+        const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
+        self.handoff_seq +%= 1;
+        const held_n = try self.holdAllLinks(ext_queues, false);
+        var released = false;
+        errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
+        for (0..4) |r| {
+            const args = abi.Hix2P2pDualTi8Args{
+                .p2p_state_va = self.state_vas[r],
+                .in0_va = in0_vas[r],
+                .in1_va = if (add_vas) |av| av[r] else 0,
+                .out_va = out_vas[r],
+                .n0_elems = @intCast(n0_elems),
+                .n1_elems = 0,
+                .n_blocks = nblocks,
+                .pad = 0,
+            };
+            _ = try self.dispatchCollectiveKernel(r, self.ag_add_ti8_f16[r].?, nblocks, std.mem.asBytes(&args), ext_queues, null, false, slot_idx);
+        }
+        released = true;
+        try self.releaseAllLinks(ext_queues, held_n);
     }
 
     pub fn shouldUseHierAllGather(

@@ -4182,7 +4182,8 @@ pub const Runner = struct {
         shared_out_va: []const u64,
         routed_out_va: []const u64,
         all_resident: bool,
-    ) !void {
+        allow_sp_moe: bool,
+    ) !bool {
         const w = self.ranks.len;
         const mc0 = &self.ranks[0].w.mc;
         const top_k = mc0.num_experts_per_tok;
@@ -4375,76 +4376,118 @@ pub const Runner = struct {
             }
         }
 
-        // AllReduce latent [M, 768] + AllReduce shared_out [M, 3072], then norm + routed_up
-        var fused_dual_ar = false;
-        if (w > 1) {
-            var sh_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
-            for (0..w) |ri| sh_vas[ri] = shared_out_va[ri];
-            if (dual_ar and self.steer == null and w == 4 and m_tokens <= 8 and (l_lat & 127) == 0 and l_lat <= 3072) {
-                const moe0 = if (is_mtp) self.ranks[0].w.mtp.?.moe else self.ranks[0].w.blocks[block_idx].moe.?;
-                if (moe0.routed_up == .fitq2) {
-                    const ru0 = moe0.routed_up.fitq2;
-                    if (ru0.desc.k_cols == l_lat and (ru0.desc.rot_in <= 1 or ru0.desc.rot_in == 128)) {
-                        var args_ranks: [4]tp_group_mod.TpGroup.Tp4FusedNormQuantRank = undefined;
-                        for (self.ranks, 0..) |*rk, ri| {
-                            const moe = if (is_mtp) rk.w.mtp.?.moe else rk.w.blocks[block_idx].moe.?;
-                            const ru = moe.routed_up.fitq2;
-                            args_ranks[ri] = .{
-                                .y0_va = shared_out_va[ri],
-                                .norm_w_va = moe.routed_norm_va,
-                                .sign_in_va = ru.desc.sign_in_va,
-                                .out_f16_va = 0,
-                                .out_i8_va = rk.scratch.x_i8.va,
-                                .out_sc_va = rk.scratch.x_sc.va,
-                                .out_sum_va = rk.scratch.x_sum.va,
-                            };
+        // AllReduce latent [M, 768] + AllReduce shared_out [M, 3072], then norm + routed_up.
+        // On TP=4 prefill (dual_ar + aligned), use Split-MoE RS_dual -> local routed_up[M/4] -> AG_add:
+        // -10% PCIe wire bytes (latent never all-gathered), 4x faster routed_norm/routed_up, 2x less wide_write read.
+        var used_sp_moe = false;
+        if (w == 4 and !is_mtp and allow_sp_moe and dual_ar and (m_tokens & 3) == 0 and m_tokens >= 64) {
+            const n0_elems: usize = @as(usize, m_tokens) * H;
+            const n1_elems: usize = @as(usize, m_tokens) * l_lat;
+            if (self.tp_group.?.canUseSplitMoeTi8(n0_elems, n1_elems, self.tp_queues[0..w])) {
+                const m_loc: u32 = m_tokens / 4;
+                var sh_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                var lat_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                var sh_slice_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                for (0..w) |ri| {
+                    sh_vas[ri] = shared_out_va[ri];
+                    lat_vas[ri] = shared_out_va[ri] + @as(u64, n0_elems) * 2;
+                    sh_slice_vas[ri] = shared_out_va[ri] + @as(u64, ri) * m_loc * H * 2;
+                }
+                try self.tp_group.?.reduceScatterDualTi8F16Async(sh_vas[0..w], lat_vas[0..w], n0_elems, n1_elems, self.tp_queues[0..w]);
+                for (self.ranks, 0..) |*rk, ri| {
+                    const moe = rk.w.blocks[block_idx].moe.?;
+                    const lat_slice_va: u64 = lat_vas[ri] + @as(u64, ri) * m_loc * l_lat * 2;
+                    const rn = abi.Hix2Mistral5RmsNormAddArgs{
+                        .x_va = lat_slice_va,
+                        .add0_va = 0,
+                        .add1_va = 0,
+                        .norm_w_va = moe.routed_norm_va,
+                        .out_res_va = 0,
+                        .out_norm_va = rk.scratch.moe_latent.va,
+                        .m_tokens = m_loc,
+                        .hidden_size = l_lat,
+                        .eps = mc0.rms_norm_eps,
+                        .pad = 0,
+                    };
+                    try self.submitKernel(rk, rk.k.rmsnorm_add, .{ m_loc, 1, 1 }, .{ 256, 1, 1 }, &rn);
+                    try self.submitMat(rk, moe.routed_up, rk.scratch.moe_latent.va, routed_out_va[ri], m_loc, 0, false);
+                }
+                try self.tp_group.?.allGatherAddTi8F16Async(sh_slice_vas[0..w], routed_out_va[0..w], sh_vas[0..w], n0_elems, self.tp_queues[0..w]);
+                used_sp_moe = true;
+            }
+        }
+        if (!used_sp_moe) {
+            var fused_dual_ar = false;
+            if (w > 1) {
+                var sh_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
+                for (0..w) |ri| sh_vas[ri] = shared_out_va[ri];
+                if (dual_ar and self.steer == null and w == 4 and m_tokens <= 8 and (l_lat & 127) == 0 and l_lat <= 3072) {
+                    const moe0 = if (is_mtp) self.ranks[0].w.mtp.?.moe else self.ranks[0].w.blocks[block_idx].moe.?;
+                    if (moe0.routed_up == .fitq2) {
+                        const ru0 = moe0.routed_up.fitq2;
+                        if (ru0.desc.k_cols == l_lat and (ru0.desc.rot_in <= 1 or ru0.desc.rot_in == 128)) {
+                            var args_ranks: [4]tp_group_mod.TpGroup.Tp4FusedNormQuantRank = undefined;
+                            for (self.ranks, 0..) |*rk, ri| {
+                                const moe = if (is_mtp) rk.w.mtp.?.moe else rk.w.blocks[block_idx].moe.?;
+                                const ru = moe.routed_up.fitq2;
+                                args_ranks[ri] = .{
+                                    .y0_va = shared_out_va[ri],
+                                    .norm_w_va = moe.routed_norm_va,
+                                    .sign_in_va = ru.desc.sign_in_va,
+                                    .out_f16_va = 0,
+                                    .out_i8_va = rk.scratch.x_i8.va,
+                                    .out_sc_va = rk.scratch.x_sc.va,
+                                    .out_sum_va = rk.scratch.x_sum.va,
+                                };
+                            }
+                            fused_dual_ar = try self.tp_group.?.tryAllReduceTp4DualArNormFitq2QuantF16Async(
+                                args_ranks[0..4],
+                                m_tokens,
+                                H,
+                                l_lat,
+                                ru0.desc.rot_in,
+                                mc0.rms_norm_eps,
+                                self.tp_queues[0..w],
+                            );
                         }
-                        fused_dual_ar = try self.tp_group.?.tryAllReduceTp4DualArNormFitq2QuantF16Async(
-                            args_ranks[0..4],
-                            m_tokens,
-                            H,
-                            l_lat,
-                            ru0.desc.rot_in,
-                            mc0.rms_norm_eps,
-                            self.tp_queues[0..w],
-                        );
                     }
                 }
+                if (fused_dual_ar) {
+                    // AR(shared_out + latent) + RMSNorm(latent) + FITQ2 quant already completed.
+                } else if (dual_ar) {
+                    try self.tp_group.?.allReduceF16Async(sh_vas[0..w], sh_vas[0..w], @as(usize, m_tokens) * (H + l_lat), self.tp_queues[0..w]);
+                } else {
+                    try self.allReduceF16(struct {
+                        fn f(rk: *RankState) u64 {
+                            return rk.scratch.moe_latent.va;
+                        }
+                    }.f, @as(usize, m_tokens) * l_lat);
+                    try self.tp_group.?.allReduceF16Async(sh_vas[0..w], sh_vas[0..w], @as(usize, m_tokens) * H, self.tp_queues[0..w]);
+                }
             }
-            if (fused_dual_ar) {
-                // AR(shared_out + latent) + RMSNorm(latent) + FITQ2 quant already completed.
-            } else if (dual_ar) {
-                try self.tp_group.?.allReduceF16Async(sh_vas[0..w], sh_vas[0..w], @as(usize, m_tokens) * (H + l_lat), self.tp_queues[0..w]);
-            } else {
-                try self.allReduceF16(struct {
-                    fn f(rk: *RankState) u64 {
-                        return rk.scratch.moe_latent.va;
-                    }
-                }.f, @as(usize, m_tokens) * l_lat);
-                try self.tp_group.?.allReduceF16Async(sh_vas[0..w], sh_vas[0..w], @as(usize, m_tokens) * H, self.tp_queues[0..w]);
-            }
-        }
 
-        for (self.ranks, 0..) |*rk, ri| {
-            const moe = if (is_mtp) rk.w.mtp.?.moe else rk.w.blocks[block_idx].moe.?;
-            if (!fused_dual_ar) {
-                const latent_src_va: u64 = if (dual_ar) (shared_out_va[ri] + @as(u64, m_tokens) * H * 2) else rk.scratch.moe_latent.va;
-                const rn = abi.Hix2Mistral5RmsNormAddArgs{
-                    .x_va = latent_src_va,
-                    .add0_va = 0,
-                    .add1_va = 0,
-                    .norm_w_va = moe.routed_norm_va,
-                    .out_res_va = 0,
-                    .out_norm_va = rk.scratch.moe_latent.va,
-                    .m_tokens = m_tokens,
-                    .hidden_size = l_lat,
-                    .eps = mc0.rms_norm_eps,
-                    .pad = 0,
-                };
-                try self.submitKernel(rk, rk.k.rmsnorm_add, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &rn);
+            for (self.ranks, 0..) |*rk, ri| {
+                const moe = if (is_mtp) rk.w.mtp.?.moe else rk.w.blocks[block_idx].moe.?;
+                if (!fused_dual_ar) {
+                    const latent_src_va: u64 = if (dual_ar) (shared_out_va[ri] + @as(u64, m_tokens) * H * 2) else rk.scratch.moe_latent.va;
+                    const rn = abi.Hix2Mistral5RmsNormAddArgs{
+                        .x_va = latent_src_va,
+                        .add0_va = 0,
+                        .add1_va = 0,
+                        .norm_w_va = moe.routed_norm_va,
+                        .out_res_va = 0,
+                        .out_norm_va = rk.scratch.moe_latent.va,
+                        .m_tokens = m_tokens,
+                        .hidden_size = l_lat,
+                        .eps = mc0.rms_norm_eps,
+                        .pad = 0,
+                    };
+                    try self.submitKernel(rk, rk.k.rmsnorm_add, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &rn);
+                }
+                try self.submitMat(rk, moe.routed_up, rk.scratch.moe_latent.va, routed_out_va[ri], m_tokens, 0, fused_dual_ar);
             }
-            try self.submitMat(rk, moe.routed_up, rk.scratch.moe_latent.va, routed_out_va[ri], m_tokens, 0, fused_dual_ar);
         }
+        return used_sp_moe;
     }
 
     fn submitShortcutMoe(
@@ -4459,7 +4502,7 @@ pub const Runner = struct {
         ffn_prequantized: bool,
     ) !void {
         try self.submitShortcutMoePre(block_idx, is_mtp, shortcut_in_va, ffn_in_va, m_tokens, shared_out_va, ffn_prequantized, false);
-        try self.submitShortcutMoePost(block_idx, 0, is_mtp, m_tokens, shared_out_va, routed_out_va, true);
+        _ = try self.submitShortcutMoePost(block_idx, 0, is_mtp, m_tokens, shared_out_va, routed_out_va, true, false);
     }
 
     pub fn forwardTokens(
@@ -5465,6 +5508,10 @@ pub const Runner = struct {
                         const emit_router_sig = (!use_split_graph and self.ranks[0].w.expert_pager != null);
                         try self.submitShortcutMoePre(bi, false, sc_in_vas[0..w], x_in_vas[0..w], m_tokens, sh_out_vas[0..w], fuse_sc_wr or fuse_sc_fq, emit_router_sig);
                     }
+                    const global_bi_moe: u32 = pp_stage.layer_start + @as(u32, @intCast(bi));
+                    const steer_moe_ffn_pre = steer_active and self.steer.?.plan.enabled and (self.steer.?.plan.hook_point == .ffn_out_pre_residual) and self.steer.?.ranks[0].isLayerActive(global_bi_moe);
+                    const allow_sp_moe = !is_decode and !steer_moe_ffn_pre;
+                    var used_sp_moe = false;
                     if (use_split_graph) {
                         if (active_graph_ent) |ent| {
                             try self.finishAndReplayGraph(ent, capture_sink.?, opt_steer);
@@ -5477,17 +5524,17 @@ pub const Runner = struct {
                             seg_gkey.seg_idx = @intCast(2 * blk0.moe_idx + 1);
                             active_graph_ent = try self.prepareGraphOrReplay(seg_gkey, KA_BYTES_SPLIT, capture_sink.?, opt_steer, &seg_replayed);
                             if (!seg_replayed) {
-                                try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], true);
+                                used_sp_moe = try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], true, false);
                             }
                         } else {
-                            try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], false);
+                            used_sp_moe = try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], false, allow_sp_moe);
                             seg_replayed = false;
                         }
                     } else if (self.ranks[0].w.expert_pager != null) {
                         const paged_ok = try self.preparePagedLayer(blk0.moe_idx, m_tokens, is_decode, seqs.len == 1);
-                        try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], paged_ok);
+                        used_sp_moe = try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], paged_ok, allow_sp_moe);
                     } else {
-                        try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], true);
+                        used_sp_moe = try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], true, allow_sp_moe);
                     }
                     if (!seg_replayed) {
                         const global_bi: u32 = pp_stage.layer_start + @as(u32, @intCast(bi));
@@ -5551,7 +5598,7 @@ pub const Runner = struct {
                                 const ww = abi.Hix2Mistral5WideWriteArgs{
                                     .streams_va = rk.scratch.streams.va,
                                     .y0_va = rk.scratch.moe_shared_out.va,
-                                    .y1_va = rk.scratch.moe_routed_out.va,
+                                    .y1_va = if (used_sp_moe) 0 else rk.scratch.moe_routed_out.va,
                                     .ret_logit_va = moe_r.conn_ret_va,
                                     .write_logit_va = moe_r.conn_write_va,
                                     .m_tokens = m_tokens,
