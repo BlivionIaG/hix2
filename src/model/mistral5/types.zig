@@ -355,6 +355,8 @@ pub const Kernels = struct {
     gdp_step_split: hal.KernelDesc,
     gdp_prefill_prep: hal.KernelDesc,
     gdp_step_prefill: hal.KernelDesc,
+    gdp_wy_prep_c16: ?hal.KernelDesc = null,
+    gdp_wy_step_c16: ?hal.KernelDesc = null,
     gdp_norm_gate: hal.KernelDesc,
     dsa_kv_commit: hal.KernelDesc,
     dsa_kv_commit_i8: hal.KernelDesc,
@@ -557,6 +559,8 @@ pub fn loadKernelsEx(
         .moe_weighted_reduce = "hix2_mistral5_moe_weighted_reduce_f16",
     });
     k.dsa_idx_scores_i8_sdot4 = device.getKernel(m5_mod, "hix2_mistral5_dsa_idx_scores_i8_sdot4") catch null;
+    k.gdp_wy_prep_c16 = device.getKernel(m5_mod, "hix2_mistral5_gdp_wy_prep_c16_f32") catch null;
+    k.gdp_wy_step_c16 = device.getKernel(m5_mod, "hix2_mistral5_gdp_wy_step_c16_f32") catch null;
     if (m5_rkv_mod_opt) |rm| {
         k.dsa_kv_commit_rkv = device.getKernel(rm, "hix2_mistral5_dsa_kv_commit_rkv") catch null;
         k.dsa_idx_scores_rkv_8b = device.getKernel(rm, "hix2_mistral5_dsa_idx_scores_rkv_8b") catch null;

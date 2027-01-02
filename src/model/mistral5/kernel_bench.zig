@@ -735,6 +735,30 @@ pub fn runBenchMistral5Kernels(
                 .{ .kern = k.gdp_norm_gate, .grid = .{ (m + 3) / 4, M5Tp4.gdp_heads, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&gng_a) },
             });
             try printLine(out, try std.fmt.bufPrint(&eb, "gdp_step_prefill_dv1 m={d}", .{m}), st_gdp_dv1, "");
+
+            if (k.gdp_wy_prep_c16 != null and k.gdp_wy_step_c16 != null) {
+                const n_chunks: u32 = (m + abi.HIX2_M5_GDP_WY_C - 1) / abi.HIX2_M5_GDP_WY_C;
+                const wy_d = try arena.alloc(@as(usize, M5Tp4.gdp_heads) * n_chunks * abi.HIX2_M5_GDP_WY_CHUNK_BYTES, 256);
+                const wy_a = abi.Hix2Mistral5GdpWyArgs{
+                    .qk_norm_va = qkn_d.va,
+                    .meta_va = meta_d.va,
+                    .v_va = v2_d.va,
+                    .wy_va = wy_d.va,
+                    .state_io_va = st_d.va,
+                    .y_raw_va = yraw_d.va,
+                    .m_tokens = m,
+                    .num_heads = M5Tp4.gdp_heads,
+                    .update_state = 1,
+                    .pad = 0,
+                };
+                const st_gdp_wy = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{
+                    .{ .kern = k.gdp_prefill_prep, .grid = .{ m, M5Tp4.gdp_heads, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&gp_a) },
+                    .{ .kern = k.gdp_wy_prep_c16.?, .grid = .{ M5Tp4.gdp_heads, n_chunks, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&wy_a) },
+                    .{ .kern = k.gdp_wy_step_c16.?, .grid = .{ M5Tp4.gdp_heads, 64, 1 }, .block = .{ 32, 1, 1 }, .args_bytes = std.mem.asBytes(&wy_a) },
+                    .{ .kern = k.gdp_norm_gate, .grid = .{ (m + 3) / 4, M5Tp4.gdp_heads, 1 }, .block = .{ 128, 1, 1 }, .args_bytes = std.mem.asBytes(&gng_a) },
+                });
+                try printLine(out, try std.fmt.bufPrint(&eb, "gdp_wy_c16 m={d}", .{m}), st_gdp_wy, "");
+            }
         }
     }
 

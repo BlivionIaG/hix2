@@ -4902,18 +4902,38 @@ pub const Runner = struct {
                                         };
                                         try self.submitKernel(rk, rk.k.gdp_prefill_prep, .{ sm, g.n_heads_local, 1 }, .{ 128, 1, 1 }, &gp_a);
 
-                                        const gsp_a = abi.Hix2Mistral5GdpStepPrefillArgs{
-                                            .qk_norm_va = qk_norm_va,
-                                            .meta_va = meta_va,
-                                            .v_va = v_conv_va,
-                                            .state_io_va = st.gdp_state_banks[gi][bk],
-                                            .y_raw_va = y_raw_va,
-                                            .m_tokens = sm,
-                                            .num_heads = g.n_heads_local,
-                                            .update_state = 1,
-                                            .pad = 0,
-                                        };
-                                        try self.submitKernel(rk, rk.k.gdp_step_prefill, .{ g.n_heads_local, 64, 1 }, .{ 32, 1, 1 }, &gsp_a);
+                                        const n_chunks: usize = (@as(usize, sm) + abi.HIX2_M5_GDP_WY_C - 1) / abi.HIX2_M5_GDP_WY_C;
+                                        const wy_bytes: usize = @as(usize, g.n_heads_local) * n_chunks * abi.HIX2_M5_GDP_WY_CHUNK_BYTES;
+                                        if (sm >= 64 and wy_bytes <= work_qc_bytes + work_kc_bytes and rk.k.gdp_wy_prep_c16 != null and rk.k.gdp_wy_step_c16 != null) {
+                                            // q_conv + k_conv are dead right after gdp_prefill_prep -> zero extra VRAM.
+                                            const wy_a = abi.Hix2Mistral5GdpWyArgs{
+                                                .qk_norm_va = qk_norm_va,
+                                                .meta_va = meta_va,
+                                                .v_va = v_conv_va,
+                                                .wy_va = q_conv_va,
+                                                .state_io_va = st.gdp_state_banks[gi][bk],
+                                                .y_raw_va = y_raw_va,
+                                                .m_tokens = sm,
+                                                .num_heads = g.n_heads_local,
+                                                .update_state = 1,
+                                                .pad = 0,
+                                            };
+                                            try self.submitKernel(rk, rk.k.gdp_wy_prep_c16.?, .{ g.n_heads_local, @intCast(n_chunks), 1 }, .{ 256, 1, 1 }, &wy_a);
+                                            try self.submitKernel(rk, rk.k.gdp_wy_step_c16.?, .{ g.n_heads_local, 64, 1 }, .{ 32, 1, 1 }, &wy_a);
+                                        } else {
+                                            const gsp_a = abi.Hix2Mistral5GdpStepPrefillArgs{
+                                                .qk_norm_va = qk_norm_va,
+                                                .meta_va = meta_va,
+                                                .v_va = v_conv_va,
+                                                .state_io_va = st.gdp_state_banks[gi][bk],
+                                                .y_raw_va = y_raw_va,
+                                                .m_tokens = sm,
+                                                .num_heads = g.n_heads_local,
+                                                .update_state = 1,
+                                                .pad = 0,
+                                            };
+                                            try self.submitKernel(rk, rk.k.gdp_step_prefill, .{ g.n_heads_local, 64, 1 }, .{ 32, 1, 1 }, &gsp_a);
+                                        }
 
                                         const gng_a = abi.Hix2Mistral5GdpNormGateArgs{
                                             .y_raw_va = y_raw_va,

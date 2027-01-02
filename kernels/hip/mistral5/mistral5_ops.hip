@@ -973,6 +973,308 @@ void hix2_mistral5_gdp_step_prefill_f32(Hix2Mistral5GdpStepPrefillArgs args) {
     m5_gdp_step_prefill_impl<1u>(args);
 }
 
+// ---------------------------------------------------------------------------
+// Chunkwise WY (C=16, 3C=48) GDP Prefill — zero extra VRAM (reuses dead q_conv+k_conv)
+// Per (hv, chunk) layout (12,544 B = 49 * 256 B):
+//   [0 .. 9215]      T_cm[48][48]   column-major (L^{-1})[row, col]
+//   [9216 .. 12287]  QK_T[48][16]   causal intra-chunk weights
+//   [12288 .. 12351] P[16]          prefix decay product prod_{r=0..t} dec[r]
+//   [12352 .. 12415] D_end[16]      suffix decay product prod_{r=s+1..clen-1} dec[r]
+//   [12416 .. 12543] pad (128 B)
+// ---------------------------------------------------------------------------
+
+// Grid: (num_heads, ceil(m_tokens / 16), 1), Block: (256)
+extern "C" __global__ __launch_bounds__(256)
+void hix2_mistral5_gdp_wy_prep_c16_f32(Hix2Mistral5GdpWyArgs args) {
+    const uint32_t hv = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t ch = static_cast<uint32_t>(blockIdx.y);
+    const uint32_t n_chunks = (args.m_tokens + 15u) >> 4;
+    if (hv >= args.num_heads || ch >= n_chunks) return;
+
+    const uint32_t c0 = ch << 4;
+    const uint32_t clen = (args.m_tokens - c0 < 16u) ? (args.m_tokens - c0) : 16u;
+    const uint32_t R = clen * 3u;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t d0 = lane * 4u;
+
+    __shared__ __attribute__((aligned(16))) float s_k[48][128];
+    __shared__ __attribute__((aligned(16))) float s_q[16][128];
+    __shared__ float s_L[48][48];
+    __shared__ float s_T[48][49]; // stride 49 (coprime to 32) avoids column-solve bank conflicts
+    __shared__ float s_dec[16];
+    __shared__ float s_b[48];
+    __shared__ float s_c[48];
+    __shared__ float s_qk[48];
+
+    G_CPTR(f32x4) qk_base = reinterpret_cast<G_CPTR(f32x4)>(args.qk_norm_va) +
+                            (static_cast<uint64_t>(hv) * args.m_tokens + c0) * 128u;
+    G_CPTR(float) meta_base = reinterpret_cast<G_CPTR(float)>(args.meta_va) +
+                              (static_cast<uint64_t>(hv) * args.m_tokens + c0) * 16u;
+    const uint64_t wy_off = (static_cast<uint64_t>(hv) * n_chunks + ch) *
+                            static_cast<uint64_t>(HIX2_M5_GDP_WY_CHUNK_BYTES);
+    G_PTR(float) t_cm_out = reinterpret_cast<G_PTR(float)>(args.wy_va + wy_off);
+    G_PTR(float) qk_t_out = reinterpret_cast<G_PTR(float)>(args.wy_va + wy_off + 9216ull);
+    G_PTR(float) p_out = reinterpret_cast<G_PTR(float)>(args.wy_va + wy_off + 12288ull);
+    G_PTR(float) d_end_out = reinterpret_cast<G_PTR(float)>(args.wy_va + wy_off + 12352ull);
+
+    // Stage 1: cooperative load of qk_norm (reads 1x instead of 64x!) and meta
+    const uint32_t vec_cnt = clen * 4u * 32u;
+    for (uint32_t idx = tid; idx < vec_cnt; idx += 256u) {
+        const uint32_t l = idx & 31u;
+        const uint32_t tw = idx >> 5;
+        const uint32_t t = tw >> 2;
+        const uint32_t w = tw & 3u;
+        const f32x4 v = qk_base[static_cast<uint64_t>(idx)];
+        if (w == 0u) {
+            *reinterpret_cast<f32x4*>(&s_q[t][l * 4u]) = v;
+        } else {
+            *reinterpret_cast<f32x4*>(&s_k[t * 3u + (w - 1u)][l * 4u]) = v;
+        }
+    }
+    if (tid < clen) {
+        G_CPTR(float) mp = meta_base + static_cast<uint64_t>(tid) * 16u;
+        s_dec[tid] = mp[0];
+        s_b[tid * 3u + 0u] = mp[1];
+        s_b[tid * 3u + 1u] = mp[2];
+        s_b[tid * 3u + 2u] = mp[3];
+        s_c[tid * 3u + 0u] = mp[4];
+        s_c[tid * 3u + 1u] = mp[5];
+        s_c[tid * 3u + 2u] = mp[6];
+        s_qk[tid * 3u + 0u] = mp[7];
+        s_qk[tid * 3u + 1u] = mp[8];
+        s_qk[tid * 3u + 2u] = mp[9];
+    }
+    hix2_kir::kir_lds_barrier();
+
+    // Stage 2: prefix/suffix decays + diagonal 3x3 blocks of L & QK_T + strictly lower Gram pairs
+    if (tid == 0u) {
+        float acc = 1.0f;
+        for (uint32_t t = 0u; t < clen; ++t) {
+            acc *= s_dec[t];
+            p_out[t] = acc;
+        }
+        acc = 1.0f;
+        for (int32_t s = static_cast<int32_t>(clen) - 1; s >= 0; --s) {
+            d_end_out[s] = acc;
+            acc *= s_dec[s];
+        }
+    }
+    if (tid < clen) {
+        const uint32_t t = tid;
+        const uint32_t b3 = t * 3u;
+        s_L[b3 + 1u][b3 + 0u] = s_c[b3 + 0u];
+        s_L[b3 + 2u][b3 + 0u] = s_c[b3 + 1u];
+        s_L[b3 + 2u][b3 + 1u] = s_c[b3 + 2u];
+        s_L[b3 + 0u][b3 + 1u] = 0.0f;
+        s_L[b3 + 0u][b3 + 2u] = 0.0f;
+        s_L[b3 + 1u][b3 + 2u] = 0.0f;
+        qk_t_out[(b3 + 0u) * 16u + t] = s_qk[b3 + 0u];
+        qk_t_out[(b3 + 1u) * 16u + t] = s_qk[b3 + 1u];
+        qk_t_out[(b3 + 2u) * 16u + t] = s_qk[b3 + 2u];
+    }
+
+    auto dot4 = [](f32x4 a, f32x4 b) __attribute__((always_inline)) -> float {
+        return fmaf(a[3], b[3], fmaf(a[2], b[2], fmaf(a[1], b[1], a[0] * b[0])));
+    };
+
+    const uint32_t n_pairs = (clen * (clen - 1u)) >> 1;
+    const uint32_t wave_u = __builtin_amdgcn_readfirstlane(wave);
+    for (uint32_t p_idx = wave_u; p_idx < n_pairs; p_idx += 8u) {
+        uint32_t t = 1u;
+        while (((t * (t + 1u)) >> 1) <= p_idx) ++t;
+        const uint32_t s = p_idx - ((t * (t - 1u)) >> 1);
+
+        float ds = 1.0f;
+        for (uint32_t r = s + 1u; r <= t; ++r) ds *= s_dec[r];
+
+        const uint32_t t3 = t * 3u;
+        const uint32_t s3 = s * 3u;
+        const f32x4 kt0 = *reinterpret_cast<const f32x4*>(&s_k[t3 + 0u][d0]);
+        const f32x4 kt1 = *reinterpret_cast<const f32x4*>(&s_k[t3 + 1u][d0]);
+        const f32x4 kt2 = *reinterpret_cast<const f32x4*>(&s_k[t3 + 2u][d0]);
+        const f32x4 qt = *reinterpret_cast<const f32x4*>(&s_q[t][d0]);
+        const float bt0 = s_b[t3 + 0u] * ds;
+        const float bt1 = s_b[t3 + 1u] * ds;
+        const float bt2 = s_b[t3 + 2u] * ds;
+
+        #pragma unroll
+        for (uint32_t a = 0u; a < 3u; ++a) {
+            const f32x4 ksa = *reinterpret_cast<const f32x4*>(&s_k[s3 + a][d0]);
+            float d0k = dot4(ksa, kt0);
+            float d1k = dot4(ksa, kt1);
+            float d2k = dot4(ksa, kt2);
+            float dq = dot4(ksa, qt);
+            hix2_kir::wave_sum4_f32(d0k, d1k, d2k, dq);
+            asm volatile("" : "+v"(dq));
+            if (lane == 0u) {
+                s_L[t3 + 0u][s3 + a] = bt0 * d0k;
+                s_L[t3 + 1u][s3 + a] = bt1 * d1k;
+                s_L[t3 + 2u][s3 + a] = bt2 * d2k;
+                qk_t_out[(s3 + a) * 16u + t] = ds * dq;
+            }
+        }
+    }
+    hix2_kir::kir_lds_barrier();
+
+    // Stage 3: barrier-free independent column forward substitution for T = L^{-1}
+    if (tid < R) {
+        const uint32_t c = tid;
+        s_T[c][c] = 1.0f;
+        for (uint32_t r = c + 1u; r < R; ++r) {
+            float acc = 0.0f;
+            for (uint32_t kk = c; kk < r; ++kk) {
+                acc = fmaf(-s_L[r][kk], s_T[c][kk], acc);
+            }
+            s_T[c][r] = acc;
+        }
+    }
+    hix2_kir::kir_lds_barrier();
+
+    // Coalesced write of column-major lower triangle T_cm[c * 48 + r] (Phase 2 only reads r >= c)
+    for (uint32_t idx = tid; idx < R * R; idx += 256u) {
+        const uint32_t c = idx / R;
+        const uint32_t r = idx - c * R;
+        if (r >= c) {
+            t_cm_out[c * 48u + r] = s_T[c][r];
+        }
+    }
+}
+
+// Grid: (num_heads, 64, 1), Block: (32) — keeps 384 CTAs occupancy while breaking the serial chain 16x
+extern "C" __global__ __launch_bounds__(32)
+void hix2_mistral5_gdp_wy_step_c16_f32(Hix2Mistral5GdpWyArgs args) {
+    const uint32_t hv = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t dv = static_cast<uint32_t>(blockIdx.y);
+    if (hv >= args.num_heads || dv >= 64u || args.m_tokens == 0u) return;
+
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x) & 31u;
+    const uint32_t n_chunks = (args.m_tokens + 15u) >> 4;
+
+    __shared__ float s_rhs[48];
+    __shared__ float s_e[48];
+    __shared__ float s_pq[16];
+
+    G_PTR(f32x4) state_ptr = reinterpret_cast<G_PTR(f32x4)>(args.state_io_va) +
+                             (static_cast<uint64_t>(hv) * 64u + dv) * 32u;
+    f32x4 s = state_ptr[lane];
+
+    G_CPTR(f32x4) qk_base = reinterpret_cast<G_CPTR(f32x4)>(args.qk_norm_va) +
+                            static_cast<uint64_t>(hv) * args.m_tokens * 128u;
+    G_CPTR(float) meta_base = reinterpret_cast<G_CPTR(float)>(args.meta_va) +
+                              static_cast<uint64_t>(hv) * args.m_tokens * 16u;
+    G_CPTR(uint16_t) v_base = reinterpret_cast<G_CPTR(uint16_t)>(args.v_va) +
+                              static_cast<uint64_t>(hv) * 192u + dv;
+    const uint32_t v_tok_stride = args.num_heads * 192u;
+    G_PTR(float) y_base = reinterpret_cast<G_PTR(float)>(args.y_raw_va) +
+                          static_cast<uint64_t>(hv) * 64u + dv;
+    const uint32_t y_tok_stride = args.num_heads * 64u;
+    const uint64_t wy_head_base = args.wy_va +
+                                  static_cast<uint64_t>(hv) * n_chunks *
+                                      static_cast<uint64_t>(HIX2_M5_GDP_WY_CHUNK_BYTES);
+
+    auto dot4 = [](f32x4 a, f32x4 b) __attribute__((always_inline)) -> float {
+        return fmaf(a[3], b[3], fmaf(a[2], b[2], fmaf(a[1], b[1], a[0] * b[0])));
+    };
+
+    for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+        const uint32_t c0 = ch << 4;
+        const uint32_t clen = (args.m_tokens - c0 < 16u) ? (args.m_tokens - c0) : 16u;
+        const uint32_t R = clen * 3u;
+        const uint64_t wy_c = wy_head_base + static_cast<uint64_t>(ch) *
+                                                 static_cast<uint64_t>(HIX2_M5_GDP_WY_CHUNK_BYTES);
+        G_CPTR(float) t_cm = reinterpret_cast<G_CPTR(float)>(wy_c);
+        G_CPTR(float) qk_t = reinterpret_cast<G_CPTR(float)>(wy_c + 9216ull);
+        G_CPTR(float) p_arr = reinterpret_cast<G_CPTR(float)>(wy_c + 12288ull);
+        G_CPTR(float) d_end = reinterpret_cast<G_CPTR(float)>(wy_c + 12352ull);
+
+        // Stage A: independent state projections across all tokens in chunk (no serial e0/e1/e2 chain!)
+        for (uint32_t t = 0u; t < clen; ++t) {
+            const uint32_t tt = c0 + t;
+            G_CPTR(f32x4) qkp = qk_base + static_cast<uint64_t>(tt) * 128u;
+            const f32x4 vq = qkp[0u * 32u + lane];
+            const f32x4 vk0 = qkp[1u * 32u + lane];
+            const f32x4 vk1 = qkp[2u * 32u + lane];
+            const f32x4 vk2 = qkp[3u * 32u + lane];
+            G_CPTR(uint16_t) vp = v_base + static_cast<uint64_t>(tt) * v_tok_stride;
+            const float v0 = hix2_h_bits2f(vp[0u * 64u]);
+            const float v1 = hix2_h_bits2f(vp[1u * 64u]);
+            const float v2 = hix2_h_bits2f(vp[2u * 64u]);
+            G_CPTR(float) mp = meta_base + static_cast<uint64_t>(tt) * 16u;
+            const float b0 = mp[1];
+            const float b1 = mp[2];
+            const float b2 = mp[3];
+            const float pt = p_arr[t];
+
+            float p0 = dot4(s, vk0);
+            float p1 = dot4(s, vk1);
+            float p2 = dot4(s, vk2);
+            float pq = dot4(s, vq);
+            hix2_kir::wave_sum4_f32(p0, p1, p2, pq);
+            asm volatile("" : "+v"(pq));
+            if (lane == 0u) {
+                s_rhs[t * 3u + 0u] = b0 * (v0 - pt * p0);
+                s_rhs[t * 3u + 1u] = b1 * (v1 - pt * p1);
+                s_rhs[t * 3u + 2u] = b2 * (v2 - pt * p2);
+                s_pq[t] = pt * pq;
+            }
+        }
+        hix2_kir::kir_lds_barrier();
+
+        // Stage B: e = T @ rhs (column-major coalesced, zero shuffles)
+        float e_lo = 0.0f;
+        float e_hi = 0.0f;
+        for (uint32_t col = 0u; col < R; ++col) {
+            const float rv = s_rhs[col];
+            G_CPTR(float) tcol = t_cm + static_cast<uint64_t>(col) * 48u;
+            if (lane >= col && lane < R) e_lo = fmaf(tcol[lane], rv, e_lo);
+            if (lane < 16u && lane + 32u >= col && lane + 32u < R) {
+                e_hi = fmaf(tcol[lane + 32u], rv, e_hi);
+            }
+        }
+        if (lane < R) s_e[lane] = e_lo;
+        if (lane < 16u && lane + 32u < R) s_e[lane + 32u] = e_hi;
+        hix2_kir::kir_lds_barrier();
+
+        // Stage C: y_t = P[t] * pq[t] + QK_T[:, t] @ e (16 tokens in parallel, zero shuffles)
+        if (lane < clen) {
+            float yt = s_pq[lane];
+            const uint32_t col_lim = lane * 3u + 3u;
+            for (uint32_t col = 0u; col < col_lim; ++col) {
+                yt = fmaf(qk_t[col * 16u + lane], s_e[col], yt);
+            }
+            y_base[static_cast<uint64_t>(c0 + lane) * y_tok_stride] = yt;
+        }
+
+        // Stage D: state update S = P[clen-1] * S + sum_{t,a} (D_end[t] * e[3t+a]) * k_{t,a}
+        const float p_last = p_arr[clen - 1u];
+        s = f32x4{s[0] * p_last, s[1] * p_last, s[2] * p_last, s[3] * p_last};
+        for (uint32_t t = 0u; t < clen; ++t) {
+            const float de = d_end[t];
+            const float w0 = de * s_e[t * 3u + 0u];
+            const float w1 = de * s_e[t * 3u + 1u];
+            const float w2 = de * s_e[t * 3u + 2u];
+            G_CPTR(f32x4) qkp = qk_base + static_cast<uint64_t>(c0 + t) * 128u;
+            const f32x4 vk0 = qkp[1u * 32u + lane];
+            const f32x4 vk1 = qkp[2u * 32u + lane];
+            const f32x4 vk2 = qkp[3u * 32u + lane];
+            s = f32x4{
+                fmaf(w2, vk2[0], fmaf(w1, vk1[0], fmaf(w0, vk0[0], s[0]))),
+                fmaf(w2, vk2[1], fmaf(w1, vk1[1], fmaf(w0, vk0[1], s[1]))),
+                fmaf(w2, vk2[2], fmaf(w1, vk1[2], fmaf(w0, vk0[2], s[2]))),
+                fmaf(w2, vk2[3], fmaf(w1, vk1[3], fmaf(w0, vk0[3], s[3]))),
+            };
+        }
+        hix2_kir::kir_lds_barrier();
+    }
+
+    if (args.update_state != 0u) {
+        state_ptr[lane] = s;
+    }
+}
+
 // Grid: (ceil(m_tokens / 4), num_heads, 1), Block: (128)
 extern "C" __global__ __launch_bounds__(128)
 void hix2_mistral5_gdp_norm_gate_f16(Hix2Mistral5GdpNormGateArgs args) {

@@ -531,6 +531,45 @@ fn testGdpConvAndStep(c: Ctx, out: anytype) !void {
     try c.arena.copyOut(c.device, std.mem.sliceAsBytes(ref_st), gs_s);
     try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_st), gs2_s);
     try report(out, "mistral5_gdp_prefill_state_match", util.common.compareF32(got_st, ref_st), 1e-3);
+
+    // Verify chunkwise WY C=16 (reusing dead q_conv2_d + k_conv2_d) matches serial prefill
+    if (c.k.gdp_wy_prep_c16 != null and c.k.gdp_wy_step_c16 != null) {
+        const n_chunks: usize = (@as(usize, M) + abi.HIX2_M5_GDP_WY_C - 1) / abi.HIX2_M5_GDP_WY_C;
+        const wy_d = try c.arena.alloc(@as(usize, n_h) * n_chunks * abi.HIX2_M5_GDP_WY_CHUNK_BYTES, 256);
+        const gs3_s = try c.arena.alloc(n_h * 64 * 128 * 4, 128);
+        const yraw3_d = try c.arena.alloc(M * n_h * 64 * 4, 128);
+        const out3_d = try c.arena.alloc(M * n_h * dv * 2, 128);
+        try c.arena.zeroSlice(c.allocator, c.device, gs3_s);
+        const wy_a = abi.Hix2Mistral5GdpWyArgs{
+            .qk_norm_va = qkn_d.va,
+            .meta_va = meta_d.va,
+            .v_va = v_conv2_d.va,
+            .wy_va = wy_d.va,
+            .state_io_va = gs3_s.va,
+            .y_raw_va = yraw3_d.va,
+            .m_tokens = M,
+            .num_heads = n_h,
+            .update_state = 1,
+            .pad = 0,
+        };
+        const gng3_a = abi.Hix2Mistral5GdpNormGateArgs{
+            .y_raw_va = yraw3_d.va,
+            .z_va = z_d.va,
+            .norm_w_va = nw_d.va,
+            .out_va = out3_d.va,
+            .m_tokens = M,
+            .num_heads = n_h,
+            .norm_eps = 1e-5,
+            .pad = 0,
+        };
+        try launch(c, c.k.gdp_wy_prep_c16.?, .{ n_h, @intCast(n_chunks), 1 }, .{ 256, 1, 1 }, wy_a);
+        try launch(c, c.k.gdp_wy_step_c16.?, .{ n_h, 64, 1 }, .{ 32, 1, 1 }, wy_a);
+        try launch(c, c.k.gdp_norm_gate, .{ (M + 3) / 4, n_h, 1 }, .{ 128, 1, 1 }, gng3_a);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got), out3_d);
+        try report(out, "mistral5_gdp_wy_c16", util.common.compareF16VsF64(got, ref_out), 4e-3);
+        try c.arena.copyOut(c.device, std.mem.sliceAsBytes(got_st), gs3_s);
+        try report(out, "mistral5_gdp_wy_c16_state_match", util.common.compareF32(got_st, ref_st), 1e-4);
+    }
 }
 
 fn testDsaSparseIdxAndMqa(c: Ctx, out: anytype) !void {

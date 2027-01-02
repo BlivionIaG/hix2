@@ -398,6 +398,23 @@ struct Hix2Mistral5GdpStepPrefillArgs {
     uint32_t pad;
 };
 
+#define HIX2_M5_GDP_WY_C           16u
+#define HIX2_M5_GDP_WY_R           48u
+#define HIX2_M5_GDP_WY_CHUNK_BYTES 12544u /* T_cm[48][48] + QK_T[48][16] + P[16] + D_end[16] + 128B pad */
+
+struct Hix2Mistral5GdpWyArgs {
+    uint64_t qk_norm_va;
+    uint64_t meta_va;
+    uint64_t v_va;
+    uint64_t wy_va;
+    uint64_t state_io_va;
+    uint64_t y_raw_va;
+    uint32_t m_tokens;
+    uint32_t num_heads;
+    uint32_t update_state;
+    uint32_t pad;
+};
+
 struct Hix2Mistral5GdpNormGateArgs {
     uint64_t y_raw_va;
     uint64_t z_va;
@@ -623,6 +640,7 @@ struct Hix2Mistral5WideWriteReadNormFitq2QuantArgs {
 };
 
 #ifdef __cplusplus
+static_assert(sizeof(struct Hix2Mistral5GdpWyArgs) == 64, "Hix2Mistral5GdpWyArgs size");
 static_assert(sizeof(struct Hix2Mistral5DsaKvCommitRkvArgs) == 120, "Hix2Mistral5DsaKvCommitRkvArgs size");
 static_assert(sizeof(struct Hix2Mistral5DsaMqaDecodeRkvArgs) == 128, "Hix2Mistral5DsaMqaDecodeRkvArgs size");
 static_assert(sizeof(struct Hix2Mistral5DsaMqaPrefillRkvArgs) == 112, "Hix2Mistral5DsaMqaPrefillRkvArgs size");
