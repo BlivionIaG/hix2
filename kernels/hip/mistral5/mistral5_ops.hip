@@ -2,6 +2,7 @@
 #include "hix2_common.h"
 #include "hix2_conv2d.h"
 #include "hix2_fwht.h"
+#include "hix2_kir_act_quant.h"
 #include "hix2_kir_glp.h"
 #include "hix2_kir_math.h"
 #include "hix2_kir_mma.h"
@@ -2976,4 +2977,159 @@ void hix2_mistral5_dsa_mqa_decode_4h_f16(Hix2Mistral5DsaMqaDecodeArgs args) {
 extern "C" __global__ __launch_bounds__(32)
 void hix2_mistral5_dsa_mqa_decode_4h_i8(Hix2Mistral5DsaMqaDecodeArgs args) {
     m5_dsa_mqa_decode_4h_impl<true>(args);
+}
+
+// ---------------------------------------------------------------------------
+// Fused wide-residual [write +] read + RMSNorm + FITQ2 blk128 FWHT quant
+// ---------------------------------------------------------------------------
+// Collapses wide_write_v4 + wide_read_rmsnorm + fitq2_quant_a8_blk128 (up to 3
+// launches + 2 drains + S*H stream re-read + H DRAM round-trip) into 1 CTA/token.
+// Bit-exact with the unfused sequence: updates streams in FP32 -> packs FP16 ->
+// unpacks exact rounded FP16 into read+norm -> packs FP16 (optional out_f16) ->
+// unpacks -> sign -> FWHT128 -> kir_quantize_blk128_wave32.
+template <bool DoWrite>
+__device__ __forceinline__ void m5_wide_wr_rmsnorm_fitq2_quant_impl(
+    const Hix2Mistral5WideWriteReadNormFitq2QuantArgs& args) {
+    const uint32_t t = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t H = args.hidden_size;
+    const uint32_t tiles = H >> 7;
+    if (t >= args.m_tokens || tiles == 0u || tiles > 24u || (H & 127u) != 0u) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const uint32_t wave = static_cast<uint32_t>(tid) >> 5;
+    const uint32_t lane = static_cast<uint32_t>(tid) & 31u;
+    const uint32_t S = args.num_streams;
+    if (S > 8u) return;
+
+    __shared__ float s_rw[8];
+    __shared__ float s_rfac[8];
+    __shared__ float s_wfac[8];
+    __shared__ float s_red[8];
+
+    if (static_cast<uint32_t>(tid) < S) {
+        s_rw[tid] = m5_sigmoid_f32(reinterpret_cast<G_CPTR(float)>(args.read_logit_va)[tid]);
+        if constexpr (DoWrite) {
+            const float rl = reinterpret_cast<G_CPTR(float)>(args.ret_logit_va)[tid];
+            const float wl = reinterpret_cast<G_CPTR(float)>(args.write_logit_va)[tid];
+            s_rfac[tid] = 1.0f - args.max_forget * m5_sigmoid_f32(-rl);
+            s_wfac[tid] = 2.0f * m5_sigmoid_f32(wl);
+        }
+    }
+    hix2_kir::kir_lds_barrier();
+
+    G_PTR(uint16_t) st_row = reinterpret_cast<G_PTR(uint16_t)>(args.streams_va) +
+                             static_cast<uint64_t>(t) * S * H;
+    G_CPTR(uint16_t) y0_row = DoWrite ? (reinterpret_cast<G_CPTR(uint16_t)>(args.y0_va) + static_cast<uint64_t>(t) * H) : nullptr;
+    G_CPTR(uint16_t) y1_row = (DoWrite && args.y1_va != 0ull)
+        ? (reinterpret_cast<G_CPTR(uint16_t)>(args.y1_va) + static_cast<uint64_t>(t) * H)
+        : nullptr;
+    G_CPTR(uint16_t) nw = (args.norm_w_va != 0ull) ? reinterpret_cast<G_CPTR(uint16_t)>(args.norm_w_va) : nullptr;
+    G_CPTR(uint32_t) sig = (args.sign_in_va != 0ull) ? reinterpret_cast<G_CPTR(uint32_t)>(args.sign_in_va) : nullptr;
+    G_PTR(uint16_t) out_f16 = (args.out_f16_va != 0ull)
+        ? (reinterpret_cast<G_PTR(uint16_t)>(args.out_f16_va) + static_cast<uint64_t>(t) * H)
+        : nullptr;
+    const bool do_quant = (args.out_i8_va != 0ull);
+    const uint32_t k_blk = tiles;
+    G_PTR(uint32_t) out_w = do_quant
+        ? (reinterpret_cast<G_PTR(uint32_t)>(args.out_i8_va) + static_cast<uint64_t>(t) * (H >> 2))
+        : nullptr;
+    G_PTR(float) out_sc_row = do_quant
+        ? (reinterpret_cast<G_PTR(float)>(args.out_sc_va) + static_cast<uint64_t>(t) * k_blk)
+        : nullptr;
+    G_PTR(int32_t) out_sum_row = do_quant
+        ? (reinterpret_cast<G_PTR(int32_t)>(args.out_sum_va) + static_cast<uint64_t>(t) * k_blk)
+        : nullptr;
+
+    float r0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float r1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float r2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float sq = 0.0f;
+
+    auto read_slot = [&](uint32_t t_idx, float (&dst)[4]) __attribute__((always_inline)) {
+        if (t_idx >= tiles) return;
+        const uint32_t base_c = t_idx * 128u + lane * 4u;
+        float y[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if constexpr (DoWrite) {
+            const uint2 yv0 = *reinterpret_cast<G_CPTR(uint2)>(y0_row + base_c);
+            hix2_kir::unpack_h2_word(yv0.x, y[0], y[1]);
+            hix2_kir::unpack_h2_word(yv0.y, y[2], y[3]);
+            if (y1_row != nullptr) {
+                const uint2 yv1 = *reinterpret_cast<G_CPTR(uint2)>(y1_row + base_c);
+                float b0, b1, b2, b3;
+                hix2_kir::unpack_h2_word(yv1.x, b0, b1);
+                hix2_kir::unpack_h2_word(yv1.y, b2, b3);
+                y[0] += b0; y[1] += b1; y[2] += b2; y[3] += b3;
+            }
+        }
+        for (uint32_t s = 0u; s < S; ++s) {
+            const float sw = s_rw[s];
+            G_PTR(uint2) st_p = reinterpret_cast<G_PTR(uint2)>(st_row + static_cast<uint64_t>(s) * H + base_c);
+            uint2 v2 = *st_p;
+            float a0, a1, a2, a3;
+            hix2_kir::unpack_h2_word(v2.x, a0, a1);
+            hix2_kir::unpack_h2_word(v2.y, a2, a3);
+            if constexpr (DoWrite) {
+                const float rf = s_rfac[s];
+                const float wf = s_wfac[s];
+                const uint32_t p0 = hix2_kir::pack_h2_bits_rn(rf * a0 + wf * y[0], rf * a1 + wf * y[1]);
+                const uint32_t p1 = hix2_kir::pack_h2_bits_rn(rf * a2 + wf * y[2], rf * a3 + wf * y[3]);
+                *st_p = make_uint2(p0, p1);
+                hix2_kir::unpack_h2_word(p0, a0, a1);
+                hix2_kir::unpack_h2_word(p1, a2, a3);
+            }
+            dst[0] += sw * a0; dst[1] += sw * a1; dst[2] += sw * a2; dst[3] += sw * a3;
+        }
+        sq += dst[0] * dst[0] + dst[1] * dst[1] + dst[2] * dst[2] + dst[3] * dst[3];
+    };
+    read_slot(wave, r0);
+    if (tiles > 8u) read_slot(wave + 8u, r1);
+    if (tiles > 16u) read_slot(wave + 16u, r2);
+
+    const float tot_sq = hix2_kir::block_sum_f32<256>(sq, tid, s_red);
+    const float inv_rms = (nw != nullptr) ? rsqrtf(tot_sq / static_cast<float>(H) + args.eps) : 1.0f;
+
+    auto finish_slot = [&](uint32_t t_idx, float (&dst)[4]) __attribute__((always_inline)) {
+        if (t_idx >= tiles) return;
+        const uint32_t base_c = t_idx * 128u + lane * 4u;
+        if (nw != nullptr) {
+            const uint2 wv = *reinterpret_cast<G_CPTR(uint2)>(nw + base_c);
+            float w0, w1, w2, w3;
+            hix2_kir::unpack_h2_word(wv.x, w0, w1);
+            hix2_kir::unpack_h2_word(wv.y, w2, w3);
+            dst[0] = (dst[0] * inv_rms) * w0;
+            dst[1] = (dst[1] * inv_rms) * w1;
+            dst[2] = (dst[2] * inv_rms) * w2;
+            dst[3] = (dst[3] * inv_rms) * w3;
+        }
+        const uint32_t h0 = hix2_kir::pack_h2_bits_rn(dst[0], dst[1]);
+        const uint32_t h1 = hix2_kir::pack_h2_bits_rn(dst[2], dst[3]);
+        if (out_f16 != nullptr) {
+            *reinterpret_cast<G_PTR(uint2)>(out_f16 + base_c) = make_uint2(h0, h1);
+        }
+        if (!do_quant) return;
+        hix2_kir::unpack_h2_word(h0, dst[0], dst[1]);
+        hix2_kir::unpack_h2_word(h1, dst[2], dst[3]);
+        if (sig != nullptr) {
+            const uint32_t sw = sig[base_c >> 5];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) dst[i] = hix2_apply_sign_word(dst[i], sw, base_c + i);
+        }
+        if (args.rot_in > 1u) {
+            hix2_fwht_block_wave32_regs(dst, lane, args.rot_in);
+        }
+        hix2_kir::kir_quantize_blk128_wave32(dst, out_w, out_sc_row, out_sum_row, t_idx, base_c, H, lane);
+    };
+    finish_slot(wave, r0);
+    if (tiles > 8u) finish_slot(wave + 8u, r1);
+    if (tiles > 16u) finish_slot(wave + 16u, r2);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_mistral5_wide_read_rmsnorm_fitq2_quant_i8(Hix2Mistral5WideWriteReadNormFitq2QuantArgs args) {
+    m5_wide_wr_rmsnorm_fitq2_quant_impl<false>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_mistral5_wide_write_read_rmsnorm_fitq2_quant_i8(Hix2Mistral5WideWriteReadNormFitq2QuantArgs args) {
+    m5_wide_wr_rmsnorm_fitq2_quant_impl<true>(args);
 }

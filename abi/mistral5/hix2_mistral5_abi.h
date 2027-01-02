@@ -599,10 +599,32 @@ struct Hix2Mistral5DsaMqaPrefillRkvArgs {
     uint32_t side_win_cap;
 };
 
+struct Hix2Mistral5WideWriteReadNormFitq2QuantArgs {
+    uint64_t streams_va;
+    uint64_t y0_va;
+    uint64_t y1_va;
+    uint64_t ret_logit_va;
+    uint64_t write_logit_va;
+    uint64_t read_logit_va;
+    uint64_t norm_w_va;
+    uint64_t sign_in_va;
+    uint64_t out_f16_va;
+    uint64_t out_i8_va;
+    uint64_t out_sc_va;
+    uint64_t out_sum_va;
+    uint32_t m_tokens;
+    uint32_t hidden_size;
+    uint32_t num_streams;
+    uint32_t rot_in;
+    float max_forget;
+    float eps;
+};
+
 #ifdef __cplusplus
 static_assert(sizeof(struct Hix2Mistral5DsaKvCommitRkvArgs) == 120, "Hix2Mistral5DsaKvCommitRkvArgs size");
 static_assert(sizeof(struct Hix2Mistral5DsaMqaDecodeRkvArgs) == 128, "Hix2Mistral5DsaMqaDecodeRkvArgs size");
 static_assert(sizeof(struct Hix2Mistral5DsaMqaPrefillRkvArgs) == 112, "Hix2Mistral5DsaMqaPrefillRkvArgs size");
+static_assert(sizeof(struct Hix2Mistral5WideWriteReadNormFitq2QuantArgs) == 120, "Hix2Mistral5WideWriteReadNormFitq2QuantArgs size");
 }
 #endif
 
