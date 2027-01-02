@@ -10,6 +10,7 @@ const util = @import("util");
 const hal = @import("../../hal/hal.zig");
 const kernel_bundle = @import("../../hal/kernel_bundle.zig");
 const arch_spec = @import("../../gpu/arch_spec.zig");
+const live_autotune = @import("../../gpu/live_autotune.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const hix2pack = @import("../../loader/hix2pack.zig");
@@ -335,7 +336,7 @@ const gemm_partial_bytes: usize = 8 * 1024 * 1024;
 const mega_max_ctas: u32 = 512;
 
 fn computeLfm3AttnSplitsForMode(device: hal.DeviceHAL, dev_idx: u32, m_tokens: u32, span: u32, br: u32, target_waves: u32, kv_mode: kv_pager.KvCacheMode) u32 {
-    const spec = arch_spec.specForGfxTarget(device.gfxTarget(dev_idx));
+    const spec = live_autotune.liveSpecForGfxTarget(dev_idx, device.gfxTarget(dev_idx));
     const cu_count = prefill_heuristics.cuCount(device, dev_idx);
     const kv_bytes_per_key: u64 = @as(u64, C.n_kv) *
         (kv_pager.headRecordBytesK(kv_mode, C.head_dim) + kv_pager.headRecordBytesV(kv_mode, C.head_dim));
@@ -1863,7 +1864,7 @@ pub const Runner = struct {
         const dev_idx = self.q.dev_idx;
         const gfx_tgt = self.device.gfxTarget(dev_idx);
         const is_metal = (gfx_tgt == hal.METAL_GFX_TARGET);
-        const arch = arch_spec.specForGfxTarget(gfx_tgt);
+        const arch = live_autotune.liveSpecForGfxTarget(dev_idx, gfx_tgt);
         const cu_count = prefill_heuristics.cuCount(self.device, dev_idx);
         const fk = self.k.fitq2.forCode(fd.code);
         const multi_fk = self.k.fitq2.forCodeM4Sk4(fd.code);
@@ -1907,7 +1908,7 @@ pub const Runner = struct {
                 const use_sk4 = (route == .gemv_sk4 or route == .gemv_m4_sk4 or route == .gemv_m4_sk8);
                 const bpw_x16 = fitqBpwX16(true, fd.code);
                 const eff_tile_bm: u32 = if (route == .gemv_m8) 8 else 4;
-                const use_slc: u32 = if (use_multi_sk8_u4 or use_plain8_r8_multi or route == .gemv_m4_sk8 or route == .gemv_m4_sk4 or is_metal or arch.l3_infinity_cache_mb == 0)
+                const use_slc: u32 = if (use_multi_sk8_u4 or use_plain8_r8_multi or route == .gemv_m4_sk8 or route == .gemv_m4_sk4 or is_metal or !arch.hasMall())
                     0
                 else if (arch_spec.useSlcForMatrix(arch, m_tokens, eff_tile_bm, fd.r_total, fd.k_cols, bpw_x16, m_tokens > 1))
                     1

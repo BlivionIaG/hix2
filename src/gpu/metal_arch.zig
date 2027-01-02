@@ -3,6 +3,7 @@
 //! with 32 KiB threadgroup memory, `MTLResourceStorageModeShared` unified memory,
 //! and `simdgroup_half8x8` / Metal 4 `mpp::tensor_ops` (NAX on Apple10+) MMA tiles.
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const APPLE_SIMD_WIDTH: u32 = 32;
 pub const APPLE_MAX_TG_THREADS: u32 = 1024;
@@ -21,6 +22,8 @@ pub const MetalCapabilities = struct {
     simd_width: u32 = APPLE_SIMD_WIDTH,
     max_tg_threads: u32 = APPLE_MAX_TG_THREADS,
     max_tg_mem_bytes: u32 = APPLE_TG_MEM_BYTES,
+    l2_cache_kb: u32 = 0,
+    slc_cache_kb: u32 = 0,
     recommended_working_set_bytes: u64 = 0,
     physical_memory_bytes: u64 = 0,
     unified_memory: bool = true,
@@ -89,6 +92,38 @@ pub fn inferGpuCoresFromName(name: []const u8) u32 {
     if (std.mem.indexOf(u8, name, "M1 Max") != null) return 32;
     if (std.mem.indexOf(u8, name, "M1 Pro") != null) return 16;
     return 16;
+}
+
+pub const AppleCacheSizes = struct {
+    l2_kb: u32 = 0,
+    slc_kb: u32 = 0,
+};
+
+fn sysctlU64(name: [:0]const u8) ?u64 {
+    if (comptime builtin.os.tag != .macos) return null;
+    var val: u64 = 0;
+    var len: usize = @sizeOf(u64);
+    const rc = std.c.sysctlbyname(name.ptr, &val, &len, null, 0);
+    if (rc != 0 or val == 0) return null;
+    return val;
+}
+
+/// Probes live Apple Silicon cache sizes via macOS `sysctlbyname`.
+/// Returns `0` for any level not exposed by the OS (no hardcoded SLC guesses).
+pub fn probeAppleCacheSizes() AppleCacheSizes {
+    const l2_bytes = sysctlU64("hw.perflevel0.l2cachesize") orelse sysctlU64("hw.l2cachesize") orelse 0;
+    return .{
+        .l2_kb = @intCast(@min(@as(u64, std.math.maxInt(u32)), l2_bytes / 1024)),
+        .slc_kb = 0,
+    };
+}
+
+test "probeAppleCacheSizes returns OS-exposed L2 size without inventing SLC" {
+    const c = probeAppleCacheSizes();
+    if (comptime builtin.os.tag == .macos) {
+        try std.testing.expect(c.l2_kb > 0);
+    }
+    try std.testing.expectEqual(@as(u32, 0), c.slc_kb);
 }
 
 test "metal_arch planner respects M4 Pro and M5 Ultra 32 KiB limit and Metal 4 NAX gating" {

@@ -26,7 +26,7 @@ pub fn parseDlcBypassMode(raw: ?[]const u8) DlcBypassMode {
 /// Defaults to automatic L3-aware selection.
 pub fn hi2V6CacheHintBitsWithMode(spec: arch_spec.ArchSpec, m_tokens: u32, should_stream: bool, mode: DlcBypassMode) u32 {
     if (!should_stream) return 0;
-    const use_dlc = spec.l3_infinity_cache_mb > 0 and switch (mode) {
+    const use_dlc = spec.hasMall() and switch (mode) {
         .auto => m_tokens <= 1,
         .on => true,
         .off => false,
@@ -61,4 +61,7 @@ test "hi2V6CacheHintBits selects DLC-only bit 3 without clobbering bits 1 or 2" 
     try std.testing.expectEqual(HI2V6_CACHE_HINT_SLC, hi2V6CacheHintBitsWithMode(v620, 1, true, .off));
     try std.testing.expectEqual(HI2V6_CACHE_HINT_DLC_BYPASS_MALL, hi2V6CacheHintBitsWithMode(v620, 4, true, .on));
     try std.testing.expectEqual(HI2V6_CACHE_HINT_SLC, hi2V6CacheHintBitsWithMode(g1, 1, true, .on));
+    // Live cache probe override: zero L3 disables DLC bypass even on a gfx1030 base spec.
+    try std.testing.expectEqual(HI2V6_CACHE_HINT_SLC, hi2V6CacheHintBits(v620.withLiveCache(4096, 0), 1, true));
+    try std.testing.expectEqual(HI2V6_CACHE_HINT_DLC_BYPASS_MALL, hi2V6CacheHintBits(g1.withLiveCache(4096, 32768), 1, true));
 }
