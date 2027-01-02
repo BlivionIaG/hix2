@@ -1047,17 +1047,31 @@ pub const Runner = struct {
                             .out_f32 = @intFromBool(out_f32),
                             .use_slc = use_slc,
                         };
-                        const dv_kern = if (use_v2_multi)
+                        const r8_sk8 = if (!use_v2_multi)
+                            self.k.fitq2.selectPlain8R8Sk8(self.k.is_metal, m_tokens, fd.code, fd.k_cols, fd.r_total)
+                        else
+                            null;
+                        const sk4_u4 = if (r8_sk8 == null and !use_v2_multi and use_sk4)
+                            self.k.fitq2.selectCtaSk4U4(self.k.is_metal, m_tokens, fd.code, g_r, cu_count)
+                        else
+                            null;
+                        const dv_kern = if (r8_sk8) |rk|
+                            rk
+                        else if (use_v2_multi)
                             (if (m_tokens <= 4) fk.gemv_a8_m4 else fk.gemv_a8_m8)
+                        else if (sk4_u4) |uk|
+                            uk
                         else if (use_sk4)
                             fk.gemv_a8_cta_sk4
                         else
                             fk.gemv_a8;
+                        const dv_gx: u32 = if (r8_sk8 != null) (fd.r_total + 7) / 8 else g_r;
                         const dv_gy: u32 = if (use_v2_multi) 1 else m_tokens;
+                        const dv_nt: u32 = if (use_sk4 or r8_sk8 != null) 256 else 64;
                         try self.submitKernel(
                             dv_kern,
-                            .{ g_r, dv_gy, 1 },
-                            .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
+                            .{ dv_gx, dv_gy, 1 },
+                            .{ dv_nt, 1, 1 },
                             &dv,
                             opts,
                         );
@@ -2692,7 +2706,6 @@ pub const Runner = struct {
         const active_graph = ctx.active_graph;
         const capturing = ctx.capturing;
         {
-
             const ffn_all_fq4 = (lw.mlp_gate == .fq4 and lw.mlp_up == .fq4 and (H & 255) == 0);
             const fuse_fitq2_dual = self.k.fitq2.loaded and canFuseGlimmerFitq2SwigluDual(lw.mlp_gate, lw.mlp_up, lw.mlp_down, I);
             if (ffn_all_fq4) {
