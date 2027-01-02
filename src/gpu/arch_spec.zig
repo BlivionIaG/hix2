@@ -37,6 +37,8 @@ pub const ArchSpec = struct {
     l1_kb: u32,
     l2_mb: u32,
     l3_infinity_cache_mb: u32,
+    live_l2_kb: ?u32 = null,
+    live_l3_kb: ?u32 = null,
     cache_line_bytes: u32,
     has_dot4_i8: bool,
     has_dot8_i4: bool,
@@ -49,9 +51,22 @@ pub const ArchSpec = struct {
     vcn: VcnSpec,
 
     pub fn l1Bytes(self: ArchSpec) u64 { return @as(u64, self.l1_kb) * 1024; }
-    pub fn l2Bytes(self: ArchSpec) u64 { return @as(u64, self.l2_mb) * 1024 * 1024; }
-    pub fn l3Bytes(self: ArchSpec) u64 { return @as(u64, self.l3_infinity_cache_mb) * 1024 * 1024; }
+    pub fn l2Bytes(self: ArchSpec) u64 {
+        if (self.live_l2_kb) |kb| return @as(u64, kb) * 1024;
+        return @as(u64, self.l2_mb) * 1024 * 1024;
+    }
+    pub fn l3Bytes(self: ArchSpec) u64 {
+        if (self.live_l3_kb) |kb| return @as(u64, kb) * 1024;
+        return @as(u64, self.l3_infinity_cache_mb) * 1024 * 1024;
+    }
     pub fn l3StripeBytes(self: ArchSpec) u64 { return self.l3Bytes(); }
+    /// Overrides L2/L3 sizes from live KFD/Metal cache probes (`src/gpu/live_autotune.zig`).
+    pub fn withLiveCache(self: ArchSpec, l2_kb: u32, l3_kb: u32) ArchSpec {
+        var out = self;
+        out.live_l2_kb = if (l2_kb > 0) l2_kb else null;
+        out.live_l3_kb = l3_kb;
+        return out;
+    }
     pub fn vgprBudgetForWaves(self: ArchSpec, min_waves: u32) u32 {
         if (min_waves == 0 or min_waves > self.max_waves_per_simd) return 0;
         const gran = @max(@as(u32, 1), self.vgpr_granule);
@@ -60,7 +75,7 @@ pub const ArchSpec = struct {
         return @min(raw, hw_max);
     }
     pub fn defaultMaxVgprs(self: ArchSpec) u32 { return self.vgprBudgetForWaves(8); }
-    pub fn hasMall(self: ArchSpec) bool { return self.l3_infinity_cache_mb > 0; }
+    pub fn hasMall(self: ArchSpec) bool { return self.l3Bytes() > 0; }
     pub fn supportsPortableSdot4(self: ArchSpec) bool { return self.wave_size == 32 and self.has_dot4_i8; }
     pub fn supportsPortableFdot2(self: ArchSpec) bool { return self.wave_size == 32 and self.has_dot2_f16; }
     pub fn llcThresholdBytes(self: ArchSpec) u64 {
