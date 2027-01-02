@@ -282,6 +282,8 @@ fn cmdCheckIsa(
     var min_waves: ?u32 = null;
     var expected_waves: ?u32 = null;
     var max_occ_delta: ?i32 = null;
+    var cache_role: verify_isa.KernelCacheRole = .unspecified;
+    var max_vmcnt0_per_slc: f64 = 1.0;
     var report_vopd = false;
     var json_mode = false;
 
@@ -323,12 +325,21 @@ fn cmdCheckIsa(
         } else if (std.mem.eql(u8, arg, "--max-occupancy-delta")) {
             const v = try nextArgVal(it, arg, err_w);
             max_occ_delta = std.fmt.parseInt(i32, v, 10) catch return error.InvalidArgs;
+        } else if (std.mem.eql(u8, arg, "--cache-role")) {
+            const v = try nextArgVal(it, arg, err_w);
+            cache_role = verify_isa.KernelCacheRole.parse(v) orelse {
+                try err_w.print("Invalid --cache-role '{s}' (expected weight_stream|kv_attn|epilogue)\n", .{v});
+                return 2;
+            };
+        } else if (std.mem.eql(u8, arg, "--max-vmcnt0-per-slc")) {
+            const v = try nextArgVal(it, arg, err_w);
+            max_vmcnt0_per_slc = std.fmt.parseFloat(f64, v) catch return error.InvalidArgs;
         } else if (std.mem.eql(u8, arg, "--report-vopd")) {
             report_vopd = true;
         } else if (std.mem.eql(u8, arg, "--json")) {
             json_mode = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try out.writeAll("Usage: kir check-isa --hsaco <path> --kernel <name> --max-vgprs <n> [--max-sgprs <n>] [--mcpu <arch>] [--llvm-bin <dir> | --disasm <path>] [--require-insn <pat>] [--forbid-insn <pat>] [--threads-per-wg <n>] [--min-waves-per-simd <n>] [--expected-waves-per-simd <n>] [--max-occupancy-delta <n>] [--report-vopd] [--json]\n");
+            try out.writeAll("Usage: kir check-isa --hsaco <path> --kernel <name> --max-vgprs <n> [--max-sgprs <n>] [--mcpu <arch>] [--llvm-bin <dir> | --disasm <path>] [--require-insn <pat>] [--forbid-insn <pat>] [--cache-role <weight_stream|kv_attn|epilogue>] [--max-vmcnt0-per-slc <ratio>] [--threads-per-wg <n>] [--min-waves-per-simd <n>] [--expected-waves-per-simd <n>] [--max-occupancy-delta <n>] [--report-vopd] [--json]\n");
             return 0;
         } else {
             try err_w.print("Unknown check-isa flag: {s}\n", .{arg});
@@ -390,14 +401,28 @@ fn cmdCheckIsa(
     });
     defer report.deinit(allocator);
 
-    if (json_mode) {
-        try writeAuditReportJson(out, report);
-        return if (report.passed) 0 else 1;
+    var role_failed = false;
+    var role_report_opt: ?verify_isa.CacheRoleIsaReport = null;
+    defer if (role_report_opt) |*rr| rr.deinit(allocator);
+    if (cache_role != .unspecified) {
+        const rr = try verify_isa.checkCacheRoleIsaContract(allocator, mcpu, k_dis, cache_role, max_vmcnt0_per_slc);
+        role_failed = !rr.passed;
+        role_report_opt = rr;
     }
 
-    if (!report.passed) {
+    if (json_mode) {
+        try writeAuditReportJson(out, report);
+        return if (report.passed and !role_failed) 0 else 1;
+    }
+
+    if (!report.passed or role_failed) {
         for (report.errors) |e| {
             try err_w.print("[ISA-AUDIT FAIL] {s}\n", .{e});
+        }
+        if (role_report_opt) |rr| {
+            for (rr.errors) |e| {
+                try err_w.print("[CACHE-ROLE FAIL] {s}\n", .{e});
+            }
         }
         return 1;
     }
