@@ -14109,6 +14109,10 @@ fn forwardBatchImpl(
         }
         if (vis_cnt > 0 or mrope_src != null) {
             can_async_commit = false;
+            // Drain any in-flight GPU step before `copyIn` into single-buffered
+            // `rk.scratch.{mrope_pos, vis_emb, vis_dst_pos}`.
+            if (self.chunk_inflight[0]) try self.drainChunkSlot(0);
+            if (self.chunk_inflight[1]) try self.drainChunkSlot(1);
         }
         var vis_emb_tmp: []u16 = &.{};
         var vis_dst_tmp: []u32 = &.{};

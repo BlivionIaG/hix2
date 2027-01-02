@@ -385,6 +385,9 @@ pub const DisjointOverlapCaps = struct {
     /// shared across steps (e.g. `qsa_kvstream` resolve buffers, steering, or paged
     /// expert/CPU-tail host scratch).
     has_shared_host_scratch: bool = false,
+    /// True when any candidate in the next batch uses single-buffered vision
+    /// (`vis_emb`/`vis_dst_pos`) or MRoPE (`mrope_pos`) device scratch.
+    has_mrope_or_vision: bool = false,
     /// True when async PLE ready signals are shared across `io_slot`s.
     has_unbuffered_ple_sigs: bool = false,
     /// True when the next step requires post-wait access to shared scratch (e.g. MTP
@@ -566,7 +569,7 @@ pub const StepPipelineState = struct {
         const inf = self.inflight orelse return false;
         if (!self.enabled or !has_unpinned_runnable) return true;
         if (caps.tp_world == 0 or !caps.all_ranks_io_pinned or !caps.chunk_sigs_ready) return true;
-        if (caps.has_shared_host_scratch or caps.has_unbuffered_ple_sigs) return true;
+        if (caps.has_shared_host_scratch or caps.has_mrope_or_vision or caps.has_unbuffered_ple_sigs) return true;
         if (caps.next_needs_scratch_after_wait or caps.next_is_spec_sync) return true;
         if (inf.mode == .megakernel or inf.ple_async_active) return true;
         if (inf.need_mtp_sync or inf.need_df2_prefill_sync or inf.any_stochastic) return true;
@@ -2549,6 +2552,8 @@ test "StepPipelineState TP>1 and decode disjoint overlap lifts drain wall safely
     try std.testing.expect(!ps.canOverlapDisjointBatchEx(&disjoint_dec, .{ .tp_world = 4, .all_ranks_io_pinned = false }));
     try std.testing.expect(!ps.canOverlapDisjointBatchEx(&disjoint_dec, .{ .tp_world = 4, .chunk_sigs_ready = false }));
     try std.testing.expect(!ps.canOverlapDisjointBatchEx(&disjoint_dec, .{ .tp_world = 4, .has_shared_host_scratch = true }));
+    try std.testing.expect(!ps.canOverlapDisjointBatchEx(&disjoint_dec, .{ .tp_world = 4, .has_mrope_or_vision = true }));
+    try std.testing.expect(ps.shouldRetireBeforeBatchBuild(true, .{ .tp_world = 4, .has_mrope_or_vision = true }));
     try std.testing.expect(!ps.canOverlapDisjointBatchEx(&disjoint_dec, .{ .tp_world = 4, .has_unbuffered_ple_sigs = true }));
     try std.testing.expect(!ps.canOverlapDisjointBatchEx(&disjoint_dec, .{ .tp_world = 4, .next_needs_scratch_after_wait = true }));
     try std.testing.expect(!ps.canOverlapDisjointBatchEx(&disjoint_dec, .{ .tp_world = 4, .next_is_spec_sync = true }));

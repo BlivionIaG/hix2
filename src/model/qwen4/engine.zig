@@ -850,11 +850,32 @@ pub const Qwen4Engine = struct {
         return false;
     }
 
+    fn batchUsesVisionOrMrope(self: *const Qwen4Engine, items: []const types.BatchSeqItem) bool {
+        const comp_ratio = self.w.mc.indexer_compress_ratio;
+        for (items) |it| {
+            if (forward.itemUsesMropeTable(it, comp_ratio)) return true;
+            if (it.sl.vis_dst_pos.len > 0 and it.tokens.len > 0) {
+                const lo = it.pos_start;
+                const hi = it.pos_start + @as(u32, @intCast(it.tokens.len));
+                for (it.sl.vis_dst_pos) |dp| {
+                    if (dp >= lo and dp < hi) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     fn overlapCaps(
         self: *const Qwen4Engine,
         next_needs_scratch: bool,
         next_is_spec_sync: bool,
+        next_has_mrope_or_vision: bool,
     ) step_pipeline_mod.DisjointOverlapCaps {
+        // Note on `KvPager.syncTablesToDevice`: per-sequence block-table updates only
+        // touch dirty ranges for the disjoint unpinned slots of step N+1 (step N's
+        // pinned slots were flushed before submit, never mutated while pinned, and
+        // `ensureKvBudgetExcludingPrefix` skips pinned slots).
+        const has_speculator = (self.mtp != null) or (self.dflash2 != null) or (self.solospec != null);
         return .{
             .tp_world = self.tp_world,
             .all_ranks_io_pinned = self.allStepIoPinned(),
@@ -863,9 +884,10 @@ pub const Qwen4Engine = struct {
                 (self.steer != null) or
                 (self.w.expert_pager != null) or
                 (self.cpu_tail != null),
+            .has_mrope_or_vision = next_has_mrope_or_vision,
             .has_unbuffered_ple_sigs = (self.w.num_ple_layers > 0),
             .next_needs_scratch_after_wait = next_needs_scratch,
-            .next_is_spec_sync = next_is_spec_sync,
+            .next_is_spec_sync = next_is_spec_sync or has_speculator,
         };
     }
 
@@ -4348,7 +4370,7 @@ pub const Qwen4Engine = struct {
             }
             if (self.step_pipeline.shouldRetireBeforeBatchBuild(
                 self.hasUnpinnedRunnableSlot(),
-                self.overlapCaps(false, false),
+                self.overlapCaps(false, false, false),
             )) {
                 retired_any = try self.retireInflightStep();
             }
@@ -4751,9 +4773,10 @@ pub const Qwen4Engine = struct {
             }
             const next_needs_scratch = need_df2_prefill_sync or (need_mtp_sync and !pure_prefill_mid);
             const next_is_spec_sync = any_logprobs or (active_sp_scoring_job != null);
+            const next_has_mrope_or_vision = self.batchUsesVisionOrMrope(self.batch_items[0..n_batch]);
             if (!self.step_pipeline.canOverlapDisjointBatchEx(
                 cand_metas[0..n_batch],
-                self.overlapCaps(next_needs_scratch, next_is_spec_sync),
+                self.overlapCaps(next_needs_scratch, next_is_spec_sync, next_has_mrope_or_vision),
             )) {
                 _ = try self.retireInflightStep();
             }
@@ -4794,6 +4817,15 @@ pub const Qwen4Engine = struct {
                 return true;
             }
             const step_ns = monotonicNsNow() - ts0_ns;
+            if (self.step_pipeline.hasInflight()) {
+                var sync_out_toks: [step_pipeline_mod.MAX_PIPELINE_CANDS]u32 = undefined;
+                if (n_batch > 0) {
+                    @memcpy(sync_out_toks[0..n_batch], self.host_batch_out_toks[0..n_batch]);
+                }
+                _ = try self.retireInflightStep();
+                try self.commitRetiredBatch(&inf_meta, sync_out_toks[0..n_batch], step_ns);
+                return true;
+            }
             try self.commitRetiredBatch(&inf_meta, self.host_batch_out_toks[0..n_batch], step_ns);
             return true;
         }
@@ -4861,6 +4893,18 @@ pub const Qwen4Engine = struct {
         self.prefill_mtp_handoff = false;
         self.dflash2_capture_active = false;
         const step_ns = monotonicNsNow() - ts0_ns;
+        var sync_out_toks: [step_pipeline_mod.MAX_PIPELINE_CANDS]u32 = undefined;
+        const had_prior_inflight = self.step_pipeline.hasInflight();
+        if (had_prior_inflight) {
+            if (n_batch > 0) {
+                @memcpy(sync_out_toks[0..n_batch], self.host_batch_out_toks[0..n_batch]);
+            }
+            const other_slot: u8 = self.step_pipeline.inflight.?.io_slot ^ 1;
+            if (self.chunk_inflight[other_slot]) {
+                self.step_pipeline.total_overlapped_launches += 1;
+            }
+            _ = try self.retireInflightStep();
+        }
         if (n_batch > 0) {
             const sync_meta = self.buildInflightStepMeta(
                 self.batch_cands[0..n_batch],
@@ -4873,11 +4917,8 @@ pub const Qwen4Engine = struct {
                 ts0_ns,
                 .{},
             );
-            try self.commitRetiredBatch(&sync_meta, self.host_batch_out_toks[0..n_batch], step_ns);
-        }
-        if (self.step_pipeline.hasInflight()) {
-            self.step_pipeline.total_overlapped_launches += 1;
-            _ = try self.retireInflightStep();
+            const out_slice = if (had_prior_inflight) sync_out_toks[0..n_batch] else self.host_batch_out_toks[0..n_batch];
+            try self.commitRetiredBatch(&sync_meta, out_slice, step_ns);
         }
         if (active_sp_scoring_job) |aj| {
             self.finishActiveSpotlightQueryChunk(aj, active_sp_scoring_chunk);
