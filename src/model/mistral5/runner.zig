@@ -337,6 +337,7 @@ const GraphKey = struct {
     idx_bucket: u32,
     steer_enabled: bool = false,
     kind: u8 = 0, // 0=base, 1=mtp_batch, 2=mtp_draft, 3=mtp_multi
+    capture_argmax: u8 = 0,
     accept_mask: u16 = 0,
     seg_idx: u16 = 0,
 };
@@ -4482,6 +4483,19 @@ pub const Runner = struct {
         capture_sink: ?*aql_graph.GraphCaptureSink,
         vis_inject: ?VisionEmbedInject,
     ) !void {
+        return self.forwardTokensWithArgmax(seqs, toks_per_seq, is_decode, want_logits, capture_sink, vis_inject, 0);
+    }
+
+    pub fn forwardTokensWithArgmax(
+        self: *Runner,
+        seqs: []const *types.SeqSlot,
+        toks_per_seq: []const []const u32,
+        is_decode: bool,
+        want_logits: bool,
+        capture_sink: ?*aql_graph.GraphCaptureSink,
+        vis_inject: ?VisionEmbedInject,
+        argmax_n_sample: u32,
+    ) !void {
         const w = self.ranks.len;
         const mc0 = &self.ranks[0].w.mc;
         const H = mc0.hidden_size;
@@ -4610,6 +4624,7 @@ pub const Runner = struct {
                 .idx_bucket = idx_bucket,
                 .steer_enabled = steer_active,
                 .kind = 0,
+                .capture_argmax = if (argmax_n_sample > 0 and want_logits and !is_pp_partial) 1 else 0,
                 .accept_mask = 0,
                 .seg_idx = 0,
             };
@@ -5625,6 +5640,9 @@ pub const Runner = struct {
                 try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ n_sample, 1, 1 }, .{ 256, 1, 1 }, &wr_fin);
                 try self.submitLmHead(rk, rk.scratch.final_h.va, rk.scratch.logits.va, n_sample);
             }
+            if (argmax_n_sample > 0 and argmax_n_sample == n_sample and !is_pp_partial) {
+                try self.submitArgmaxStepTokens(argmax_n_sample);
+            }
         }
 
         if (active_graph_ent) |ent| {
@@ -6587,10 +6605,11 @@ pub const Runner = struct {
     pub fn submitArgmaxStepTokens(self: *Runner, n_sample: u32) !void {
         const w = self.ranks.len;
         const v_loc = self.ranks[0].w.vocab_local;
+        const n_parts: u32 = @min(@as(u32, 64), (v_loc + 1023) / 1024);
+        const q_par = hal.DispatchOpts{ .barrier = false, .flush_doorbell = false };
         if (w == 1) {
             const rk = &self.ranks[0];
             for (0..n_sample) |si| {
-                const n_parts: u32 = @min(@as(u32, 64), (v_loc + 1023) / 1024);
                 const pa = abi.Hix2SoftcapArgmaxPartArgs{
                     .logits_va = rk.scratch.logits.va + @as(u64, si) * v_loc * 4,
                     .part_val_va = rk.scratch.argmax_part_val.va + @as(u64, si) * 64 * 4,
@@ -6598,7 +6617,9 @@ pub const Runner = struct {
                     .vocab_size = v_loc,
                     .softcap = 0.0,
                 };
-                try self.submitKernel(rk, rk.k.argmax_part, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, &pa);
+                try self.submitKernelOpts(rk, rk.k.argmax_part, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, &pa, if (si == 0) pipe_opts else q_par);
+            }
+            for (0..n_sample) |si| {
                 const fa = abi.Hix2SoftcapArgmaxFinalArgs{
                     .part_val_va = rk.scratch.argmax_part_val.va + @as(u64, si) * 64 * 4,
                     .part_idx_va = rk.scratch.argmax_part_idx.va + @as(u64, si) * 64 * 4,
@@ -6607,7 +6628,7 @@ pub const Runner = struct {
                     .num_parts = n_parts,
                     .pad = 0,
                 };
-                try self.submitKernel(rk, rk.k.argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &fa);
+                try self.submitKernelOpts(rk, rk.k.argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &fa, if (si == 0) pipe_opts else q_par);
             }
             return;
         }
@@ -6622,7 +6643,6 @@ pub const Runner = struct {
             out_vas[ri] = rk.scratch.out_tok.va;
             v_offs[ri] = rk.w.vocab_start;
 
-            const n_parts: u32 = @min(@as(u32, 64), (v_loc + 1023) / 1024);
             for (0..n_sample) |si| {
                 const pa = abi.Hix2SoftcapArgmaxPartArgs{
                     .logits_va = rk.scratch.logits.va + @as(u64, si) * v_loc * 4,
@@ -6631,7 +6651,9 @@ pub const Runner = struct {
                     .vocab_size = v_loc,
                     .softcap = 0.0,
                 };
-                try self.submitKernel(rk, rk.k.argmax_part, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, &pa);
+                try self.submitKernelOpts(rk, rk.k.argmax_part, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, &pa, if (si == 0) pipe_opts else q_par);
+            }
+            for (0..n_sample) |si| {
                 const fa = abi.Hix2SoftcapArgmaxFinalArgs{
                     .part_val_va = rk.scratch.argmax_part_val.va + @as(u64, si) * 64 * 4,
                     .part_idx_va = rk.scratch.argmax_part_idx.va + @as(u64, si) * 64 * 4,
@@ -6640,7 +6662,7 @@ pub const Runner = struct {
                     .num_parts = n_parts,
                     .pad = 0,
                 };
-                try self.submitKernel(rk, rk.k.argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &fa);
+                try self.submitKernelOpts(rk, rk.k.argmax_final, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &fa, if (si == 0) pipe_opts else q_par);
             }
         }
         try self.tp_group.?.argmaxF32Async(val_vas[0..w], idx_vas[0..w], out_vas[0..w], v_offs[0..w], n_sample, self.tp_queues[0..w], null);

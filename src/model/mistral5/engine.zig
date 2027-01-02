@@ -1820,10 +1820,10 @@ pub const Mistral5Engine = struct {
         const t0_ns: u64 = if (self.prof != null) prof_mod.nowMonotonicNs() else 0;
         if (self.prof) |p| p.beginKernelTraceStep();
         errdefer if (self.prof) |p| p.endKernelTraceStep(self.rn.ranks[0].dev_idx, false);
-        try self.rn.forwardTokens(&seqs, &tps, true, true, &capture_sink);
+        try self.rn.forwardTokensWithArgmax(&seqs, &tps, true, true, &capture_sink, null, m_verify);
 
         var targets: [1 + types.MAX_MTP_K]u32 = undefined;
-        try self.rn.argmaxStepTokens(m_verify, targets[0..m_verify]);
+        try self.rn.syncAndReadArgmaxTokens(m_verify, targets[0..m_verify]);
         if (self.prof) |p| {
             p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
             p.recordStepEx(prof_mod.nowMonotonicNs() -| t0_ns, 0, 1, 0, 0, false, capture_sink.replayed, false, 0);
@@ -1944,10 +1944,10 @@ pub const Mistral5Engine = struct {
         const t0_ns: u64 = if (self.prof != null) prof_mod.nowMonotonicNs() else 0;
         if (self.prof) |p| p.beginKernelTraceStep();
         errdefer if (self.prof) |p| p.endKernelTraceStep(self.rn.ranks[0].dev_idx, false);
-        try self.rn.forwardTokens(seq_ptrs[0..n], tok_slices[0..n], true, true, &capture_sink);
+        try self.rn.forwardTokensWithArgmax(seq_ptrs[0..n], tok_slices[0..n], true, true, &capture_sink, null, total_m);
 
         var targets: [16]u32 = undefined;
-        try self.rn.argmaxStepTokens(total_m, targets[0..total_m]);
+        try self.rn.syncAndReadArgmaxTokens(total_m, targets[0..total_m]);
         if (self.prof) |p| {
             p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
             p.recordStepEx(prof_mod.nowMonotonicNs() -| t0_ns, 0, n, 0, 0, false, capture_sink.replayed, false, 0);
