@@ -1467,21 +1467,26 @@ __device__ __forceinline__ void inkling2_prefill_attn_i8_sdot4_impl(const Hix2Pr
                 for (int u = 0; u < 4; ++u) {
                     kc[u] = *reinterpret_cast<const uint4*>(&sKV_i8[(kg + 16 * u) * WDS + k_col]);
                 }
-                uint4 qc[RPT];
+                // Double-buffer qc (8 VGPRs total) so each sQ_i8 ds_read_b128 hides behind 16 v_dot4c ops.
+                uint4 qc_cur = *reinterpret_cast<const uint4*>(&sQ_i8[(tq0 * G + 0) * WDS + kw4 * 4u]);
                 #pragma unroll
                 for (int ri = 0; ri < RPT; ++ri) {
-                    qc[ri] = *reinterpret_cast<const uint4*>(&sQ_i8[(tq0 * G + ri) * WDS + kw4 * 4u]);
-                }
-                #pragma unroll
-                for (int ri = 0; ri < RPT; ++ri) {
+                    uint4 qc_nxt{};
+                    if (ri + 1 < RPT) {
+                        qc_nxt = *reinterpret_cast<const uint4*>(&sQ_i8[(tq0 * G + ri + 1) * WDS + kw4 * 4u]);
+                    }
                     #pragma unroll
                     for (int u = 0; u < 4; ++u) {
                         int32_t acc = idot[ri][u];
-                        acc = hix2_kir::kir_dot4_i8(qc[ri].x, kc[u].x, acc);
-                        acc = hix2_kir::kir_dot4_i8(qc[ri].y, kc[u].y, acc);
-                        acc = hix2_kir::kir_dot4_i8(qc[ri].z, kc[u].z, acc);
-                        acc = hix2_kir::kir_dot4_i8(qc[ri].w, kc[u].w, acc);
+                        acc = hix2_kir::kir_dot4_i8(qc_cur.x, kc[u].x, acc);
+                        acc = hix2_kir::kir_dot4_i8(qc_cur.y, kc[u].y, acc);
+                        acc = hix2_kir::kir_dot4_i8(qc_cur.z, kc[u].z, acc);
+                        acc = hix2_kir::kir_dot4_i8(qc_cur.w, kc[u].w, acc);
                         idot[ri][u] = acc;
+                    }
+                    if (ri + 1 < RPT) {
+                        hix2_kir::kir_sched_barrier<0>();
+                        qc_cur = qc_nxt;
                     }
                 }
             }
