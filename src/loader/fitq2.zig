@@ -2140,13 +2140,18 @@ fn parseManifest(a: Allocator, text: []const u8, every: bool, why: ?*Why) !Parse
         return refuse(why, error.BadSnapshot, "meta.snapshot: unsupported '{s}'", .{snap});
     }
     try checkNames(meta, why);
+    var has_output_mask_feature = false;
     if (meta.get("required_features")) |rf| {
         if (rf.v != .null) {
             const rarr = rf.array() orelse return refuse(why, error.BadFieldType, "meta.required_features: not array", .{});
             for (rarr) |item| {
                 const feat = item.string() orelse return refuse(why, error.BadFieldType, "meta.required_features: non-string", .{});
                 if (feat.len == 0) return refuse(why, error.BadFieldType, "meta.required_features: empty", .{});
-                return refuse(why, error.UnsupportedFeature, "meta.required_features: unsupported '{s}'", .{feat});
+                if (std.mem.eql(u8, feat, "output_mask")) {
+                    has_output_mask_feature = true;
+                } else {
+                    return refuse(why, error.UnsupportedFeature, "meta.required_features: unsupported '{s}'", .{feat});
+                }
             }
         }
     }
@@ -2216,6 +2221,7 @@ fn parseManifest(a: Allocator, text: []const u8, every: bool, why: ?*Why) !Parse
             },
         }
     }
+    try validateOutputMaskRecords(a, known.items, has_output_mask_feature, why);
     const computed_w = weightsSha256(text, ts, tensors) catch |err| return refuse(why, err, "meta.weights_sha256: invalid", .{});
     const w_hex = ws.string() orelse "";
     if (!fitq.isLowerHex64(w_hex) or !std.mem.eql(u8, &computed_w, &digestOf(w_hex))) {
@@ -2391,7 +2397,56 @@ fn checkEntryValues(ent: *const Entry2, why: *Why) ?Refusal {
             if (b > 1) return refuse(why, error.BadBool, "tensors['{s}'].parts['data']: BOOL byte {d} is {d}", .{ r.name, i, b });
         }
     }
+    if (r.kind == .exact and r.dtype.? == .U8 and std.mem.endsWith(u8, r.name, ".output_mask")) {
+        for (r.parts.data, 0..) |b, i| {
+            if (b > 1) return refuse(why, error.BadBool, "tensors['{s}'].parts['data']: output_mask byte {d} is {d}", .{ r.name, i, b });
+        }
+    }
     return null;
+}
+
+fn validateOutputMaskRecords(a: Allocator, records: []const Record, required: bool, why: ?*Why) (Refusal || error{OutOfMemory})!void {
+    const pre_suffix = ".pre_mask";
+    const mask_suffix = ".output_mask";
+    var pre_map: std.StringHashMapUnmanaged(*const Record) = .empty;
+    defer pre_map.deinit(a);
+    var mask_map: std.StringHashMapUnmanaged(*const Record) = .empty;
+    defer mask_map.deinit(a);
+    var plain_stems: std.StringHashMapUnmanaged(void) = .empty;
+    defer plain_stems.deinit(a);
+
+    for (records) |*r| {
+        if (std.mem.endsWith(u8, r.name, pre_suffix)) {
+            const stem = r.name[0 .. r.name.len - pre_suffix.len];
+            try pre_map.put(a, stem, r);
+        } else if (std.mem.endsWith(u8, r.name, mask_suffix)) {
+            const stem = r.name[0 .. r.name.len - mask_suffix.len];
+            if (r.kind != .exact or r.dtype != .U8 or r.rank != 1) {
+                return refuse(why, error.BadPartSize, "tensors['{s}']: output_mask must be exact 1D U8", .{r.name});
+            }
+            try mask_map.put(a, stem, r);
+        } else {
+            try plain_stems.put(a, r.name, {});
+        }
+    }
+    const any_masks = (pre_map.count() > 0 or mask_map.count() > 0);
+    if (any_masks != required or pre_map.count() != mask_map.count()) {
+        return refuse(why, error.BadParts, "meta.required_features['output_mask']: inconsistent pre_mask/output_mask pairing ({d}/{d}, required={})", .{ pre_map.count(), mask_map.count(), required });
+    }
+    var it = pre_map.iterator();
+    while (it.next()) |ent| {
+        const stem = ent.key_ptr.*;
+        const pre_rec = ent.value_ptr.*;
+        if (plain_stems.contains(stem)) {
+            return refuse(why, error.BadParts, "tensors['{s}']: collides with '{s}.pre_mask'", .{ stem, stem });
+        }
+        const mask_rec = mask_map.get(stem) orelse {
+            return refuse(why, error.BadParts, "tensors['{s}.pre_mask']: missing '{s}.output_mask'", .{ stem, stem });
+        };
+        if (pre_rec.rank != 2 or mask_rec.shape[0] != pre_rec.shape[0]) {
+            return refuse(why, error.BadPartSize, "tensors['{s}.output_mask']: shape [{d}] != pre_mask rows [{d}]", .{ stem, mask_rec.shape[0], pre_rec.shape[0] });
+        }
+    }
 }
 
 const VerifyJob = struct {
