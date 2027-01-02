@@ -410,7 +410,7 @@ const HostPrefixSnapshot = struct {
                 if (rkv.main_kv_vas[oi] != 0) tot +|= n_rows *| @as(usize, rkv.main_kv_row_bytes);
                 if (rkv.main_kv_i8_vas[oi] != 0) tot +|= n_rows *| @as(usize, kv.kv_stride_elems);
                 if (rkv.main_kv_sc_vas[oi] != 0) tot +|= n_rows *| kv_sc_rb;
-                if (rkv.index_k_vas[oi] != 0) tot +|= n_rows *| @as(usize, kv.idx_stride_elems) *| 2;
+                if (rkv.index_scratch_rows == 0 and rkv.index_k_vas[oi] != 0) tot +|= n_rows *| @as(usize, kv.idx_stride_elems) *| 2;
                 if (rkv.index_k_i8_vas[oi] != 0) tot +|= n_rows *| @as(usize, kv.idx_stride_elems);
                 if (rkv.index_k_sc_vas[oi] != 0) tot +|= n_rows *| idx_sc_rb;
             }
@@ -493,7 +493,7 @@ const HostPrefixSnapshot = struct {
                     snap.total_bytes += b.len;
                 }
                 const idx_bytes = n_rows * @as(usize, kv.idx_stride_elems) * 2;
-                if (rkv.index_k_vas[oi] != 0 and idx_bytes > 0) {
+                if (rkv.index_scratch_rows == 0 and rkv.index_k_vas[oi] != 0 and idx_bytes > 0) {
                     const b = try WindowCheckpoint.allocCopyD2H(allocator, device, rkv, rkv.index_k_vas[oi], idx_bytes);
                     snap.index_k_data[ri][oi] = b;
                     snap.total_bytes += b.len;
@@ -574,7 +574,7 @@ const HostPrefixSnapshot = struct {
                     try device.copyH2D(rkv.arena.buf, off, self.main_kv_sc_data[ri][oi][0..main_sc_bytes]);
                 }
                 const idx_bytes = n_rows * @as(usize, self.idx_stride_elems) * 2;
-                if (self.index_k_data[ri][oi].len >= idx_bytes and rkv.index_k_vas[oi] != 0) {
+                if (rkv.index_scratch_rows == 0 and self.index_k_data[ri][oi].len >= idx_bytes and rkv.index_k_vas[oi] != 0) {
                     const off: usize = @intCast(rkv.index_k_vas[oi] - rkv.arena.buf.va);
                     try device.copyH2D(rkv.arena.buf, off, self.index_k_data[ri][oi][0..idx_bytes]);
                 }
@@ -6712,6 +6712,96 @@ test "deepseek41 HostPrefixCache.insert frees snapshot and preserves used_bytes 
     try std.testing.expectError(error.OutOfMemory, cache.insert(fail_state.allocator(), snap, null));
     try std.testing.expectEqual(@as(usize, 0), cache.entries.items.len);
     try std.testing.expectEqual(@as(usize, 0), cache.used_bytes);
+}
+
+test "deepseek41 HostPrefixSnapshot skips scratch-sized index_k_vas" {
+    const a = std.testing.allocator;
+    const Mock = struct {
+        fn copyD2H(_: *anyopaque, dst: []u8, buf: hal.GpuBuf, offset: usize) hal.Error!void {
+            if (offset + dst.len > buf.size) return error.OutOfMemory;
+            @memcpy(dst, buf.host_ptr.?[offset .. offset + dst.len]);
+        }
+        fn copyH2D(_: *anyopaque, buf: hal.GpuBuf, offset: usize, src: []const u8) hal.Error!void {
+            if (offset + src.len > buf.size) return error.OutOfMemory;
+            @memcpy(buf.host_ptr.?[offset .. offset + src.len], src);
+        }
+    };
+    const mem = try a.alloc(u8, 4096);
+    defer a.free(mem);
+    @memset(mem, 0x5A);
+    const base = @intFromPtr(mem.ptr);
+
+    var kv: ds41_runner.KvState = undefined;
+    kv.n_ranks = 1;
+    kv.is_metal = false;
+    kv.n_owners = 1;
+    kv.n_layers = 1;
+    kv.kv_stride_elems = 32;
+    kv.idx_stride_elems = 8;
+    kv.window_cap = 2;
+    kv.kv_mode = .fp16;
+    kv.main_kv_row_bytes = 64;
+    kv.main_kv_is_i8 = false;
+    kv.owner_ratios = @splat(1);
+    kv.owner_ratios[0] = 2;
+    kv.ranks[0] = .{
+        .arena = .{
+            .buf = .{
+                .va = base,
+                .size = mem.len,
+                .dev_idx = 0,
+                .kind = .host_pinned,
+                .handle = 0,
+                .host_ptr = mem.ptr,
+            },
+            .offset = mem.len,
+        },
+        .window_va = base,
+        .main_kv_vas = @splat(0),
+        .index_k_vas = @splat(0),
+        .index_k_i8_vas = @splat(0),
+        .index_k_sc_vas = @splat(0),
+        .index_scratch_rows = 2,
+        .partial_kv_vas = @splat(0),
+        .partial_gate_vas = @splat(0),
+        .window_backup_va = 0,
+        .verify_comp_kv_va = 0,
+        .verify_comp_gate_va = 0,
+        .owner_ratios = kv.owner_ratios,
+        .main_kv_is_i8 = false,
+        .main_kv_row_bytes = 64,
+    };
+    // Place scratch index_k_vas near the end of the arena so copying n_rows=8 (128 B)
+    // would OOB-fail if index_scratch_rows were not guarded.
+    kv.ranks[0].main_kv_vas[0] = base + 256;
+    kv.ranks[0].index_k_i8_vas[0] = base + 1024;
+    kv.ranks[0].index_k_sc_vas[0] = base + 1280;
+    kv.ranks[0].index_k_vas[0] = base + mem.len - 32;
+
+    var ctx: u8 = 0;
+    var vt: hal.DeviceHAL.VTable = undefined;
+    vt.copyD2H = Mock.copyD2H;
+    vt.copyH2D = Mock.copyH2D;
+    const dev: hal.DeviceHAL = .{ .ctx = &ctx, .vtable = &vt };
+
+    var pending: std.ArrayList(WindowCheckpoint) = .empty;
+    defer pending.deinit(a);
+    const toks = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    const est_scratch = HostPrefixSnapshot.estimateBytes(&kv, toks.len, 0);
+    var snap = try HostPrefixSnapshot.captureFromSlot(a, dev, &kv, &toks, &.{}, 0, null, 1, &pending);
+    defer snap.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), snap.index_k_data[0][0].len);
+    try std.testing.expectEqual(@as(usize, 8 * 8), snap.index_k_i8_data[0][0].len);
+    try std.testing.expectEqual(@as(usize, 8 * 4), snap.index_k_sc_data[0][0].len);
+
+    kv.ranks[0].index_scratch_rows = 0;
+    const est_full = HostPrefixSnapshot.estimateBytes(&kv, toks.len, 0);
+    try std.testing.expectEqual(8 * 8 * 2, est_full - est_scratch);
+
+    kv.ranks[0].index_scratch_rows = 2;
+    var ng = engram_mod.NgramHashState.init(a);
+    defer ng.deinit();
+    _ = try snap.restoreIntoSlot(a, dev, &kv, &ng, null);
 }
 
 test "deepseek41 capFitq2AutoDraftK allows adaptive k=5 under renewal EMA" {

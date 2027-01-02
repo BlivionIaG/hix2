@@ -2662,6 +2662,7 @@ pub const Runner = struct {
         dual: bool = false,
     } = .{},
     span_shared_predecoded: bool = false,
+    span_disable_cand_reuse: bool = false,
     prof_sys_freq: u64 = 100_000_000,
     prof_ts_sigs: []hal.Signal = &.{},
     prof_ts_buckets: []u8 = &.{},
@@ -9023,8 +9024,9 @@ pub const Runner = struct {
         const ratio = lay.compress_ratio;
         const kv_owner = lay.kv_source_slot.?;
         const max_c_rows: u32 = (slice_start_pos + m_loc) / ratio;
-        const use_cand: u32 = if (mc.candidate_source_layer_id >= 0 and li > @as(usize, @intCast(mc.candidate_source_layer_id))) 1 else 0;
-        const is_cand_src: bool = (mc.candidate_source_layer_id >= 0 and li == @as(usize, @intCast(mc.candidate_source_layer_id)));
+        const cand_phase = resolveCandPhase(mc.candidate_source_layer_id, li, self.span_disable_cand_reuse);
+        const use_cand: u32 = @intFromBool(cand_phase.use_cand);
+        const is_cand_src: bool = cand_phase.is_src;
 
         const use_radix_topk = (!self.is_metal and rk.k.indexer_topk_radix != null);
         const use_compact_cand = use_radix_topk and (use_cand != 0) and (rk.cand_idx_cap > 0);
@@ -12040,8 +12042,9 @@ pub const Runner = struct {
                     }
                 } else {
                     const max_c_rows0: u32 = if (lay0_idx.is_index_source and ratio0_idx > 0) (start_pos + m_tokens) / ratio0_idx else 0;
-                    const is_cand_src0: bool = (lay0_idx.is_index_source and mc.candidate_source_layer_id >= 0 and li == @as(usize, @intCast(mc.candidate_source_layer_id)));
-                    const use_cand0: bool = (lay0_idx.is_index_source and mc.candidate_source_layer_id >= 0 and li > @as(usize, @intCast(mc.candidate_source_layer_id)));
+                    const cand_phase0 = resolveCandPhase(mc.candidate_source_layer_id, li, self.span_disable_cand_reuse);
+                    const is_cand_src0: bool = lay0_idx.is_index_source and cand_phase0.is_src;
+                    const use_cand0: bool = lay0_idx.is_index_source and cand_phase0.use_cand;
                     const prefill_shard = shouldShardCompIdx(
                         self.is_metal,
                         self.ranks.len,
@@ -15573,6 +15576,11 @@ pub const Runner = struct {
             return .{ .next_tok = nt, .tap_start_rel = 0, .tap_len = if (capture_last_taps) tokens.len else 0 };
         }
         try self.reclaimScratchLoan();
+        // `cand_idx_va`/`cand_cnt_va` (and `cand_mask_va`) are not per-sub-chunk buffers,
+        // so disable shared candidate production/reuse across multi-sub-chunk spans.
+        const prev_disable_cand = self.span_disable_cand_reuse;
+        self.span_disable_cand_reuse = true;
+        defer self.span_disable_cand_reuse = prev_disable_cand;
         const eff_min_tail: usize = if (capture_last_taps) min_tail_tokens else 0;
         const last_r = computeSpanSubChunkRangeBalanced(tokens.len, sub_max, n_subs - 1, eff_min_tail);
 
@@ -19178,6 +19186,36 @@ test "deepseek41 Fitq2GraphKey, KvVerifyGraphSet m<=16, and patchStageGraphArgs"
     try t.expectEqualSlices(u64, &.{ 0, 0, 0, 0 }, &kv_args.kv_va);
     try t.expectEqualSlices(u64, &.{ 0, 0, 0, 0 }, &kv_args.kv_generation);
     try t.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, &kv_args.kv_pages);
+}
+
+pub const CandPhase = struct {
+    is_src: bool,
+    use_cand: bool,
+};
+
+/// Disables shared candidate-list production/reuse during multi-sub-chunk
+/// spanned prefill (`forwardSpanStepOpts`) because `cand_idx_va`/`cand_cnt_va`
+/// (and `cand_mask_va`) are shared across sub-chunks and would otherwise be
+/// overwritten at `candidate_source_layer_id`.
+pub fn resolveCandPhase(candidate_source_layer_id: i32, li: usize, disable_cand_reuse: bool) CandPhase {
+    if (disable_cand_reuse or candidate_source_layer_id < 0) return .{ .is_src = false, .use_cand = false };
+    const src: usize = @intCast(candidate_source_layer_id);
+    return .{ .is_src = (li == src), .use_cand = (li > src) };
+}
+
+test "resolveCandPhase disables cross-sub-chunk candidate reuse in spanned prefill" {
+    const t = std.testing;
+    // Normal single-chunk path preserves candidate production at L20 and reuse at L24..36.
+    try t.expectEqual(CandPhase{ .is_src = false, .use_cand = false }, resolveCandPhase(20, 16, false));
+    try t.expectEqual(CandPhase{ .is_src = true, .use_cand = false }, resolveCandPhase(20, 20, false));
+    try t.expectEqual(CandPhase{ .is_src = false, .use_cand = true }, resolveCandPhase(20, 24, false));
+    try t.expectEqual(CandPhase{ .is_src = false, .use_cand = true }, resolveCandPhase(20, 36, false));
+    // Multi-sub-chunk spanned prefill disables both production and reuse (exact full top-K, zero extra VRAM).
+    for ([_]usize{ 0, 16, 20, 24, 28, 32, 36 }) |li| {
+        try t.expectEqual(CandPhase{ .is_src = false, .use_cand = false }, resolveCandPhase(20, li, true));
+    }
+    // Negative candidate_source_layer_id stays disabled regardless.
+    try t.expectEqual(CandPhase{ .is_src = false, .use_cand = false }, resolveCandPhase(-1, 24, false));
 }
 
 test "KvState.estimateOccupancy drives proactive 85% freeze before ev_delta != 0" {
