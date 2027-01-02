@@ -375,6 +375,16 @@ void hix2_fitq2_v4_hi_gemm_a8_bm32_bn64(Hix2FitqGemmA8Args args) {
     hix2_kir::fitq2_gemm_a8_bm32_bn64_v4_impl<hix2_kir::kFitq2V4HiId>(args);
 }
 
+extern "C" __global__ __launch_bounds__(256)
+void hix2_fitq2_v4_lo_gemm_a8_bm32_bn128(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq2_gemm_a8_bm32_bn128_v4_impl<hix2_kir::kFitq2V4LoId>(args);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_fitq2_v4_hi_gemm_a8_bm32_bn128(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq2_gemm_a8_bm32_bn128_v4_impl<hix2_kir::kFitq2V4HiId>(args);
+}
+
 // High-occupancy M=1 plain8 GEMV: 8 output rows per CTA, 8 Wave32 split-K waves (256 threads).
 // Grid: (ceil(r_total/8), m_tokens, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4)
