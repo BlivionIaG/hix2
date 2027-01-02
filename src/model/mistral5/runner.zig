@@ -28,6 +28,9 @@ const cfgm = @import("config.zig");
 const dsa_kvstream = @import("dsa_kvstream.zig");
 const types = @import("types.zig");
 const weights = @import("weights.zig");
+const hi2_v7_m5 = @import("hi2_v7_loader.zig");
+const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
+const qwen4_v7_moe_abi = @import("../qwen4/qwen4_hi2v7_moe_abi.zig");
 const glp = @import("../../loader/glp.zig");
 const glp_runtime = @import("../glp_runtime.zig");
 
@@ -75,6 +78,7 @@ pub const Scratch = struct {
     x_i8: arena_mod.VramSlice,
     x_sc: arena_mod.VramSlice,
     x_sum: arena_mod.VramSlice,
+    hi2v7_x_clean: arena_mod.VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
 
     gdp_q: arena_mod.VramSlice,
     gdp_k: arena_mod.VramSlice,
@@ -900,11 +904,15 @@ pub const Runner = struct {
         const tp_world: u32 = @intCast(dev_indices.len);
         if (tp_world == 0 or tp_world > abi.HIX2_TP_MAX_WORLD) return error.UnsupportedTpWorld;
 
-        const is_fitq2 = fitq_loader_common.isFitq2Path(io, pack_path);
+        const is_hi2v7 = hi2_v7_m5.isHi2V7Dir(io, pack_path);
+        const is_fitq2 = !is_hi2v7 and fitq_loader_common.isFitq2Path(io, pack_path);
         var pack_opt: ?hix2pack.Hix2PackStream = null;
         defer if (pack_opt) |*p| p.deinit();
         var mc: model_config.ModelConfig = undefined;
-        if (is_fitq2) {
+        if (is_hi2v7) {
+            if (stage_opt != null) return error.Unsupported;
+            mc = try hi2_v7_m5.loadDirModelConfig(allocator, io, pack_path);
+        } else if (is_fitq2) {
             if (stage_opt != null) return error.Unsupported;
             var opened = try fitq_loader_common.openFitq2HeaderAndConfig(allocator, io, pack_path, .mistral5);
             mc = opened.mc;
@@ -958,6 +966,7 @@ pub const Runner = struct {
             (oc.vram_budget_mb > 0 or oc.vram_slots_per_layer > 0 or oc.vram_slots_total > 0)
         else
             false;
+        if (is_hi2v7 and need_pager) return error.Unsupported;
         const max_top_k: usize = @max(@as(usize, 1), mc.num_experts_per_tok);
         const max_moe_layers: usize = @max(@as(usize, 1), mc.num_hidden_layers);
         const host_all_wave_rids: []u32 = if (need_pager)
@@ -1042,6 +1051,9 @@ pub const Runner = struct {
 
         for (0..tp_world) |ri| {
             const dev_i: u32 = @intCast(ri);
+            if (is_hi2v7 and device.gfxTarget(dev_i) == hal.METAL_GFX_TARGET) {
+                return error.Mistral5MetalRuntimeNotImplemented;
+            }
             const q = try device.createQueue(dev_i, .normal);
             errdefer device.destroyQueue(q);
             const qc_opt: ?hal.QueueHandle = if (need_pager) try device.createQueue(dev_i, .normal) else null;
@@ -1053,7 +1065,7 @@ pub const Runner = struct {
             var akv = try Arena.init(device, dev_i, kv_vram_budget, mem_kind);
             errdefer akv.deinit(device);
 
-            const k = try types.loadKernelsEx(allocator, io, device, dev_i, hsaco_dir, is_fitq2);
+            const k = try types.loadKernelsForMode(allocator, io, device, dev_i, hsaco_dir, is_fitq2, is_hi2v7);
             var rank_disk_buf: ?[]u8 = null;
             defer if (rank_disk_buf) |b| allocator.free(b);
             const rank_offload_cfg: ?expert_pager.MoeOffloadConfig = if (offload_cfg_opt) |oc| blk_roc: {
@@ -1068,7 +1080,9 @@ pub const Runner = struct {
                 }
                 break :blk_roc r_oc;
             } else null;
-            var w = if (is_fitq2)
+            var w = if (is_hi2v7)
+                try hi2_v7_m5.loadWeightsFromHi2V7Dir(allocator, io, device, &aw, pack_path, &mc, tp_world, @intCast(ri))
+            else if (is_fitq2)
                 try weights.loadWeightsFromFitq2ExMtp(allocator, io, device, &aw, pack_path, tp_world, @intCast(ri), load_mtp, rank_offload_cfg, qc_opt)
             else
                 try weights.loadWeightsExStage(allocator, device, &aw, &pack_opt.?, &mc, tp_world, @intCast(ri), load_vision, load_mtp, rank_offload_cfg, qc_opt, stage_opt);
@@ -2175,6 +2189,10 @@ pub const Runner = struct {
     fn canShareMatQuant(a: types.Mat, b: types.Mat) bool {
         return switch (a) {
             .hi2v6 => b == .hi2v6,
+            .hi2v7 => |va| switch (b) {
+                .hi2v7 => |vb| hi2_v7_loader.canShareActQuant(va, vb),
+                else => false,
+            },
             .fitq2 => |fa| switch (b) {
                 .fitq2 => |fb| fa.desc.k_cols == fb.desc.k_cols and fa.desc.rot_in == fb.desc.rot_in and fa.desc.sign_in_va == fb.desc.sign_in_va,
                 else => false,
@@ -2592,6 +2610,46 @@ pub const Runner = struct {
     fn submitMat(self: *Runner, rk: *RankState, mat: types.Mat, x_va: u64, out_va: u64, m_tokens: u32, col_off: u32, already_quantized: bool) !void {
         switch (mat) {
             .f16 => |fm| try self.submitF16Mat(rk, fm, x_va, out_va, m_tokens, false),
+            .hi2v7 => |vm| {
+                const v7k = rk.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
+                if (!already_quantized) {
+                    try hi2_v7_loader.launchStripAndFwhtQuantI8WithColOffAndStride(
+                        self.device,
+                        rk.q,
+                        v7k,
+                        vm,
+                        x_va,
+                        rk.scratch.hi2v7_x_clean.va,
+                        rk.scratch.x_i8.va,
+                        rk.scratch.x_sc.va,
+                        m_tokens,
+                        vm.cols,
+                        vm.cols,
+                        false,
+                        pipe_opts,
+                    );
+                }
+                try hi2_v7_loader.launchMatmulWithScratch(
+                    self.device,
+                    rk.q,
+                    v7k,
+                    vm,
+                    rk.scratch.x_i8.va,
+                    rk.scratch.x_sc.va,
+                    x_va,
+                    out_va,
+                    0,
+                    0,
+                    m_tokens,
+                    vm.rows,
+                    vm.cols,
+                    vm.cols,
+                    false,
+                    false,
+                    false,
+                    pipe_opts,
+                );
+            },
             .fitq2 => |fm| {
                 if (!already_quantized) {
                     try self.quantizeInputFitq2(rk, x_va, m_tokens, fm.desc.k_cols, fm.desc.rot_in, fm.desc.sign_in_va);
@@ -3287,6 +3345,45 @@ pub const Runner = struct {
             }
             return;
         }
+        if (rk.w.output_hi2v7) |vm| {
+            const v7k = rk.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
+            try hi2_v7_loader.launchStripAndFwhtQuantI8WithColOffAndStride(
+                self.device,
+                rk.q,
+                v7k,
+                vm,
+                x_va,
+                rk.scratch.hi2v7_x_clean.va,
+                rk.scratch.x_i8.va,
+                rk.scratch.x_sc.va,
+                m_tokens,
+                vm.cols,
+                vm.cols,
+                false,
+                pipe_opts,
+            );
+            try hi2_v7_loader.launchMatmulWithScratch(
+                self.device,
+                rk.q,
+                v7k,
+                vm,
+                rk.scratch.x_i8.va,
+                rk.scratch.x_sc.va,
+                x_va,
+                out_va,
+                0,
+                0,
+                m_tokens,
+                vm.rows,
+                vm.cols,
+                vm.cols,
+                true,
+                false,
+                false,
+                pipe_opts,
+            );
+            return;
+        }
         if (rk.w.output_fitq2) |fm| {
             try self.quantizeInputFitq2(rk, x_va, m_tokens, fm.desc.k_cols, fm.desc.rot_in, fm.desc.sign_in_va);
             try self.submitFitq2Mat(rk, fm, out_va, m_tokens, true);
@@ -3682,6 +3779,119 @@ pub const Runner = struct {
             lat_sub_va;
 
         switch (experts) {
+            .hi2v7 => |eb| {
+                const v7k = rk.k.hi2_v7 orelse return error.MissingHi2V7Kernels;
+                const moe_fwht_k = v7k.moe_fwht_i8 orelse return error.MissingHi2V7Kernels;
+                const moe_gemv_k = v7k.moe_gemv_pair orelse return error.MissingHi2V7Kernels;
+
+                const fq1 = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
+                    .x_va = lat_sub_va,
+                    .expert_tbl_va = eb.w1_tbl_va,
+                    .router_ids_va = ids_sub_va,
+                    .out_i8_va = rk.scratch.x_i8.va,
+                    .out_sc_va = rk.scratch.x_sc.va,
+                    .pairs = sub_pairs,
+                    .x_src_div = top_k,
+                    .x_stride = l_lat,
+                    .k_cols = l_lat,
+                    .expert_mod = n_exp,
+                    .swiglu_mode = 0,
+                };
+                try self.submitKernel(rk, moe_fwht_k, .{ sub_pairs, 1, 1 }, .{ 256, 1, 1 }, &fq1);
+
+                const g1 = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeGemvArgs{
+                    .x_i8_va = rk.scratch.x_i8.va,
+                    .x_sc_va = rk.scratch.x_sc.va,
+                    .x_raw_va = lat_sub_va,
+                    .expert_tbl_va = eb.w1_tbl_va,
+                    .router_ids_va = ids_sub_va,
+                    .out_va = rk.scratch.moe_slot_w1.va,
+                    .pairs = sub_pairs,
+                    .x_src_div = top_k,
+                    .out_stride = eb.w1_rows_local,
+                    .x_stride = l_lat,
+                    .x_raw_stride = l_lat,
+                    .expert_mod = n_exp,
+                    .flags = 0,
+                    .pad0 = 0,
+                };
+                try self.submitKernel(rk, moe_gemv_k, .{ (eb.w1_rows_local + 63) / 64, sub_pairs, 1 }, .{ 128, 1, 1 }, &g1);
+
+                if (eb.w2_cols_local >= 128 and eb.w2_cols_local <= 3072 and (eb.w2_cols_local & 127) == 0) {
+                    const fq_m = abi.Hix2FwhtQuantI8Args{
+                        .x_va = rk.scratch.moe_slot_w1.va,
+                        .inv_col_scale_va = 0,
+                        .experts_desc_va = 0,
+                        .router_ids_va = ids_sub_va,
+                        .out_i8_va = rk.scratch.x_i8.va,
+                        .out_sc_va = rk.scratch.x_sc.va,
+                        .n_rows = sub_pairs,
+                        .x_src_div = 1,
+                        .expert_mod = n_exp,
+                        .k_cols = eb.w2_cols_local,
+                        .rot_in = 128,
+                        .swiglu_mode = 0,
+                        .gate_cap = mc0.squared_relu_clamp_scale,
+                        .up_cap = 0.0,
+                        .col_off = eb.w2_col_off,
+                        .seed = rk.w.hi2_col_seed,
+                    };
+                    try self.submitKernel(rk, rk.k.clamped_relu2_fwht, .{ sub_pairs, 1, 1 }, .{ 256, 1, 1 }, &fq_m);
+                } else {
+                    const act_m = abi.Hix2Mistral5ActArgs{
+                        .x_va = rk.scratch.moe_slot_w1.va,
+                        .out_va = rk.scratch.moe_slot_w1.va,
+                        .n_elems = sub_pairs * eb.w1_rows_local,
+                        .clamp_scale = mc0.squared_relu_clamp_scale,
+                    };
+                    try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act_m.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act_m);
+                    const fq2 = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
+                        .x_va = rk.scratch.moe_slot_w1.va,
+                        .expert_tbl_va = eb.w2_tbl_va,
+                        .router_ids_va = ids_sub_va,
+                        .out_i8_va = rk.scratch.x_i8.va,
+                        .out_sc_va = rk.scratch.x_sc.va,
+                        .pairs = sub_pairs,
+                        .x_src_div = 1,
+                        .x_stride = eb.w2_cols_local,
+                        .k_cols = eb.w2_cols_local,
+                        .expert_mod = n_exp,
+                        .swiglu_mode = 0,
+                    };
+                    try self.submitKernel(rk, moe_fwht_k, .{ sub_pairs, 1, 1 }, .{ 256, 1, 1 }, &fq2);
+                }
+
+                const g2 = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeGemvArgs{
+                    .x_i8_va = rk.scratch.x_i8.va,
+                    .x_sc_va = rk.scratch.x_sc.va,
+                    .x_raw_va = 0,
+                    .expert_tbl_va = eb.w2_tbl_va,
+                    .router_ids_va = ids_sub_va,
+                    .out_va = rk.scratch.moe_slot_w2.va,
+                    .pairs = sub_pairs,
+                    .x_src_div = 1,
+                    .out_stride = eb.w2_rows,
+                    .x_stride = eb.w2_cols_local,
+                    .x_raw_stride = eb.w2_cols_local,
+                    .expert_mod = n_exp,
+                    .flags = 0,
+                    .pad0 = 0,
+                };
+                try self.submitKernel(rk, moe_gemv_k, .{ (eb.w2_rows + 63) / 64, sub_pairs, 1 }, .{ 128, 1, 1 }, &g2);
+
+                if (reduce_after) {
+                    const red = abi.Hix2Mistral5MoeReduceArgs{
+                        .slot_out_va = rk.scratch.moe_slot_w2.va,
+                        .weights_va = wts_sub_va,
+                        .out_va = latent_dst_va,
+                        .m_tokens = sub_m,
+                        .top_k = top_k,
+                        .dim = l_lat,
+                        .mul_weights = 1,
+                    };
+                    try self.submitKernel(rk, rk.k.moe_weighted_reduce, .{ sub_m, (l_lat + 255) / 256, 1 }, .{ 256, 1, 1 }, &red);
+                }
+            },
             .fitq2 => |eb| {
                 const w1_i8_va: u64 = if (prequant_i8_va != 0) prequant_i8_va else rk.scratch.x_i8.va;
                 const w1_sc_va: u64 = if (prequant_sc_va != 0) prequant_sc_va else rk.scratch.x_sc.va;
@@ -4248,7 +4458,7 @@ pub const Runner = struct {
                 switch (moe.experts) {
                     .hi2v6 => try self.quantizeInputFwhtInto(rk, rk.scratch.moe_latent.va, rk.scratch.moe_in_i8.va, rk.scratch.moe_in_sc.va, m_tokens, l_lat, 0),
                     .fitq2 => |eb| if (!preq) try self.quantizeInputFitq2Into(rk, rk.scratch.moe_latent.va, rk.scratch.moe_in_i8.va, rk.scratch.moe_in_sc.va, rk.scratch.moe_in_sum.va, m_tokens, l_lat, eb.w1_desc0.rot_in, eb.w1_desc0.sign_in_va),
-                    .mxfp4 => {},
+                    .hi2v7, .mxfp4 => {},
                 }
             }
             var w_start: usize = 0;
@@ -4357,7 +4567,7 @@ pub const Runner = struct {
                         .m_tokens = m_tokens,
                         .top_k = top_k,
                         .dim = l_lat,
-                        .mul_weights = if (moe.experts == .hi2v6 or moe.experts == .fitq2) @as(u32, 1) else 0,
+                        .mul_weights = if (moe.experts == .hi2v6 or moe.experts == .hi2v7 or moe.experts == .fitq2) @as(u32, 1) else 0,
                     };
                     try self.submitKernel(rk, rk.k.moe_weighted_reduce, .{ m_tokens, (l_lat + 255) / 256, 1 }, .{ 256, 1, 1 }, &red);
                 }
@@ -5132,7 +5342,7 @@ pub const Runner = struct {
                             const can_defer_gdp_ww = (blk0.ffn_kind == .dense and self.ranks[0].k.wide_write_read_rmsnorm_fitq2_quant != null and
                                 self.canFuseWideReadNormFitq2(&self.ranks[0], self.ranks[0].w.blocks[bi].dense.?.w1, H, S)) or
                                 (blk0.ffn_kind == .shortcut_moe and self.ranks[0].k.wide_write_read_rmsnorm_fitq2_quant != null and
-                                self.canFuseWideReadNormFitq2(&self.ranks[0], self.ranks[0].w.blocks[bi].moe.?.shared_w1, H, S));
+                                    self.canFuseWideReadNormFitq2(&self.ranks[0], self.ranks[0].w.blocks[bi].moe.?.shared_w1, H, S));
                             if (can_defer_gdp_ww) {
                                 deferred_attn_ww_ret = 1;
                             } else {
@@ -5230,7 +5440,7 @@ pub const Runner = struct {
                             const can_defer_dsa_ww = (blk0.ffn_kind == .dense and self.ranks[0].k.wide_write_read_rmsnorm_fitq2_quant != null and
                                 self.canFuseWideReadNormFitq2(&self.ranks[0], self.ranks[0].w.blocks[bi].dense.?.w1, H, S)) or
                                 (blk0.ffn_kind == .shortcut_moe and self.ranks[0].k.wide_write_read_rmsnorm_fitq2_quant != null and
-                                self.canFuseWideReadNormFitq2(&self.ranks[0], self.ranks[0].w.blocks[bi].moe.?.shared_w1, H, S));
+                                    self.canFuseWideReadNormFitq2(&self.ranks[0], self.ranks[0].w.blocks[bi].moe.?.shared_w1, H, S));
                             if (can_defer_dsa_ww) {
                                 deferred_attn_ww_ret = 2;
                             } else {
@@ -5403,63 +5613,63 @@ pub const Runner = struct {
                     if (!seg_replayed) {
                         if (!attn_fused_to_ffn_quant) {
                             for (self.ranks) |*rk| {
-                            const moe_r = rk.w.blocks[bi].moe.?;
-                            if (fuse_sc_wr) {
-                                const wrf = abi.Hix2Mistral5WideReadNormFwhtArgs{
-                                    .streams_va = rk.scratch.streams.va,
-                                    .read_logit_va = moe_r.conn_read_va,
-                                    .norm_w_va = moe_r.ffn_norm_va,
-                                    .out_f16_va = 0,
-                                    .out_i8_va = rk.scratch.x_i8.va,
-                                    .out_sc_va = rk.scratch.x_sc.va,
-                                    .m_tokens = m_tokens,
-                                    .hidden_size = H,
-                                    .num_streams = S,
-                                    .col_off = 0,
-                                    .seed = rk.w.hi2_col_seed,
-                                    .eps = mc0.rms_norm_eps,
-                                };
-                                try self.submitKernel(rk, rk.k.wide_read_rmsnorm_fwht, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wrf);
-                            } else if (fuse_sc_fq) {
-                                const w1_fm = moe_r.shared_w1.fitq2;
-                                const has_def = (deferred_attn_ww_ret != 0);
-                                const att_ret_va: u64 = if (deferred_attn_ww_ret == 1) rk.w.blocks[bi].gdp.?.conn_ret_va else if (deferred_attn_ww_ret == 2) rk.w.blocks[bi].dsa.?.conn_ret_va else 0;
-                                const att_wrt_va: u64 = if (deferred_attn_ww_ret == 1) rk.w.blocks[bi].gdp.?.conn_write_va else if (deferred_attn_ww_ret == 2) rk.w.blocks[bi].dsa.?.conn_write_va else 0;
-                                const wrq = abi.Hix2Mistral5WideWriteReadNormFitq2QuantArgs{
-                                    .streams_va = rk.scratch.streams.va,
-                                    .y0_va = if (has_def) rk.scratch.moe_shared_out.va else 0,
-                                    .y1_va = 0,
-                                    .ret_logit_va = att_ret_va,
-                                    .write_logit_va = att_wrt_va,
-                                    .read_logit_va = moe_r.conn_read_va,
-                                    .norm_w_va = moe_r.ffn_norm_va,
-                                    .sign_in_va = w1_fm.desc.sign_in_va,
-                                    .out_f16_va = 0,
-                                    .out_i8_va = rk.scratch.x_i8.va,
-                                    .out_sc_va = rk.scratch.x_sc.va,
-                                    .out_sum_va = rk.scratch.x_sum.va,
-                                    .m_tokens = m_tokens,
-                                    .hidden_size = H,
-                                    .num_streams = S,
-                                    .rot_in = w1_fm.desc.rot_in,
-                                    .max_forget = mc0.wide_residual_max_forget,
-                                    .eps = mc0.rms_norm_eps,
-                                };
-                                const kern = if (has_def) rk.k.wide_write_read_rmsnorm_fitq2_quant.? else rk.k.wide_read_rmsnorm_fitq2_quant.?;
-                                try self.submitKernel(rk, kern, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wrq);
-                            } else {
-                                const wr = abi.Hix2Mistral5WideReadNormArgs{
-                                    .streams_va = rk.scratch.streams.va,
-                                    .read_logit_va = moe_r.conn_read_va,
-                                    .norm_w_va = moe_r.ffn_norm_va,
-                                    .out_va = rk.scratch.x_in.va,
-                                    .m_tokens = m_tokens,
-                                    .hidden_size = H,
-                                    .num_streams = S,
-                                    .eps = mc0.rms_norm_eps,
-                                };
-                                try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr);
-                            }
+                                const moe_r = rk.w.blocks[bi].moe.?;
+                                if (fuse_sc_wr) {
+                                    const wrf = abi.Hix2Mistral5WideReadNormFwhtArgs{
+                                        .streams_va = rk.scratch.streams.va,
+                                        .read_logit_va = moe_r.conn_read_va,
+                                        .norm_w_va = moe_r.ffn_norm_va,
+                                        .out_f16_va = 0,
+                                        .out_i8_va = rk.scratch.x_i8.va,
+                                        .out_sc_va = rk.scratch.x_sc.va,
+                                        .m_tokens = m_tokens,
+                                        .hidden_size = H,
+                                        .num_streams = S,
+                                        .col_off = 0,
+                                        .seed = rk.w.hi2_col_seed,
+                                        .eps = mc0.rms_norm_eps,
+                                    };
+                                    try self.submitKernel(rk, rk.k.wide_read_rmsnorm_fwht, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wrf);
+                                } else if (fuse_sc_fq) {
+                                    const w1_fm = moe_r.shared_w1.fitq2;
+                                    const has_def = (deferred_attn_ww_ret != 0);
+                                    const att_ret_va: u64 = if (deferred_attn_ww_ret == 1) rk.w.blocks[bi].gdp.?.conn_ret_va else if (deferred_attn_ww_ret == 2) rk.w.blocks[bi].dsa.?.conn_ret_va else 0;
+                                    const att_wrt_va: u64 = if (deferred_attn_ww_ret == 1) rk.w.blocks[bi].gdp.?.conn_write_va else if (deferred_attn_ww_ret == 2) rk.w.blocks[bi].dsa.?.conn_write_va else 0;
+                                    const wrq = abi.Hix2Mistral5WideWriteReadNormFitq2QuantArgs{
+                                        .streams_va = rk.scratch.streams.va,
+                                        .y0_va = if (has_def) rk.scratch.moe_shared_out.va else 0,
+                                        .y1_va = 0,
+                                        .ret_logit_va = att_ret_va,
+                                        .write_logit_va = att_wrt_va,
+                                        .read_logit_va = moe_r.conn_read_va,
+                                        .norm_w_va = moe_r.ffn_norm_va,
+                                        .sign_in_va = w1_fm.desc.sign_in_va,
+                                        .out_f16_va = 0,
+                                        .out_i8_va = rk.scratch.x_i8.va,
+                                        .out_sc_va = rk.scratch.x_sc.va,
+                                        .out_sum_va = rk.scratch.x_sum.va,
+                                        .m_tokens = m_tokens,
+                                        .hidden_size = H,
+                                        .num_streams = S,
+                                        .rot_in = w1_fm.desc.rot_in,
+                                        .max_forget = mc0.wide_residual_max_forget,
+                                        .eps = mc0.rms_norm_eps,
+                                    };
+                                    const kern = if (has_def) rk.k.wide_write_read_rmsnorm_fitq2_quant.? else rk.k.wide_read_rmsnorm_fitq2_quant.?;
+                                    try self.submitKernel(rk, kern, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wrq);
+                                } else {
+                                    const wr = abi.Hix2Mistral5WideReadNormArgs{
+                                        .streams_va = rk.scratch.streams.va,
+                                        .read_logit_va = moe_r.conn_read_va,
+                                        .norm_w_va = moe_r.ffn_norm_va,
+                                        .out_va = rk.scratch.x_in.va,
+                                        .m_tokens = m_tokens,
+                                        .hidden_size = H,
+                                        .num_streams = S,
+                                        .eps = mc0.rms_norm_eps,
+                                    };
+                                    try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr);
+                                }
                             }
                         }
                         const emit_router_sig = (!use_split_graph and self.ranks[0].w.expert_pager != null);

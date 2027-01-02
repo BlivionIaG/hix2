@@ -16,6 +16,7 @@ const cfgm = @import("config.zig");
 const glp = @import("../../loader/glp.zig");
 const glp_runtime = @import("../glp_runtime.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
+const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 
 pub const MAX_TP_WORLD: usize = abi.HIX2_TP_MAX_WORLD;
 pub const MAX_MTP_K: u32 = 8;
@@ -30,6 +31,7 @@ pub const MtpHiddenSource = enum(u2) {
 
 pub const QuantMode = enum {
     hi2_v6,
+    hi2_v7,
     fitq2,
     mxfp4,
 };
@@ -93,12 +95,14 @@ pub const VocabHeadWeight = struct {
 pub const Mat = union(enum) {
     f16: F16Mat,
     hi2v6: Hi2V6Mat,
+    hi2v7: hi2_v7_loader.Hi2V7Mat,
     fitq2: FitqMat,
 
     pub fn rows(self: Mat) u32 {
         return switch (self) {
             .f16 => |m| m.rows,
             .hi2v6 => |m| m.rows,
+            .hi2v7 => |m| m.rows,
             .fitq2 => |m| m.desc.r_total,
         };
     }
@@ -107,6 +111,7 @@ pub const Mat = union(enum) {
         return switch (self) {
             .f16 => |m| m.cols,
             .hi2v6 => |m| m.cols,
+            .hi2v7 => |m| m.cols,
             .fitq2 => |m| m.desc.k_cols,
         };
     }
@@ -130,6 +135,19 @@ pub const ExpertBank = union(enum) {
         w2_all_cid18_soa_no_cb3: bool = false,
         w1_uniform_soa_cid: ?i32 = null,
         w2_uniform_soa_cid: ?i32 = null,
+    },
+    hi2v7: struct {
+        w1_tbl_va: u64,
+        w2_tbl_va: u64,
+        w1_mats: []hi2_v7_loader.Hi2V7Mat,
+        w2_mats: []hi2_v7_loader.Hi2V7Mat,
+        n_experts: u32,
+        w1_rows_local: u32,
+        w1_cols: u32,
+        w2_rows: u32,
+        w2_cols_local: u32,
+        w2_col_off: u32,
+        has_w1_outliers: bool = false,
     },
     fitq2: struct {
         w1_descs_va: u64,
@@ -305,6 +323,7 @@ pub const Weights = struct {
     wide_readout_logit_va: u64,
     final_norm_va: u64,
     output_local: ?F16Mat = null,
+    output_hi2v7: ?hi2_v7_loader.Hi2V7Mat = null,
     output_fitq2: ?FitqMat = null,
     vocab_lm_head: ?VocabHeadWeight = null,
     vocab_start: u32,
@@ -322,6 +341,15 @@ pub const Weights = struct {
     pub fn deinit(self: *Weights, allocator: std.mem.Allocator) void {
         if (self.expert_pager) |*ep| ep.deinit();
         if (self.vision) |v| allocator.free(v.blocks);
+        for (self.blocks) |*bw| {
+            if (bw.moe) |*m| switch (m.experts) {
+                .hi2v7 => |eb| {
+                    allocator.free(eb.w1_mats);
+                    allocator.free(eb.w2_mats);
+                },
+                else => {},
+            };
+        }
         allocator.free(self.blocks);
         allocator.free(self.blocks_meta);
     }
@@ -436,6 +464,7 @@ pub const Kernels = struct {
     qwen4_moe_sort_tiles_1cta: ?hal.KernelDesc = null,
     qwen4_moe_group_small_m: ?hal.KernelDesc = null,
     vocab_head: VocabHeadKernels = .{},
+    hi2_v7: ?hi2_v7_loader.Hi2V7Kernels = null,
     fitq2: fitq_loader_common.Fitq2Kernels = .{},
     clamped_relu2_fitq2_quant_a8_blk128: ?hal.KernelDesc = null,
     unrot_clamped_relu2_quant_a8_blk128_rot128_1d: ?hal.KernelDesc = null,
@@ -490,6 +519,18 @@ pub fn loadKernelsEx(
     hsaco_dir: []const u8,
     load_fitq2: bool,
 ) !Kernels {
+    return loadKernelsForMode(allocator, io, device, dev_idx, hsaco_dir, load_fitq2, false);
+}
+
+pub fn loadKernelsForMode(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    dev_idx: u32,
+    hsaco_dir: []const u8,
+    load_fitq2: bool,
+    load_hi2v7: bool,
+) !Kernels {
     const m5_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "mistral5_ops.hsaco");
     const m5_rkv_mod_opt: ?hal.ModuleHandle = device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "mistral5_rkv_dsa.hsaco") catch null;
     const common_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "common_ops.hsaco");
@@ -497,8 +538,8 @@ pub fn loadKernelsEx(
     const mxfp_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "mxfp_gemm.hsaco");
 
     const qmoe_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_moe.hsaco");
-    const v5_mod = if (!load_fitq2) try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v5.hsaco") else null;
-    const v6_mod = if (!load_fitq2) try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v6.hsaco") else null;
+    const v5_mod = if (!load_fitq2 and !load_hi2v7) try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v5.hsaco") else null;
+    const v6_mod = if (!load_fitq2 and !load_hi2v7) try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v6.hsaco") else null;
 
     var k: Kernels = undefined;
     {
@@ -592,7 +633,9 @@ pub fn loadKernelsEx(
     });
     k.dense_gemm = try dense_gemm.Kernels.load(device, dgemm_mod);
     k.glp = try glp_runtime.GlpKernels.load(device, allocator, io, dev_idx, hsaco_dir);
-    if (!load_fitq2) {
+    if (load_hi2v7) {
+        k.hi2_v7 = try hi2_v7_loader.Hi2V7Kernels.loadOnDevice(allocator, io, device, dev_idx, hsaco_dir);
+    } else if (!load_fitq2) {
         try kernel_bundle.loadOptionalInto(&k, device, v5_mod.?, .{
             .v5_fwht_quant = "hix2_v5_fwht_quant_i8",
             .v5_fwht_quant_multirow = "hix2_v5_fwht_quant_i8_multirow",
@@ -635,7 +678,7 @@ pub fn loadKernelsEx(
         .qwen4_moe_sort_tiles_1cta = "hix2_qwen4_moe_sort_tiles_1cta",
         .qwen4_moe_group_small_m = "hix2_qwen4_moe_group_small_m",
     }, .require_on_rocm);
-    if (!load_fitq2) {
+    if (!load_fitq2 and !load_hi2v7) {
         if (device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "vocab_head.hsaco")) |vh_mod| {
             k.vocab_head.loaded = true;
             try kernel_bundle.loadRequiredInto(&k.vocab_head, device, vh_mod, .{
