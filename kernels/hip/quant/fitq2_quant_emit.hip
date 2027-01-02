@@ -422,6 +422,10 @@ HIX2_FITQ2_DEFINE_HI_SK4_U4(fq5, HIX2_FITQ_CODE_FQ5)
 HIX2_FITQ2_DEFINE_HI_SK4_U4(fq5p5, HIX2_FITQ_CODE_FQ5P5)
 HIX2_FITQ2_DEFINE_HI_SK4_U4(fq6, HIX2_FITQ_CODE_FQ6)
 HIX2_FITQ2_DEFINE_GROUPED_M4_KERNELS(v4_lo, hix2_kir::kFitq2V4LoId)
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq2_v4_lo_gemv_a8_cta_sk4_grouped_m4_u4(Hix2FitqGemvA8GroupedArgs args) {
+    hix2_kir::fitq2_v4_lo_gemv_a8_cta_sk4_grouped_m4_u4_impl(args);
+}
 HIX2_FITQ2_DEFINE_DENSE_M4_SK4_KERNEL(v4_lo, hix2_kir::kFitq2V4LoId)
 HIX2_FITQ2_DEFINE_BM64_BN128_KERNELS(v4_lo, hix2_kir::kFitq2V4LoId)
 HIX2_FITQ2_DEFINE_CODE_KERNELS(v4_hi, hix2_kir::kFitq2V4HiId)

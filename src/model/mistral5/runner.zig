@@ -3448,7 +3448,11 @@ pub const Runner = struct {
                     .use_slc = slc_on,
                     .x_is_pid = x_is_pid,
                 };
-                const gk = fk.selectGroupedKernel(true, use_sk4, sub_m);
+                const is_metal = (self.device.gfxTarget(rk.dev_idx) == hal.METAL_GFX_TARGET);
+                const gk = if (!is_metal and use_v4_lo and use_sk4 and sub_m <= 4 and fk.gemv_a8_cta_sk4_grouped_m4_u4 != null)
+                    fk.gemv_a8_cta_sk4_grouped_m4_u4.?
+                else
+                    fk.selectGroupedKernel(true, use_sk4, sub_m);
                 try self.device.submitKernelEx(rk.q, gk, .{ g_r, sub_pairs, 1 }, .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 }, 0, std.mem.asBytes(&ga), null, launch_opts);
             } else {
                 const is_bm16 = (tile_bm == 16);

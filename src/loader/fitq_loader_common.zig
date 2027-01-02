@@ -1498,6 +1498,7 @@ pub const Fitq2CodeKernels = struct {
     gemv_a8_cta_sk8_t2_grouped_m4: ?hal.KernelDesc = null,
     gemv_a8_cta_sk4_t2_unrot128: ?hal.KernelDesc = null,
     gemv_a8_cta_sk4_grouped_m4_unrot128: ?hal.KernelDesc = null,
+    gemv_a8_cta_sk4_grouped_m4_u4: ?hal.KernelDesc = null,
     gemv_a8_noat128_grouped_m4_unrot128: ?hal.KernelDesc = null,
     gemv_a8_nax8_gsk: ?hal.KernelDesc = null,
     gemv_a8_nax8_gsk_128db: ?hal.KernelDesc = null,
@@ -1740,6 +1741,10 @@ pub const Fitq2Kernels = struct {
                 null,
             .gemv_a8_cta_sk4_t2_unrot128 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4_t2_unrot128") catch null,
             .gemv_a8_cta_sk4_grouped_m4_unrot128 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4_grouped_m4_unrot128") catch null,
+            .gemv_a8_cta_sk4_grouped_m4_u4 = if (has_grouped_m4)
+                device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4_grouped_m4_u4") catch null
+            else
+                null,
             .gemv_a8_noat128_grouped_m4_unrot128 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_noat128_grouped_m4_unrot128") catch null,
             .gemv_a8_nax8_gsk = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_nax8_gsk") catch null,
             .gemv_a8_nax8_gsk_128db = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_nax8_gsk_128db") catch null,
