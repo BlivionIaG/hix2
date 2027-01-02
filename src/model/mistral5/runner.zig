@@ -1060,9 +1060,6 @@ pub const Runner = struct {
 
         for (0..tp_world) |ri| {
             const dev_i: u32 = @intCast(ri);
-            if (is_hi2v7 and device.gfxTarget(dev_i) == hal.METAL_GFX_TARGET) {
-                return error.Mistral5MetalRuntimeNotImplemented;
-            }
             const q = try device.createQueue(dev_i, .normal);
             errdefer device.destroyQueue(q);
             const qc_opt: ?hal.QueueHandle = if (need_pager) try device.createQueue(dev_i, .normal) else null;
