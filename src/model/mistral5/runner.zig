@@ -36,10 +36,26 @@ const q_sys: hal.DispatchOpts = .{ .barrier = true, .acquire = .system, .release
 const MAX_DSA_SPLITS: u32 = 64;
 pub const MAX_LOGIT_ROWS: u32 = 16;
 const MAX_DECODE_M: u32 = 16;
-/// Query rows per indexer launch. `dsa_idx_topk` runs one block per row, so 32 rows left 40 of 72 CUs idle and made the
-/// O(L) selection the dominant long-context prefill cost; 128 rows cost 128*max_seq_len*4 B of scores scratch.
-pub const DSA_IDX_BATCH: u32 = 128;
+/// Upper-bound query rows per indexer launch when live CU count is unavailable (pre-init VRAM sizing).
+pub const DSA_IDX_BATCH_MAX: u32 = 256;
 pub const MAX_BATCHED_MOE_WAVES: usize = 8;
+
+/// Derive indexer query batch rows from detected GPU CU count (zero hardcoded GPU constants):
+/// `dsa_idx_topk` launches one CTA per row, so rounding CU count up to a power of two in `[64, 256]`
+/// keeps every CU busy (`36–60 CUs -> 64`, `72–128 CUs -> 128`, `144+ CUs -> 256`) while halving
+/// scores scratch on smaller GPUs and clamping to `alignForward(max_m, 32)`.
+/// Passing `cu_count == 0` returns the conservative upper bound (`DSA_IDX_BATCH_MAX`) so pre-init
+/// VRAM estimates never underestimate on `144+ CU` GPUs.
+pub fn dsaIdxBatchForCuCount(cu_count: u32, max_m: u32) u32 {
+    const target: u32 = if (cu_count == 0)
+        DSA_IDX_BATCH_MAX
+    else blk: {
+        const raw: u32 = @max(@as(u32, 32), cu_count);
+        const ceil_pow2: u32 = std.math.ceilPowerOfTwoAssert(u32, @min(raw, DSA_IDX_BATCH_MAX));
+        break :blk @min(DSA_IDX_BATCH_MAX, @max(@as(u32, 64), ceil_pow2));
+    };
+    return if (max_m > 0) @min(target, std.mem.alignForward(u32, max_m, 32)) else target;
+}
 
 pub const VisionEmbedInject = struct {
     vis_emb_f16: []const u16,
@@ -74,6 +90,7 @@ pub const Scratch = struct {
     dsa_idx_k: arena_mod.VramSlice,
     dsa_idx_w: arena_mod.VramSlice,
     dsa_idx_scores: arena_mod.VramSlice,
+    dsa_idx_batch: u32,
     dsa_topk_ids: arena_mod.VramSlice,
     dsa_partial: arena_mod.VramSlice,
     dsa_lse: arena_mod.VramSlice,
@@ -111,7 +128,8 @@ pub const Scratch = struct {
     mtp_concat: arena_mod.VramSlice,
     gemm_partial: arena_mod.VramSlice,
 
-    pub fn init(arena: *Arena, mc: *const model_config.ModelConfig, max_m: u32, max_seq_len: u32, tp_world: u32) !Scratch {
+    pub fn init(arena: *Arena, mc: *const model_config.ModelConfig, max_m: u32, max_seq_len: u32, tp_world: u32, cu_count: u32) !Scratch {
+        const idx_batch: u32 = dsaIdxBatchForCuCount(cu_count, max_m);
         const m: usize = max_m;
         const H: usize = mc.hidden_size;
         const S: usize = mc.wide_residual_streams;
@@ -184,7 +202,7 @@ pub const Scratch = struct {
         const dsa_idx_q = try arena.alloc(m * mc.dsa_n_heads * mc.dsa_head_dim * 2, 256);
         const dsa_idx_k = try arena.alloc(m * mc.dsa_head_dim * 2, 256);
         const dsa_idx_w = try arena.alloc(m * mc.dsa_n_heads * 2, 256);
-        const dsa_idx_scores = try arena.alloc(@as(usize, DSA_IDX_BATCH) * max_seq_len * 4, 256);
+        const dsa_idx_scores = try arena.alloc(@as(usize, idx_batch) * max_seq_len * 4, 256);
         const dsa_topk_ids = try arena.alloc(m * mc.dsa_topk * 4, 256);
         const dsa_partial = try arena.alloc(dsa_dec_m * dsa_qh * MAX_DSA_SPLITS * hd * 4, 256);
         const dsa_lse = try arena.alloc(dsa_dec_m * dsa_qh * MAX_DSA_SPLITS * 4, 256);
@@ -243,6 +261,7 @@ pub const Scratch = struct {
             .dsa_idx_k = dsa_idx_k,
             .dsa_idx_w = dsa_idx_w,
             .dsa_idx_scores = dsa_idx_scores,
+            .dsa_idx_batch = idx_batch,
             .dsa_topk_ids = dsa_topk_ids,
             .dsa_partial = dsa_partial,
             .dsa_lse = dsa_lse,
@@ -302,6 +321,7 @@ pub const RankState = struct {
     kv_o1: ?kv_o1_mod.KvO1Runtime = null,
     is_rdna2: bool,
     cu_count: u32,
+    moe_latent_prequant: bool = false,
 };
 
 const GraphKey = struct {
@@ -1050,7 +1070,8 @@ pub const Runner = struct {
             else
                 try weights.loadWeightsExStage(allocator, device, &aw, &pack_opt.?, &mc, tp_world, @intCast(ri), load_vision, load_mtp, rank_offload_cfg, qc_opt, stage_opt);
             errdefer w.deinit(allocator);
-            const sc = try Scratch.init(&as, &mc, max_m, max_seq_len, tp_world);
+            const cu_count = dense_gemm.cuCountForDevice(device, dev_i);
+            const sc = try Scratch.init(&as, &mc, max_m, max_seq_len, tp_world, cu_count);
 
             const n_dsa_all: usize = @as(usize, w.n_dsa) + @as(usize, if (w.mtp != null) 1 else 0);
             const pool_k = try allocator.alloc(u64, n_dsa_all);
@@ -1120,7 +1141,7 @@ pub const Runner = struct {
                 .dsa_rkv_n_layers = n_dsa_all,
                 .dsa_kv_stream = dsa_stream_opt,
                 .is_rdna2 = hal.isRdna2GfxTarget(device.gfxTarget(dev_i)),
-                .cu_count = dense_gemm.cuCountForDevice(device, dev_i),
+                .cu_count = cu_count,
             };
             init_cnt += 1;
             res.tp_queues[ri] = q;
@@ -2049,6 +2070,13 @@ pub const Runner = struct {
     }
 
     fn submitFitq2Mat(self: *Runner, rk: *RankState, fm: types.FitqMat, out_va: u64, m_tokens: u32, out_f32: bool) !void {
+        _ = try self.submitFitq2MatEx(rk, fm, out_va, m_tokens, out_f32, false);
+    }
+
+    /// Submits a FITQ 2.0 dense projection. When `skip_unrot` is true and the kernel did not
+    /// already fuse `rot_out` unrotation, leaves `out_va` rotated and returns `true` so a
+    /// downstream consumer can fuse unrotation with `unrot_quant_a8_blk128_rot128`.
+    fn submitFitq2MatEx(self: *Runner, rk: *RankState, fm: types.FitqMat, out_va: u64, m_tokens: u32, out_f32: bool, skip_unrot: bool) !bool {
         if (!rk.k.fitq2.loaded) return error.MissingKernelModule;
         const fd = fm.desc;
         const fk = rk.k.fitq2.forCode(fd.code);
@@ -2270,75 +2298,76 @@ pub const Runner = struct {
                 }
             }
             if (!did_twopass) {
-            const bn_fk = if (is_bm64) rk.k.fitq2.forCodeBm64Bn128(fd.code) else fk;
-            const max_partial_elems: usize = rk.scratch.gemm_partial.size / @sizeOf(f32);
-            const plan = planFitq2DenseDispatchForArch(m_tokens, fd.r_total, fd.k_cols, if (has_out_mask) 0 else fd.rot_out, bn_fk.has_bm64_bn128, rk.cu_count, max_partial_elems, is_rdna1);
-            const sk = plan.split_k;
-            const gx: u32 = (m_tokens + plan.bm - 1) / plan.bm;
-            const gy: u32 = if (is_bm16 or plan.use_bn128) (fd.r_total + 127) / 128 else g_r;
-            const nt: u32 = if (is_bm64) 256 else 128;
-            const mm = abi.Hix2FitqGemmA8Args{
-                .x_i8_va = rk.scratch.x_i8.va,
-                .x_sc_va = rk.scratch.x_sc.va,
-                .x_sum_va = rk.scratch.x_sum.va,
-                .sorted_ids_va = 0,
-                .cta_info_va = 0,
-                .num_ctas_va = 0,
-                .descs_va = fm.desc_va,
-                .out_va = if (sk > 1) rk.scratch.gemm_partial.va else out_va,
-                .pairs = m_tokens,
-                .x_src_div = 1,
-                .out_stride = fd.r_total,
-                .expert_mod = 1,
-                .out_f32 = if (sk > 1) 1 else @intFromBool(out_f32),
-                .split_k = if (sk > 1) sk else if (plan.fuse_bm64_bn128_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
-            };
-            const kern = if (is_bm16)
-                (if (sk > 1) fk.gemm_a8_bm16_splitk else fk.gemm_a8_bm16)
-            else if (plan.use_bn128)
-                (if (sk > 1) bn_fk.gemm_a8_bm64_bn128_splitk else bn_fk.gemm_a8_bm64_bn128)
-            else if (is_bm64)
-                (if (sk > 1) fk.gemm_a8_bm64_splitk else fk.gemm_a8_bm64)
-            else
-                (if (sk > 1) fk.gemm_a8_splitk else fk.gemm_a8);
-            try self.submitKernel(rk, kern, .{ gx, gy, if (sk > 1) sk else 1 }, .{ nt, 1, 1 }, &mm);
-            if (sk > 1) {
-                if (plan.can_fuse_unrot) {
-                    const ur_args = abi.Hix2FitqSplitKReduceUnrotArgs{
-                        .partial_va = rk.scratch.gemm_partial.va,
-                        .eff_scale_va = fd.eff_scale_va,
-                        .out_signs_va = fd.out_signs_va,
-                        .out_va = out_va,
-                        .m_tokens = m_tokens,
-                        .r_total = fd.r_total,
-                        .out_stride = fd.r_total,
-                        .split_k = sk,
-                        .rot_out = fd.rot_out,
-                        .out_f32 = @intFromBool(out_f32),
-                    };
-                    try self.submitKernel(rk, rk.k.fitq2.splitk_reduce_unrot, .{ (fd.r_total + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, &ur_args);
-                    fused_unrot = true;
+                const bn_fk = if (is_bm64) rk.k.fitq2.forCodeBm64Bn128(fd.code) else fk;
+                const max_partial_elems: usize = rk.scratch.gemm_partial.size / @sizeOf(f32);
+                const plan = planFitq2DenseDispatchForArch(m_tokens, fd.r_total, fd.k_cols, if (has_out_mask) 0 else fd.rot_out, bn_fk.has_bm64_bn128, rk.cu_count, max_partial_elems, is_rdna1);
+                const sk = plan.split_k;
+                const gx: u32 = (m_tokens + plan.bm - 1) / plan.bm;
+                const gy: u32 = if (is_bm16 or plan.use_bn128) (fd.r_total + 127) / 128 else g_r;
+                const nt: u32 = if (is_bm64) 256 else 128;
+                const mm = abi.Hix2FitqGemmA8Args{
+                    .x_i8_va = rk.scratch.x_i8.va,
+                    .x_sc_va = rk.scratch.x_sc.va,
+                    .x_sum_va = rk.scratch.x_sum.va,
+                    .sorted_ids_va = 0,
+                    .cta_info_va = 0,
+                    .num_ctas_va = 0,
+                    .descs_va = fm.desc_va,
+                    .out_va = if (sk > 1) rk.scratch.gemm_partial.va else out_va,
+                    .pairs = m_tokens,
+                    .x_src_div = 1,
+                    .out_stride = fd.r_total,
+                    .expert_mod = 1,
+                    .out_f32 = if (sk > 1) 1 else @intFromBool(out_f32),
+                    .split_k = if (sk > 1) sk else if (plan.fuse_bm64_bn128_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
+                };
+                const kern = if (is_bm16)
+                    (if (sk > 1) fk.gemm_a8_bm16_splitk else fk.gemm_a8_bm16)
+                else if (plan.use_bn128)
+                    (if (sk > 1) bn_fk.gemm_a8_bm64_bn128_splitk else bn_fk.gemm_a8_bm64_bn128)
+                else if (is_bm64)
+                    (if (sk > 1) fk.gemm_a8_bm64_splitk else fk.gemm_a8_bm64)
+                else
+                    (if (sk > 1) fk.gemm_a8_splitk else fk.gemm_a8);
+                try self.submitKernel(rk, kern, .{ gx, gy, if (sk > 1) sk else 1 }, .{ nt, 1, 1 }, &mm);
+                if (sk > 1) {
+                    if (plan.can_fuse_unrot) {
+                        const ur_args = abi.Hix2FitqSplitKReduceUnrotArgs{
+                            .partial_va = rk.scratch.gemm_partial.va,
+                            .eff_scale_va = fd.eff_scale_va,
+                            .out_signs_va = fd.out_signs_va,
+                            .out_va = out_va,
+                            .m_tokens = m_tokens,
+                            .r_total = fd.r_total,
+                            .out_stride = fd.r_total,
+                            .split_k = sk,
+                            .rot_out = fd.rot_out,
+                            .out_f32 = @intFromBool(out_f32),
+                        };
+                        try self.submitKernel(rk, rk.k.fitq2.splitk_reduce_unrot, .{ (fd.r_total + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, &ur_args);
+                        fused_unrot = true;
+                    } else {
+                        const red_args = abi.Hix2V5SplitKReduceArgs{
+                            .partial_va = rk.scratch.gemm_partial.va,
+                            .row_scale_va = fd.eff_scale_va,
+                            .x_sc_va = 0,
+                            .out_va = out_va,
+                            .m_tokens = m_tokens,
+                            .r_total = fd.r_total,
+                            .out_stride = fd.r_total,
+                            .split_k = sk,
+                            .out_f32 = @intFromBool(out_f32),
+                            .pad = 0,
+                        };
+                        try self.submitKernel(rk, rk.k.fitq2.splitk_reduce, .{ (fd.r_total + 255) / 256, m_tokens, 1 }, .{ 256, 1, 1 }, &red_args);
+                    }
                 } else {
-                    const red_args = abi.Hix2V5SplitKReduceArgs{
-                        .partial_va = rk.scratch.gemm_partial.va,
-                        .row_scale_va = fd.eff_scale_va,
-                        .x_sc_va = 0,
-                        .out_va = out_va,
-                        .m_tokens = m_tokens,
-                        .r_total = fd.r_total,
-                        .out_stride = fd.r_total,
-                        .split_k = sk,
-                        .out_f32 = @intFromBool(out_f32),
-                        .pad = 0,
-                    };
-                    try self.submitKernel(rk, rk.k.fitq2.splitk_reduce, .{ (fd.r_total + 255) / 256, m_tokens, 1 }, .{ 256, 1, 1 }, &red_args);
+                    fused_unrot = plan.fuse_bm64_bn128_unrot;
                 }
-            } else {
-                fused_unrot = plan.fuse_bm64_bn128_unrot;
-            }
             }
         }
         if ((fd.rot_out > 1 or (fd.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0) and !fused_unrot) {
+            if (skip_unrot and (fd.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) == 0) return true;
             const ua = abi.Hix2FitqUnrotOutArgs{
                 .y_va = out_va,
                 .out_signs_va = fd.out_signs_va,
@@ -2353,6 +2382,7 @@ pub const Runner = struct {
             };
             try self.submitKernel(rk, rk.k.fitq2.unrot_out, .{ (fd.r_total + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, &ua);
         }
+        return false;
     }
 
     fn submitMat(self: *Runner, rk: *RankState, mat: types.Mat, x_va: u64, out_va: u64, m_tokens: u32, col_off: u32, already_quantized: bool) !void {
@@ -2616,7 +2646,7 @@ pub const Runner = struct {
                 const stride = if (is_decode) @min(self.max_seq_len, std.mem.alignForward(u32, eff_end, 4096)) else eff_end;
                 var off: u32 = 0;
                 while (off < sm) {
-                    const bm = @min(DSA_IDX_BATCH, sm - off);
+                    const bm = @min(rk.scratch.dsa_idx_batch, sm - off);
                     const idx_q_start_ptr: u64 = if (is_decode and off == 0) st.pos_gpu_va else 0;
                     const sc_a = abi.Hix2Mistral5DsaIdxScoresArgs{
                         .q_idx_va = rk.scratch.dsa_idx_q.va + @as(u64, tok_cursor + off) * idx_nh * idx_hd * 2,
@@ -3142,7 +3172,40 @@ pub const Runner = struct {
                 try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act_sh.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act_sh);
                 try self.submitMat(rk, moe.shared_w2, rk.scratch.ffn_h.va, shared_out_va[ri], m_tokens, moe.shared_w2_col_off, false);
             }
-            try self.submitMat(rk, moe.routed_down, shortcut_in_va[ri], rk.scratch.moe_latent.va, m_tokens, 0, false);
+            rk.moe_latent_prequant = false;
+            const fused_rd_to_w1 = blk_fu: {
+                if (moe.routed_down != .fitq2 or moe.experts != .fitq2 or !rk.k.fitq2.loaded) break :blk_fu false;
+                const rd = moe.routed_down.fitq2;
+                const eb = moe.experts.fitq2;
+                const l_lat = mc0.moe_latent_dim;
+                if (rd.desc.r_total != l_lat or (l_lat & 127) != 0 or rd.desc.rot_out <= 1 or (rd.desc.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0) break :blk_fu false;
+                const ql = rk.k.fitq2.selectUnrotQuantA8Blk128(m_tokens, l_lat, rd.desc.rot_out, eb.w1_desc0.rot_in) orelse break :blk_fu false;
+                try self.quantizeInputFitq2(rk, shortcut_in_va[ri], m_tokens, rd.desc.k_cols, rd.desc.rot_in, rd.desc.sign_in_va);
+                const left_rot = try self.submitFitq2MatEx(rk, rd, rk.scratch.moe_latent.va, m_tokens, false, true);
+                if (!left_rot) break :blk_fu true;
+                const uq_args = abi.Hix2FitqUnrotQuantA8Blk128Args{
+                    .y_va = rk.scratch.moe_latent.va,
+                    .out_signs_va = rd.desc.out_signs_va,
+                    .sign_in_va = eb.w1_desc0.sign_in_va,
+                    .out_i8_va = rk.scratch.moe_in_i8.va,
+                    .out_sc_va = rk.scratch.moe_in_sc.va,
+                    .out_sum_va = rk.scratch.moe_in_sum.va,
+                    .n_rows = m_tokens,
+                    .k_cols = l_lat,
+                    .rot_out = rd.desc.rot_out,
+                    .rot_in = eb.w1_desc0.rot_in,
+                    .y_stride = l_lat,
+                    .write_unrot = 0,
+                    .out_k_stride = l_lat,
+                    ._pad = 0,
+                };
+                try self.device.submitKernelEx(rk.q, ql.kd, ql.grid, ql.block, ql.lds, std.mem.asBytes(&uq_args), null, pipe_opts);
+                rk.moe_latent_prequant = true;
+                break :blk_fu true;
+            };
+            if (!fused_rd_to_w1) {
+                try self.submitMat(rk, moe.routed_down, shortcut_in_va[ri], rk.scratch.moe_latent.va, m_tokens, 0, false);
+            }
         }
     }
 
@@ -3841,9 +3904,11 @@ pub const Runner = struct {
             // so `w2`'s `clamped_relu2_fwht` writing `x_i8`/`x_sc` never clobbers it across waves.
             for (self.ranks) |*rk| {
                 const moe = rk.w.blocks[block_idx].moe.?;
+                const preq = rk.moe_latent_prequant;
+                rk.moe_latent_prequant = false;
                 switch (moe.experts) {
                     .hi2v6 => try self.quantizeInputFwhtInto(rk, rk.scratch.moe_latent.va, rk.scratch.moe_in_i8.va, rk.scratch.moe_in_sc.va, m_tokens, l_lat, 0),
-                    .fitq2 => |eb| try self.quantizeInputFitq2Into(rk, rk.scratch.moe_latent.va, rk.scratch.moe_in_i8.va, rk.scratch.moe_in_sc.va, rk.scratch.moe_in_sum.va, m_tokens, l_lat, eb.w1_desc0.rot_in, eb.w1_desc0.sign_in_va),
+                    .fitq2 => |eb| if (!preq) try self.quantizeInputFitq2Into(rk, rk.scratch.moe_latent.va, rk.scratch.moe_in_i8.va, rk.scratch.moe_in_sc.va, rk.scratch.moe_in_sum.va, m_tokens, l_lat, eb.w1_desc0.rot_in, eb.w1_desc0.sign_in_va),
                     .mxfp4 => {},
                 }
             }
@@ -3961,7 +4026,13 @@ pub const Runner = struct {
         } else {
             for (self.ranks, 0..) |*rk, ri| {
                 const moe = if (is_mtp) rk.w.mtp.?.moe else rk.w.blocks[block_idx].moe.?;
-                try self.submitShortcutMoeRoutedBatch(rk, moe.experts, m_tokens, 0, m_tokens, dual_ar, shared_out_va[ri]);
+                const preq = rk.moe_latent_prequant;
+                rk.moe_latent_prequant = false;
+                if (preq and moe.experts == .fitq2) {
+                    try self.submitShortcutMoeRoutedBatchEx(rk, moe.experts, m_tokens, 0, m_tokens, dual_ar, shared_out_va[ri], true, rk.scratch.moe_in_i8.va, rk.scratch.moe_in_sc.va, rk.scratch.moe_in_sum.va, 0);
+                } else {
+                    try self.submitShortcutMoeRoutedBatch(rk, moe.experts, m_tokens, 0, m_tokens, dual_ar, shared_out_va[ri]);
+                }
             }
         }
 
@@ -6158,7 +6229,15 @@ test "mistral5 router-first scratch and hoisted prequant buffers are disjoint" {
         .dev_idx = 0,
     });
     const max_m: u32 = 64;
-    const sc = try Scratch.init(&arena, &mc, max_m, 4096, 2);
+    const sc = try Scratch.init(&arena, &mc, max_m, 4096, 2, 72);
+    try std.testing.expectEqual(@as(u32, 64), sc.dsa_idx_batch);
+    try std.testing.expectEqual(@as(u32, 64), dsaIdxBatchForCuCount(36, 512));
+    try std.testing.expectEqual(@as(u32, 64), dsaIdxBatchForCuCount(60, 512));
+    try std.testing.expectEqual(@as(u32, 128), dsaIdxBatchForCuCount(72, 512));
+    try std.testing.expectEqual(@as(u32, 128), dsaIdxBatchForCuCount(96, 512));
+    try std.testing.expectEqual(@as(u32, 256), dsaIdxBatchForCuCount(144, 512));
+    try std.testing.expectEqual(@as(u32, 256), dsaIdxBatchForCuCount(0, 512));
+    try std.testing.expectEqual(@as(u32, 32), dsaIdxBatchForCuCount(72, 16));
 
     // Router outputs must not alias shared_expert / routed_down / hoisted prequant scratch.
     const router_bufs = [_]arena_mod.VramSlice{ sc.moe_gate_logits, sc.moe_ids, sc.moe_wts };

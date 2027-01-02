@@ -7,6 +7,7 @@ const abi = @import("abi");
 const adapter_mod = @import("../../loader/solospec_adapter.zig");
 const model_config = @import("../../loader/model_config.zig");
 const spec = @import("../../spec/spec.zig");
+const suffix_recycle = spec.suffix_recycle;
 const core = spec.solospec_core;
 const cfgm = @import("config.zig");
 
@@ -102,6 +103,7 @@ pub const Mistral5SoloSpecDriver = struct {
     cfg: adapter_mod.AdapterConfig,
     block_mode: spec.SoloSpecBlockMode = .auto,
     effective_block: u32,
+    suffix_mode: suffix_recycle.SuffixSpecMode = .off,
     slot: core.SoloSpecSlotState = .{},
     stats: core.SoloSpecStats = .{},
     bank_sync: spec.driver.BankSyncState = .{},
@@ -125,6 +127,39 @@ pub const Mistral5SoloSpecDriver = struct {
             .block_mode = block_mode,
             .effective_block = eff,
         };
+    }
+
+    pub fn clampSuffixDraftCap(self: *const Mistral5SoloSpecDriver, requested_max_draft: usize) usize {
+        if (self.suffix_mode == .off) return 0;
+        return suffix_recycle.clampDraftCap(@as(usize, self.effective_block), requested_max_draft);
+    }
+
+    pub fn proposeSuffixDrafts(
+        self: *const Mistral5SoloSpecDriver,
+        automaton: *const suffix_recycle.SuffixAutomaton,
+        query: []const u32,
+        out_tokens: []u32,
+        budget: *suffix_recycle.LookupBudget,
+        requested_max_draft: usize,
+    ) suffix_recycle.Proposal {
+        const cap = self.clampSuffixDraftCap(requested_max_draft);
+        if (cap == 0 or out_tokens.len == 0 or query.len == 0) return .{};
+        const lim = @min(cap, out_tokens.len);
+        const res = automaton.proposeBounded(query, out_tokens[0..lim], budget);
+        return .{
+            .source = if (res.len > 0) .suffix else .none,
+            .len = res.len,
+            .match_len = res.match_len,
+            .budget_exhausted = res.budget_exhausted,
+        };
+    }
+
+    pub fn stripLineNumberPrefixesAlloc(
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        force: bool,
+    ) ![]u8 {
+        return suffix_recycle.stripLineNumberPrefixesAlloc(allocator, text, force);
     }
 
     pub fn resetSlot(self: *Mistral5SoloSpecDriver, slot_idx: usize) void {
@@ -184,4 +219,26 @@ test "mistral5 solospec supports MAX_SOLOSPEC_BLOCK=32, validation, and Speculat
     try std.testing.expect(est.bytes > 64 * 1024);
     try std.testing.expect(!est.metadata_loaded);
     try std.testing.expectError(error.ArithmeticOverflow, checkedLoraTensorBytes(std.math.maxInt(u32), std.math.maxInt(u32)));
+
+    // Suffix-recycle cascade defaults to .off (zero behavioral drift) and clamps strictly to effective_block - 1.
+    try std.testing.expectEqual(@as(usize, 0), drv.clampSuffixDraftCap(32));
+    drv.suffix_mode = .auto;
+    try std.testing.expectEqual(@as(usize, 31), drv.clampSuffixDraftCap(64));
+    const stripped = try Mistral5SoloSpecDriver.stripLineNumberPrefixesAlloc(
+        std.testing.allocator,
+        "1: const a = 1;\n2: const b = 2;\n",
+        false,
+    );
+    defer std.testing.allocator.free(stripped);
+    try std.testing.expectEqualStrings("const a = 1;\nconst b = 2;\n", stripped);
+
+    var sam = try suffix_recycle.SuffixAutomaton.init(std.testing.allocator, .{});
+    defer sam.deinit();
+    for (&[_]u32{ 10, 20, 30, 40, 50 }) |tok| sam.observe(tok);
+    var out_buf: [8]u32 = undefined;
+    var budget = suffix_recycle.LookupBudget{ .max_visits = 64 };
+    const prop = drv.proposeSuffixDrafts(&sam, &[_]u32{ 10, 20, 30 }, &out_buf, &budget, 8);
+    try std.testing.expectEqual(suffix_recycle.ProposalSource.suffix, prop.source);
+    try std.testing.expect(prop.len >= 1);
+    try std.testing.expectEqual(@as(u32, 40), out_buf[0]);
 }
