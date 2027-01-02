@@ -10,6 +10,29 @@ const HANDOFF_RING_LEN: usize = 32;
 const TI8_3K_RING_LEN: usize = 4;
 const TI8_3K_SLOT_BYTES: usize = 1024 * 1024;
 const TI8_3K_MIN_BYTES: usize = 512 * 1024;
+/// Max FP16 elements per 3-kernel ti8_f16 phase so one rank shard (`sg = elems / 128`
+/// groups of 32 int8 + 1 f16 scale, 16-byte aligned) fits within `TI8_3K_SLOT_BYTES`.
+pub const TI8_3K_MAX_F16_ELEMS: usize = ((TI8_3K_SLOT_BYTES - 15) / 34) * 128;
+
+/// Balanced 128-element-aligned sub-chunk size so large FP16 collectives split evenly
+/// across 3-kernel ti8_f16 phases without leaving a tiny remainder below `TI8_3K_MIN_BYTES`.
+pub fn ti83kSubChunkElems(rem: usize, max_elems: usize) usize {
+    if (rem <= max_elems) return rem;
+    const n_parts = (rem + max_elems - 1) / max_elems;
+    const balanced = std.mem.alignForward(usize, (rem + n_parts - 1) / n_parts, 128);
+    return @min(balanced, max_elems);
+}
+
+/// Per-rank VRAM bytes reserved by `TpGroup` staging pools (main P2P stage + optional 3-kernel pool).
+pub fn estimateStageBytesPerRank(world: u32, max_bytes: usize, include_ti8_3k: bool) u64 {
+    if (world <= 1) return 0;
+    const stage_bytes: u64 = 2 * @as(u64, world) * @as(u64, max_bytes) + abi.HIX2_AR_FLAG_PAGE;
+    const ti8_3k_bytes: u64 = if (include_ti8_3k and world == 4)
+        TI8_3K_RING_LEN * 2 * 4 * TI8_3K_SLOT_BYTES
+    else
+        0;
+    return stage_bytes + ti8_3k_bytes;
+}
 
 comptime {
     if (@sizeOf(abi.Hix2P2pState) != 200) @compileError("Hix2P2pState size mismatch");
@@ -1426,18 +1449,38 @@ pub const TpGroup = struct {
             if (!use_hier and self.ti8_3k_ok and dtype == .f16 and plan.kernel == .legacy_ti8 and
                 chunk * elem_bytes >= TI8_3K_MIN_BYTES and (chunk & 127) == 0)
             {
-                const sg: u32 = @intCast((chunk >> 5) / 4);
-                const sc_off_b: u64 = (@as(u64, sg) * 32 + 15) & ~@as(u64, 15);
-                const need_b: usize = @intCast(sc_off_b + @as(u64, sg) * 2);
-                const capturing = blk: {
+                const base_byte_off = off * elem_bytes;
+                const ok_3k = blk: {
                     for (0..4) |r| {
                         const q = if (ext_queues) |qs| qs[r] else self.queues[r];
-                        if (self.device.isCapturingQueue(q)) break :blk true;
+                        if (self.device.isCapturingQueue(q)) break :blk false;
+                        if ((((in_vas[r] + base_byte_off) | (out_vas[r] + base_byte_off)) & 15) != 0) break :blk false;
                     }
-                    break :blk false;
+                    break :blk true;
                 };
-                if (!capturing and need_b <= TI8_3K_SLOT_BYTES) {
-                    try self.submitThreeKernelTp4(in_vas, out_vas, off * elem_bytes, sg, sc_off_b, 72, &self.ar_ti8_rs, &self.ar_ti8_ag, &self.ar_ti8_unp, ext_queues, ext_sigs, sync_host);
+                if (ok_3k) {
+                    var sub_off: usize = 0;
+                    while (sub_off < chunk) {
+                        const sub = ti83kSubChunkElems(chunk - sub_off, TI8_3K_MAX_F16_ELEMS);
+                        const sg: u32 = @intCast((sub >> 5) / 4);
+                        const sc_off_b: u64 = (@as(u64, sg) * 32 + 15) & ~@as(u64, 15);
+                        const is_last = (sub_off + sub >= chunk);
+                        try self.submitThreeKernelTp4(
+                            in_vas,
+                            out_vas,
+                            (off + sub_off) * elem_bytes,
+                            sg,
+                            sc_off_b,
+                            self.three_k_blocks,
+                            &self.ar_ti8_rs,
+                            &self.ar_ti8_ag,
+                            &self.ar_ti8_unp,
+                            ext_queues,
+                            if (is_last) ext_sigs else null,
+                            if (is_last) sync_host else false,
+                        );
+                        sub_off += sub;
+                    }
                     off += chunk;
                     continue;
                 }
@@ -4740,4 +4783,71 @@ test "pickMaxArBlocks derives live CU cap per architecture and ABI flag page" {
     apu.gfx_target = 100306;
     apu.simd_count = 4; // 2 CUs
     try std.testing.expectEqual(@as(u32, 2), pickMaxArBlocks(apu));
+}
+
+test "ti83kSubChunkElems splits oversized FP16 payloads evenly inside slot budget" {
+    const max_e = TI8_3K_MAX_F16_ELEMS;
+    try std.testing.expectEqual(@as(usize, 0), max_e % 128);
+    const max_sg: u64 = (max_e >> 5) / 4;
+    const max_sc_off: u64 = (max_sg * 32 + 15) & ~@as(u64, 15);
+    try std.testing.expect(max_sc_off + max_sg * 2 <= TI8_3K_SLOT_BYTES);
+    try std.testing.expect((max_sc_off + (max_sg + 1) * 2) + 32 > TI8_3K_SLOT_BYTES);
+
+    // Fits in a single phase.
+    try std.testing.expectEqual(@as(usize, 262_144), ti83kSubChunkElems(262_144, max_e));
+    try std.testing.expectEqual(max_e, ti83kSubChunkElems(max_e, max_e));
+
+    // Mistral-5 chunk=4096 x H=3072 (24 MiB FP16): 4 balanced 6 MiB sub-chunks.
+    const m5_total: usize = 4096 * 3072;
+    var off: usize = 0;
+    var parts: usize = 0;
+    while (off < m5_total) {
+        const sub = ti83kSubChunkElems(m5_total - off, max_e);
+        try std.testing.expectEqual(@as(usize, 3_145_728), sub);
+        try std.testing.expectEqual(@as(usize, 0), sub % 128);
+        try std.testing.expect(sub * 2 >= TI8_3K_MIN_BYTES);
+        const sg: u64 = (sub >> 5) / 4;
+        const sc_off: u64 = (sg * 32 + 15) & ~@as(u64, 15);
+        try std.testing.expect(sc_off + sg * 2 <= TI8_3K_SLOT_BYTES);
+        off += sub;
+        parts += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), parts);
+
+    // Avoids tiny remainder just above max_e (30841*128 splits into 15421*128 + 15420*128).
+    const just_over = max_e + 128;
+    const first = ti83kSubChunkElems(just_over, max_e);
+    try std.testing.expectEqual(@as(usize, 0), first % 128);
+    try std.testing.expect(first > 0 and first <= max_e);
+    try std.testing.expectEqual(just_over, first + ti83kSubChunkElems(just_over - first, max_e));
+    try std.testing.expect((just_over - first) * 2 >= TI8_3K_MIN_BYTES);
+
+    // Odd 128-aligned remainder just above 2*max_e stays balanced and <= max_e.
+    const rem_2x = max_e * 2 + 128;
+    var o2: usize = 0;
+    var p2: usize = 0;
+    while (o2 < rem_2x) {
+        const sub = ti83kSubChunkElems(rem_2x - o2, max_e);
+        try std.testing.expect(sub > 0 and sub <= max_e and sub % 128 == 0);
+        try std.testing.expect(sub * 2 >= TI8_3K_MIN_BYTES);
+        o2 += sub;
+        p2 += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), p2);
+}
+
+test "estimateStageBytesPerRank matches TpGroup main and 3-kernel pools" {
+    try std.testing.expectEqual(@as(u64, 0), estimateStageBytesPerRank(1, 48 * 1024 * 1024, true));
+    try std.testing.expectEqual(
+        @as(u64, 384 * 1024 * 1024 + abi.HIX2_AR_FLAG_PAGE),
+        estimateStageBytesPerRank(4, 48 * 1024 * 1024, false),
+    );
+    try std.testing.expectEqual(
+        @as(u64, 384 * 1024 * 1024 + abi.HIX2_AR_FLAG_PAGE + 32 * 1024 * 1024),
+        estimateStageBytesPerRank(4, 48 * 1024 * 1024, true),
+    );
+    try std.testing.expectEqual(
+        @as(u64, 2 * 2 * 8 * 1024 * 1024 + abi.HIX2_AR_FLAG_PAGE),
+        estimateStageBytesPerRank(2, 8 * 1024 * 1024, true),
+    );
 }
