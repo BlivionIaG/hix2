@@ -352,7 +352,10 @@ __device__ __forceinline__ uint32_t fitq2_load_u32_slc_ex(
             asm volatile("global_load_dword %0, %1, off slc" : "=v"(v) : "v"(p));
             return v;
 #else
-            return __builtin_nontemporal_load(p);
+            asm volatile("");
+            uint32_t v = __builtin_nontemporal_load(p);
+            asm volatile("" : "+v"(v));
+            return v;
 #endif
         }
         return *p;
@@ -382,7 +385,10 @@ __device__ __forceinline__ uint2 fitq2_load_u2_slc_ex(
             return make_uint2(v[0], v[1]);
 #else
             const fitq2_u32x2 v = __builtin_nontemporal_load(reinterpret_cast<G_CPTR(fitq2_u32x2)>(p));
-            return make_uint2(v[0], v[1]);
+            uint32_t x = v[0];
+            uint32_t y = v[1];
+            asm volatile("" : "+v"(x), "+v"(y));
+            return make_uint2(x, y);
 #endif
         }
         return *reinterpret_cast<G_CPTR(uint2)>(p);
