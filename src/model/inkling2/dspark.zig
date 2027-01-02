@@ -1158,6 +1158,395 @@ pub const DsparkModel = struct {
         if (sig) |sg| try self.device.waitSignal(q, sg, 10_000_000_000);
     }
 
+    /// Batched greedy DSpark draft step for `B = reqs.len >= 2` active requests.
+    /// Runs the 3-layer backbone, mix_rms, ctx_f, and Markov head GEMVs/argmax
+    /// once across all `B` requests (with per-request `attn_split` block tables so
+    /// arbitrary non-contiguous slot IDs work with zero extra VRAM).
+    /// Outputs `out_draft_toks[di * n_steps + step]`.
+    pub fn runDraftBatchForReqs(
+        self: *DsparkModel,
+        q: hal.QueueHandle,
+        sig: *hal.Signal,
+        k: DsparkKernels,
+        reqs: []const usize,
+        anchor_toks: []const u32,
+        anchor_pos: []const u32,
+        last_taps_bf16: []const []const u16,
+        n_steps: u32,
+        use_hot_vocab: bool,
+        out_draft_toks: []u32,
+    ) !void {
+        const B = reqs.len;
+        const H = self.cfg_m.hidden_size;
+        const inter = self.cfg_m.intermediate_size;
+        const nh = self.cfg_m.num_heads;
+        const nkv = self.cfg_m.num_kv_heads;
+        const D = self.cfg_m.head_dim;
+        const R = self.cfg_m.markov_rank;
+        const q_ch = nh * D;
+        const kv_ch = nkv * D;
+        const max_splits: u32 = 128;
+
+        if (B < 2 or B > self.cfg_m.max_reqs) return error.InvalidArgs;
+        if (n_steps == 0 or n_steps >= BLOCK) return error.InvalidArgs;
+        if (anchor_toks.len != B or anchor_pos.len != B or last_taps_bf16.len != B) return error.InvalidArgs;
+        if (out_draft_toks.len != B * @as(usize, n_steps)) return error.InvalidArgs;
+        const tap_row_elems: usize = NUM_TAPS * H;
+        if (B * tap_row_elems * @sizeOf(u16) > self.ctx_taps_s.size) return error.InvalidArgs;
+        for (0..B) |di| {
+            if (reqs[di] >= self.cfg_m.max_reqs) return error.InvalidArgs;
+            if (last_taps_bf16[di].len != tap_row_elems) return error.InvalidArgs;
+        }
+
+        const B_u32: u32 = @intCast(B);
+        const rows_usize: usize = B * BLOCK;
+        const rows_u32: u32 = @intCast(rows_usize);
+
+        const block_ids = try self.allocator.alloc(u32, rows_usize);
+        defer self.allocator.free(block_ids);
+        @memset(block_ids, 0);
+        const block_pos = try self.allocator.alloc(u32, rows_usize);
+        defer self.allocator.free(block_pos);
+        const seq_lens = try self.allocator.alloc(u32, B);
+        defer self.allocator.free(seq_lens);
+        const slots = try self.allocator.alloc(i32, rows_usize);
+        defer self.allocator.free(slots);
+        const raw_out = try self.allocator.alloc(u32, B * @as(usize, n_steps));
+        defer self.allocator.free(raw_out);
+
+        for (0..B) |di| {
+            block_ids[di * BLOCK] = anchor_toks[di];
+            for (0..BLOCK) |bi| block_pos[di * BLOCK + bi] = anchor_pos[di] + @as(u32, @intCast(bi));
+            seq_lens[di] = anchor_pos[di] + @as(u32, BLOCK);
+            try self.arena.copyIn(
+                self.device,
+                .{
+                    .va = self.ctx_taps_s.va + @as(u64, di * tap_row_elems * @sizeOf(u16)),
+                    .offset = self.ctx_taps_s.offset + di * tap_row_elems * @sizeOf(u16),
+                    .size = tap_row_elems * @sizeOf(u16),
+                },
+                std.mem.sliceAsBytes(last_taps_bf16[di]),
+            );
+        }
+        try self.arena.copyIn(self.device, .{ .va = self.block_ids_s.va, .offset = self.block_ids_s.offset, .size = rows_usize * @sizeOf(u32) }, std.mem.sliceAsBytes(block_ids));
+        try self.arena.copyIn(self.device, .{ .va = self.block_pos_s.va, .offset = self.block_pos_s.offset, .size = rows_usize * @sizeOf(u32) }, std.mem.sliceAsBytes(block_pos));
+        try self.arena.copyIn(self.device, .{ .va = self.seq_lens_s.va, .offset = self.seq_lens_s.offset, .size = B * @sizeOf(u32) }, std.mem.sliceAsBytes(seq_lens));
+        try self.arena.copyIn(self.device, .{ .va = self.prev_tok_s.va, .offset = self.prev_tok_s.offset, .size = B * @sizeOf(u32) }, std.mem.sliceAsBytes(anchor_toks));
+
+        // 1. Batched backbone: embed_block + 3 bidirectional layers
+        const emb_args = abi.Hix2DsparkEmbedBlockArgs{
+            .ids_va = self.block_ids_s.va,
+            .embed_va = self.embed_table_va,
+            .embed_norm_w_va = self.embed_norm_w_va,
+            .mask_embed_va = self.mask_embed_va,
+            .in_norm_w_va = self.layer_vas[0].input_ln_w_va,
+            .resid_va = self.resid_s.va,
+            .xn_va = self.xn_s.va,
+            .vocab_rows = self.cfg_m.vocab_rows,
+            .rows = rows_u32,
+            .block_size = BLOCK,
+            .hidden_size = H,
+            .eps = self.cfg_m.rms_eps,
+            .pad = 0,
+        };
+        try self.device.submitKernel(q, k.embed_block, .{ rows_u32, 1, 1 }, .{ 288, 1, 1 }, 0, std.mem.asBytes(&emb_args), null);
+
+        for (0..LAYERS) |li| {
+            const lv = &self.layer_vas[li];
+            for (0..B) |di| {
+                self.computeContextSlots(li, reqs[di], block_pos[di * BLOCK ..][0..BLOCK], slots[di * BLOCK ..][0..BLOCK]);
+            }
+            try self.arena.copyIn(self.device, .{ .va = self.block_slots_s[li].va, .offset = self.block_slots_s[li].offset, .size = rows_usize * @sizeOf(i32) }, std.mem.sliceAsBytes(slots));
+
+            const qkv_lin = abi.Hix2DsparkLinearArgs{
+                .x_va = self.xn_s.va,
+                .w_va = lv.qkv_w_va,
+                .w_row_ids_va = 0,
+                .out_va = self.qkv_s.va,
+                .rows_m = rows_u32,
+                .out_n = q_ch + 2 * kv_ch,
+                .k_cols = H,
+                .ldx = H,
+                .ldo = q_ch + 2 * kv_ch,
+                .out_f32 = 0,
+            };
+            try self.device.submitKernel(q, k.linear, .{ (q_ch + 2 * kv_ch + 3) / 4, (rows_u32 + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&qkv_lin), null);
+
+            const qp = abi.Hix2DsparkQkvPrepArgs{
+                .qkv_va = self.qkv_s.va,
+                .positions_va = self.block_pos_s.va,
+                .slots_va = self.block_slots_s[li].va,
+                .q_norm_w_va = lv.q_norm_w_va,
+                .k_norm_w_va = lv.k_norm_w_va,
+                .inv_freq_va = self.inv_freq_va,
+                .q_out_va = self.q_s.va,
+                .kv_cache_va = lv.kv_cache_va,
+                .rows = rows_u32,
+                .q_heads = nh,
+                .kv_heads = nkv,
+                .block_size = KV_BLOCK_SIZE,
+                .eps = self.cfg_m.rms_eps,
+                .pad = 0,
+            };
+            try self.device.submitKernel(q, k.qkv_prep, .{ rows_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&qp), null);
+
+            const blk_sz_u32: u32 = @intCast(KV_BLOCK_SIZE);
+            var max_req_splits: u32 = 1;
+            for (0..B) |di| {
+                const sl_len = seq_lens[di];
+                const p_lo: u32 = if (sl_len > 8) (sl_len - 8) else 0;
+                const start_tok: u32 = if (lv.window > 0 and p_lo > lv.window) (p_lo - lv.window) else 0;
+                const n_blks: u32 = if (sl_len > start_tok) (((sl_len + blk_sz_u32 - 1) / blk_sz_u32) - (start_tok / blk_sz_u32)) else 1;
+                const sp_d: u32 = @min(n_blks, 32);
+                if (sp_d > max_req_splits) max_req_splits = sp_d;
+            }
+
+            // Per-request attn_split supports arbitrary non-contiguous req slot IDs with zero extra VRAM.
+            for (0..B) |di| {
+                const req_id = reqs[di];
+                const row_off: u64 = @as(u64, di) * BLOCK;
+                const sp = abi.Hix2DsparkAttnSplitArgs{
+                    .q_va = self.q_s.va + row_off * q_ch * @sizeOf(u16),
+                    .kv_cache_va = lv.kv_cache_va,
+                    .block_table_va = lv.block_table_va + @as(u64, req_id) * lv.max_l_blocks * @sizeOf(u32),
+                    .seq_lens_va = self.seq_lens_s.va + @as(u64, di) * @sizeOf(u32),
+                    .part_m_va = self.part_m_s.va + row_off * nh * max_splits * @sizeOf(f32),
+                    .part_l_va = self.part_l_s.va + row_off * nh * max_splits * @sizeOf(f32),
+                    .part_o_va = self.part_o_s.va + row_off * nh * max_splits * D * @sizeOf(f32),
+                    .num_reqs = 1,
+                    .num_heads = nh,
+                    .num_kv_heads = nkv,
+                    .head_dim = D,
+                    .block_size = KV_BLOCK_SIZE,
+                    .max_l_blocks = lv.max_l_blocks,
+                    .window = lv.window,
+                    .splits = max_req_splits,
+                    .max_splits = max_splits,
+                    .pad = 0,
+                };
+                try self.device.submitKernel(q, k.attn_split, .{ max_req_splits, nkv, 1 }, .{ 96, 1, 1 }, 0, std.mem.asBytes(&sp), null);
+            }
+
+            const cb = abi.Hix2DsparkAttnCombineArgs{
+                .part_m_va = self.part_m_s.va,
+                .part_l_va = self.part_l_s.va,
+                .part_o_va = self.part_o_s.va,
+                .out_va = self.attn_out_s.va,
+                .num_reqs = B_u32,
+                .num_heads = nh,
+                .head_dim = D,
+                .splits = max_req_splits,
+                .max_splits = max_splits,
+                .pad = 0,
+            };
+            try self.device.submitKernel(q, k.attn_combine, .{ nh, rows_u32, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&cb), null);
+
+            const o_lin = abi.Hix2DsparkLinearArgs{
+                .x_va = self.attn_out_s.va,
+                .w_va = lv.o_w_va,
+                .w_row_ids_va = 0,
+                .out_va = self.delta_s.va,
+                .rows_m = rows_u32,
+                .out_n = H,
+                .k_cols = q_ch,
+                .ldx = q_ch,
+                .ldo = H,
+                .out_f32 = 0,
+            };
+            try self.device.submitKernel(q, k.linear, .{ (H + 3) / 4, (rows_u32 + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&o_lin), null);
+
+            const ar1 = abi.Hix2DsparkAddRmsNormArgs{
+                .resid_va = self.resid_s.va,
+                .delta_va = self.delta_s.va,
+                .norm_w_va = lv.post_ln_w_va,
+                .out_va = self.xn_s.va,
+                .rows = rows_u32,
+                .hidden_size = H,
+                .eps = self.cfg_m.rms_eps,
+                .pad = 0,
+            };
+            try self.device.submitKernel(q, k.add_rmsnorm, .{ rows_u32, 1, 1 }, .{ 288, 1, 1 }, 0, std.mem.asBytes(&ar1), null);
+
+            const gu_lin = abi.Hix2DsparkLinearArgs{
+                .x_va = self.xn_s.va,
+                .w_va = lv.gate_up_w_va,
+                .w_row_ids_va = 0,
+                .out_va = self.gu_s.va,
+                .rows_m = rows_u32,
+                .out_n = 2 * inter,
+                .k_cols = H,
+                .ldx = H,
+                .ldo = 2 * inter,
+                .out_f32 = 0,
+            };
+            try self.device.submitKernel(q, k.linear, .{ (2 * inter + 3) / 4, (rows_u32 + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&gu_lin), null);
+
+            const total_quads: u32 = rows_u32 * (inter / 4);
+            const sm = abi.Hix2DsparkSiluMulArgs{
+                .gu_va = self.gu_s.va,
+                .out_va = self.act_s.va,
+                .total_quads = total_quads,
+                .pad = 0,
+            };
+            try self.device.submitKernel(q, k.silu_mul, .{ (total_quads + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sm), null);
+
+            const dn_lin = abi.Hix2DsparkLinearArgs{
+                .x_va = self.act_s.va,
+                .w_va = lv.down_w_va,
+                .w_row_ids_va = 0,
+                .out_va = self.delta_s.va,
+                .rows_m = rows_u32,
+                .out_n = H,
+                .k_cols = inter,
+                .ldx = inter,
+                .ldo = H,
+                .out_f32 = 0,
+            };
+            try self.device.submitKernel(q, k.linear, .{ (H + 3) / 4, (rows_u32 + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&dn_lin), null);
+
+            const last = (li + 1 == LAYERS);
+            const ar2 = abi.Hix2DsparkAddRmsNormArgs{
+                .resid_va = self.resid_s.va,
+                .delta_va = self.delta_s.va,
+                .norm_w_va = if (last) self.norm_w_va else self.layer_vas[li + 1].input_ln_w_va,
+                .out_va = if (last) self.backbone_out_s.va else self.xn_s.va,
+                .rows = rows_u32,
+                .hidden_size = H,
+                .eps = self.cfg_m.rms_eps,
+                .pad = 0,
+            };
+            try self.device.submitKernel(q, k.add_rmsnorm, .{ rows_u32, 1, 1 }, .{ 288, 1, 1 }, 0, std.mem.asBytes(&ar2), null);
+        }
+
+        // 2. Batched Recurrent Markov Head
+        const active_vocab: u32 = if (use_hot_vocab and self.hot_vocab_len > 0) self.hot_vocab_len else self.cfg_m.vocab_rows;
+        const w_ids_va: u64 = if (use_hot_vocab and self.hot_vocab_len > 0) self.hot_ids_va else 0;
+        const fw_va: u64 = if (use_hot_vocab and self.hot_vocab_len > 0) self.hot_fold_w_va else self.fold_w_va;
+        const fb_va: u64 = if (use_hot_vocab and self.hot_vocab_len > 0) self.hot_fold_b_va else self.fold_b_va;
+
+        const mix_f = abi.Hix2DsparkMixRmsArgs{
+            .taps_bf16_va = self.ctx_taps_s.va,
+            .fuse_weight_va = self.fuse_weight_va,
+            .norm_w_va = self.dflare_markov_w_va,
+            .out_va = self.f_rnn_s.va,
+            .alpha_row0 = LAYERS,
+            .num_layers = 1,
+            .num_rows = B_u32,
+            .hidden_size = H,
+            .eps = self.cfg_m.rms_eps,
+            .pad = 0,
+        };
+        try self.device.submitKernel(q, k.mix_rms, .{ B_u32, 1, 1 }, .{ 288, 1, 1 }, 0, std.mem.asBytes(&mix_f), null);
+
+        // Per-request mask rows are strided by BLOCK * H inside backbone_out_s.
+        for (0..B) |di| {
+            const mask_va = self.backbone_out_s.va + (@as(u64, di) * BLOCK + 1) * H * @sizeOf(u16);
+            const base_lin = abi.Hix2DsparkLinearArgs{
+                .x_va = mask_va,
+                .w_va = self.lm_head_w_va,
+                .w_row_ids_va = if (self.lm_head_compacted) 0 else w_ids_va,
+                .out_va = self.base_logits_s.va + @as(u64, di) * n_steps * active_vocab * @sizeOf(u16),
+                .rows_m = n_steps,
+                .out_n = active_vocab,
+                .k_cols = H,
+                .ldx = H,
+                .ldo = active_vocab,
+                .out_f32 = 0,
+            };
+            try self.device.submitKernel(q, k.linear, .{ (active_vocab + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&base_lin), null);
+
+            const ch_lin = abi.Hix2DsparkLinearArgs{
+                .x_va = mask_va,
+                .w_va = self.rnn_wh_va,
+                .w_row_ids_va = 0,
+                .out_va = self.ctx_h_s.va + @as(u64, di) * n_steps * (3 * R) * @sizeOf(f32),
+                .rows_m = n_steps,
+                .out_n = 3 * R,
+                .k_cols = H,
+                .ldx = H,
+                .ldo = 3 * R,
+                .out_f32 = 1,
+            };
+            try self.device.submitKernel(q, k.linear, .{ (3 * R + 3) / 4, 1, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ch_lin), null);
+        }
+
+        const cf_lin = abi.Hix2DsparkLinearArgs{
+            .x_va = self.f_rnn_s.va,
+            .w_va = self.rnn_wf_va,
+            .w_row_ids_va = 0,
+            .out_va = self.ctx_f_s.va,
+            .rows_m = B_u32,
+            .out_n = 3 * R,
+            .k_cols = H,
+            .ldx = H,
+            .ldo = 3 * R,
+            .out_f32 = 1,
+        };
+        try self.device.submitKernel(q, k.linear, .{ (3 * R + 3) / 4, (B_u32 + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&cf_lin), null);
+
+        for (0..n_steps) |si| {
+            const si_u32: u32 = @intCast(si);
+            const prev_va: u64 = if (si == 0)
+                self.prev_tok_s.va
+            else
+                (self.out_tok_s.va + @as(u64, si - 1) * B * @sizeOf(u32));
+
+            const mstep = abi.Hix2DsparkMarkovStepArgs{
+                .prev_tok_va = prev_va,
+                .state_va = self.markov_state_s.va,
+                .w1_va = self.w1_va,
+                .rnn_wt_va = self.rnn_wt_va,
+                .rnn_bias_va = self.rnn_bias_va,
+                .ctx_h_va = self.ctx_h_s.va,
+                .ctx_f_va = self.ctx_f_s.va,
+                .latent_va = self.latent_s.va,
+                .w1_rows = self.cfg_m.vocab_rows,
+                .prev_stride = 1,
+                .step = si_u32,
+                .nsteps = n_steps,
+                .first = if (si == 0) 1 else 0,
+                .pad = 0,
+            };
+            try self.device.submitKernel(q, k.markov_step, .{ B_u32, 1, 1 }, .{ R, 1, 1 }, 0, std.mem.asBytes(&mstep), null);
+
+            const hlog = abi.Hix2DsparkHeadLogitsArgs{
+                .base_va = self.base_logits_s.va,
+                .latent_va = self.latent_s.va,
+                .fold_w_va = fw_va,
+                .fold_b_va = fb_va,
+                .logits_va = self.step_logits_s.va,
+                .ld_base = active_vocab,
+                .ld_logits = active_vocab,
+                .step = si_u32,
+                .nsteps = n_steps,
+                .num_reqs = B_u32,
+                .vocab_size = active_vocab,
+                .softcap = self.cfg_m.softcap,
+                .pad = 0,
+            };
+            try self.device.submitKernel(q, k.head_logits, .{ (active_vocab + 7) / 8, B_u32, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&hlog), null);
+
+            const amax = abi.Hix2DsparkArgmaxArgs{
+                .logits_va = self.step_logits_s.va,
+                .vocab_ids_va = w_ids_va,
+                .out_tok_va = self.out_tok_s.va + @as(u64, si) * B * @sizeOf(u32),
+                .ld_logits = active_vocab,
+                .vocab_size = active_vocab,
+                .num_reqs = B_u32,
+                .pad = 0,
+            };
+            const end_sig: ?*hal.Signal = if (si + 1 == n_steps) sig else null;
+            try self.device.submitKernel(q, k.argmax, .{ B_u32, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&amax), end_sig);
+        }
+        try self.device.waitSignal(q, sig, 10_000_000_000);
+        try self.arena.copyOut(self.device, std.mem.sliceAsBytes(raw_out), .{ .va = self.out_tok_s.va, .offset = self.out_tok_s.offset, .size = B * @as(usize, n_steps) * @sizeOf(u32) });
+        for (0..B) |di| {
+            for (0..n_steps) |si| {
+                out_draft_toks[di * @as(usize, n_steps) + si] = raw_out[si * B + di];
+            }
+        }
+    }
+
     pub fn runDraftStep(
         self: *DsparkModel,
         q: hal.QueueHandle,
