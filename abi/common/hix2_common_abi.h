@@ -276,6 +276,29 @@ struct Hix2P2pAllReduceMhcArgs {
     uint32_t pad1;
 };
 
+struct Hix2P2pTp4WideWriteReadNormQuantArgs {
+    uint64_t p2p_state_va;
+    uint64_t y0_va;          /* f16[m_tokens * (H + extra_elems)] local partial input */
+    uint64_t streams_va;     /* f16[m_tokens, S, H] wide residual (0 in dual_ar mode) */
+    uint64_t ret_logit_va;   /* float[S] (only when streams_va != 0) */
+    uint64_t write_logit_va; /* float[S] (only when streams_va != 0) */
+    uint64_t read_logit_va;  /* float[S] (only when streams_va != 0) */
+    uint64_t norm_w_va;      /* f16[norm_dim] */
+    uint64_t sign_in_va;     /* optional u32[norm_dim/32] */
+    uint64_t out_f16_va;     /* optional f16[m_tokens, norm_dim] */
+    uint64_t out_i8_va;      /* u32[m_tokens, norm_dim/4] */
+    uint64_t out_sc_va;      /* float[m_tokens, norm_dim/128] */
+    uint64_t out_sum_va;     /* int32_t[m_tokens, norm_dim/128] */
+    uint32_t m_tokens;       /* 1..8 (single CTA loops t = 0..m_tokens-1) */
+    uint32_t hidden_size;    /* H (multiple of 128, <= 3072) */
+    uint32_t extra_elems;    /* 0 for wide_wr mode; l_lat (multiple of 128, <= 3072) for dual_ar */
+    uint32_t num_streams;    /* S (1..8) */
+    uint32_t rot_in;         /* 0/1 or 128 */
+    float max_forget;
+    float eps;
+    uint32_t pad;
+};
+
 struct Hix2P2pAllReducePipeArgs {
     uint64_t p2p_state_va;
     uint64_t in_va;
@@ -427,6 +450,7 @@ static_assert(sizeof(Hix2BlitDesc) == 32, "Hix2BlitDesc size");
 static_assert(sizeof(Hix2AqlChainTicket) == 24, "Hix2AqlChainTicket size");
 static_assert(sizeof(Hix2P2pAllReducePipeArgs) == 88, "Hix2P2pAllReducePipeArgs size");
 static_assert(sizeof(Hix2P2pAllReduceMhcArgs) == 64, "Hix2P2pAllReduceMhcArgs size");
+static_assert(sizeof(Hix2P2pTp4WideWriteReadNormQuantArgs) == 128, "Hix2P2pTp4WideWriteReadNormQuantArgs size");
 static_assert(sizeof(Hix2MetalVisionPrepArgs) == 64, "Hix2MetalVisionPrepArgs size");
 static_assert(sizeof(Hix2MpkStepState) == 128, "Hix2MpkStepState size");
 static_assert(alignof(Hix2MpkStepState) == 8, "Hix2MpkStepState align");

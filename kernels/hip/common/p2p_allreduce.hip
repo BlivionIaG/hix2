@@ -5331,3 +5331,283 @@ void hix2_p2p_tp4_oneshot_mhc_f16(Hix2P2pAllReduceMhcArgs a) {
                               v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
     }
 }
+
+#include "hix2_fwht.h"
+#include "hix2_kir_act_quant.h"
+
+namespace {
+
+__device__ __forceinline__ float p2p_m5_sigmoid_f32(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ void p2p_tp4_norm_fitq2_quant_token(
+    const Hix2P2pTp4WideWriteReadNormQuantArgs& a,
+    uint32_t t,
+    uint32_t norm_dim,
+    uint32_t tiles,
+    uint32_t tid,
+    uint32_t wave,
+    uint32_t lane,
+    float (&r0)[4],
+    float (&r1)[4],
+    float (&r2)[4],
+    float sq,
+    float* s_red) {
+    G_CPTR(uint16_t) nw = (a.norm_w_va != 0ull) ? reinterpret_cast<G_CPTR(uint16_t)>(a.norm_w_va) : nullptr;
+    G_CPTR(uint32_t) sig = (a.sign_in_va != 0ull) ? reinterpret_cast<G_CPTR(uint32_t)>(a.sign_in_va) : nullptr;
+    G_PTR(uint16_t) out_f16 = (a.out_f16_va != 0ull)
+        ? (reinterpret_cast<G_PTR(uint16_t)>(a.out_f16_va) + static_cast<uint64_t>(t) * norm_dim)
+        : nullptr;
+    const bool do_quant = (a.out_i8_va != 0ull);
+    G_PTR(uint32_t) out_w = do_quant
+        ? (reinterpret_cast<G_PTR(uint32_t)>(a.out_i8_va) + static_cast<uint64_t>(t) * (norm_dim >> 2))
+        : nullptr;
+    G_PTR(float) out_sc_row = do_quant
+        ? (reinterpret_cast<G_PTR(float)>(a.out_sc_va) + static_cast<uint64_t>(t) * tiles)
+        : nullptr;
+    G_PTR(int32_t) out_sum_row = do_quant
+        ? (reinterpret_cast<G_PTR(int32_t)>(a.out_sum_va) + static_cast<uint64_t>(t) * tiles)
+        : nullptr;
+
+    const float tot_sq = hix2_kir::block_sum_f32<256>(sq, tid, s_red);
+    const float inv_rms = (nw != nullptr) ? rsqrtf(tot_sq / static_cast<float>(norm_dim) + a.eps) : 1.0f;
+
+    auto finish_slot = [&](uint32_t t_idx, float (&dst)[4]) __attribute__((always_inline)) {
+        if (t_idx >= tiles) return;
+        const uint32_t base_c = t_idx * 128u + lane * 4u;
+        if (nw != nullptr) {
+            const uint2 wv = *reinterpret_cast<G_CPTR(uint2)>(nw + base_c);
+            float w0, w1, w2, w3;
+            hix2_kir::unpack_h2_word(wv.x, w0, w1);
+            hix2_kir::unpack_h2_word(wv.y, w2, w3);
+            dst[0] = (dst[0] * inv_rms) * w0;
+            dst[1] = (dst[1] * inv_rms) * w1;
+            dst[2] = (dst[2] * inv_rms) * w2;
+            dst[3] = (dst[3] * inv_rms) * w3;
+        }
+        const uint32_t h0 = hix2_kir::pack_h2_bits_rn(dst[0], dst[1]);
+        const uint32_t h1 = hix2_kir::pack_h2_bits_rn(dst[2], dst[3]);
+        if (out_f16 != nullptr) {
+            *reinterpret_cast<G_PTR(uint2)>(out_f16 + base_c) = make_uint2(h0, h1);
+        }
+        if (!do_quant) return;
+        hix2_kir::unpack_h2_word(h0, dst[0], dst[1]);
+        hix2_kir::unpack_h2_word(h1, dst[2], dst[3]);
+        if (sig != nullptr) {
+            const uint32_t sw = sig[base_c >> 5];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) dst[i] = hix2_apply_sign_word(dst[i], sw, base_c + i);
+        }
+        if (a.rot_in > 1u) {
+            hix2_fwht_block_wave32_regs(dst, lane, a.rot_in);
+        }
+        hix2_kir::kir_quantize_blk128_wave32(dst, out_w, out_sc_row, out_sum_row, t_idx, base_c, norm_dim, lane);
+    };
+    finish_slot(wave, r0);
+    if (tiles > 8u) finish_slot(wave + 8u, r1);
+    if (tiles > 16u) finish_slot(wave + 16u, r2);
+}
+
+__device__ __forceinline__ void p2p_tp4_reduce_f16x4(
+    G_CPTR(uint2) const (&srcs)[4],
+    uint64_t idx_u2,
+    uint32_t rank,
+    bool local,
+    float (&out)[4]) {
+    if (local) {
+        const uint2 v = srcs[rank][idx_u2];
+        hix2_kir::unpack_h2_word(v.x, out[0], out[1]);
+        hix2_kir::unpack_h2_word(v.y, out[2], out[3]);
+        return;
+    }
+    uint2 x[4];
+    #pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) x[j] = srcs[j][idx_u2];
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        float a0, a1, a2, a3;
+        hix2_kir::unpack_h2_word(x[j].x, a0, a1);
+        hix2_kir::unpack_h2_word(x[j].y, a2, a3);
+        acc[0] += a0; acc[1] += a1; acc[2] += a2; acc[3] += a3;
+    }
+    const uint32_t p0 = hix2_kir::pack_h2_bits_rn(acc[0], acc[1]);
+    const uint32_t p1 = hix2_kir::pack_h2_bits_rn(acc[2], acc[3]);
+    hix2_kir::unpack_h2_word(p0, out[0], out[1]);
+    hix2_kir::unpack_h2_word(p1, out[2], out[3]);
+}
+
+}  // namespace
+
+// Fused TP=4 decode collective:
+//   AR(y0, m_tokens * H) -> wide_write_v4 -> wide_read_rmsnorm -> sign -> FWHT-128 -> quant_a8_blk128
+// Single CTA (n_blocks = 1) uses p2p_barrier_sync_mask's single-flag fast path and loops tokens.
+// Bit-exact with hix2_p2p_allreduce_f16 -> hix2_mistral5_wide_write_read_rmsnorm_fitq2_quant_i8.
+extern "C" __global__ __launch_bounds__(256)
+void hix2_p2p_tp4_ar_wide_wr_rmsnorm_fitq2_quant_f16(Hix2P2pTp4WideWriteReadNormQuantArgs a) {
+    const uint32_t H = a.hidden_size;
+    const uint32_t S = a.num_streams;
+    const uint32_t tiles = H >> 7;
+    if (a.m_tokens == 0u || a.m_tokens > 8u || tiles == 0u || tiles > 24u || (H & 127u) != 0u || S == 0u || S > 8u) return;
+
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(a.p2p_state_va);
+    G_CPTR(uint16_t) y0_p = reinterpret_cast<G_CPTR(uint16_t)>(a.y0_va);
+    const uint32_t n_elems = a.m_tokens * H;
+    uint32_t parity = 0u;
+    const bool local = p2p_exchange_barrier<uint16_t>(ps, DirectLoad<uint16_t>{y0_p}, n_elems, 1u, parity);
+
+    const uint32_t rank = ps->rank;
+    const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
+    const uint64_t pitch_u2 = ps->max_bytes / sizeof(uint2);
+    G_CPTR(uint2) srcs[4];
+    #pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        G_CPTR(uint2) stage = reinterpret_cast<G_CPTR(uint2)>(ps->peer_stage_va[host_mb ? j : rank]);
+        srcs[j] = (j == rank) ? reinterpret_cast<G_CPTR(uint2)>(y0_p) : (stage + (4u * parity + j) * pitch_u2);
+    }
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    __shared__ float s_rw[8];
+    __shared__ float s_rfac[8];
+    __shared__ float s_wfac[8];
+    __shared__ float s_red[8];
+
+    if (tid < S) {
+        s_rw[tid] = p2p_m5_sigmoid_f32(reinterpret_cast<G_CPTR(float)>(a.read_logit_va)[tid]);
+        const float rl = reinterpret_cast<G_CPTR(float)>(a.ret_logit_va)[tid];
+        const float wl = reinterpret_cast<G_CPTR(float)>(a.write_logit_va)[tid];
+        s_rfac[tid] = 1.0f - a.max_forget * p2p_m5_sigmoid_f32(-rl);
+        s_wfac[tid] = 2.0f * p2p_m5_sigmoid_f32(wl);
+    }
+    hix2_kir::kir_lds_barrier();
+
+    for (uint32_t t = 0u; t < a.m_tokens; ++t) {
+        G_PTR(uint16_t) st_row = reinterpret_cast<G_PTR(uint16_t)>(a.streams_va) + static_cast<uint64_t>(t) * S * H;
+        const uint64_t y_tok_u2 = (static_cast<uint64_t>(t) * H) >> 2;
+        float r0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float r1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float r2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float sq = 0.0f;
+
+        auto read_slot = [&](uint32_t t_idx, float (&dst)[4]) __attribute__((always_inline)) {
+            if (t_idx >= tiles) return;
+            const uint32_t base_c = t_idx * 128u + lane * 4u;
+            float y[4];
+            p2p_tp4_reduce_f16x4(srcs, y_tok_u2 + (base_c >> 2), rank, local, y);
+            for (uint32_t s = 0u; s < S; ++s) {
+                const float sw = s_rw[s];
+                const float rf = s_rfac[s];
+                const float wf = s_wfac[s];
+                G_PTR(uint2) st_p = reinterpret_cast<G_PTR(uint2)>(st_row + static_cast<uint64_t>(s) * H + base_c);
+                const uint2 v2 = *st_p;
+                float a0, a1, a2, a3;
+                hix2_kir::unpack_h2_word(v2.x, a0, a1);
+                hix2_kir::unpack_h2_word(v2.y, a2, a3);
+                const uint32_t p0 = hix2_kir::pack_h2_bits_rn(rf * a0 + wf * y[0], rf * a1 + wf * y[1]);
+                const uint32_t p1 = hix2_kir::pack_h2_bits_rn(rf * a2 + wf * y[2], rf * a3 + wf * y[3]);
+                *st_p = make_uint2(p0, p1);
+                hix2_kir::unpack_h2_word(p0, a0, a1);
+                hix2_kir::unpack_h2_word(p1, a2, a3);
+                dst[0] += sw * a0; dst[1] += sw * a1; dst[2] += sw * a2; dst[3] += sw * a3;
+            }
+            sq += dst[0] * dst[0] + dst[1] * dst[1] + dst[2] * dst[2] + dst[3] * dst[3];
+        };
+        read_slot(wave, r0);
+        if (tiles > 8u) read_slot(wave + 8u, r1);
+        if (tiles > 16u) read_slot(wave + 16u, r2);
+
+        p2p_tp4_norm_fitq2_quant_token(a, t, H, tiles, tid, wave, lane, r0, r1, r2, sq, s_red);
+        if (t + 1u < a.m_tokens) hix2_kir::kir_lds_barrier();
+    }
+}
+
+// Fused TP=4 MoE dual_ar collective:
+//   AR([shared_out(m*H), latent(m*l_lat)]) -> write reduced shared_out in-place
+//   -> RMSNorm(latent, norm_w) -> sign -> FWHT-128 -> quant_a8_blk128 (for routed_up)
+// Bit-exact with hix2_p2p_allreduce_f16 -> hix2_mistral5_rmsnorm_add_f16 -> fitq2_quant_a8_blk128.
+extern "C" __global__ __launch_bounds__(256)
+void hix2_p2p_tp4_dual_ar_rmsnorm_fitq2_quant_f16(Hix2P2pTp4WideWriteReadNormQuantArgs a) {
+    const uint32_t H = a.hidden_size;
+    const uint32_t l_lat = a.extra_elems;
+    const uint32_t tiles = l_lat >> 7;
+    if (a.m_tokens == 0u || a.m_tokens > 8u || H == 0u || (H & 7u) != 0u || tiles == 0u || tiles > 24u || (l_lat & 127u) != 0u) return;
+
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(a.p2p_state_va);
+    G_PTR(uint16_t) y0_p = reinterpret_cast<G_PTR(uint16_t)>(a.y0_va);
+    const uint32_t sh_elems = a.m_tokens * H;
+    const uint32_t tot_elems = sh_elems + a.m_tokens * l_lat;
+    uint32_t parity = 0u;
+    const bool local = p2p_exchange_barrier<uint16_t>(ps, DirectLoad<uint16_t>{y0_p}, tot_elems, 1u, parity);
+
+    const uint32_t rank = ps->rank;
+    const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    // 1) Reduce shared_out [m_tokens * H] in uint4 chunks (coalesced, in-place).
+    if (!local) {
+        const uint64_t pitch_u4 = ps->max_bytes / sizeof(uint4);
+        G_CPTR(uint4) src4[4];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            G_CPTR(uint4) stage = reinterpret_cast<G_CPTR(uint4)>(ps->peer_stage_va[host_mb ? j : rank]);
+            src4[j] = (j == rank) ? reinterpret_cast<G_CPTR(uint4)>(y0_p) : (stage + (4u * parity + j) * pitch_u4);
+        }
+        G_PTR(uint4) out4 = reinterpret_cast<G_PTR(uint4)>(y0_p);
+        const uint32_t sh_vec4 = sh_elems >> 3;
+        for (uint32_t vi = tid; vi < sh_vec4; vi += kP2pThreads) {
+            uint4 x[4];
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) x[j] = src4[j][vi];
+            float acc[8] = {};
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint16_t* ep = reinterpret_cast<const uint16_t*>(&x[j]);
+                #pragma unroll
+                for (uint32_t q = 0u; q < 8u; ++q) acc[q] += hix2_h_bits2f(ep[q]);
+            }
+            uint4 res;
+            uint16_t* rp = reinterpret_cast<uint16_t*>(&res);
+            #pragma unroll
+            for (uint32_t q = 0u; q < 8u; ++q) rp[q] = hix2_f2h_bits(acc[q]);
+            out4[vi] = res;
+        }
+    }
+
+    // 2) Reduce latent [m_tokens, l_lat] -> RMSNorm -> sign -> FWHT-128 -> quant_a8_blk128.
+    const uint64_t pitch_u2 = ps->max_bytes / sizeof(uint2);
+    G_CPTR(uint2) src2[4];
+    #pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        G_CPTR(uint2) stage = reinterpret_cast<G_CPTR(uint2)>(ps->peer_stage_va[host_mb ? j : rank]);
+        src2[j] = (j == rank) ? reinterpret_cast<G_CPTR(uint2)>(y0_p) : (stage + (4u * parity + j) * pitch_u2);
+    }
+    __shared__ float s_red[8];
+    const uint64_t lat_base_u2 = sh_elems >> 2;
+
+    for (uint32_t t = 0u; t < a.m_tokens; ++t) {
+        const uint64_t tok_u2 = lat_base_u2 + ((static_cast<uint64_t>(t) * l_lat) >> 2);
+        float r0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float r1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float r2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float sq = 0.0f;
+
+        auto read_slot = [&](uint32_t t_idx, float (&dst)[4]) __attribute__((always_inline)) {
+            if (t_idx >= tiles) return;
+            const uint32_t base_c = t_idx * 128u + lane * 4u;
+            p2p_tp4_reduce_f16x4(src2, tok_u2 + (base_c >> 2), rank, local, dst);
+            sq += dst[0] * dst[0] + dst[1] * dst[1] + dst[2] * dst[2] + dst[3] * dst[3];
+        };
+        read_slot(wave, r0);
+        if (tiles > 8u) read_slot(wave + 8u, r1);
+        if (tiles > 16u) read_slot(wave + 16u, r2);
+
+        p2p_tp4_norm_fitq2_quant_token(a, t, l_lat, tiles, tid, wave, lane, r0, r1, r2, sq, s_red);
+        if (t + 1u < a.m_tokens) hix2_kir::kir_lds_barrier();
+    }
+}
