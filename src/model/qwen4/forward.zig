@@ -1926,7 +1926,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
                     fk.gemv_a8_r8_sk8 != null;
                 const sk4_u4_kern: ?hal.KernelDesc = if (!rk.k.is_metal and !use_t2_sk8 and metal_sk4_multi_kern == null and
                     !use_v2_multi and use_sk4 and m_tokens == 1 and is_v2 and
-                    fd0.code >= abi.HIX2_FITQ_CODE_FQ2 and fd0.code <= abi.HIX2_FITQ_CODE_FQ4 and
+                    fd0.code >= abi.HIX2_FITQ_CODE_FQ2 and fd0.code <= abi.HIX2_FITQ_CODE_FQ6 and
                     g_r <= @max(@as(u32, 1), cu_count) * 6)
                     rk.k.fitq2.forCodeSk4U4(fd0.code)
                 else

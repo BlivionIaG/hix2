@@ -2256,7 +2256,7 @@ pub const Runner = struct {
                 (fd.k_cols & 15) == 0 and (fd.r_total & 15) == 0 and
                 fk.gemv_a8_r8_sk8 != null;
             const sk4_u4_kern: ?hal.KernelDesc = if (!is_metal and !use_v2_multi and use_sk4 and m_tokens == 1 and
-                fd.code >= abi.HIX2_FITQ_CODE_FQ2 and fd.code <= abi.HIX2_FITQ_CODE_FQ4 and
+                fd.code >= abi.HIX2_FITQ_CODE_FQ2 and fd.code <= abi.HIX2_FITQ_CODE_FQ6 and
                 g_r <= @max(@as(u32, 1), rk.cu_count) * 6)
                 rk.k.fitq2.forCodeSk4U4(fd.code)
             else
