@@ -2215,9 +2215,32 @@ pub const Runner = struct {
         try self.device.submitKernelEx(rk.q, rk.k.fitq2.unrot_out, .{ (fd.r_total + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ua), null, opts);
     }
 
-    /// Launches up to 4 independent FITQ2 decode projections (`m_tokens <= 4`) sharing one
-    /// `quant_a8_blk128` concurrently (`barrier = false`), then runs their `unrot_out`s
-    /// concurrently after a single barrier (no `gemm_partial` aliasing at `m_tokens <= 4`).
+    fn canUseQuadShared(self: *const Runner, rk: *const RankState, fm: types.FitqMat, m_tokens: u32) bool {
+        if (m_tokens == 0 or m_tokens > 16) return false;
+        if (m_tokens <= 4) return true;
+        const is_metal = (self.device.gfxTarget(rk.dev_idx) == hal.METAL_GFX_TARGET);
+        if (is_metal or !rk.k.fitq2.loaded) return false;
+        const fd = fm.desc;
+        const g_r: u32 = (fd.r_total + 63) / 64;
+        const fk = rk.k.fitq2.forCode(fd.code);
+        if (m_tokens <= 8) {
+            const has_multi_sk8 = (fd.code >= abi.HIX2_FITQ_CODE_FQ2 and fd.code <= abi.HIX2_FITQ_CODE_FQ6 and
+                fd.k_cols >= 512 and (fd.r_total % 32) == 0 and fd.r_total <= 32768 and
+                rk.k.fitq2.forCodeM8Sk8U4(fd.code) != null) or
+                (fd.code == abi.HIX2_FITQ_CODE_V2_PLAIN8 and fk.gemv_a8_r8_sk8_m8 != null and
+                    fd.k_cols >= 512 and (fd.k_cols & 15) == 0 and (fd.r_total & 15) == 0) or
+                (fk.has_m4_m8 and g_r >= rk.cu_count * 4);
+            if (has_multi_sk8) return true;
+        }
+        const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
+        const max_partial_elems: usize = rk.scratch.gemm_partial.size / @sizeOf(f32);
+        const plan = planFitq2DenseDispatchForArch(m_tokens, fd.r_total, fd.k_cols, 0, fk.has_bm64_bn128, rk.cu_count, max_partial_elems, !spec.hasMall());
+        return plan.split_k <= 1;
+    }
+
+    /// Launches up to 4 independent FITQ2 decode projections (`m_tokens <= 16`, guarded by
+    /// `canUseQuadShared`) sharing one `quant_a8_blk128` concurrently (`barrier = false`), then runs
+    /// their `unrot_out`s concurrently after a single barrier (no `gemm_partial` aliasing).
     fn submitFitq2QuadShared(
         self: *Runner,
         rk: *RankState,
@@ -2548,7 +2571,7 @@ pub const Runner = struct {
                     (if (sk > 1) fk.gemm_a8_bm64_splitk else fk.gemm_a8_bm64)
                 else
                     (if (sk > 1) fk.gemm_a8_splitk else fk.gemm_a8);
-                try self.submitKernel(rk, kern, .{ gx, gy, if (sk > 1) sk else 1 }, .{ nt, 1, 1 }, &mm);
+                try self.submitKernelOpts(rk, kern, .{ gx, gy, if (sk > 1) sk else 1 }, .{ nt, 1, 1 }, &mm, if (sk > 1) pipe_opts else gemv_opts);
                 if (sk > 1) {
                     if (plan.can_fuse_unrot) {
                         const ur_args = abi.Hix2FitqSplitKReduceUnrotArgs{
@@ -2790,8 +2813,10 @@ pub const Runner = struct {
         const idx_nh = mc.dsa_n_heads;
 
         const quant_x_reuse = (rk.w.quant_mode == .hi2_v6);
-        const can_dsa_quad = m_tokens <= 4 and dsa.wq == .fitq2 and dsa.wk == .fitq2 and dsa.wv == .fitq2 and dsa.idx_wk == .fitq2 and
-            canShareMatQuant(dsa.wq, dsa.wk) and canShareMatQuant(dsa.wk, dsa.wv) and canShareMatQuant(dsa.wv, dsa.idx_wk);
+        const can_dsa_quad = m_tokens <= 16 and dsa.wq == .fitq2 and dsa.wk == .fitq2 and dsa.wv == .fitq2 and dsa.idx_wk == .fitq2 and
+            canShareMatQuant(dsa.wq, dsa.wk) and canShareMatQuant(dsa.wk, dsa.wv) and canShareMatQuant(dsa.wv, dsa.idx_wk) and
+            self.canUseQuadShared(rk, dsa.wq.fitq2, m_tokens) and self.canUseQuadShared(rk, dsa.wk.fitq2, m_tokens) and
+            self.canUseQuadShared(rk, dsa.wv.fitq2, m_tokens) and self.canUseQuadShared(rk, dsa.idx_wk.fitq2, m_tokens);
         if (can_dsa_quad) {
             try self.submitFitq2QuadShared(rk, .{ dsa.wq.fitq2, dsa.wk.fitq2, dsa.wv.fitq2, dsa.idx_wk.fitq2 }, .{ rk.scratch.dsa_q.va, rk.scratch.dsa_k.va, rk.scratch.dsa_v.va, rk.scratch.dsa_idx_k.va }, m_tokens, x_in_va, x_prequantized);
         } else {
@@ -4801,8 +4826,10 @@ pub const Runner = struct {
                                 try self.submitKernelOpts(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr, attn_norm_opts);
                             }
 
-                            const can_gdp_quad = m_tokens <= 4 and g.wq == .fitq2 and g.wk == .fitq2 and g.wv == .fitq2 and g.wo_gate == .fitq2 and
-                                canShareMatQuant(g.wq, g.wk) and canShareMatQuant(g.wk, g.wv) and canShareMatQuant(g.wv, g.wo_gate);
+                            const can_gdp_quad = m_tokens <= 16 and g.wq == .fitq2 and g.wk == .fitq2 and g.wv == .fitq2 and g.wo_gate == .fitq2 and
+                                canShareMatQuant(g.wq, g.wk) and canShareMatQuant(g.wk, g.wv) and canShareMatQuant(g.wv, g.wo_gate) and
+                                self.canUseQuadShared(rk, g.wq.fitq2, m_tokens) and self.canUseQuadShared(rk, g.wk.fitq2, m_tokens) and
+                                self.canUseQuadShared(rk, g.wv.fitq2, m_tokens) and self.canUseQuadShared(rk, g.wo_gate.fitq2, m_tokens);
                             if (can_gdp_quad) {
                                 try self.submitFitq2QuadShared(rk, .{ g.wq.fitq2, g.wk.fitq2, g.wv.fitq2, g.wo_gate.fitq2 }, .{ rk.scratch.gdp_q.va, rk.scratch.gdp_k.va, rk.scratch.gdp_v.va, rk.scratch.gdp_z.va }, m_tokens, rk.scratch.x_in.va, fuse_gdp_fq);
                             } else {
