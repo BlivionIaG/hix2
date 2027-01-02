@@ -1127,7 +1127,11 @@ pub const ContinuousBatchEngine = struct {
             .image_token_id = ec.image_token_id,
             .vis_pool_arena = vis_pool.arena,
             .vis_out_slots = vis_pool.slices,
-            .dk = dk_opt,
+            .dk = if (dk_opt) |dki| blk: {
+                var dk_out = dki;
+                dk_out.dense_gemm_k = p3_k.dense_gemm_k orelse .{ .g128 = p3_k.dense_gemm_128x128, .g64 = p3_k.dense_gemm_64x128 };
+                break :blk dk_out;
+            } else null,
             .dm = dm_opt,
             .radix = RadixMod.RadixTree.initWithLayers(allocator, &PagerMod.FULL_VISIT_INDICES),
             .kv_offload = kv_offload_opt,
