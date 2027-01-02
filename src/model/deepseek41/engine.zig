@@ -2000,7 +2000,7 @@ pub const DeepSeek41Engine = struct {
         if (cfg.dspine2_model_spec) |draft_dir| {
             if (backend_kind != .kfd_aql or tp_world != 4 or
                 mc.num_hidden_layers != 40 or mc.hidden_size != 5120 or mc.vocab_size != 129280 or
-                (rcfg.kv_mode != .fp16 and rcfg.kv_mode != .hi2_8b) or rcfg.kv_resident_tokens != 0 or
+                (rcfg.kv_mode != .fp16 and rcfg.kv_mode != .hi2_8b and rcfg.kv_mode != .hi2_8b_u8rel) or rcfg.kv_resident_tokens != 0 or
                 mtp_rt_opt != null or w_ranks[0].quant_mode != .fitq2 or w_ranks[0].mtp != null)
             {
                 return error.InvalidD7;

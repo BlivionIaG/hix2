@@ -3314,8 +3314,8 @@ fn runDeepSeek41ServeImpl(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 try out.print("Error: --speculator dspine2 uses 100% lossless full-depth prefill; remove --approx-prefill\n", .{});
                 return error.InvalidArgs;
             }
-            if (dsv41_kv_ring != 0 or dsv41_kv_i8 or (dsv41_kv_mode != .fp16 and dsv41_kv_mode != .hi2_8b)) {
-                try out.print("Error: --speculator dspine2 supports --kv-cache fp16 or hi2-8b\n", .{});
+            if (dsv41_kv_ring != 0 or dsv41_kv_i8 or (dsv41_kv_mode != .fp16 and dsv41_kv_mode != .hi2_8b and dsv41_kv_mode != .hi2_8b_u8rel)) {
+                try out.print("Error: --speculator dspine2 supports --kv-cache fp16, hi2-8b, or hi2-8b+\n", .{});
                 return error.InvalidArgs;
             }
             const dir = dspine2_model_spec orelse {

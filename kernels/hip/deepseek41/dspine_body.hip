@@ -5,6 +5,7 @@
 #include "hix2_kir_mma.h"
 #include "hix2_kir_reduce.h"
 #include "hix2_kir_rkv.h"
+#include "hix2_kir_rkv_u8rel.h"
 using namespace hix2_kir;
 namespace {
 constexpr int D=5120,B=8,T=256,I=2304;
@@ -551,8 +552,13 @@ OP(global_kv_rkv){
     }
     G_CPTR(uint8_t) rec=reinterpret_cast<G_CPTR(uint8_t)>(reinterpret_cast<uint64_t>(a.w))+static_cast<uint64_t>(crow)*a.k;
     if(g<14u){
-        const float y=rkv_decode_group32(lane,g,448u,a.flag,rec);
-        a.o[r*512u+d]=rkv_fwht32_inv(y,lane,g);
+        if(a.flag==HIX2_KV_MODE_HI2_8B_U8REL){
+            const float y=rkv_u8rel_decode_chunk32<8u,32u>(rec,g,448u,lane);
+            a.o[r*512u+d]=rkv_fwht32_inv(y,lane,g);
+        }else{
+            const float y=rkv_decode_group32(lane,g,448u,a.flag,rec);
+            a.o[r*512u+d]=rkv_fwht32_inv(y,lane,g);
+        }
     }else{
         a.o[r*512u+d]=float(reinterpret_cast<G_CPTR(_Float16)>(rec+480u)[(g-14u)*32u+lane]);
     }

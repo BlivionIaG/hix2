@@ -7,10 +7,31 @@
 namespace hix2_metal {
 
 constant constexpr float kRkvInvSqrt16 = 0.25f;
-constant constexpr float kRkvU8RelInv255 = 1.0f / 255.0f;
 constant constexpr uint32_t kRkv6bU8RelChunkBytes = 26u;
 constant constexpr uint32_t kRkvModeHi2_8bU8Rel = 10u;
 constant constexpr uint32_t kRkvModeHi2_6bU8Rel = 11u;
+
+// Strictly monotonic relative IEEE-754 uE4M4 in [0, 1.0]:
+//   0x00 -> 0.0f, 0x01 -> 2^-15 * (1 + 1/16) = 3.24e-5, 0xF0 -> 1.0f.
+// Bit-identical mirror of kernels/hip/common/hix2_kir_rkv_u8rel.h.
+static inline uint32_t rkv_ue4m4_encode_ceil(float sf, float inv_head) {
+    if (!(sf > 0.0f) || !(inv_head > 0.0f)) return 0u;
+    const float rel = sf * inv_head;
+    const uint32_t bits = as_type<uint32_t>(rel);
+    const int be = int((bits >> 23) & 0xFFu);
+    const uint32_t mant = bits & 0x7FFFFFu;
+    if (be < 112) return 1u;
+    if (be >= 127) return 0xF0u;
+    int e4 = be - 112;
+    uint32_t m4 = (mant + 0x7FFFFu) >> 19;
+    if (m4 >= 16u) { e4 += 1; m4 = 0u; }
+    const uint32_t u = uint32_t((e4 << 4) | m4);
+    return (u < 1u) ? 1u : ((u > 0xF0u) ? 0xF0u : u);
+}
+
+static inline float rkv_ue4m4_decode(uint32_t u) {
+    return (u == 0u) ? 0.0f : as_type<float>(((112u + (u >> 4)) << 23) | ((u & 15u) << 19));
+}
 
 static inline float rkv_halfwave_max_f32(float v) {
     v = metal::max(v, metal::simd_shuffle_xor(v, ushort(1u)));
@@ -124,9 +145,8 @@ static inline void rkv_u8rel_encode_head(
             const float sf = (Bits == 8u)
                 ? metal::min(metal::max(am_g * kDiv, 1.0e-8f), kSmax)
                 : metal::min(am_g * kDiv, kSmax);
-            const int ri = int(metal::rint(sf * inv_head * 255.0f));
-            u8rel = uint32_t(metal::clamp(ri, 1, 255));
-            const float s_eff = head_s * (float(u8rel) * kRkvU8RelInv255);
+            u8rel = rkv_ue4m4_encode_ceil(sf, inv_head);
+            const float s_eff = head_s * rkv_ue4m4_decode(u8rel);
             inv_g = (s_eff > 0.0f) ? (1.0f / s_eff) : 0.0f;
         }
         if (Bits == 8u) {
@@ -168,13 +188,13 @@ static inline float rkv_u8rel_decode_chunk32(
     const uint32_t half_idx = lane >> 4;
     if (Bits == 8u) {
         const uint32_t u8rel = uint32_t(row_ptr[head_dim + chunk_idx * 2u + half_idx]);
-        const float s_eff = head_s * (float(u8rel) * kRkvU8RelInv255);
+        const float s_eff = head_s * rkv_ue4m4_decode(u8rel);
         const int q = int(int8_t(row_ptr[chunk_idx * 32u + lane]));
         return float(q) * s_eff;
     }
     device const uint8_t* cp = row_ptr + chunk_idx * kRkv6bU8RelChunkBytes;
     const uint32_t u8rel = uint32_t(cp[24u + half_idx]);
-    const float s_eff = head_s * (float(u8rel) * kRkvU8RelInv255);
+    const float s_eff = head_s * rkv_ue4m4_decode(u8rel);
     const uint32_t pk = uint32_t(cp[lane >> 1]);
     const uint32_t lo = ((lane & 1u) != 0u) ? (pk >> 4) : (pk & 15u);
     const uint32_t hi = (uint32_t(cp[16u + (lane >> 2)]) >> ((lane & 3u) * 2u)) & 3u;
@@ -196,8 +216,8 @@ static inline float rkv_u8rel_6b_q8_dot_chunk32(
     for (int t = 4; t < 8; ++t) {
         acc1 = rkv_u8rel_dot4_i8(q_i8x4[t], rkv_u8rel_6b_unpack_i8x4(lo_u16[t], hi_u8[t]), acc1);
     }
-    const float s0 = float(chunk_ptr[24u]) * kRkvU8RelInv255;
-    const float s1 = float(chunk_ptr[25u]) * kRkvU8RelInv255;
+    const float s0 = rkv_ue4m4_decode(uint32_t(chunk_ptr[24u]));
+    const float s1 = rkv_ue4m4_decode(uint32_t(chunk_ptr[25u]));
     const float d0 = metal::fma(float(acc0), s_q, bias_q0);
     const float d1 = metal::fma(float(acc1), s_q, bias_q1);
     return head_s * metal::fma(s0, d0, s1 * d1);

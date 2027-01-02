@@ -2184,48 +2184,8 @@ void hix2_ds41_sparse_mla_rkv_fp8_e5m2(Hix2Ds41SparseMlaRkvArgs a) {
 
 namespace {
 
-// Bit-identical FWHT-16 for 4 contiguous elements/lane (4 lanes per g16 half, 2 shuffles).
-// Matches hix2_kir::rkv_fwht16_fwd / rkv_fwht16_inv and rkv_u8rel_oracle bit-for-bit.
-__device__ __forceinline__ void rkv_fwht16_b4(float& x0, float& x1, float& x2, float& x3, uint32_t lane) {
-    float a0 = x0 + x1, a1 = x0 - x1;
-    float a2 = x2 + x3, a3 = x2 - x3;
-    x0 = a0 + a2; x1 = a1 + a3;
-    x2 = a0 - a2; x3 = a1 - a3;
-
-    float p0 = hix2_kir::shfl_xor_f32<1>(x0), p1 = hix2_kir::shfl_xor_f32<1>(x1);
-    float p2 = hix2_kir::shfl_xor_f32<1>(x2), p3 = hix2_kir::shfl_xor_f32<1>(x3);
-    const bool s4 = (lane & 1u) != 0u;
-    x0 = s4 ? (p0 - x0) : (x0 + p0); x1 = s4 ? (p1 - x1) : (x1 + p1);
-    x2 = s4 ? (p2 - x2) : (x2 + p2); x3 = s4 ? (p3 - x3) : (x3 + p3);
-
-    p0 = hix2_kir::shfl_xor_f32<2>(x0); p1 = hix2_kir::shfl_xor_f32<2>(x1);
-    p2 = hix2_kir::shfl_xor_f32<2>(x2); p3 = hix2_kir::shfl_xor_f32<2>(x3);
-    const bool s8 = (lane & 2u) != 0u;
-    x0 = (s8 ? (p0 - x0) : (x0 + p0)) * hix2_kir::kRkvInvSqrt16;
-    x1 = (s8 ? (p1 - x1) : (x1 + p1)) * hix2_kir::kRkvInvSqrt16;
-    x2 = (s8 ? (p2 - x2) : (x2 + p2)) * hix2_kir::kRkvInvSqrt16;
-    x3 = (s8 ? (p3 - x3) : (x3 + p3)) * hix2_kir::kRkvInvSqrt16;
-}
-
-__device__ __forceinline__ void rkv_fwht16_fwd_b4(float& x0, float& x1, float& x2, float& x3, uint32_t g, uint32_t lane) {
-    rkv_flip_signs_b4(x0, x1, x2, x3, g, lane);
-    rkv_fwht16_b4(x0, x1, x2, x3, lane);
-}
-
-__device__ __forceinline__ void rkv_fwht16_inv_b4(float& x0, float& x1, float& x2, float& x3, uint32_t g, uint32_t lane) {
-    rkv_fwht16_b4(x0, x1, x2, x3, lane);
-    rkv_flip_signs_b4(x0, x1, x2, x3, g, lane);
-}
-
-__device__ __forceinline__ float rkv_g16_max_b4(float x0, float x1, float x2, float x3) {
-    float am = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
-    am = fmaxf(am, hix2_kir::shfl_xor_f32<1>(am));
-    am = fmaxf(am, hix2_kir::shfl_xor_f32<2>(am));
-    return am;
-}
-
-// Two-pass FP16 -> g16+u8rel MLA encoder (head_dim=512, rope_dim=64, c_dim=448, exact FP16 k_pe).
-// 1 Wave32 per row (4 rows/CTA), reuses hix2_kir_rkv_u8rel.h layout & r16g16 codec verbatim.
+// Two-pass FP16 -> r32+g16+uE4M4-ceil MLA encoder (head_dim=512, rope_dim=64, c_dim=448, exact FP16 k_pe).
+// 1 Wave32 per row (4 rows/CTA), reuses hix2_kir_rkv_u8rel.h layout & r32g16 codec verbatim.
 //   hi2-8b+: c_bytes=478 -> pad16=480 -> k_pe_off=480 -> row_bytes=608 (matches hi2-8b)
 //   hi2-6b+: c_bytes=366 -> pad16=368 -> k_pe_off=368 -> row_bytes=496 (matches hi2-6b)
 template <uint32_t Bits>
@@ -2262,7 +2222,7 @@ __device__ __forceinline__ void rkv_u8rel_mla_quant_512_64_impl(const Hix2Ds41Kv
     for (uint32_t c = 0u; c < kCGrp; ++c) {
         const uint16_t x_bits = src_row[c * 32u + lane];
         if (write_sink) sink_row[c * 32u + lane] = x_bits;
-        const float y = hix2_kir::rkv_fwht16_fwd(hix2_h_bits2f(x_bits), lane, c);
+        const float y = hix2_kir::rkv_fwht32_fwd(hix2_h_bits2f(x_bits), lane, c);
         const float am_g = hix2_kir::rkv_halfwave_max_f32(fabsf(y));
         const float sf = (Bits == 8u)
             ? fminf(fmaxf(am_g * kDiv, (am_g > 0.0f) ? 1.0e-8f : 0.0f), kSmax)
@@ -2285,7 +2245,7 @@ __device__ __forceinline__ void rkv_u8rel_mla_quant_512_64_impl(const Hix2Ds41Kv
     // Pass 2: quantize and pack every 32-element chunk using the exact hix2_kir_rkv_u8rel.h layout.
     for (uint32_t c = 0u; c < kCGrp; ++c) {
         const float x = hix2_h_bits2f(src_row[c * 32u + lane]);
-        const float y = hix2_kir::rkv_fwht16_fwd(x, lane, c);
+        const float y = hix2_kir::rkv_fwht32_fwd(x, lane, c);
         const float am_g = hix2_kir::rkv_halfwave_max_f32(fabsf(y));
         uint32_t u8rel = 0u;
         float inv_g = 0.0f;
@@ -2293,9 +2253,8 @@ __device__ __forceinline__ void rkv_u8rel_mla_quant_512_64_impl(const Hix2Ds41Kv
             const float sf = (Bits == 8u)
                 ? fminf(fmaxf(am_g * kDiv, 1.0e-8f), kSmax)
                 : fminf(am_g * kDiv, kSmax);
-            const int ri = static_cast<int>(rintf(sf * inv_head * 255.0f));
-            u8rel = static_cast<uint32_t>(min(255, max(1, ri)));
-            const float s_eff = head_s * (static_cast<float>(u8rel) * hix2_kir::kRkvU8RelInv255);
+            u8rel = hix2_kir::rkv_ue4m4_encode_ceil(sf, inv_head);
+            const float s_eff = head_s * hix2_kir::rkv_ue4m4_decode(u8rel);
             inv_g = (s_eff > 0.0f) ? (1.0f / s_eff) : 0.0f;
         }
         if constexpr (Bits == 8u) {
@@ -2327,9 +2286,9 @@ __device__ __forceinline__ void rkv_u8rel_mla_quant_512_64_impl(const Hix2Ds41Kv
 
 // Sparse MLA attention decode/prefill for g16+u8rel (`hi2-8b+`, `hi2-6b+`, head_dim=512, rope_dim=64).
 // - Phase 1a/1b: exact FP16 sliding window & S4 sink rows (zero loss).
-// - Single basis change: rkv_fwht16_fwd_b4 applied once to Q and acc before Phase 2.
-// - Phase 2: direct sdot4 Q8xK8 / Q8xK6 (with exact midrise bias_q) on rotated c_kv + exact FP16 dot2 on k_pe.
-// - Epilogue: single rkv_fwht16_inv_b4 applied once before split-K partial store or final FP16 output.
+// - Single basis change: rkv_fwht32_fwd_b4 applied once to Q and acc before Phase 2.
+// - Phase 2: exact FP16 Q (dot2) on rotated g16+uE4M4-ceil c_kv + exact FP16 dot2 on k_pe.
+// - Epilogue: single rkv_fwht32_inv_b4 applied once before split-K partial store or final FP16 output.
 // Grid: (ceil(n_heads / 8), m_tokens, split_k), Block: (256, 1, 1) (8 Wave32/CTA, 1 head/wave).
 template <uint32_t Bits>
 __device__ __forceinline__ void rkv_sparse_mla_u8rel_512_64_impl(const Hix2Ds41SparseMlaRkvArgs& a) {
@@ -2465,11 +2424,10 @@ __device__ __forceinline__ void rkv_sparse_mla_u8rel_512_64_impl(const Hix2Ds41S
         : nullptr;
     rkv_phase1b_attend_sinks(sel_lo, sel_hi, a.sink_rows, sel_ptr, sink_kv_ptr, s_sink_cnt, active, lane, a.scale, qp, acc, high, denom);
 
-    // Phase 2: Direct sdot4 Q8xK8 / Q8xK6 on rotated c_kv + exact FP16 dot2 on k_pe.
+    // Phase 2: Exact FP16 Q (dot2) on rotated g16+uE4M4-ceil c_kv + exact FP16 dot2 on k_pe.
+    // Keeping Q in exact FP16 avoids Q_err * K_outlier logit amplification (dist=2 500x: 56.2 -> 70.6 dB)
+    // and factoring per-g16 scale `head_s * rel_s` outside dot2 keeps int8/6b codes exact in FP16.
     if (sel_lo < sel_hi && a.main_kv_va != 0ull && sel_ptr != nullptr) {
-        uint32_t q_i8[4] = {0u, 0u, 0u, 0u};
-        float q_sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float q_bias[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (active) {
             #pragma unroll
             for (int b = 0; b < 4; ++b) {
@@ -2478,20 +2436,9 @@ __device__ __forceinline__ void rkv_sparse_mla_u8rel_512_64_impl(const Hix2Ds41S
                     float q0, q1, q2, q3;
                     hix2_unpack_h2_word(qp[b].x, q0, q1);
                     hix2_unpack_h2_word(qp[b].y, q2, q3);
-                    rkv_fwht16_fwd_b4(q0, q1, q2, q3, g, lane);
-                    const float am = rkv_g16_max_b4(q0, q1, q2, q3);
-                    const float sq = am * (1.0f / 127.0f);
-                    const float inv_q = (sq > 0.0f) ? (1.0f / sq) : 0.0f;
-                    const int32_t qi0 = min(127, max(-127, static_cast<int32_t>(rintf(q0 * inv_q))));
-                    const int32_t qi1 = min(127, max(-127, static_cast<int32_t>(rintf(q1 * inv_q))));
-                    const int32_t qi2 = min(127, max(-127, static_cast<int32_t>(rintf(q2 * inv_q))));
-                    const int32_t qi3 = min(127, max(-127, static_cast<int32_t>(rintf(q3 * inv_q))));
-                    q_i8[b] = rkv_pack_i8x4_raw(qi0, qi1, qi2, qi3);
-                    q_sc[b] = sq;
-                    if constexpr (Bits == 6u) {
-                        q_bias[b] = 0.5f * sq * static_cast<float>(qi0 + qi1 + qi2 + qi3);
-                    }
-                    rkv_fwht16_fwd_b4(acc[b * 4 + 0], acc[b * 4 + 1], acc[b * 4 + 2], acc[b * 4 + 3], g, lane);
+                    rkv_fwht32_fwd_b4(q0, q1, q2, q3, g, lane);
+                    qp[b] = make_uint2(rkv_pack_h2(q0, q1), rkv_pack_h2(q2, q3));
+                    rkv_fwht32_fwd_b4(acc[b * 4 + 0], acc[b * 4 + 1], acc[b * 4 + 2], acc[b * 4 + 3], g, lane);
                 }
             }
         }
@@ -2529,6 +2476,7 @@ __device__ __forceinline__ void rkv_sparse_mla_u8rel_512_64_impl(const Hix2Ds41S
                     uint32_t pe_y_bits = 0u;
                     float c_dot = 0.0f;
                     float pe_dot = 0.0f;
+                    constexpr float kMidBias = (Bits == 6u) ? 0.5f : 0.0f;
                     #pragma unroll
                     for (int b = 0; b < 4; ++b) {
                         const uint32_t g = static_cast<uint32_t>(b) * 4u + g_in_b;
@@ -2538,21 +2486,25 @@ __device__ __forceinline__ void rkv_sparse_mla_u8rel_512_64_impl(const Hix2Ds41S
                             float rel_s = 0.0f;
                             if constexpr (Bits == 8u) {
                                 kw = s_m.k_rkv[kt][g * 8u + t];
-                                rel_s = static_cast<float>(row_u8[kCDim + g * 2u + half]) * hix2_kir::kRkvU8RelInv255;
+                                rel_s = hix2_kir::rkv_ue4m4_decode(static_cast<uint32_t>(row_u8[kCDim + g * 2u + half]));
                             } else {
                                 const uint8_t* cp = row_u8 + g * hix2_kir::kRkv6bU8RelChunkBytes;
                                 const uint16_t pk = static_cast<uint16_t>(cp[t * 2u]) |
                                     (static_cast<uint16_t>(cp[t * 2u + 1u]) << 8);
                                 kw = hix2_kir::rkv_u8rel_6b_unpack_i8x4(pk, cp[16u + t]);
-                                rel_s = static_cast<float>(cp[24u + half]) * hix2_kir::kRkvU8RelInv255;
+                                rel_s = hix2_kir::rkv_ue4m4_decode(static_cast<uint32_t>(cp[24u + half]));
                             }
                             kw_c[b] = kw;
                             sc_c[b] = head_s * rel_s;
-                            const int32_t d4 = hix2_kir::kir_dot4_i8(q_i8[b], kw, 0);
-                            const float qt = (Bits == 6u)
-                                ? fmaf(static_cast<float>(d4), q_sc[b], q_bias[b])
-                                : (static_cast<float>(d4) * q_sc[b]);
-                            c_dot = fmaf(rel_s, qt, c_dot);
+                            const uint32_t kh0 = rkv_pack_h2(
+                                static_cast<float>(static_cast<int8_t>(kw & 0xFFu)) + kMidBias,
+                                static_cast<float>(static_cast<int8_t>((kw >> 8) & 0xFFu)) + kMidBias);
+                            const uint32_t kh1 = rkv_pack_h2(
+                                static_cast<float>(static_cast<int8_t>((kw >> 16) & 0xFFu)) + kMidBias,
+                                static_cast<float>(static_cast<int8_t>((kw >> 24) & 0xFFu)) + kMidBias);
+                            float d = rkv_dot2_h2(qp[b].x, kh0, 0.0f);
+                            d = rkv_dot2_h2(qp[b].y, kh1, d);
+                            c_dot = fmaf(rel_s, d, c_dot);
                         } else {
                             // Each g in {14, 15} spans 8 lanes x 2 u32/lane = 16 u32 (32 FP16 elements).
                             const uint32_t pe_off_u32 = (kPeOff >> 2) + (g - kCGrp) * 16u + t * 2u;
@@ -2608,7 +2560,7 @@ __device__ __forceinline__ void rkv_sparse_mla_u8rel_512_64_impl(const Hix2Ds41S
             for (int b = 0; b < 4; ++b) {
                 const uint32_t g = static_cast<uint32_t>(b) * 4u + g_in_b;
                 if (g < kCGrp) {
-                    rkv_fwht16_inv_b4(acc[b * 4 + 0], acc[b * 4 + 1], acc[b * 4 + 2], acc[b * 4 + 3], g, lane);
+                    rkv_fwht32_inv_b4(acc[b * 4 + 0], acc[b * 4 + 1], acc[b * 4 + 2], acc[b * 4 + 3], g, lane);
                 }
             }
         }

@@ -3766,8 +3766,8 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_ds41_sparse_mla_rkv_fp8_e4m3", .max_vgprs = "64", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_sparse_mla_rkv_fp8_e5m2", .max_vgprs = "64", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_kv_quant_rkv_u8rel", .max_vgprs = "48", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
-        .{ .name = "hix2_ds41_sparse_mla_rkv_8b_u8rel", .max_vgprs = "80", .require_insns = &.{ DOT4_I8, DOT2_F16 }, .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
-        .{ .name = "hix2_ds41_sparse_mla_rkv_6b_u8rel", .max_vgprs = "96", .require_insns = &.{ DOT4_I8, DOT2_F16 }, .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_ds41_sparse_mla_rkv_8b_u8rel", .max_vgprs = "80", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_ds41_sparse_mla_rkv_6b_u8rel", .max_vgprs = "96", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_spotlight_mla.hip", "dsv41_spotlight_mla", isa_audit_step, &.{

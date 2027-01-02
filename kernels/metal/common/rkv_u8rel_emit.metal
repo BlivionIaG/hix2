@@ -15,18 +15,18 @@ kernel void hix2_rkv_u8rel_encode_roundtrip_f32(
     device float* out_row = reinterpret_cast<device float*>(a.out_va) + uint64_t(head) * a.head_dim;
     const uint32_t n_chunks = a.head_dim >> 5;
     if (a.kv_mode == hix2_metal::kRkvModeHi2_8bU8Rel) {
-        hix2_metal::rkv_u8rel_encode_head<8u, 16u>(in_row, a.head_dim, lane, row_ptr);
+        hix2_metal::rkv_u8rel_encode_head<8u, 32u>(in_row, a.head_dim, lane, row_ptr);
         simdgroup_barrier(mem_flags::mem_device);
         for (uint32_t c = 0; c < n_chunks; ++c) {
-            const float yh = hix2_metal::rkv_u8rel_decode_chunk32<8u, 16u>(row_ptr, c, a.head_dim, lane);
-            out_row[c * 32u + lane] = hix2_metal::rkv_u8rel_rot_inv<8u, 16u>(yh, lane, c);
+            const float yh = hix2_metal::rkv_u8rel_decode_chunk32<8u, 32u>(row_ptr, c, a.head_dim, lane);
+            out_row[c * 32u + lane] = hix2_metal::rkv_u8rel_rot_inv<8u, 32u>(yh, lane, c);
         }
     } else {
-        hix2_metal::rkv_u8rel_encode_head<6u, 16u>(in_row, a.head_dim, lane, row_ptr);
+        hix2_metal::rkv_u8rel_encode_head<6u, 32u>(in_row, a.head_dim, lane, row_ptr);
         simdgroup_barrier(mem_flags::mem_device);
         for (uint32_t c = 0; c < n_chunks; ++c) {
-            const float yh = hix2_metal::rkv_u8rel_decode_chunk32<6u, 16u>(row_ptr, c, a.head_dim, lane);
-            out_row[c * 32u + lane] = hix2_metal::rkv_u8rel_rot_inv<6u, 16u>(yh, lane, c);
+            const float yh = hix2_metal::rkv_u8rel_decode_chunk32<6u, 32u>(row_ptr, c, a.head_dim, lane);
+            out_row[c * 32u + lane] = hix2_metal::rkv_u8rel_rot_inv<6u, 32u>(yh, lane, c);
         }
     }
 }
@@ -62,12 +62,12 @@ kernel void hix2_rkv_u8rel_q8_dot_f32(
         int32_t sum_q = 0;
         if (bits == 8u) {
             k_w = reinterpret_cast<device const uint32_t*>(row_ptr + c * 32u)[t];
-            rel_s = float(row_ptr[a.head_dim + g16]) * hix2_metal::kRkvU8RelInv255;
+            rel_s = hix2_metal::rkv_ue4m4_decode(uint32_t(row_ptr[a.head_dim + g16]));
         } else {
             device const uint8_t* cp = row_ptr + c * hix2_metal::kRkv6bU8RelChunkBytes;
             const uint16_t pk = reinterpret_cast<device const uint16_t*>(cp)[t];
             k_w = hix2_metal::rkv_u8rel_6b_unpack_i8x4(pk, cp[16u + t]);
-            rel_s = float(cp[24u + (t >> 2)]) * hix2_metal::kRkvU8RelInv255;
+            rel_s = hix2_metal::rkv_ue4m4_decode(uint32_t(cp[24u + (t >> 2)]));
             sum_q = int32_t(int8_t(q_w & 0xFFu)) +
                     int32_t(int8_t((q_w >> 8) & 0xFFu)) +
                     int32_t(int8_t((q_w >> 16) & 0xFFu)) +

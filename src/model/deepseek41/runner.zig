@@ -5167,12 +5167,12 @@ pub const Runner = struct {
     }
 
     pub fn d7DraftPrefix(self: *Runner, slot_idx: usize, kv: *KvState, pos: usize, anchor: u32, floor: u8) !@import("d7.zig").Draft {
-        // Supports lossless fp16 and near-lossless hi2-8b (lb12, exact FP16 k_pe + S4 sink rows).
-        if ((kv.kv_mode != .fp16 and kv.kv_mode != .hi2_8b) or kv.kv_ring_active or self.ranks.len != 4) return error.InvalidD7;
+        // Supports lossless fp16 and near-lossless hi2-8b / hi2-8b+ (exact FP16 k_pe + S4 sink rows).
+        if ((kv.kv_mode != .fp16 and kv.kv_mode != .hi2_8b and kv.kv_mode != .hi2_8b_u8rel) or kv.kv_ring_active or self.ranks.len != 4) return error.InvalidD7;
         var globals: [4]u64 = undefined;
         var sinks: [4]u64 = @splat(0);
         const rb: u32 = kv.ranks[0].main_kv_row_bytes;
-        const is_rkv = kv.kv_mode == .hi2_8b;
+        const is_rkv = kv.kv_mode == .hi2_8b or kv.kv_mode == .hi2_8b_u8rel;
         for (self.ranks, 0..) |*rk, i| {
             const lay = &rk.w.layers[20];
             if (lay.compress_ratio != 1) return error.InvalidD7;
