@@ -2212,6 +2212,32 @@ pub const Runner = struct {
         try self.device.submitKernelEx(rk.q, rk.k.fitq2.unrot_out, .{ (fd.r_total + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ua), null, opts);
     }
 
+    /// Verifies that a dense FITQ2 projection will stay on a non-`gemm_partial`
+    /// multi-token kernel when launched concurrently inside `submitFitq2QuadShared`.
+    fn canUseQuadShared(self: *const Runner, rk: *const RankState, fm: types.FitqMat, m_tokens: u32) bool {
+        if (m_tokens <= 4) return true;
+        if (m_tokens > 16 or !rk.k.fitq2.loaded) return false;
+        if (self.device.gfxTarget(rk.dev_idx) == hal.METAL_GFX_TARGET) return false;
+        const fd = fm.desc;
+        if (fd.k_cols < 512) return false;
+        if (fd.code >= abi.HIX2_FITQ_CODE_FQ2 and fd.code <= abi.HIX2_FITQ_CODE_FQ6) {
+            if ((fd.r_total % 32) != 0 or fd.r_total > 32768) return false;
+            return if (m_tokens <= 8)
+                rk.k.fitq2.forCodeM8Sk8U4(fd.code) != null
+            else
+                rk.k.fitq2.forCodeM16Sk8U4(fd.code) != null;
+        }
+        if (fd.code == abi.HIX2_FITQ_CODE_V2_PLAIN8) {
+            if ((fd.k_cols & 15) != 0 or (fd.r_total & 15) != 0) return false;
+            const fk = rk.k.fitq2.forCode(fd.code);
+            return if (m_tokens <= 8)
+                fk.gemv_a8_r8_sk8_m8 != null
+            else
+                fk.gemv_a8_r8_sk8_m16 != null;
+        }
+        return false;
+    }
+
     /// Launches up to 4 independent FITQ2 decode projections (`m_tokens <= 4`) sharing one
     /// `quant_a8_blk128` concurrently (`barrier = false`), then runs their `unrot_out`s
     /// concurrently after a single barrier (no `gemm_partial` aliasing at `m_tokens <= 4`).
@@ -2795,15 +2821,9 @@ pub const Runner = struct {
         const idx_nh = mc.dsa_n_heads;
 
         const quant_x_reuse = (rk.w.quant_mode == .hi2_v6);
-        const quad_m_ok = struct {
-            fn ok(fm: types.FitqMat, m: u32) bool {
-                if (m <= 4) return true;
-                return m <= 16 and fm.desc.r_total <= 32768 and (fm.desc.r_total % 32) == 0 and fm.desc.k_cols >= 512;
-            }
-        }.ok;
         const can_dsa_quad = dsa.wq == .fitq2 and dsa.wk == .fitq2 and dsa.wv == .fitq2 and dsa.idx_wk == .fitq2 and
-            quad_m_ok(dsa.wq.fitq2, m_tokens) and quad_m_ok(dsa.wk.fitq2, m_tokens) and
-            quad_m_ok(dsa.wv.fitq2, m_tokens) and quad_m_ok(dsa.idx_wk.fitq2, m_tokens) and
+            self.canUseQuadShared(rk, dsa.wq.fitq2, m_tokens) and self.canUseQuadShared(rk, dsa.wk.fitq2, m_tokens) and
+            self.canUseQuadShared(rk, dsa.wv.fitq2, m_tokens) and self.canUseQuadShared(rk, dsa.idx_wk.fitq2, m_tokens) and
             canShareMatQuant(dsa.wq, dsa.wk) and canShareMatQuant(dsa.wk, dsa.wv) and canShareMatQuant(dsa.wv, dsa.idx_wk);
         if (can_dsa_quad) {
             try self.submitFitq2QuadShared(rk, .{ dsa.wq.fitq2, dsa.wk.fitq2, dsa.wv.fitq2, dsa.idx_wk.fitq2 }, .{ rk.scratch.dsa_q.va, rk.scratch.dsa_k.va, rk.scratch.dsa_v.va, rk.scratch.dsa_idx_k.va }, m_tokens, x_in_va, x_prequantized);
@@ -4794,15 +4814,9 @@ pub const Runner = struct {
                                 try self.submitKernelOpts(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr, attn_norm_opts);
                             }
 
-                            const gdp_quad_m_ok = struct {
-                                fn ok(fm: types.FitqMat, m: u32) bool {
-                                    if (m <= 4) return true;
-                                    return m <= 16 and fm.desc.r_total <= 32768 and (fm.desc.r_total % 32) == 0 and fm.desc.k_cols >= 512;
-                                }
-                            }.ok;
                             const can_gdp_quad = g.wq == .fitq2 and g.wk == .fitq2 and g.wv == .fitq2 and g.wo_gate == .fitq2 and
-                                gdp_quad_m_ok(g.wq.fitq2, m_tokens) and gdp_quad_m_ok(g.wk.fitq2, m_tokens) and
-                                gdp_quad_m_ok(g.wv.fitq2, m_tokens) and gdp_quad_m_ok(g.wo_gate.fitq2, m_tokens) and
+                                self.canUseQuadShared(rk, g.wq.fitq2, m_tokens) and self.canUseQuadShared(rk, g.wk.fitq2, m_tokens) and
+                                self.canUseQuadShared(rk, g.wv.fitq2, m_tokens) and self.canUseQuadShared(rk, g.wo_gate.fitq2, m_tokens) and
                                 canShareMatQuant(g.wq, g.wk) and canShareMatQuant(g.wk, g.wv) and canShareMatQuant(g.wv, g.wo_gate);
                             if (can_gdp_quad) {
                                 try self.submitFitq2QuadShared(rk, .{ g.wq.fitq2, g.wk.fitq2, g.wv.fitq2, g.wo_gate.fitq2 }, .{ rk.scratch.gdp_q.va, rk.scratch.gdp_k.va, rk.scratch.gdp_v.va, rk.scratch.gdp_z.va }, m_tokens, rk.scratch.x_in.va, fuse_gdp_fq);
