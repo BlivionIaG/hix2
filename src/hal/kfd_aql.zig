@@ -3072,7 +3072,8 @@ pub const KfdAql = struct {
 
         if (need_trailing_barrier) {
             const b_slot: usize = @intCast((base_idx + out_off) & (QUEUE_PACKETS - 1));
-            writeRingBarrierSlot(barrier_ring, b_slot, signal.?.handle_va, HSA_FENCE_SCOPE_SYSTEM, HSA_FENCE_SCOPE_SYSTEM);
+            // Acquire is already handled by packet[0]; trailing barrier only needs `.system` release for the host-visible signal.
+            writeRingBarrierSlot(barrier_ring, b_slot, signal.?.handle_va, HSA_FENCE_SCOPE_NONE, HSA_FENCE_SCOPE_SYSTEM);
             out_off += 1;
         }
         std.debug.assert(out_off == total_pkts);
