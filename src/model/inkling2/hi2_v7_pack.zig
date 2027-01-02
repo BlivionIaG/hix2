@@ -1046,7 +1046,20 @@ pub fn dispatchMoeExpertsV7Grouped(
                 try device.submitKernelEx(q, k.moe_gemv_pair.?, .{ (2 * inter_size) / 64, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_gv), null, pipe_opts);
             }
         } else if (p3tri_gemv_w13_ok) {
-            try device.submitKernelEx(q, k.moe_gemv_pair_sk4_p3tri.?, .{ (2 * inter_size) / 16, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_gv), null, pipe_opts);
+            var all_plain8_w13 = true;
+            for (w13_mats) |m13| {
+                if (m13.desc_va == 0) continue;
+                if (m13.uniform_cid != abi.HIX2_HI2V7_CID_PLAIN8) {
+                    all_plain8_w13 = false;
+                    break;
+                }
+            }
+            const w13_grid_x: u32 = (2 * inter_size) / 16;
+            const w13_use_sk1 = all_plain8_w13 and k.moe_gemv_pair_sk1_p3tri != null and
+                sc.cu_count > 0 and @as(u64, w13_grid_x) * pairs >= @as(u64, sc.cu_count) * 4;
+            const w13_k = if (w13_use_sk1) k.moe_gemv_pair_sk1_p3tri.? else k.moe_gemv_pair_sk4_p3tri.?;
+            const w13_bx: u32 = if (w13_use_sk1) 32 else 128;
+            try device.submitKernelEx(q, w13_k, .{ w13_grid_x, pairs, 1 }, .{ w13_bx, 1, 1 }, 0, std.mem.asBytes(&w13_gv), null, pipe_opts);
         } else if (k.moe_gemv_pair_sk4) |k_sk4| {
             try device.submitKernelEx(q, k_sk4, .{ (2 * inter_size) / 16, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&w13_gv), null, pipe_opts);
         } else {
@@ -1203,9 +1216,17 @@ pub fn dispatchMoeExpertsV7Grouped(
             }
             break :blk true;
         };
-        const w2_kern = if (p3tri_gemv_w2_ok) k.moe_gemv_pair_unrot128_p3tri.? else k.moe_gemv_pair_unrot128.?;
-        const w2_block_x: u32 = if (k.is_metal) 512 else 1024;
-        try device.submitKernelEx(q, w2_kern, .{ hidden_size / 128, pairs, 1 }, .{ w2_block_x, 1, 1 }, 0, std.mem.asBytes(&w2_gv), null, pipe_opts);
+        const w2_grid_x: u32 = hidden_size / 128;
+        const w2_use_sk1 = p3tri_gemv_w2_ok and k.moe_gemv_pair_unrot128_p3tri_sk1 != null and
+            sc.cu_count > 0 and @as(u64, w2_grid_x) * pairs >= @as(u64, sc.cu_count) * 4;
+        const w2_kern = if (w2_use_sk1)
+            k.moe_gemv_pair_unrot128_p3tri_sk1.?
+        else if (p3tri_gemv_w2_ok)
+            k.moe_gemv_pair_unrot128_p3tri.?
+        else
+            k.moe_gemv_pair_unrot128.?;
+        const w2_block_x: u32 = if (w2_use_sk1) 256 else if (k.is_metal) 512 else 1024;
+        try device.submitKernelEx(q, w2_kern, .{ w2_grid_x, pairs, 1 }, .{ w2_block_x, 1, 1 }, 0, std.mem.asBytes(&w2_gv), null, pipe_opts);
     }
 }
 
