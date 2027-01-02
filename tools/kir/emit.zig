@@ -4,6 +4,7 @@
 const std = @import("std");
 const targets = @import("targets.zig");
 const planner = @import("planner.zig");
+const abi_emit = @import("abi_emit.zig");
 
 pub const DENSE_GEMM_PROBLEMS = [_]planner.TileProblem{
     .{ .name = "hix2_dense_gemm_128x128", .bm = 128, .bn = 128, .bk = 32, .tm = 8, .tn = 16, .nbuf = 2, .pad = 0, .swizzle = true, .b_rot = 1, .srp_override = 0, .rast_m = 8, .split_k = false },
