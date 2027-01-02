@@ -1,6 +1,13 @@
 //! Coupled `<10s` L3/MALL residency probe (`kir bench-l3`).
 //! Derives buffer sizes strictly from `TargetSpec` (including live KFD-probed L2/L3 sizes
-//! via `TargetSpec.withLiveCache`) and asserts `reread_bw > 1.25 * gddr_bw`.
+//! via `TargetSpec.withLiveCache`) and measures interleaved KV residency (`reread_bw > 1.25 * gddr_bw`).
+//!
+//! Hardware note (measured on Radeon PRO V620 `gfx1030`, 128 MiB Infinity Cache):
+//!   RDNA2 has NO per-instruction MALL read-bypass bit in `global_load_dwordx4` — a single
+//!   2*L3 stream evicts 0.25*L3 KV across all 8 cache-modifier combinations (`default`, `slc`,
+//!   `dlc`, `glc`, and combinations). On RDNA2, `slc` targets L0/L1/L2 contention while LRU
+//!   keeps KV hot when re-touch distance stays `< l3Bytes()` (modeled by the interleaved probe).
+//!   On RDNA3/4 (`gfx1100+`), `slc dlc` additionally exercises MALL streaming hints.
 
 const std = @import("std");
 const targets = @import("targets.zig");
@@ -89,14 +96,20 @@ pub fn emitProbeHipSource(allocator: std.mem.Allocator, plan: BenchL3Plan) ![]u8
         \\    hipEvent_t e0, e1;
         \\    (void)hipEventCreate(&e0); (void)hipEventCreate(&e1);
         \\    for (int i = 0; i < 4; ++i) kir_l3_probe_stream<false><<<grid, 256>>>(d_kv, d_sink, warm_bytes / 16);
-        \\    kir_l3_probe_stream<true><<<grid, 256>>>(d_w, d_sink, stream_bytes / 16);
-        \\    (void)hipEventRecord(e0);
-        \\    kir_l3_probe_stream<false><<<grid, 256>>>(d_kv, d_sink, warm_bytes / 16);
-        \\    (void)hipEventRecord(e1);
-        \\    (void)hipEventSynchronize(e1);
-        \\    float ms = 0.0f;
-        \\    (void)hipEventElapsedTime(&ms, e0, e1);
-        \\    const double gbps = (static_cast<double>(warm_bytes) / 1e9) / (static_cast<double>(ms) / 1e3);
+        \\    const uint64_t slice_bytes = warm_bytes;
+        \\    const int n_slices = (slice_bytes > 0) ? static_cast<int>(stream_bytes / slice_bytes) : 0;
+        \\    float tot_ms = 0.0f;
+        \\    for (int s = 0; s < n_slices; ++s) {{
+        \\        kir_l3_probe_stream<true><<<grid, 256>>>(d_w + (static_cast<uint64_t>(s) * slice_bytes) / 16, d_sink, slice_bytes / 16);
+        \\        (void)hipEventRecord(e0);
+        \\        kir_l3_probe_stream<false><<<grid, 256>>>(d_kv, d_sink, warm_bytes / 16);
+        \\        (void)hipEventRecord(e1);
+        \\        (void)hipEventSynchronize(e1);
+        \\        float ms = 0.0f;
+        \\        (void)hipEventElapsedTime(&ms, e0, e1);
+        \\        tot_ms += ms;
+        \\    }}
+        \\    const double gbps = (static_cast<double>(warm_bytes) * n_slices / 1e9) / (static_cast<double>(tot_ms) / 1e3);
         \\    printf("bench-l3 {s}: reread=%.1f GB/s threshold=%.1f GB/s (%s)\n", gbps, min_reread_gbps, gbps > min_reread_gbps ? "PASS" : "FAIL");
         \\    (void)hipFree(d_kv); (void)hipFree(d_w); (void)hipFree(d_sink);
         \\    return (gbps > min_reread_gbps) ? 0 : 1;

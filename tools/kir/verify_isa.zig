@@ -73,7 +73,8 @@ fn hasMallForMcpu(mcpu: []const u8) bool {
 }
 
 /// Enforces `kir check-isa` L3/MALL cache-role contracts:
-///   - `weight_stream`: requires `global_load_* ... slc` (RDNA2) / `slc dlc` (RDNA3/4) on
+///   - `weight_stream`: requires `global_load_* ... slc` (RDNA2, L0/L1/L2 streaming — note RDNA2
+///     has no per-load MALL read-bypass bit) / `slc dlc` (RDNA3/4, L2/MALL streaming) on
 ///     MALL-capable GPUs and checks `vmcnt(0) / slc_load <= max_vmcnt0_per_slc` when
 ///     `slc_load_count >= 4` to catch per-load serialization regressions.
 ///   - `kv_attn`: forbids any `slc` or `dlc` loads on KV/Q/V.
