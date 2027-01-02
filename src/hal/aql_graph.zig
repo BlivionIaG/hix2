@@ -43,6 +43,7 @@ pub const PatchContext = struct {
     ple_base_va: u64 = 0,
     ple_stride_bytes: u64 = 0,
     base_bank: u32 = 0,
+    banks_per_seq: ?[]const u32 = null,
     glp_alphas_va: u64 = 0,
     glp_masks_va: u64 = 0,
     spec_anchor_tok_per_seq: ?[]const u32 = null,
@@ -178,11 +179,14 @@ pub const PatchSlot = struct {
     kind: PatchKind,
 };
 
+pub const MAX_PATCH_BANKS: usize = 16;
+
 pub const BankVaPatch = struct {
     kernarg_off: u32,
     count: u8,
     num_banks: u8,
-    vas: [8]u64,
+    seq_idx: u8 = 0,
+    vas: [MAX_PATCH_BANKS]u64,
 };
 
 pub const FallbackOp = union(enum) {
@@ -679,12 +683,27 @@ pub const AqlGraph = struct {
         num_banks: u8,
         vas: [8]u64,
     ) hal.Error!void {
+        var wide: [MAX_PATCH_BANKS]u64 = @splat(0);
+        inline for (0..8) |i| wide[i] = vas[i];
+        return self.recordBankVaPatchSeq(field_byte_offset, count, num_banks, 0, wide);
+    }
+
+    pub fn recordBankVaPatchSeq(
+        self: *AqlGraph,
+        field_byte_offset: usize,
+        count: u8,
+        num_banks: u8,
+        seq_idx: u8,
+        vas: [MAX_PATCH_BANKS]u64,
+    ) hal.Error!void {
+        if (num_banks > MAX_PATCH_BANKS) return error.Unsupported;
         const off = @as(usize, self.last_ka_off) + field_byte_offset;
         if (off + @as(usize, count) * 8 > self.kernarg_cap) return error.OutOfMemory;
         self.bank_va_patches.append(self.allocator, .{
             .kernarg_off = @intCast(off),
             .count = count,
             .num_banks = num_banks,
+            .seq_idx = seq_idx,
             .vas = vas,
         }) catch return error.OutOfMemory;
     }
@@ -1515,11 +1534,15 @@ pub fn applyPatchesToSliceWithContext(
         }
     }
     for (bank_patches) |bp| {
-        if (bp.num_banks == 0) continue;
+        if (bp.num_banks == 0 or bp.num_banks > MAX_PATCH_BANKS) continue;
         const nb: usize = bp.num_banks;
         const cnt: usize = bp.count;
+        const base_b: usize = if (ctx.banks_per_seq) |bps|
+            (if (bp.seq_idx < bps.len) bps[bp.seq_idx] else continue)
+        else
+            ctx.base_bank;
         for (0..cnt) |ti| {
-            const bi = (@as(usize, ctx.base_bank) + ti) % nb;
+            const bi = (base_b + ti) % nb;
             std.mem.writeInt(u64, hp[bp.kernarg_off + ti * 8 ..][0..8], bp.vas[bi], .little);
         }
     }
@@ -1881,7 +1904,7 @@ test "applyPatchesToSliceWithContext handles rope_delta_i32, tok_u32, seq_len_u3
             .kernarg_off = 40,
             .count = 3,
             .num_banks = 4,
-            .vas = .{ 0x1000, 0x2000, 0x3000, 0x4000, 0, 0, 0, 0 },
+            .vas = .{ 0x1000, 0x2000, 0x3000, 0x4000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
         },
     };
     const pos = [_]u32{ 128, 255 };
@@ -3073,4 +3096,24 @@ test "AqlGraph.patchSlotVa and recordMpkStepEpilogue enforce residency gate and 
     // Offset-based patch tables remain valid against the grown arena.
     try std.testing.expectEqual(@as(?u64, ga.kernarg_buf.va + off0), ga.patchSlotVa(0, .pos_u32));
     try std.testing.expectEqual(@as(u32, @intCast(off0 + 16)), ga.bank_va_patches.items[0].kernarg_off);
+}
+
+test "AqlGraph BankVaPatch supports 9+ banks and per-seq patching without clobbering out-of-range seqs" {
+    var hp: [64]u8 = @splat(0);
+    var vas: [MAX_PATCH_BANKS]u64 = @splat(0);
+    for (0..9) |i| vas[i] = 0x1000 + @as(u64, i) * 0x100;
+    const patches = [_]BankVaPatch{
+        .{ .kernarg_off = 0, .count = 2, .num_banks = 9, .seq_idx = 0, .vas = vas },
+        .{ .kernarg_off = 16, .count = 1, .num_banks = 9, .seq_idx = 1, .vas = vas },
+    };
+    const banks = [_]u32{ 8, 3 };
+    applyPatchesToSliceWithContext(&hp, &.{}, &patches, .{ .banks_per_seq = &banks });
+    try std.testing.expectEqual(@as(u64, 0x1800), std.mem.readInt(u64, hp[0..8], .little));
+    try std.testing.expectEqual(@as(u64, 0x1000), std.mem.readInt(u64, hp[8..16], .little));
+    try std.testing.expectEqual(@as(u64, 0x1300), std.mem.readInt(u64, hp[16..24], .little));
+
+    // When banks_per_seq is empty slice (no bank override), existing bank VAs are preserved untouched.
+    applyPatchesToSliceWithContext(&hp, &.{}, &patches, .{ .banks_per_seq = &.{} });
+    try std.testing.expectEqual(@as(u64, 0x1800), std.mem.readInt(u64, hp[0..8], .little));
+    try std.testing.expectEqual(@as(u64, 0x1300), std.mem.readInt(u64, hp[16..24], .little));
 }
