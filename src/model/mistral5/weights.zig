@@ -1508,9 +1508,9 @@ fn findM5Rec(idx: fitq2.Index, lp_src: []const u8, lp_blk: []const u8, rel_a: []
 }
 
 const FusedConv1dSlices = struct {
-    q: []f32,
-    k: []f32,
-    v: []f32,
+    q: []const f32,
+    k: []const f32,
+    v: []const f32,
 };
 
 fn sliceFusedConv1d(
@@ -1536,9 +1536,9 @@ fn sliceFusedConv1d(
     const v_off = (q_rows + k_rows + h_off * nhh * dv) * conv_k;
     const v_len = (h_loc * nhh * dv) * conv_k;
     return .{
-        .q = @constCast(vals[q_off..][0..q_len]),
-        .k = @constCast(vals[k_off..][0..k_len]),
-        .v = @constCast(vals[v_off..][0..v_len]),
+        .q = vals[q_off..][0..q_len],
+        .k = vals[k_off..][0..k_len],
+        .v = vals[v_off..][0..v_len],
     };
 }
 
