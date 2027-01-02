@@ -113,11 +113,15 @@ __device__ __forceinline__ void ds41_verify_tile(const Hix2FitqGemvA8Args& args)
             ds41_uniform_cptr<uint32_t>(reinterpret_cast<uint64_t>(scales + start));
         const uint32_t __attribute__((address_space(4)))* sm_p =
             ds41_uniform_cptr<uint32_t>(reinterpret_cast<uint64_t>(sums + start));
+        constexpr float kShiftC = Fitq2CodeMeta<CodeId>::kShiftC;
         #pragma unroll
         for (uint32_t i = 0; i < blocks; ++i) {
-            if (i < count)
-                acc.add(i, fitq2_blk_contrib<CodeId>(dots[wave][i][lane], unit,
-                                                __uint_as_float(sc_p[i]), static_cast<int32_t>(sm_p[i])));
+            if (i < count) {
+                const float blk_scale = unit * __uint_as_float(hix2_readfirst_u32(sc_p[i]));
+                const float blk_bias = kShiftC * static_cast<float>(static_cast<int32_t>(hix2_readfirst_u32(sm_p[i])));
+                const float corr = static_cast<float>(dots[wave][i][lane]) + blk_bias;
+                acc.add(i, corr * blk_scale);
+            }
         }
     }
     if (row >= args.m_tokens) return;
@@ -194,12 +198,12 @@ __device__ __forceinline__ void ds41_groups_lo_code(
         const uint32_t rows = entries;
         const uint32_t op = hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(group->out_pid)[0]);
         const uint32_t xr = args.x_is_pid ? op : hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(group->xrow)[0]);
-        const uint32_t r0 = xr & 255u;
-        const uint32_t r1 = (rows > 1u) ? ((xr >> 8u) & 255u) : r0;
-        const uint32_t r2 = (rows > 2u) ? ((xr >> 16u) & 255u) : r0;
-        const uint32_t r3 = (rows > 3u) ? ((xr >> 24u) & 255u) : r0;
         const uint32_t first = ((xr >> (8u * wave)) & 255u) * nk;
         const uint32_t u_tiles = hix2_readfirst_u32(tiles);
+        auto load_act = [&](uint32_t m_idx, uint32_t tile) __attribute__((always_inline)) -> uint4 {
+            const uint32_t rid = (xr >> (8u * m_idx)) & 255u;
+            return *ds41_uniform_cptr<uint4>(x_base_va + static_cast<uint64_t>(rid * u_tiles + tile) * 16ull);
+        };
         Ds41VerifySum<split4> acc;
         for (uint32_t start = 0; start < nk; start += 4u) {
             const uint32_t begin = (start + wave) * 8u;
@@ -208,17 +212,28 @@ __device__ __forceinline__ void ds41_groups_lo_code(
             if (col < n && begin < end) {
                 const uint64_t stride = static_cast<uint64_t>(n >> 4u) * W_val;
                 G_CPTR(uint32_t) ptr = weights + begin * stride + (col >> 4u) * W_val;
-                const uint4 __attribute__((address_space(4)))* xp0 = ds41_uniform_cptr<uint4>(x_base_va + static_cast<uint64_t>(r0 * u_tiles + begin) * 16ull);
-                const uint4 __attribute__((address_space(4)))* xp1 = ds41_uniform_cptr<uint4>(x_base_va + static_cast<uint64_t>(r1 * u_tiles + begin) * 16ull);
-                const uint4 __attribute__((address_space(4)))* xp2 = ds41_uniform_cptr<uint4>(x_base_va + static_cast<uint64_t>(r2 * u_tiles + begin) * 16ull);
-                const uint4 __attribute__((address_space(4)))* xp3 = ds41_uniform_cptr<uint4>(x_base_va + static_cast<uint64_t>(r3 * u_tiles + begin) * 16ull);
                 Fitq2LoWords next = load_words(ptr);
                 const uint32_t cnt = end - begin;
-                if (rows <= 2u) {
+                if (rows == 1u) {
+                    // Dedicated NE=1 bucket: single scalar-broadcast load and dot.
                     #pragma unroll 1
                     for (uint32_t off = 0; off < cnt; ++off) {
-                        const uint4 x0 = xp0[off];
-                        const uint4 x1 = xp1[off];
+                        const uint4 x0 = load_act(0u, begin + off);
+                        const Fitq2LoWords current = next;
+                        if (off + 1u < cnt) {
+                            ptr += stride;
+                            next = load_words(ptr);
+                        }
+                        uint32_t q[4];
+                        decode_words(current, q);
+                        sum[0] += fitq_dot16_u4(q, x0);
+                    }
+                } else if (rows == 2u) {
+                    // Dedicated NE=2 bucket: 2 rows share each decoded weight tile.
+                    #pragma unroll 1
+                    for (uint32_t off = 0; off < cnt; ++off) {
+                        const uint4 x0 = load_act(0u, begin + off);
+                        const uint4 x1 = load_act(1u, begin + off);
                         const Fitq2LoWords current = next;
                         if (off + 1u < cnt) {
                             ptr += stride;
@@ -232,10 +247,8 @@ __device__ __forceinline__ void ds41_groups_lo_code(
                 } else {
                     #pragma unroll 1
                     for (uint32_t off = 0; off < cnt; ++off) {
-                        const uint4 x0 = xp0[off];
-                        const uint4 x1 = xp1[off];
-                        const uint4 x2 = xp2[off];
-                        const uint4 x3 = xp3[off];
+                        const uint4 x0 = load_act(0u, begin + off);
+                        const uint4 x1 = load_act(1u, begin + off);
                         const Fitq2LoWords current = next;
                         if (off + 1u < cnt) {
                             ptr += stride;
@@ -245,15 +258,19 @@ __device__ __forceinline__ void ds41_groups_lo_code(
                         decode_words(current, q);
                         sum[0] += fitq_dot16_u4(q, x0);
                         sum[1] += fitq_dot16_u4(q, x1);
-                        sum[2] += fitq_dot16_u4(q, x2);
-                        sum[3] += fitq_dot16_u4(q, x3);
+                        __builtin_amdgcn_sched_barrier(0);
+                        sum[2] += fitq_dot16_u4(q, load_act(2u, begin + off));
+                        if (rows > 3u) sum[3] += fitq_dot16_u4(q, load_act(3u, begin + off));
                     }
                 }
             }
             kir_lds_barrier();
-            #pragma unroll
-            for (uint32_t m = 0; m < 4u; ++m)
-                dots[m][wave][lane] = sum[m];
+            dots[0][wave][lane] = sum[0];
+            if (rows > 1u) dots[1][wave][lane] = sum[1];
+            if (rows > 2u) {
+                dots[2][wave][lane] = sum[2];
+                if (rows > 3u) dots[3][wave][lane] = sum[3];
+            }
             kir_lds_barrier();
             if (wave < rows) {
                 const uint32_t __attribute__((address_space(4)))* sc_p =
@@ -263,8 +280,10 @@ __device__ __forceinline__ void ds41_groups_lo_code(
                 #pragma unroll
                 for (uint32_t i = 0; i < 4u; ++i) {
                     if (start + i < nk) {
-                        acc.add(i, fitq2_blk_contrib<id>(dots[wave][i][lane], unit,
-                            __uint_as_float(sc_p[i]), static_cast<int32_t>(sm_p[i]), shift_c));
+                        const float blk_scale = unit * __uint_as_float(hix2_readfirst_u32(sc_p[i]));
+                        const float blk_bias = shift_c * static_cast<float>(static_cast<int32_t>(hix2_readfirst_u32(sm_p[i])));
+                        const float corr = static_cast<float>(dots[wave][i][lane]) + blk_bias;
+                        acc.add(i, corr * blk_scale);
                     }
                 }
             }
@@ -281,14 +300,10 @@ __device__ __forceinline__ void ds41_groups_lo_code(
         const uint32_t xr1 = args.x_is_pid ? op1 : hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(group->xrow)[1]);
         const uint32_t rows1 = entries - 4u;
         const uint32_t u_tiles = hix2_readfirst_u32(tiles);
-        const uint32_t r0 = xr0 & 255u;
-        const uint32_t r1 = (xr0 >> 8u) & 255u;
-        const uint32_t r2 = (xr0 >> 16u) & 255u;
-        const uint32_t r3 = (xr0 >> 24u) & 255u;
-        const uint32_t r4 = xr1 & 255u;
-        const uint32_t r5 = (rows1 > 1u) ? ((xr1 >> 8u) & 255u) : r0;
-        const uint32_t r6 = (rows1 > 2u) ? ((xr1 >> 16u) & 255u) : r0;
-        const uint32_t r7 = (rows1 > 3u) ? ((xr1 >> 24u) & 255u) : r0;
+        auto load_act = [&](uint32_t packed_xr, uint32_t m_idx, uint32_t tile) __attribute__((always_inline)) -> uint4 {
+            const uint32_t rid = (packed_xr >> (8u * m_idx)) & 255u;
+            return *ds41_uniform_cptr<uint4>(x_base_va + static_cast<uint64_t>(rid * u_tiles + tile) * 16ull);
+        };
         Ds41VerifySum<split4> acc0;
         Ds41VerifySum<split4> acc1;
         for (uint32_t start = 0; start < nk; start += 4u) {
@@ -299,41 +314,26 @@ __device__ __forceinline__ void ds41_groups_lo_code(
             if (col < n && begin < end) {
                 const uint64_t stride = static_cast<uint64_t>(n >> 4u) * W_val;
                 G_CPTR(uint32_t) ptr = weights + begin * stride + (col >> 4u) * W_val;
-                const uint4 __attribute__((address_space(4)))* xp0 = ds41_uniform_cptr<uint4>(x_base_va + static_cast<uint64_t>(r0 * u_tiles + begin) * 16ull);
-                const uint4 __attribute__((address_space(4)))* xp1 = ds41_uniform_cptr<uint4>(x_base_va + static_cast<uint64_t>(r1 * u_tiles + begin) * 16ull);
-                const uint4 __attribute__((address_space(4)))* xp2 = ds41_uniform_cptr<uint4>(x_base_va + static_cast<uint64_t>(r2 * u_tiles + begin) * 16ull);
-                const uint4 __attribute__((address_space(4)))* xp3 = ds41_uniform_cptr<uint4>(x_base_va + static_cast<uint64_t>(r3 * u_tiles + begin) * 16ull);
-                const uint4 __attribute__((address_space(4)))* xp4 = ds41_uniform_cptr<uint4>(x_base_va + static_cast<uint64_t>(r4 * u_tiles + begin) * 16ull);
-                const uint4 __attribute__((address_space(4)))* xp5 = ds41_uniform_cptr<uint4>(x_base_va + static_cast<uint64_t>(r5 * u_tiles + begin) * 16ull);
-                const uint4 __attribute__((address_space(4)))* xp6 = ds41_uniform_cptr<uint4>(x_base_va + static_cast<uint64_t>(r6 * u_tiles + begin) * 16ull);
-                const uint4 __attribute__((address_space(4)))* xp7 = ds41_uniform_cptr<uint4>(x_base_va + static_cast<uint64_t>(r7 * u_tiles + begin) * 16ull);
                 Fitq2LoWords next = load_words(ptr);
                 const uint32_t cnt = end - begin;
                 #pragma unroll 1
                 for (uint32_t off = 0; off < cnt; ++off) {
-                    const uint4 x0 = xp0[off];
-                    const uint4 x1 = xp1[off];
+                    const uint32_t tile = begin + off;
                     const Fitq2LoWords current = next;
                     if (off + 1u < cnt) { ptr += stride; next = load_words(ptr); }
                     uint32_t q[4];
                     decode_words(current, q);
-                    sum0[0] += fitq_dot16_u4(q, x0);
-                    sum0[1] += fitq_dot16_u4(q, x1);
+                    sum0[0] += fitq_dot16_u4(q, load_act(xr0, 0u, tile));
+                    sum0[1] += fitq_dot16_u4(q, load_act(xr0, 1u, tile));
                     __builtin_amdgcn_sched_barrier(0);
-                    const uint4 x2 = xp2[off];
-                    const uint4 x3 = xp3[off];
-                    sum0[2] += fitq_dot16_u4(q, x2);
-                    sum0[3] += fitq_dot16_u4(q, x3);
+                    sum0[2] += fitq_dot16_u4(q, load_act(xr0, 2u, tile));
+                    sum0[3] += fitq_dot16_u4(q, load_act(xr0, 3u, tile));
                     __builtin_amdgcn_sched_barrier(0);
-                    const uint4 x4 = xp4[off];
-                    const uint4 x5 = xp5[off];
-                    sum1[0] += fitq_dot16_u4(q, x4);
-                    sum1[1] += fitq_dot16_u4(q, x5);
+                    sum1[0] += fitq_dot16_u4(q, load_act(xr1, 0u, tile));
+                    if (rows1 > 1u) sum1[1] += fitq_dot16_u4(q, load_act(xr1, 1u, tile));
                     __builtin_amdgcn_sched_barrier(0);
-                    const uint4 x6 = xp6[off];
-                    const uint4 x7 = xp7[off];
-                    sum1[2] += fitq_dot16_u4(q, x6);
-                    sum1[3] += fitq_dot16_u4(q, x7);
+                    if (rows1 > 2u) sum1[2] += fitq_dot16_u4(q, load_act(xr1, 2u, tile));
+                    if (rows1 > 3u) sum1[3] += fitq_dot16_u4(q, load_act(xr1, 3u, tile));
                 }
             }
             kir_lds_barrier();
@@ -351,8 +351,10 @@ __device__ __forceinline__ void ds41_groups_lo_code(
             #pragma unroll
             for (uint32_t i = 0; i < 4u; ++i) {
                 if (start + i < nk) {
-                    acc0.add(i, fitq2_blk_contrib<id>(dots[wave][i][lane], unit,
-                        __uint_as_float(sc0_p[i]), static_cast<int32_t>(sm0_p[i]), shift_c));
+                    const float blk_scale = unit * __uint_as_float(hix2_readfirst_u32(sc0_p[i]));
+                    const float blk_bias = shift_c * static_cast<float>(static_cast<int32_t>(hix2_readfirst_u32(sm0_p[i])));
+                    const float corr = static_cast<float>(dots[wave][i][lane]) + blk_bias;
+                    acc0.add(i, corr * blk_scale);
                 }
             }
             if (wave < rows1) {
@@ -364,8 +366,10 @@ __device__ __forceinline__ void ds41_groups_lo_code(
                 #pragma unroll
                 for (uint32_t i = 0; i < 4u; ++i) {
                     if (start + i < nk) {
-                        acc1.add(i, fitq2_blk_contrib<id>(dots[4u + wave][i][lane], unit,
-                            __uint_as_float(sc1_p[i]), static_cast<int32_t>(sm1_p[i]), shift_c));
+                        const float blk_scale = unit * __uint_as_float(hix2_readfirst_u32(sc1_p[i]));
+                        const float blk_bias = shift_c * static_cast<float>(static_cast<int32_t>(hix2_readfirst_u32(sm1_p[i])));
+                        const float corr = static_cast<float>(dots[4u + wave][i][lane]) + blk_bias;
+                        acc1.add(i, corr * blk_scale);
                     }
                 }
             }

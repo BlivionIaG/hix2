@@ -35,6 +35,7 @@ const engram_mod = @import("engram.zig");
 const fitq2_projection = @import("fitq2_projection.zig");
 const fitq2_twopass = @import("../fitq2_twopass.zig");
 const fitq2_experts = @import("fitq2_experts.zig");
+const indexer_stripe = @import("indexer_stripe.zig");
 const d7_chain = @import("d7_chain.zig");
 const d7_mod = @import("d7.zig");
 pub const megakernel = @import("megakernel.zig");
@@ -743,6 +744,40 @@ pub const KvState = struct {
         const clamped_pos: u128 = @min(seq_pos, self.max_seq_len);
         const used: u64 = @intCast((clamped_pos * @as(u128, cap)) / @as(u128, self.max_seq_len));
         return .{ .used = used, .cap = cap };
+    }
+
+    /// Computes exact per-rank VRAM reclaimed if DSA indexer keys are striped
+    /// across TP ranks by `pos % tp` instead of replicated, derived purely
+    /// from live owner capacities and index geometry (zero hardcoded constants).
+    /// GPU kernel striping of `indexer_quant_i8`/`indexer_score_i8` + all-gather
+    /// merge is gated separately before reducing allocated `index_k*` buffers.
+    pub fn planIndexerStriping(self: *const KvState, per_slot_expert_bytes: usize) indexer_stripe.StripedIndexPlan {
+        if (self.n_ranks == 0 or self.n_owners == 0) return .{};
+        const r0 = &self.ranks[0];
+        var caps: [16]usize = @splat(0);
+        for (0..self.n_owners) |oi| caps[oi] = r0.owner_caps[oi];
+        const has_full_fp16 = r0.index_scratch_rows == 0 and r0.index_k_vas[0] != 0;
+        const has_i8 = r0.index_k_i8_vas[0] != 0;
+        const scale_bytes: usize = if (self.is_metal) 2 else 4;
+        return indexer_stripe.planStripedIndexerVram(
+            caps[0..self.n_owners],
+            self.idx_stride_elems,
+            has_full_fp16,
+            has_i8,
+            scale_bytes,
+            @intCast(self.n_ranks),
+            per_slot_expert_bytes,
+        );
+    }
+
+    /// Lossless k-way merge of per-rank `(score desc, pos asc)` top-K lists
+    /// under `pos % tp` DSA indexer striping.
+    pub fn mergeStripedTopK(
+        rank_lists: []const []const indexer_stripe.Candidate,
+        k: usize,
+        out_positions: []u32,
+    ) usize {
+        return indexer_stripe.mergeStripedTopK(rank_lists, k, out_positions);
     }
 
     pub fn estimateBytes(mc: *const model_config.ModelConfig, rcfg: RunnerConfig) usize {
@@ -1882,6 +1917,8 @@ pub const RankState = struct {
     fitq2_decode_stage: ?fitq2_experts.DecodeStage = null,
     fitq2_bytes: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     fitq2_stage_overlap: ?fitq2_experts.DecodeStageOverlap = null,
+    fitq2_loan_guard: ?*fitq2_experts.LoanCacheGuard = null,
+    fitq2_loan_step: u32 = 0,
     /// FITQ2 dense projections (`Ds41Mat.fitq2`): kernels plus activation scratch for the widest K.
     dense_fitq2: ?struct {
         kernels: fitq_loader_common.Fitq2Kernels,
@@ -4040,6 +4077,7 @@ pub const Runner = struct {
         self.allocator.free(self.host_rids);
         for (self.ranks) |*rk| {
             rk.fitq2_bytes.deinit(self.allocator);
+            if (rk.fitq2_loan_guard) |lg| lg.deinit(self.allocator);
             if (rk.fitq2_stage_overlap) |stage| stage.deinit(self.allocator, self.device, rk.dev_idx);
             if (rk.host_uniq_eids.len > 0) self.allocator.free(rk.host_uniq_eids);
             if (rk.host_wave_wts.len > 0) self.allocator.free(rk.host_wave_wts);
@@ -5774,12 +5812,40 @@ pub const Runner = struct {
             if (rk.fitq2_decode_stage) |stage| {
                 const pager = rk.w.fitq2_pager.?;
                 if (pager.idlePrefillBank()) |loan| {
+                    if (li == 0) rk.fitq2_loan_step +%= 1;
+                    var eff_min_uses: u8 = self.fitq2_stage_min_uses;
+                    if (self.fitq2_adaptive_loan and eff_min_uses > 0 and bank.cold_pages_va != 0 and bank.host_experts > 0 and
+                        rk.w.layers.len <= fitq2_experts.LoanCacheGuard.MAX_LAYERS and
+                        bank.n_experts_local <= fitq2_experts.LoanCacheGuard.MAX_EXPERTS)
+                    {
+                        if (rk.fitq2_loan_guard == null) {
+                            rk.fitq2_loan_guard = try fitq2_experts.LoanCacheGuard.init(self.allocator, .{
+                                .num_layers = rk.w.layers.len,
+                                .experts_per_rank = bank.n_experts_local,
+                                .dynamic_slots_per_layer = @min(@as(usize, loan.slots), fitq2_experts.LoanCacheGuard.MAX_DYNAMIC_SLOTS),
+                                .expert_page_bytes = @max(loan.slot_bytes, 1),
+                                .base_min_uses = eff_min_uses,
+                                .has_cold = true,
+                            });
+                        }
+                        if (rk.fitq2_loan_guard) |lg| {
+                            var static_words: [fitq2_experts.LoanCacheGuard.MAX_EXPERTS / 64]u64 = @splat(0);
+                            const n_loc: usize = @min(@as(usize, bank.n_experts_local), bank.host_page_ids.len);
+                            for (0..n_loc) |eid| {
+                                if (pager.isExpertResidentInVram(li, bank.host_page_ids[eid])) {
+                                    static_words[eid >> 6] |= @as(u64, 1) << @intCast(eid & 63);
+                                }
+                            }
+                            lg.setStaticMask(li, &static_words);
+                            eff_min_uses = lg.observeAndGate(li, rk.fitq2_loan_step, gpu_rids[ri][0..p_us], eff_min_uses);
+                        }
+                    }
                     const preserve = self.fitq2_preserve_hot and self.ranks.len == 4 and
                         self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030") and
                         self.fitq2_adaptive_loan and !self.fitq2_frequency and bank.packed_loan != null and
                         bank.packed_loan.?.untouched(loan.slot_bytes, bank.n_experts_local);
                     const stage_opts = fitq2_experts.gateDecodeStageOptions(.{
-                        .min_uses = self.fitq2_stage_min_uses,
+                        .min_uses = eff_min_uses,
                         .mask_copy = self.fitq2_mask_copy,
                         .copy_blocks = if (self.ranks.len == 4 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030")) self.fitq2_copy_blocks else 16,
                         .pipelined_copy = self.fitq2_pipelined_copy,
@@ -18883,9 +18949,68 @@ test "scratchLoanRange exposes only span_res_va slots 1..span_cap and reclaims c
     try t.expectEqual(@as(u8, 0), kp.pages[2]);
 }
 
+test "KvState planIndexerStriping and mergeStripedTopK match TP=4 262K geometry" {
+    const t = std.testing;
+    var kv: KvState = .{
+        .n_ranks = 4,
+        .is_metal = false,
+        .arena = undefined,
+        .window_va = 0,
+        .main_kv_vas = @splat(0),
+        .index_k_vas = @splat(0),
+        .partial_kv_vas = @splat(0),
+        .partial_gate_vas = @splat(0),
+        .window_backup_va = 0,
+        .verify_comp_kv_va = 0,
+        .verify_comp_gate_va = 0,
+        .owner_ratios = @splat(1),
+        .n_owners = 4,
+        .n_layers = 40,
+        .kv_stride_elems = 576,
+        .idx_stride_elems = 128,
+        .max_seq_len = 262_144,
+        .window_cap = 128,
+        .max_verify_tokens = 16,
+    };
+    kv.ranks[0] = .{
+        .arena = undefined,
+        .window_va = 0,
+        .main_kv_vas = @splat(0),
+        .index_k_vas = @splat(0x1000),
+        .index_k_i8_vas = @splat(0x2000),
+        .index_scratch_rows = 0,
+        .partial_kv_vas = @splat(0),
+        .partial_gate_vas = @splat(0),
+        .window_backup_va = 0,
+        .verify_comp_kv_va = 0,
+        .verify_comp_gate_va = 0,
+        .owner_ratios = .{ 1, 1, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 },
+        .owner_caps = .{ 262_152, 262_152, 131_080, 131_080, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    const full_plan = kv.planIndexerStriping(8 * 1024 * 1024);
+    try t.expectEqual(full_plan.striped_bytes_per_rank * 4, full_plan.duplicated_bytes_per_rank);
+    try t.expectEqual(full_plan.striped_bytes_per_rank * 3, full_plan.reclaimed_bytes_per_rank);
+    try t.expect(full_plan.extra_static_expert_slots > 0);
+
+    // Scratch-mode index_k_vas only reclaims i8 + f32 scale rows.
+    kv.ranks[0].index_scratch_rows = 2056;
+    const scratch_plan = kv.planIndexerStriping(8 * 1024 * 1024);
+    try t.expect(scratch_plan.reclaimed_bytes_per_rank > 0);
+    try t.expect(scratch_plan.reclaimed_bytes_per_rank < full_plan.reclaimed_bytes_per_rank);
+
+    // Exact (score desc, pos asc) tie-breaking across TP=4 shards.
+    const r0 = [_]indexer_stripe.Candidate{ .{ .score = 2.0, .pos = 4 }, .{ .score = 1.0, .pos = 0 } };
+    const r1 = [_]indexer_stripe.Candidate{.{ .score = 2.0, .pos = 1 }};
+    const r2 = [_]indexer_stripe.Candidate{.{ .score = 3.0, .pos = 6 }};
+    const r3 = [_]indexer_stripe.Candidate{.{ .score = 2.0, .pos = 3 }};
+    const lists = [_][]const indexer_stripe.Candidate{ &r0, &r1, &r2, &r3 };
+    var out: [4]u32 = undefined;
+    try t.expectEqual(@as(usize, 4), KvState.mergeStripedTopK(&lists, 4, &out));
+    try t.expectEqualSlices(u32, &.{ 6, 1, 3, 4 }, &out);
+}
+
 test "computeRankSkewSummary identifies straggling MoE rank and ar2 wait spread" {
     const t = std.testing;
-    _ = @import("indexer_stripe.zig");
 
     var ranks: [4][PROF_BUCKET_COUNT]f64 = @splat(@splat(0.0));
     // Rank 0: fast MoE (1.0ms), waits longest at ar2 (5.2ms).
