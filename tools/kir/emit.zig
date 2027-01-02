@@ -495,6 +495,26 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    return useSlcForMatrix(spec, m_tokens, tile_bm, n_rows, k_cols, weight_bpw_x16, has_cross_cta_reuse);
         \\}
         \\
+        \\/// Batch-aware model SLC policy for single-wave multi-token decode/verify (`m_tokens <= tile_bm`)
+        \\/// on GPUs with L3/MALL. Prevents multi-hundred-MiB/tok dense weight streams from evicting hot
+        \\/// sparse KV/state working sets out of L3 while preserving cached L2/L3 reuse on larger prefill.
+        \\pub fn useSlcForMatrixInModelBatch(
+        \\    spec: ArchSpec,
+        \\    m_tokens: u32,
+        \\    tile_bm: u32,
+        \\    n_rows: u32,
+        \\    k_cols: u32,
+        \\    weight_bpw_x16: u32,
+        \\    has_cross_cta_reuse: bool,
+        \\    model_total_bytes: u64,
+        \\) bool {
+        \\    if (spec.hasMall() and m_tokens <= tile_bm and !has_cross_cta_reuse and model_total_bytes > spec.l3Bytes()) {
+        \\        const w_bytes = packedMatrixBytes(n_rows, k_cols, weight_bpw_x16);
+        \\        return w_bytes > (spec.l1Bytes() / 2);
+        \\    }
+        \\    return useSlcForMatrixInModel(spec, m_tokens, tile_bm, n_rows, k_cols, weight_bpw_x16, has_cross_cta_reuse, model_total_bytes);
+        \\}
+        \\
         \\/// Select the two-pass int8 prefill GEMM M-tile height (`32` vs `64`) dynamically from
         \\/// actual `m_tokens` / `m_e`, `n_rows` (with `tile_bn = 128`), and live CU count.
         \\/// Chooses `BM32` whenever `m_tokens <= 32` (avoiding wasted M-lanes) or when halving M-tiles
@@ -533,6 +553,33 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\        return pool_bytes > cap;
         \\    }
         \\    return single_bytes > spec.llcThresholdBytes();
+        \\}
+        \\
+        \\/// Batch-aware MoE SLC policy for decode/verify/concurrent batches (`m_tokens <= tile_bm`) on
+        \\/// GPUs with L3/MALL. Checks aggregate expert-pool bytes against `l3Bytes()` so `2-4 MiB` experts
+        \\/// across 40-61 layers stream with `SLC=1` instead of thrashing L3 during `m=2..8` verify/c=4.
+        \\/// Falls back to `useSlcForMoe` for non-MALL GPUs and large-M prefill (`m_tokens > tile_bm`).
+        \\pub fn useSlcForMoeInBatch(
+        \\    spec: ArchSpec,
+        \\    m_tokens: u32,
+        \\    tile_bm: u32,
+        \\    n_experts: u32,
+        \\    expert_rows: u32,
+        \\    expert_cols: u32,
+        \\    weight_bpw_x16: u32,
+        \\) bool {
+        \\    if (spec.hasMall() and m_tokens <= tile_bm) {
+        \\        const single_bytes = packedMatrixBytes(expert_rows, expert_cols, weight_bpw_x16);
+        \\        const pool_bytes = single_bytes * @as(u64, @max(@as(u32, 1), n_experts));
+        \\        return pool_bytes > spec.l3Bytes();
+        \\    }
+        \\    return useSlcForMoe(spec, m_tokens, n_experts, expert_rows, expert_cols, weight_bpw_x16);
+        \\}
+        \\
+        \\/// Pack `Hix2FitqGemvA8Args.use_slc` / `Hix2FitqGemvA8GroupedArgs.use_slc` for FITQ2 multi-token
+        \\/// (`m4`/`m8`) and grouped kernels, which gate non-temporal streaming loads on bit 1 (`use_slc & 2u`).
+        \\pub fn fitq2MultiUseSlcFlag(spec: ArchSpec, slc: bool) u32 {
+        \\    return if (slc and spec.hasMall()) 3 else 0;
         \\}
         \\
         \\/// Pack `Hix2V5GemvA8Args.use_slc` / `Hix2V5GemvA8GroupedArgs.use_slc` flag bits.
@@ -868,6 +915,43 @@ pub fn emitArchSpecZig(allocator: std.mem.Allocator) ![]u8 {
         \\    try std.testing.expectEqual(@as(u32, 0), v5GemmOutF32FlagsWithXStride(false, false, 0));
         \\    try std.testing.expectEqual(@as(u32, 40 << 8), v5GemmOutF32FlagsWithXStride(false, false, 640));
         \\    try std.testing.expectEqual(@as(u32, (@as(u32, 1) << 31) | (40 << 8) | 1), v5GemmOutF32FlagsWithXStride(true, true, 640));
+        \\}
+        \\
+        \\test "batch-aware MALL SLC policies stream m=1..8 in >>L3 models and keep prefill/non-MALL cached" {
+        \\    const g1 = specFor(.gfx1011);
+        \\    const v620 = specFor(.gfx1030);
+        \\    const xtx = specFor(.gfx1100);
+        \\    const gib2: u64 = 2 * 1024 * 1024 * 1024;
+        \\    const mib64: u64 = 64 * 1024 * 1024;
+        \\
+        \\    // MoE: 2-4 MiB experts x 128 >> 128 MiB L3 stream at m=1,4,8 on MALL GPUs, stay cached at m=64.
+        \\    for ([_]u32{ 1, 4, 8 }) |m| {
+        \\        try std.testing.expect(useSlcForMoeInBatch(v620, m, 8, 128, 4096, 1536, 42));
+        \\        try std.testing.expect(useSlcForMoeInBatch(xtx, m, 8, 128, 4096, 1536, 42));
+        \\    }
+        \\    try std.testing.expect(!useSlcForMoeInBatch(v620, 64, 8, 128, 4096, 1536, 42));
+        \\    try std.testing.expect(!useSlcForMoeInBatch(xtx, 64, 8, 128, 4096, 1536, 42));
+        \\    // Non-MALL (gfx1011): m=1 streams > L2, m=4/8/64 preserve legacy single-expert LLC check.
+        \\    try std.testing.expect(useSlcForMoeInBatch(g1, 1, 8, 128, 4096, 1536, 42));
+        \\    try std.testing.expect(!useSlcForMoeInBatch(g1, 4, 8, 128, 4096, 1536, 42));
+        \\    try std.testing.expect(!useSlcForMoeInBatch(g1, 8, 8, 128, 4096, 1536, 42));
+        \\    try std.testing.expect(!useSlcForMoeInBatch(g1, 64, 8, 128, 4096, 1536, 42));
+        \\
+        \\    // Dense model-aware batch: m=1,4,8 stream in >>L3 models on MALL GPUs; m=64 and <=L3 stay cached.
+        \\    for ([_]u32{ 1, 4, 8 }) |m| {
+        \\        try std.testing.expect(useSlcForMatrixInModelBatch(v620, m, 8, 1536, 5120, 48, false, gib2));
+        \\        try std.testing.expect(useSlcForMatrixInModelBatch(xtx, m, 8, 1536, 5120, 48, false, gib2));
+        \\        try std.testing.expect(!useSlcForMatrixInModelBatch(v620, m, 8, 1536, 5120, 48, false, mib64));
+        \\    }
+        \\    try std.testing.expect(!useSlcForMatrixInModelBatch(v620, 64, 8, 1536, 5120, 48, false, gib2));
+        \\    try std.testing.expect(!useSlcForMatrixInModelBatch(v620, 4, 8, 1, 5120, 256, false, gib2));
+        \\    try std.testing.expect(!useSlcForMatrixInModelBatch(g1, 4, 8, 1536, 5120, 48, false, gib2));
+        \\
+        \\    // Multi-token/grouped FITQ2 bit-1 flag helper.
+        \\    try std.testing.expectEqual(@as(u32, 3), fitq2MultiUseSlcFlag(v620, true));
+        \\    try std.testing.expectEqual(@as(u32, 3), fitq2MultiUseSlcFlag(xtx, true));
+        \\    try std.testing.expectEqual(@as(u32, 0), fitq2MultiUseSlcFlag(g1, true));
+        \\    try std.testing.expectEqual(@as(u32, 0), fitq2MultiUseSlcFlag(v620, false));
         \\}
         \\
     );
