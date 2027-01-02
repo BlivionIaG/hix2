@@ -2265,13 +2265,19 @@ pub const Runner = struct {
             rk.k.fitq2.forCodeM8Sk8U4(fd.code)
         else
             null;
-        const plain8_r8_sk8_multi_kern: ?hal.KernelDesc = if (!is_metal and m_tokens >= 2 and m_tokens <= 8 and
-            fd.code == abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and
-            (fd.k_cols & 15) == 0 and (fd.r_total & 15) == 0)
-            (if (m_tokens <= 4) fk.gemv_a8_r8_sk8_m4 else fk.gemv_a8_r8_sk8_m8)
+        const m16_sk8_u4_kern: ?hal.KernelDesc = if (!is_metal and m_tokens >= 9 and m_tokens <= 16 and
+            fd.code >= abi.HIX2_FITQ_CODE_FQ2 and fd.code <= abi.HIX2_FITQ_CODE_FQ6 and
+            fd.k_cols >= 512 and (fd.r_total % 32) == 0 and fd.r_total <= 32768)
+            rk.k.fitq2.forCodeM16Sk8U4(fd.code)
         else
             null;
-        const use_multi_sk8_u4 = (m4_sk8_u4_kern != null) or (m8_sk8_u4_kern != null);
+        const plain8_r8_sk8_multi_kern: ?hal.KernelDesc = if (!is_metal and m_tokens >= 2 and m_tokens <= 16 and
+            fd.code == abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and
+            (fd.k_cols & 15) == 0 and (fd.r_total & 15) == 0)
+            (if (m_tokens <= 4) fk.gemv_a8_r8_sk8_m4 else if (m_tokens <= 8) fk.gemv_a8_r8_sk8_m8 else fk.gemv_a8_r8_sk8_m16)
+        else
+            null;
+        const use_multi_sk8_u4 = (m4_sk8_u4_kern != null) or (m8_sk8_u4_kern != null) or (m16_sk8_u4_kern != null);
         const use_plain8_r8_multi = (plain8_r8_sk8_multi_kern != null);
         const use_v2_m4_sk8 = !use_multi_sk8_u4 and !use_plain8_r8_multi and is_rdna1 and m_tokens >= 2 and m_tokens <= 4 and
             sk8_fk.has_m4_sk8 and fd.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and
@@ -2293,7 +2299,7 @@ pub const Runner = struct {
         if ((!use_v2_bm16_small_m and m_tokens <= 4) or use_v2_multi) {
             const use_sk4 = if (use_v2_multi) (use_multi_sk8_u4 or use_plain8_r8_multi or use_v2_m4_sk8 or use_v2_m4_sk4) else (fd.r_total <= 32768 and (fd.r_total % 64) == 0);
             const bpw_x16 = fitq_loader_common.fitqBpwX16(true, fd.code);
-            const eff_tile_bm: u32 = if (use_v2_multi and m_tokens > 4) 8 else 4;
+            const eff_tile_bm: u32 = if (use_v2_multi and m_tokens > 8) 16 else if (use_v2_multi and m_tokens > 4) 8 else 4;
             const slc_on = !use_multi_sk8_u4 and !use_plain8_r8_multi and !use_v2_m4_sk8 and !use_v2_m4_sk4 and spec.hasMall() and
                 arch_spec.useSlcForMatrixInModelBatch(spec, m_tokens, eff_tile_bm, fd.r_total, fd.k_cols, bpw_x16, false, rk.arena_weights.offset);
             const use_slc: u32 = if (use_v2_multi)
@@ -2332,6 +2338,8 @@ pub const Runner = struct {
                 m4k
             else if (m8_sk8_u4_kern) |m8k|
                 m8k
+            else if (m16_sk8_u4_kern) |m16k|
+                m16k
             else if (use_v2_m4_sk8)
                 sk8_fk.gemv_a8_m4_cta_sk8
             else if (use_v2_m4_sk4)
@@ -2705,7 +2713,7 @@ pub const Runner = struct {
         eps: f32,
         max_forget: f32,
     ) !bool {
-        if (self.ranks.len != 4 or self.tp_group == null or self.steer != null or m_tokens == 0 or m_tokens > 8) return false;
+        if (self.ranks.len != 4 or self.tp_group == null or self.steer != null or m_tokens == 0 or m_tokens > 16) return false;
         const blk0 = self.ranks[0].w.blocks[bi];
         const w1_mat0 = switch (blk0.ffn_kind) {
             .dense => self.ranks[0].w.blocks[bi].dense.?.w1,
@@ -2787,7 +2795,15 @@ pub const Runner = struct {
         const idx_nh = mc.dsa_n_heads;
 
         const quant_x_reuse = (rk.w.quant_mode == .hi2_v6);
-        const can_dsa_quad = m_tokens <= 4 and dsa.wq == .fitq2 and dsa.wk == .fitq2 and dsa.wv == .fitq2 and dsa.idx_wk == .fitq2 and
+        const quad_m_ok = struct {
+            fn ok(fm: types.FitqMat, m: u32) bool {
+                if (m <= 4) return true;
+                return m <= 16 and fm.desc.r_total <= 32768 and (fm.desc.r_total % 32) == 0 and fm.desc.k_cols >= 512;
+            }
+        }.ok;
+        const can_dsa_quad = dsa.wq == .fitq2 and dsa.wk == .fitq2 and dsa.wv == .fitq2 and dsa.idx_wk == .fitq2 and
+            quad_m_ok(dsa.wq.fitq2, m_tokens) and quad_m_ok(dsa.wk.fitq2, m_tokens) and
+            quad_m_ok(dsa.wv.fitq2, m_tokens) and quad_m_ok(dsa.idx_wk.fitq2, m_tokens) and
             canShareMatQuant(dsa.wq, dsa.wk) and canShareMatQuant(dsa.wk, dsa.wv) and canShareMatQuant(dsa.wv, dsa.idx_wk);
         if (can_dsa_quad) {
             try self.submitFitq2QuadShared(rk, .{ dsa.wq.fitq2, dsa.wk.fitq2, dsa.wv.fitq2, dsa.idx_wk.fitq2 }, .{ rk.scratch.dsa_q.va, rk.scratch.dsa_k.va, rk.scratch.dsa_v.va, rk.scratch.dsa_idx_k.va }, m_tokens, x_in_va, x_prequantized);
@@ -4380,7 +4396,7 @@ pub const Runner = struct {
         if (w > 1) {
             var sh_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
             for (0..w) |ri| sh_vas[ri] = shared_out_va[ri];
-            if (dual_ar and self.steer == null and w == 4 and m_tokens <= 8 and (l_lat & 127) == 0 and l_lat <= 3072) {
+            if (dual_ar and self.steer == null and w == 4 and m_tokens <= 16 and (l_lat & 127) == 0 and l_lat <= 3072) {
                 const moe0 = if (is_mtp) self.ranks[0].w.mtp.?.moe else self.ranks[0].w.blocks[block_idx].moe.?;
                 if (moe0.routed_up == .fitq2) {
                     const ru0 = moe0.routed_up.fitq2;
@@ -4778,7 +4794,15 @@ pub const Runner = struct {
                                 try self.submitKernelOpts(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr, attn_norm_opts);
                             }
 
-                            const can_gdp_quad = m_tokens <= 4 and g.wq == .fitq2 and g.wk == .fitq2 and g.wv == .fitq2 and g.wo_gate == .fitq2 and
+                            const gdp_quad_m_ok = struct {
+                                fn ok(fm: types.FitqMat, m: u32) bool {
+                                    if (m <= 4) return true;
+                                    return m <= 16 and fm.desc.r_total <= 32768 and (fm.desc.r_total % 32) == 0 and fm.desc.k_cols >= 512;
+                                }
+                            }.ok;
+                            const can_gdp_quad = g.wq == .fitq2 and g.wk == .fitq2 and g.wv == .fitq2 and g.wo_gate == .fitq2 and
+                                gdp_quad_m_ok(g.wq.fitq2, m_tokens) and gdp_quad_m_ok(g.wk.fitq2, m_tokens) and
+                                gdp_quad_m_ok(g.wv.fitq2, m_tokens) and gdp_quad_m_ok(g.wo_gate.fitq2, m_tokens) and
                                 canShareMatQuant(g.wq, g.wk) and canShareMatQuant(g.wk, g.wv) and canShareMatQuant(g.wv, g.wo_gate);
                             if (can_gdp_quad) {
                                 try self.submitFitq2QuadShared(rk, .{ g.wq.fitq2, g.wk.fitq2, g.wv.fitq2, g.wo_gate.fitq2 }, .{ rk.scratch.gdp_q.va, rk.scratch.gdp_k.va, rk.scratch.gdp_v.va, rk.scratch.gdp_z.va }, m_tokens, rk.scratch.x_in.va, fuse_gdp_fq);
