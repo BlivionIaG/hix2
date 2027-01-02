@@ -578,6 +578,60 @@ pub const PrefillWorkspace = struct {
     verify_graph_captures: u64 = 0,
     verify_eager_steps: u64 = 0,
 
+    fn alignUp64(n: usize) usize {
+        return (n + 63) & ~@as(usize, 63);
+    }
+
+    fn subVramSlice(base: ArenaMod.VramSlice, off: usize, size: usize) ArenaMod.VramSlice {
+        std.debug.assert(off + size <= base.size);
+        return .{
+            .va = base.va + off,
+            .offset = base.offset + off,
+            .size = size,
+        };
+    }
+
+    pub const PrefillAliasLayout = struct {
+        split_o_bytes: usize,
+        gu_bytes: usize,
+        expert_outs_bytes: usize,
+        moe_x_f16_bytes: usize,
+        gu_off: usize,
+        expert_outs_off: usize,
+        moe_x_f16_off: usize,
+        alias_bytes: usize,
+    };
+
+    /// `split_o_s` is strictly attention-only (consumed by `attn_l3_combine` before `o_proj`/MoE),
+    /// so it safely shares VRAM with `{gu_s, expert_outs_s, moe_x_f16_s}` (o_proj partial / MoE).
+    pub fn computePrefillAliasLayout(
+        max_chunk: usize,
+        nh: usize,
+        head_dim: usize,
+        pairs: usize,
+        inter: usize,
+        hidden: usize,
+        max_rot_cols: usize,
+    ) PrefillAliasLayout {
+        const split_o_bytes: usize = abi.HIX2_PREFILL_MAX_SPLITS * max_chunk * nh * head_dim * @sizeOf(f32);
+        const gu_bytes: usize = pairs * 2 * inter * @sizeOf(u16);
+        const expert_outs_bytes: usize = pairs * hidden * @sizeOf(u16);
+        const moe_x_f16_bytes: usize = pairs * max_rot_cols * @sizeOf(u16);
+        const expert_outs_off: usize = alignUp64(gu_bytes);
+        const moe_x_f16_off: usize = expert_outs_off + alignUp64(expert_outs_bytes);
+        const moe_tmp_bytes: usize = moe_x_f16_off + moe_x_f16_bytes;
+        return .{
+            .split_o_bytes = split_o_bytes,
+            .gu_bytes = gu_bytes,
+            .expert_outs_bytes = expert_outs_bytes,
+            .moe_x_f16_bytes = moe_x_f16_bytes,
+            .gu_off = 0,
+            .expert_outs_off = expert_outs_off,
+            .moe_x_f16_off = moe_x_f16_off,
+            .alias_bytes = @max(split_o_bytes, moe_tmp_bytes),
+        };
+    }
+
     pub fn init(device: hal.DeviceHAL, kind: hal.MemKind, max_chunk: usize, m: *const decode.MegaModel) !PrefillWorkspace {
         const H = cfg.hidden_size;
         const nh = m.num_heads;
@@ -600,6 +654,7 @@ pub const PrefillWorkspace = struct {
         else
             0;
         const verify_taps_rows: usize = if (m.tp_rank == 0) @max(max_chunk, 8) else 8;
+        const alias_layout = computePrefillAliasLayout(max_chunk, nh, D, pairs, inter, H, max_rot_cols);
         const exact_bytes: usize =
             1_048_576 * @sizeOf(u32) +
             max_chunk * @sizeOf(u32) +
@@ -610,22 +665,24 @@ pub const PrefillWorkspace = struct {
             3 * max_chunk * 2 * H * @sizeOf(u16) +
             3 * max_chunk * cfg.loop_gate_rank * @sizeOf(f32) +
             3 * max_chunk * H * @sizeOf(u16) +
-            max_chunk * (2 * q_ch + 2 * kv_ch + nh * cfg.d_rel + 2 * H) * @sizeOf(u16) +
+            max_chunk * (3 * q_ch + 2 * kv_ch + nh * cfg.d_rel + 2 * H) * @sizeOf(u16) +
             max_chunk * (nh_sink_pad + 2 * nkv * 4 + H) * @sizeOf(f32) +
-            abi.HIX2_PREFILL_MAX_SPLITS * max_chunk * nh * (2 + D) * @sizeOf(f32) +
-            pairs * (@sizeOf(u32) + @sizeOf(f32) + @sizeOf(i32) + H + @sizeOf(f32) + 2 * inter * 2 + H * 2) +
+            abi.HIX2_PREFILL_MAX_SPLITS * max_chunk * nh * 2 * @sizeOf(f32) +
+            alias_layout.alias_bytes +
+            pairs * (@sizeOf(u32) + @sizeOf(f32) + @sizeOf(i32) + H + @sizeOf(f32)) +
             max_ctas * @sizeOf(abi.Hix2MoeCtaInfo) +
             (2 * emod + 2 + pairs) * @sizeOf(u32) +
-            pairs * max_rot_cols * @sizeOf(u16) +
             fitq2_scratch_bytes +
             8 * v_size * @sizeOf(f32) +
             8 * (@sizeOf(f32) + @sizeOf(u32)) +
             8 * 64 * (@sizeOf(f32) + @sizeOf(u32)) +
             verify_taps_rows * NUM_TAPS * H * @sizeOf(u16) +
             PagerMod.NUM_VISITS * 8 * (2 * kv_ch * @sizeOf(u16) + H * @sizeOf(u16) + H * @sizeOf(f32)) +
-            32 * 1024 * 1024;
+            1 * 1024 * 1024;
         var arena = try ArenaMod.VramArena.init(device, m.dev_idx, exact_bytes, kind);
         errdefer arena.deinit(device);
+
+        const split_moe_s = try arena.alloc(alias_layout.alias_bytes, 64);
 
         var mt_w13: u32 = m.max_tiles_a8_w1;
         var mt_w2: u32 = m.max_tiles_a8_w2;
@@ -671,7 +728,7 @@ pub const PrefillWorkspace = struct {
             .dyn_k_s = try arena.alloc(max_chunk * nkv * 4 * @sizeOf(f32), 64),
             .dyn_v_s = try arena.alloc(max_chunk * nkv * 4 * @sizeOf(f32), 64),
             .attn_out_s = try arena.alloc(max_chunk * q_ch * @sizeOf(u16), 64),
-            .split_o_s = try arena.alloc(abi.HIX2_PREFILL_MAX_SPLITS * max_chunk * nh * D * @sizeOf(f32), 64),
+            .split_o_s = subVramSlice(split_moe_s, 0, alias_layout.split_o_bytes),
             .split_m_s = try arena.alloc(abi.HIX2_PREFILL_MAX_SPLITS * max_chunk * nh * @sizeOf(f32), 64),
             .split_l_s = try arena.alloc(abi.HIX2_PREFILL_MAX_SPLITS * max_chunk * nh * @sizeOf(f32), 64),
             .o_out_s = try arena.alloc(max_chunk * H * @sizeOf(u16), 64),
@@ -686,8 +743,8 @@ pub const PrefillWorkspace = struct {
             .num_ctas_s = try arena.alloc(2 * @sizeOf(u32), 64),
             .x_i8_s = try arena.alloc(pairs * H, 64),
             .x_sc_s = try arena.alloc(pairs * @sizeOf(f32), 64),
-            .gu_s = try arena.alloc(pairs * 2 * inter * @sizeOf(u16), 64),
-            .expert_outs_s = try arena.alloc(pairs * H * @sizeOf(u16), 64),
+            .gu_s = subVramSlice(split_moe_s, alias_layout.gu_off, alias_layout.gu_bytes),
+            .expert_outs_s = subVramSlice(split_moe_s, alias_layout.expert_outs_off, alias_layout.expert_outs_bytes),
             .out_tok_s = try arena.alloc(@sizeOf(u32), 64),
             .argmax_val_s = try arena.alloc(8 * @sizeOf(f32), 64),
             .argmax_idx_s = try arena.alloc(8 * @sizeOf(u32), 64),
@@ -704,7 +761,7 @@ pub const PrefillWorkspace = struct {
             .expert_offsets_s = try arena.alloc((emod + 1) * @sizeOf(u32), 64),
             .expert_pairs_s = try arena.alloc(pairs * @sizeOf(u32), 64),
             .num_active_s = try arena.alloc(@sizeOf(u32), 64),
-            .moe_x_f16_s = try arena.alloc(pairs * max_rot_cols * @sizeOf(u16), 64),
+            .moe_x_f16_s = subVramSlice(split_moe_s, alias_layout.moe_x_f16_off, alias_layout.moe_x_f16_bytes),
             .fitq2_x_i8_s = if (m.source_format == .fitq2_dir) try arena.alloc(pairs * max_rot_cols, 64) else null,
             .fitq2_x_sc_s = if (m.source_format == .fitq2_dir) try arena.alloc(pairs * fitq2_k_blk * @sizeOf(f32), 64) else null,
             .fitq2_x_sum_s = if (m.source_format == .fitq2_dir) try arena.alloc(pairs * fitq2_k_blk * @sizeOf(i32), 64) else null,
@@ -5653,6 +5710,20 @@ pub fn runRaggedStep48VisitTp(
     for (models[0..w]) |mm| {
         mm.unpinAllLayers();
     }
+}
+
+test "PrefillWorkspace alias layout keeps MoE slices disjoint and reclaims split_o_s" {
+    const lay = PrefillWorkspace.computePrefillAliasLayout(768, 6, 128, 6144, 1152, 2304, 2304);
+    try std.testing.expectEqual(@as(usize, 0), lay.gu_off % 64);
+    try std.testing.expectEqual(@as(usize, 0), lay.expert_outs_off % 64);
+    try std.testing.expectEqual(@as(usize, 0), lay.moe_x_f16_off % 64);
+    try std.testing.expect(lay.gu_off + lay.gu_bytes <= lay.expert_outs_off);
+    try std.testing.expect(lay.expert_outs_off + lay.expert_outs_bytes <= lay.moe_x_f16_off);
+    try std.testing.expect(lay.moe_x_f16_off + lay.moe_x_f16_bytes <= lay.alias_bytes);
+    try std.testing.expect(lay.split_o_bytes <= lay.alias_bytes);
+    const unaliased = lay.split_o_bytes + lay.gu_bytes + lay.expert_outs_bytes + lay.moe_x_f16_bytes;
+    try std.testing.expect(lay.alias_bytes < unaliased);
+    try std.testing.expectEqual(lay.split_o_bytes, unaliased - lay.alias_bytes);
 }
 
 test "computePrefillL3Splits CU scaling" {

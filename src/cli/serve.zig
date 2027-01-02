@@ -433,9 +433,10 @@ fn serveHttpWithModel(
     }
 }
 
-pub const INKLING2_PREFILL_WS_BASE_BYTES: u64 = 32 * 1024 * 1024;
-/// Portion of `computeInkling2RuntimeHeadroom`'s 896 MiB base covering the default `chunk=768` prefill workspace.
-pub const INKLING2_BASELINE_PREFILL_WS_BYTES: u64 = 640 * 1024 * 1024;
+pub const INKLING2_PREFILL_WS_BASE_BYTES: u64 = 1 * 1024 * 1024;
+/// Portion of `computeInkling2RuntimeHeadroom`'s base covering the default `chunk=768` prefill workspace
+/// after aliasing `split_o_s` with `{gu_s, expert_outs_s, moe_x_f16_s}` and trimming slack to 1 MiB.
+pub const INKLING2_BASELINE_PREFILL_WS_BYTES: u64 = 544 * 1024 * 1024;
 
 pub fn computeInkling2RuntimeHeadroom(
     mc: model_config.ModelConfig,
@@ -451,7 +452,7 @@ pub fn computeInkling2RuntimeHeadroom(
     const swa_blk_bytes = kv_conv_pager.bytesPerBlock(kv_mode, nkv_local, mc.head_dim, kv_conv_pager.BLOCK_SIZE);
     const swa_per_seq = ((mc.sliding_window_size + kv_conv_pager.BLOCK_SIZE - 1) / kv_conv_pager.BLOCK_SIZE) * swa_visits * swa_blk_bytes;
     const conv_and_ws_per_seq: usize = 6 * 1024 * 1024;
-    return 576 * @as(u64, 1024 * 1024) +
+    return 480 * @as(u64, 1024 * 1024) +
         vis_cells * 128 * 1024 +
         @as(u64, @intCast(max_active_seqs * (swa_per_seq + conv_and_ws_per_seq)));
 }
@@ -6272,7 +6273,7 @@ fn computeInkling2ExtraScratch(mc: model_config.ModelConfig, tp_world: u32, avai
     if (!is_offload) return res_slack;
     // Inkling-2 prefill workspace & kernels are validated up to chunk=1024 (prefill_test M_max=1024;
     // chunk=2048 corrupts 16K/64K needle output and drops offload KV below 128K).
-    // Reserve the full workspace delta above INKLING2_BASELINE_PREFILL_WS_BYTES (640 MiB inside
+    // Reserve the full workspace delta above INKLING2_BASELINE_PREFILL_WS_BYTES (inside
     // computeInkling2RuntimeHeadroom) so no unbudgeted token credit is needed at selection time.
     const target_ws = INKLING2_PREFILL_WS_BASE_BYTES + @as(u64, 1024) * computeInkling2WsPerTok(mc, tp_world);
     const extra_req = (target_ws -| INKLING2_BASELINE_PREFILL_WS_BYTES) + res_slack;
