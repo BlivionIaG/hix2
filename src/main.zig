@@ -1787,6 +1787,7 @@ test {
     _ = model_pack;
     _ = @import("loader/fitq2.zig");
     _ = @import("model/fitq2_test.zig");
+    _ = @import("hal/pinned_meta.zig");
     _ = @import("sched/step_pipeline.zig");
     _ = @import("sched/wait_queue.zig");
     _ = @import("spec/spec.zig");
