@@ -1278,8 +1278,28 @@ const M5FitqNames = struct {
     }
 };
 
+fn isM5FitqMtpRecord(rec: *const fitq2.Record) bool {
+    return std.mem.eql(u8, rec.role, "mtp") or
+        std.mem.eql(u8, rec.role, "drafter") or
+        std.mem.startsWith(u8, rec.name, "mtp.") or
+        std.mem.startsWith(u8, rec.name, "mtp_");
+}
+
+fn hasFitq2Mtp(idx: fitq2.Index) bool {
+    return idx.find("mtp.fc.weight") != null or
+        idx.find("mtp.fc") != null or
+        idx.find("mtp_linear.weight") != null or
+        idx.find("mtp_linear") != null or
+        idx.find("mtp.linear.f16") != null;
+}
+
 fn isM5FitqReplicated(blocks_meta: []const cfgm.LayerBlock, name: []const u8) bool {
-    if (std.mem.indexOf(u8, name, "routed_expert_down_proj") != null or
+    if (std.mem.eql(u8, name, "mtp.fc.weight") or
+        std.mem.eql(u8, name, "mtp.fc") or
+        std.mem.eql(u8, name, "mtp_linear.weight") or
+        std.mem.eql(u8, name, "mtp_linear") or
+        std.mem.eql(u8, name, "mtp.linear.f16") or
+        std.mem.indexOf(u8, name, "routed_expert_down_proj") != null or
         std.mem.indexOf(u8, name, "routed_expert_up_proj") != null or
         std.mem.indexOf(u8, name, ".routed_down") != null or
         std.mem.indexOf(u8, name, ".routed_up") != null or
@@ -1302,6 +1322,9 @@ fn isM5FitqReplicated(blocks_meta: []const cfgm.LayerBlock, name: []const u8) bo
     if (std.mem.indexOf(u8, name, ".wk") != null or std.mem.indexOf(u8, name, ".wv") != null or
         std.mem.indexOf(u8, name, ".k_proj") != null or std.mem.indexOf(u8, name, ".v_proj") != null)
     {
+        if (std.mem.startsWith(u8, name, "mtp.") or std.mem.startsWith(u8, name, "mtp_")) {
+            return true;
+        }
         if (std.mem.indexOf(u8, name, "layers.") != null) {
             const p = std.mem.indexOf(u8, name, "layers.").? + 7;
             const rest = name[p..];
@@ -1431,11 +1454,12 @@ fn readFitq2VramInfo(
     }
 
     const src = fitq_loader_common.Fitq2Source{ .head = &opened.hdr.head };
+    const has_mtp = hasFitq2Mtp(opened.hdr.head.index());
     var total_bytes: u64 = 0;
     var moe_bytes: u64 = 0;
+    var mtp_bytes: u64 = 0;
     var vis_bytes: u64 = 0;
     for (opened.hdr.head.records) |rec| {
-        if (std.mem.eql(u8, rec.role, "mtp") or std.mem.eql(u8, rec.role, "drafter")) continue;
         const raw = fitq_loader_common.headerRecordBytes(&rec);
         if (std.mem.eql(u8, rec.role, "vision") or std.mem.startsWith(u8, rec.name, "vis.") or std.mem.startsWith(u8, rec.name, "vision_encoder.")) {
             vis_bytes += std.mem.alignForward(u64, raw, 64);
@@ -1446,6 +1470,12 @@ fn readFitq2VramInfo(
             std.mem.alignForward(u64, raw, 64)
         else
             std.mem.alignForward(u64, (raw + tp_world - 1) / tp_world, 64);
+        if (isM5FitqMtpRecord(&rec)) {
+            if (!has_mtp) continue;
+            total_bytes += rank_bytes;
+            mtp_bytes += rank_bytes;
+            continue;
+        }
         total_bytes += rank_bytes;
         if (is_exp) moe_bytes += rank_bytes;
     }
@@ -1458,14 +1488,20 @@ fn readFitq2VramInfo(
     }
 
     const os_stride: u64 = std.mem.alignForward(u64, ((@as(u64, mc.moe_latent_dim) + 31) / 32) * 4, 64);
+    const mtp_w1_os_stride: u64 = std.mem.alignForward(u64, ((@as(u64, mc.intermediate_size / tp_world) + 31) / 32) * 4 * 2, 64);
     const out_signs_reserve: u64 = @as(u64, n_moe) * @as(u64, mc.n_routed_experts) * os_stride;
     const desc_reserve: u64 = @as(u64, n_moe) * @as(u64, mc.n_routed_experts) * 2 * @sizeOf(abi.Hix2FitqDesc) +
         @as(u64, blocks_meta.len) * 16 * @sizeOf(abi.Hix2FitqDesc);
-    const headroom: u64 = desc_reserve + out_signs_reserve + 64 * 1024 * 1024;
+    const mtp_headroom: u64 = if (has_mtp)
+        @as(u64, mc.n_routed_experts) * (2 * @sizeOf(abi.Hix2FitqDesc) + os_stride + mtp_w1_os_stride) +
+            16 * @sizeOf(abi.Hix2FitqDesc)
+    else
+        0;
+    const headroom: u64 = desc_reserve + out_signs_reserve + mtp_headroom + 64 * 1024 * 1024;
     return .{
         .mc = mc,
         .quant_mode = .fitq2,
-        .has_mtp = false,
+        .has_mtp = has_mtp,
         .has_vision = false,
         .n_gdp = n_gdp,
         .n_dsa = n_dsa,
@@ -1474,7 +1510,7 @@ fn readFitq2VramInfo(
         .non_moe_weights_bytes_per_rank = std.mem.alignForward(u64, (total_bytes -| moe_bytes) + headroom, 4096),
         .moe_experts_bytes_per_rank = moe_bytes,
         .max_moe_page_bytes = max_moe_page,
-        .mtp_weights_bytes_per_rank = 0,
+        .mtp_weights_bytes_per_rank = if (has_mtp) std.mem.alignForward(u64, mtp_bytes + mtp_headroom, 4096) else 0,
         .vis_weights_bytes = vis_bytes,
     };
 }
@@ -1971,6 +2007,143 @@ fn loadFitq2Experts(
     } };
 }
 
+fn loadFitq2Mtp(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: *Arena,
+    src: *const fitq_loader_common.Fitq2Source,
+    sign_cache: *fitq_loader_common.SignCache,
+    mc: *const model_config.ModelConfig,
+    tp_world: u32,
+    tp_rank: u32,
+) !types.MtpWeights {
+    const idx = src.head.index();
+    const H: usize = mc.hidden_size;
+    const n_q: usize = mc.num_attention_heads;
+    const n_kv: usize = mc.num_key_value_heads;
+    const hd: usize = mc.head_dim;
+    const idx_nh: usize = mc.dsa_n_heads;
+    const idx_hd: usize = mc.dsa_head_dim;
+    const n_exp: usize = mc.n_routed_experts;
+    const e_hid: usize = mc.intermediate_size;
+    const e_sh: usize = mc.shared_expert_intermediate_size;
+    const l_lat: usize = mc.moe_latent_dim;
+    if ((n_q % tp_world) != 0 or (e_sh % tp_world) != 0) return error.UnsupportedTpSharding;
+    const n_q_loc = n_q / tp_world;
+    const sh_loc = e_sh / tp_world;
+
+    const norm_h_name = try fitq_loader_common.findFirstRecordName(idx, &.{
+        "mtp.pre_fc_norm_hidden.weight",
+        "mtp.pre_fc_norm_hidden",
+        "mtp_norm_h.weight",
+        "mtp_norm_h",
+        "mtp.norm_h.f16",
+    });
+    const norm_e_name = try fitq_loader_common.findFirstRecordName(idx, &.{
+        "mtp.pre_fc_norm_embedding.weight",
+        "mtp.pre_fc_norm_embedding",
+        "mtp_norm_e.weight",
+        "mtp_norm_e",
+        "mtp.norm_e.f16",
+    });
+    const fc_name = try fitq_loader_common.findFirstRecordName(idx, &.{
+        "mtp.fc.weight",
+        "mtp.fc",
+        "mtp_linear.weight",
+        "mtp_linear",
+        "mtp.linear.f16",
+    });
+    const norm_name = try fitq_loader_common.findFirstRecordName(idx, &.{
+        "mtp.norm.weight",
+        "mtp.norm",
+        "mtp_norm.weight",
+        "mtp_norm",
+        "mtp.norm.f16",
+    });
+
+    const is_hf_mtp = (idx.find("mtp.layers.0.attention_norm.weight") != null or
+        idx.find("mtp.layers.0.attention_norm") != null);
+    const lp_src: []const u8 = if (is_hf_mtp) "mtp.layers.0" else "mtp_layers.0";
+    const lp_blk: []const u8 = "mtp";
+
+    const use_hf_experts = (idx.find("mtp.layers.0.ffn.experts.0.w1") != null or
+        idx.find("mtp.layers.0.ffn.experts.0.w1.pre_mask") != null or
+        idx.find("mtp.layers.0.ffn.experts.0.w1.weight") != null);
+    const mtp_nm: M5FitqNames = if (use_hf_experts)
+        .{
+            .layers_pfx = "mtp.layers.{layer}",
+            .experts_name = "mtp.layers.0.ffn.experts.{expert}.{proj}",
+            .embedding = null,
+            .head = null,
+        }
+    else
+        .{
+            .layers_pfx = "mtp_layers.{layer}",
+            .experts_name = "mtp_layers.0.experts.{expert}.{proj}",
+            .embedding = null,
+            .head = null,
+        };
+    const mtp_bm = cfgm.LayerBlock{
+        .block_index = 0,
+        .src_layer_index = 0,
+        .attn_kind = .dsa,
+        .ffn_kind = .shortcut_moe,
+        .gdp_idx = 0,
+        .dsa_idx = 0,
+        .moe_idx = 0,
+    };
+
+    const dsa = types.DsaWeights{
+        .attn_norm_va = try loadFitq2FullF16(allocator, device, arena, src, try findM5Rec(idx, lp_src, lp_blk, "attention_norm", "attn_norm")),
+        .conn_read_va = 0,
+        .conn_ret_va = 0,
+        .conn_write_va = 0,
+        .wq = try loadFitq2Linear(allocator, device, arena, src, sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "mixer.q_proj", "attention.wq", "attn.wq" }), n_q * hd, H, tp_world, tp_rank, false),
+        .wk = try loadFitq2Linear(allocator, device, arena, src, sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "mixer.k_proj", "attention.wk", "attn.wk" }), n_kv * hd, H, 1, 0, false),
+        .wv = try loadFitq2Linear(allocator, device, arena, src, sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "mixer.v_proj", "attention.wv", "attn.wv" }), n_kv * hd, H, 1, 0, false),
+        .wo = try loadFitq2Linear(allocator, device, arena, src, sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "mixer.o_proj", "attention.wo", "attn.wo" }), H, n_q * hd, tp_world, tp_rank, true),
+        .idx_wq_b = try loadFitq2Linear(allocator, device, arena, src, sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "mixer.indexer_wq_b", "attention.indexer.wq_b", "idx.wq_b" }), idx_nh * idx_hd, H, 1, 0, false),
+        .idx_wk = try loadFitq2Linear(allocator, device, arena, src, sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "mixer.indexer_wk", "attention.indexer.wk", "idx.wk" }), idx_hd, H, 1, 0, false),
+        .idx_q_norm_w_va = try loadFitq2FullF16(allocator, device, arena, src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "mixer.indexer_q_input_norm.weight", "attention.indexer.q_input_norm.weight", "idx.q_norm_w.f16" })),
+        .idx_q_norm_b_va = try loadFitq2FullF16(allocator, device, arena, src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "mixer.indexer_q_input_norm.bias", "attention.indexer.q_input_norm.bias", "idx.q_norm_b.f16" })),
+        .idx_k_norm_w_va = try loadFitq2FullF16(allocator, device, arena, src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "mixer.indexer_k_norm.weight", "attention.indexer.k_norm.weight", "idx.k_norm_w.f16" })),
+        .idx_k_norm_b_va = try loadFitq2FullF16(allocator, device, arena, src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "mixer.indexer_k_norm.bias", "attention.indexer.k_norm.bias", "idx.k_norm_b.f16" })),
+        .idx_weights_proj = try loadFitq2F16MatRowSharded(allocator, device, arena, src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "mixer.indexer_weights_proj", "attention.indexer.weights_proj", "idx.weights_proj" }), idx_nh, H, 1, 0),
+        .n_q_local = @intCast(n_q_loc),
+        .wo_col_off = @intCast(tp_rank * n_q_loc * hd),
+    };
+
+    const moe = types.ShortcutMoeWeights{
+        .ffn_norm_va = try loadFitq2FullF16(allocator, device, arena, src, try findM5Rec(idx, lp_src, lp_blk, "ffn_norm", "ffn_norm.f16")),
+        .conn_read_va = 0,
+        .conn_ret_va = 0,
+        .conn_write_va = 0,
+        .shortcut_read_va = 0,
+        .shortcut_norm_va = try loadFitq2FullF16(allocator, device, arena, src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "ffn.shortcut_moe_pre_norm", "shortcut_moe_pre_norm", "shortcut_norm" })),
+        .gate = try loadFitq2F16MatRowSharded(allocator, device, arena, src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "ffn.gate", "gate", "gate.f16" }), n_exp, H, 1, 0),
+        .router_biases_va = try loadFitq2FullF32(allocator, device, arena, src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "ffn.router_biases", "router_biases", "router_biases.f32" })),
+        .shared_w1 = try loadFitq2Linear(allocator, device, arena, src, sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "ffn.shared_w1", "shared_experts.w1", "shared.w1" }), e_sh, H, tp_world, tp_rank, false),
+        .shared_w2 = try loadFitq2Linear(allocator, device, arena, src, sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "ffn.shared_w2", "shared_experts.w2", "shared.w2" }), H, e_sh, tp_world, tp_rank, true),
+        .routed_down = try loadFitq2Linear(allocator, device, arena, src, sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "ffn.routed_expert_down_proj", "routed_expert_down_proj", "routed_down" }), l_lat, H, 1, 0, false),
+        .routed_norm_va = try loadFitq2FullF16(allocator, device, arena, src, try findM5RecAny(idx, lp_src, lp_blk, &.{ "ffn.routed_expert_norm", "routed_expert_norm", "routed_norm" })),
+        .routed_up = try loadFitq2Linear(allocator, device, arena, src, sign_cache, try findM5RecAny(idx, lp_src, lp_blk, &.{ "ffn.routed_expert_up_proj", "routed_expert_up_proj", "routed_up" }), H, l_lat, 1, 0, false),
+        // Always keep MTP experts resident (pager_opt = null) so they never alias trunk pager layer count.
+        .experts = try loadFitq2Experts(allocator, device, arena, src, sign_cache, mtp_nm, mtp_bm, n_exp, e_hid, l_lat, tp_world, tp_rank, null, 0),
+        .shared_inter_local = @intCast(sh_loc),
+        .shared_w2_col_off = @intCast(tp_rank * sh_loc),
+    };
+
+    return .{
+        .norm_h_va = try loadFitq2FullF16(allocator, device, arena, src, norm_h_name),
+        .norm_e_va = try loadFitq2FullF16(allocator, device, arena, src, norm_e_name),
+        .linear = try loadFitq2F16MatRowSharded(allocator, device, arena, src, fc_name, H, 2 * H, 1, 0),
+        .norm_va = try loadFitq2FullF16(allocator, device, arena, src, norm_name),
+        .dsa = dsa,
+        .moe = moe,
+        .swap_order = true,
+    };
+}
+
 pub fn loadWeightsFromFitq2Ex(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1979,6 +2152,21 @@ pub fn loadWeightsFromFitq2Ex(
     fitq2_path: []const u8,
     tp_world: u32,
     tp_rank: u32,
+    offload_cfg_opt: ?expert_pager.MoeOffloadConfig,
+    q_copy_opt: ?hal.QueueHandle,
+) !types.Weights {
+    return loadWeightsFromFitq2ExMtp(allocator, io, device, arena, fitq2_path, tp_world, tp_rank, true, offload_cfg_opt, q_copy_opt);
+}
+
+pub fn loadWeightsFromFitq2ExMtp(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    device: hal.DeviceHAL,
+    arena: *Arena,
+    fitq2_path: []const u8,
+    tp_world: u32,
+    tp_rank: u32,
+    load_mtp: bool,
     offload_cfg_opt: ?expert_pager.MoeOffloadConfig,
     q_copy_opt: ?hal.QueueHandle,
 ) !types.Weights {
@@ -2256,6 +2444,11 @@ pub fn loadWeightsFromFitq2Ex(
         blocks[b_idx] = bw;
     }
 
+    const mtp_w: ?types.MtpWeights = if (load_mtp and hasFitq2Mtp(idx))
+        try loadFitq2Mtp(allocator, device, arena, &src, &sign_cache, &mc, tp_world, tp_rank)
+    else
+        null;
+
     return .{
         .mc = mc,
         .quant_mode = .fitq2,
@@ -2271,7 +2464,7 @@ pub fn loadWeightsFromFitq2Ex(
         .vocab_start = vocab_start,
         .vocab_local = vocab_local,
         .expert_pager = ep_opt,
-        .mtp = null,
+        .mtp = mtp_w,
         .vision = null,
         .n_gdp = n_gdp,
         .n_dsa = n_dsa,
@@ -2723,6 +2916,7 @@ test "Mistral-5 FITQ 2.0 directory readPackVramInfo, resident TP=1/TP=2, sign_in
         parts: std.ArrayList(Part) = .empty,
         recs: std.ArrayList(RecBuild) = .empty,
         owned: std.ArrayList([]u8) = .empty,
+        has_output_mask: bool = false,
 
         fn deinit(self: *@This()) void {
             for (self.owned.items) |buf| self.al.free(buf);
@@ -2828,6 +3022,16 @@ test "Mistral-5 FITQ 2.0 directory readPackVramInfo, resident TP=1/TP=2, sign_in
             try rj.writer.print(",\"unit\":{d}}}", .{unit_f32});
             try self.addRec(name, try rj.toOwnedSlice(), h.finalResult());
         }
+        fn addOutputMask(self: *@This(), stem: []const u8, layer: i32, rows: usize, clear_prefix: usize) !void {
+            self.has_output_mask = true;
+            const buf = try self.al.alloc(u8, rows);
+            defer self.al.free(buf);
+            @memset(buf, 1);
+            @memset(buf[0..@min(clear_prefix, rows)], 0);
+            const mname = try std.fmt.allocPrint(self.al, "{s}.output_mask", .{stem});
+            defer self.al.free(mname);
+            try self.addExact(mname, layer, "output_mask", "U8", &.{rows}, buf);
+        }
         fn addPlain8(self: *@This(), name: []const u8, layer: i32, role: []const u8, rows: usize, cols: usize, rot_in: usize, rot_out: usize, sign_in: ?[]const u8) !void {
             const sr = try self.keep(try self.al.alloc(u8, rows * 4));
             for (0..rows) |r| std.mem.writeInt(u32, sr[r * 4 ..][0..4], @bitCast(@as(f32, 0.02)), .little);
@@ -2912,9 +3116,10 @@ test "Mistral-5 FITQ 2.0 directory readPackVramInfo, resident TP=1/TP=2, sign_in
             const names_json = "{\"embedding\":\"tok_embeddings.weight\",\"experts\":\"experts\",\"head\":\"output.weight\",\"layers\":\"layers.\"}";
             var man_aw: std.Io.Writer.Allocating = .init(self.al);
             defer man_aw.deinit();
+            const rf_json = if (self.has_output_mask) ",\"required_features\":[\"output_mask\"]" else "";
             try man_aw.writer.print(
-                "{{\"format\":\"FITQ\",\"meta\":{{\"names\":{s},\"shards\":[{{\"bytes\":{d},\"data_offset\":{d},\"file\":\"{s}\",\"group\":\"model\",\"sha256\":\"{s}\"}}],\"signature\":\"{s}\",\"snapshot\":\"2.0\",\"tensor_sha256\":{s},\"weights_sha256\":\"{s}\"}},\"tensors\":{s},\"tile_order\":\"input_major\",\"version\":2}}",
-                .{ names_json, shard_bytes, shard_doff, shard_name, &shard_sha, w_placeholder, ts_buf.written(), w_placeholder, t_buf.written() },
+                "{{\"format\":\"FITQ\",\"meta\":{{\"names\":{s}{s},\"shards\":[{{\"bytes\":{d},\"data_offset\":{d},\"file\":\"{s}\",\"group\":\"model\",\"sha256\":\"{s}\"}}],\"signature\":\"{s}\",\"snapshot\":\"2.0\",\"tensor_sha256\":{s},\"weights_sha256\":\"{s}\"}},\"tensors\":{s},\"tile_order\":\"input_major\",\"version\":2}}",
+                .{ names_json, rf_json, shard_bytes, shard_doff, shard_name, &shard_sha, w_placeholder, ts_buf.written(), w_placeholder, t_buf.written() },
             );
             const man_bytes = man_aw.written();
 
@@ -3229,6 +3434,195 @@ test "Mistral-5 FITQ 2.0 directory readPackVramInfo, resident TP=1/TP=2, sign_in
             error.UnsupportedFitqRotationBlock,
             loadWeightsFromFitq2Ex(allocator, io, dev, &arena, bad_dir, 1, 0, null, null),
         );
+    }
+
+    // NemoChonk FITQ 2.0 MTP loader test: mtp.layers.0.* with fq3 experts, .pre_mask/.output_mask,
+    // TP=1 resident + TP=2 offloaded (resident MTP never clashes with trunk pager), and load_mtp=false.
+    {
+        var tmp_mtp = std.testing.tmpDir(.{});
+        defer tmp_mtp.cleanup();
+        const mtp_dir = try tmp_mtp.dir.realPathFileAlloc(io, ".", allocator);
+        defer allocator.free(mtp_dir);
+        const mtp_cfg =
+            \\{
+            \\  "model_type": "mistral5_nano",
+            \\  "dim": 256,
+            \\  "n_layers": 1,
+            \\  "head_dim": 64,
+            \\  "hidden_dim": 256,
+            \\  "n_heads": 4,
+            \\  "n_kv_heads": 1,
+            \\  "vocab_size": 64,
+            \\  "hybrid_layer_pattern": "*E",
+            \\  "squared_relu_tanh_clamp_scale": 16.0,
+            \\  "gdp": {"n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3},
+            \\  "dsa": {"topk": 16, "n_heads": 2, "head_dim": 32, "norm_eps": 1e-6},
+            \\  "moe": {"num_experts": 2, "num_experts_per_tok": 2, "routed_scale": 3.16, "expert_hidden_dim": 256, "expert_latent_dim": 128, "shared_expert_hidden_dim": 256},
+            \\  "mtp_depth": 3,
+            \\  "residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}},
+            \\  "quantization_config": {"quant_method": "fitq", "manifest": "fitq_manifest.json", "tile_order": "input_major", "version": "2.0"}
+            \\}
+        ;
+        var mb = Builder{ .al = allocator };
+        defer mb.deinit();
+        try mb.addSigns("signs.256.a", 256, 256, 0x1111);
+        try mb.addSigns("signs.256.b128", 256, 128, 0x3333);
+        try mb.addSigns("signs.128.a", 128, 128, 0x2222);
+        try mb.addInt8Row("tok_embeddings.weight", "embed", 64, 256);
+        try mb.addExactF32("wide_residual_readout.read_logit", -1, "norm", &.{3}, 0.1);
+        try mb.addExactF32("norm.weight", -1, "norm", &.{256}, 1.0);
+        try mb.addPacked("output.weight", -1, "head", .fq4, 64, 256, 256, 1, "signs.256.a");
+        // Trunk layer 0 (*E)
+        try mb.addExactF32("layers.0.attention_norm.weight", 0, "norm", &.{256}, 1.0);
+        try mb.addExactF32("layers.0.attention_connection.reader.read_logit", 0, "norm", &.{3}, 0.0);
+        try mb.addExactF32("layers.0.attention_connection.writer.discount.retention_logit", 0, "norm", &.{3}, 0.0);
+        try mb.addExactF32("layers.0.attention_connection.writer.write_logit", 0, "norm", &.{3}, 0.0);
+        try mb.addPacked("layers.0.attention.wq.weight", 0, "linear", .fq4, 256, 256, 256, 1, "signs.256.a");
+        try mb.addPacked("layers.0.attention.wk.weight", 0, "linear", .fq4, 64, 256, 256, 1, "signs.256.a");
+        try mb.addPacked("layers.0.attention.wv.weight", 0, "linear", .fq4, 64, 256, 256, 1, "signs.256.a");
+        try mb.addPacked("layers.0.attention.wo.weight", 0, "linear", .fq4, 256, 256, 128, 1, "signs.256.b128");
+        try mb.addPacked("layers.0.attention.indexer.wq_b.weight", 0, "linear", .fq4, 64, 256, 256, 1, "signs.256.a");
+        try mb.addPacked("layers.0.attention.indexer.wk.weight", 0, "linear", .fq4, 32, 256, 256, 1, "signs.256.a");
+        try mb.addExactF32("layers.0.attention.indexer.q_input_norm.weight", 0, "norm", &.{256}, 1.0);
+        try mb.addExactF32("layers.0.attention.indexer.q_input_norm.bias", 0, "norm", &.{256}, 0.0);
+        try mb.addExactF32("layers.0.attention.indexer.k_norm.weight", 0, "norm", &.{32}, 1.0);
+        try mb.addExactF32("layers.0.attention.indexer.k_norm.bias", 0, "norm", &.{32}, 0.0);
+        try mb.addExactF32("layers.0.attention.indexer.weights_proj.weight", 0, "linear", &.{ 2, 256 }, 0.1);
+        try mb.addExactF32("layers.0.ffn_norm.weight", 0, "norm", &.{256}, 1.0);
+        try mb.addExactF32("layers.0.ffn_connection.reader.read_logit", 0, "norm", &.{3}, 0.0);
+        try mb.addExactF32("layers.0.ffn_connection.writer.discount.retention_logit", 0, "norm", &.{3}, 0.0);
+        try mb.addExactF32("layers.0.ffn_connection.writer.write_logit", 0, "norm", &.{3}, 0.0);
+        try mb.addExactF32("layers.0.shortcut_moe_reader.read_logit", 0, "norm", &.{3}, 0.0);
+        try mb.addExactF32("layers.0.shortcut_moe_pre_norm.weight", 0, "norm", &.{256}, 1.0);
+        try mb.addExactF32("layers.0.gate.weight", 0, "linear", &.{ 2, 256 }, 0.1);
+        try mb.addExactF32("layers.0.router_biases", 0, "norm", &.{2}, 0.0);
+        try mb.addPacked("layers.0.shared_experts.w1.weight", 0, "linear", .fq4, 256, 256, 256, 1, "signs.256.a");
+        try mb.addPacked("layers.0.shared_experts.w2.weight", 0, "linear", .fq4, 256, 256, 128, 1, "signs.256.b128");
+        try mb.addPacked("layers.0.routed_expert_down_proj.weight", 0, "linear", .fq4, 128, 256, 256, 1, "signs.256.a");
+        try mb.addExactF32("layers.0.routed_expert_norm.weight", 0, "norm", &.{128}, 1.0);
+        try mb.addPacked("layers.0.routed_expert_up_proj.weight", 0, "linear", .fq4, 256, 128, 128, 1, "signs.128.a");
+        for (0..2) |e| {
+            const w1_k = try std.fmt.allocPrint(allocator, "layers.0.experts.{d}.w1.weight", .{e});
+            defer allocator.free(w1_k);
+            const w2_k = try std.fmt.allocPrint(allocator, "layers.0.experts.{d}.w2.weight", .{e});
+            defer allocator.free(w2_k);
+            try mb.addPacked(w1_k, 0, "experts", .fq4, 256, 128, 128, 1, "signs.128.a");
+            try mb.addPacked(w2_k, 0, "experts", .fq4, 128, 256, 128, 128, "signs.256.b128");
+        }
+        // HF NemoChonk MTP layer 0 (25 non-expert exact + 2 fq3 experts with 1 output_mask on expert 1 w1)
+        try mb.addExactF32("mtp.fc.weight", 1, "mtp", &.{ 256, 512 }, 0.05);
+        try mb.addExactF32("mtp.pre_fc_norm_hidden.weight", 1, "mtp", &.{256}, 1.0);
+        try mb.addExactF32("mtp.pre_fc_norm_embedding.weight", 1, "mtp", &.{256}, 1.0);
+        try mb.addExactF32("mtp.norm.weight", 1, "mtp", &.{256}, 1.0);
+        try mb.addExactF32("mtp.layers.0.attention_norm.weight", 1, "mtp", &.{256}, 1.0);
+        try mb.addExactF32("mtp.layers.0.mixer.q_proj.weight", 1, "mtp", &.{ 256, 256 }, 0.05);
+        try mb.addExactF32("mtp.layers.0.mixer.k_proj.weight", 1, "mtp", &.{ 64, 256 }, 0.05);
+        try mb.addExactF32("mtp.layers.0.mixer.v_proj.weight", 1, "mtp", &.{ 64, 256 }, 0.05);
+        try mb.addExactF32("mtp.layers.0.mixer.o_proj.weight", 1, "mtp", &.{ 256, 256 }, 0.05);
+        try mb.addExactF32("mtp.layers.0.mixer.indexer_wq_b.weight", 1, "mtp", &.{ 64, 256 }, 0.05);
+        try mb.addExactF32("mtp.layers.0.mixer.indexer_wk.weight", 1, "mtp", &.{ 32, 256 }, 0.05);
+        try mb.addExactF32("mtp.layers.0.mixer.indexer_q_input_norm.weight", 1, "mtp", &.{256}, 1.0);
+        try mb.addExactF32("mtp.layers.0.mixer.indexer_q_input_norm.bias", 1, "mtp", &.{256}, 0.0);
+        try mb.addExactF32("mtp.layers.0.mixer.indexer_k_norm.weight", 1, "mtp", &.{32}, 1.0);
+        try mb.addExactF32("mtp.layers.0.mixer.indexer_k_norm.bias", 1, "mtp", &.{32}, 0.0);
+        try mb.addExactF32("mtp.layers.0.mixer.indexer_weights_proj.weight", 1, "mtp", &.{ 2, 256 }, 0.05);
+        try mb.addExactF32("mtp.layers.0.ffn_norm.weight", 1, "mtp", &.{256}, 1.0);
+        try mb.addExactF32("mtp.layers.0.ffn.shortcut_moe_pre_norm.weight", 1, "mtp", &.{256}, 1.0);
+        try mb.addExactF32("mtp.layers.0.ffn.gate.weight", 1, "mtp", &.{ 2, 256 }, 0.05);
+        try mb.addExactF32("mtp.layers.0.ffn.router_biases", 1, "mtp", &.{2}, 0.0);
+        try mb.addExactF32("mtp.layers.0.ffn.shared_w1.weight", 1, "mtp", &.{ 256, 256 }, 0.05);
+        try mb.addExactF32("mtp.layers.0.ffn.shared_w2.weight", 1, "mtp", &.{ 256, 256 }, 0.05);
+        try mb.addExactF32("mtp.layers.0.ffn.routed_expert_down_proj.weight", 1, "mtp", &.{ 128, 256 }, 0.05);
+        try mb.addExactF32("mtp.layers.0.ffn.routed_expert_norm.weight", 1, "mtp", &.{128}, 1.0);
+        try mb.addExactF32("mtp.layers.0.ffn.routed_expert_up_proj.weight", 1, "mtp", &.{ 256, 128 }, 0.05);
+        try mb.addPacked("mtp.layers.0.ffn.experts.0.w1", 1, "mtp", .fq3, 256, 128, 128, 128, "signs.128.a");
+        try mb.addPacked("mtp.layers.0.ffn.experts.0.w2", 1, "mtp", .fq3, 128, 256, 128, 128, "signs.256.b128");
+        try mb.addPacked("mtp.layers.0.ffn.experts.1.w1.pre_mask", 1, "mtp", .fq3, 256, 128, 128, 128, "signs.128.a");
+        try mb.addOutputMask("mtp.layers.0.ffn.experts.1.w1", 1, 256, 32);
+        try mb.addPacked("mtp.layers.0.ffn.experts.1.w2", 1, "mtp", .fq3, 128, 256, 128, 128, "signs.256.b128");
+
+        try mb.finish(io, mtp_dir, mtp_cfg);
+
+        const mv1 = try readPackVramInfoEx(allocator, io, mtp_dir, 1);
+        const mv2 = try readPackVramInfoEx(allocator, io, mtp_dir, 2);
+        try std.testing.expect(mv1.has_mtp);
+        try std.testing.expect(mv2.has_mtp);
+        try std.testing.expect(mv1.mtp_weights_bytes_per_rank > 0);
+        try std.testing.expect(mv2.mtp_weights_bytes_per_rank < mv1.mtp_weights_bytes_per_rank);
+        try std.testing.expect(mv1.non_moe_weights_bytes_per_rank >= mv1.mtp_weights_bytes_per_rank);
+        // MTP output_mask must not leak into trunk moe_experts_bytes_per_rank.
+        try std.testing.expect(mv2.moe_experts_bytes_per_rank < mv1.moe_experts_bytes_per_rank);
+
+        // TP=1 resident load with MTP enabled
+        {
+            var mock = MockHal{ .allocator = allocator };
+            defer mock.deinit();
+            const dev = mock.halInterface();
+            var arena = try Arena.init(dev, 0, @intCast(mv1.weights_bytes_per_rank), .device_cached);
+            defer arena.deinit(dev);
+            var w = try loadWeightsFromFitq2ExMtp(allocator, io, dev, &arena, mtp_dir, 1, 0, true, null, null);
+            defer w.deinit(allocator);
+            const mw = w.mtp orelse return error.TestUnexpectedResult;
+            try std.testing.expect(mw.swap_order);
+            try std.testing.expectEqual(@as(u32, 256), mw.linear.rows);
+            try std.testing.expectEqual(@as(u32, 512), mw.linear.cols);
+            try std.testing.expectEqual(@as(u64, 0), mw.dsa.conn_read_va);
+            try std.testing.expectEqual(@as(u64, 0), mw.moe.shortcut_read_va);
+            try std.testing.expectEqual(@as(u32, 4), mw.dsa.n_q_local);
+            try std.testing.expectEqual(@as(u32, 256), mw.moe.shared_inter_local);
+            const meb = mw.moe.experts.fitq2;
+            try std.testing.expectEqual(@as(u32, 1) << abi.HIX2_FITQ_CODE_FQ3, meb.w1_code_mask);
+            try std.testing.expect(meb.w1_has_out_rot);
+            try std.testing.expect(meb.w2_has_out_rot);
+            const d1_ptr: [*]const abi.Hix2FitqDesc = @ptrFromInt(meb.w1_descs_va);
+            try std.testing.expect((d1_ptr[0].flags & abi.HIX2_FITQ_FLAG_OUT_MASK) == 0);
+            try std.testing.expect((d1_ptr[1].flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0);
+            // out_signs (8 u32 words = 32 B) followed by packed 1-bit output_mask (8 u32 words).
+            const os_words: [*]const u32 = @ptrFromInt(d1_ptr[1].out_signs_va);
+            try std.testing.expectEqual(@as(u32, 0), os_words[8]);
+            try std.testing.expectEqual(@as(u32, 0xFFFFFFFF), os_words[9]);
+        }
+
+        // TP=2 offloaded load: trunk pager manages 1 layer while MTP stays resident with sharded mask.
+        {
+            var mock = MockHal{ .allocator = allocator };
+            defer mock.deinit();
+            const dev = mock.halInterface();
+            var arena = try Arena.init(dev, 0, @intCast(mv2.weights_bytes_per_rank), .device_cached);
+            defer arena.deinit(dev);
+            const q_copy = try dev.createQueue(0, .normal);
+            defer dev.destroyQueue(q_copy);
+            var w = try loadWeightsFromFitq2ExMtp(allocator, io, dev, &arena, mtp_dir, 2, 0, true, .{
+                .dev_idx = 0,
+                .vram_kind = .device_cached,
+                .vram_slots_per_layer = 2,
+                .ram_slots_per_layer = 2,
+            }, q_copy);
+            defer w.deinit(allocator);
+            try std.testing.expect(w.expert_pager != null);
+            const mw = w.mtp orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(u32, 2), mw.dsa.n_q_local);
+            try std.testing.expectEqual(@as(u32, 128), mw.moe.shared_inter_local);
+            try std.testing.expectEqual(@as(u32, 128), mw.moe.experts.fitq2.w1_rows_local);
+            const d1_ptr: [*]const abi.Hix2FitqDesc = @ptrFromInt(mw.moe.experts.fitq2.w1_descs_va);
+            try std.testing.expect((d1_ptr[1].flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0);
+            const os_words: [*]const u32 = @ptrFromInt(d1_ptr[1].out_signs_va);
+            // TP=2 rank 0 owns rows 0..127 (4 words of out_signs + 4 words of output_mask).
+            try std.testing.expectEqual(@as(u32, 0), os_words[4]);
+            try std.testing.expectEqual(@as(u32, 0xFFFFFFFF), os_words[5]);
+        }
+
+        // load_mtp=false skips MTP load cleanly.
+        {
+            var mock = MockHal{ .allocator = allocator };
+            defer mock.deinit();
+            const dev = mock.halInterface();
+            var arena = try Arena.init(dev, 0, @intCast(mv1.weights_bytes_per_rank), .device_cached);
+            defer arena.deinit(dev);
+            var w = try loadWeightsFromFitq2ExMtp(allocator, io, dev, &arena, mtp_dir, 1, 0, false, null, null);
+            defer w.deinit(allocator);
+            try std.testing.expect(w.mtp == null);
+        }
     }
 }
 
