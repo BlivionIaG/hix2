@@ -33,6 +33,223 @@ pub const Inkling2ExpertFormat = enum {
     hi2blob7_v7,
 };
 
+pub const V7DenseLayerWeights = struct {
+    w_q: ?hi2_v7_loader.Hi2V7Mat = null,
+    w_k: ?hi2_v7_loader.Hi2V7Mat = null,
+    w_v: ?hi2_v7_loader.Hi2V7Mat = null,
+    w_gate: ?hi2_v7_loader.Hi2V7Mat = null,
+    w_o: ?hi2_v7_loader.Hi2V7Mat = null,
+};
+
+pub fn isNativePlain8Header(hdr: *const hi2_v7.Hi2V7BlobHeader) bool {
+    return hdr.uniform_cid == abi.HIX2_HI2V7_CID_PLAIN8 and
+        hdr.num_slices == 1 and
+        hdr.blk_k == 0 and
+        (hdr.flags & abi.HIX2_HI2V7_FLAG_SOA) == 0 and
+        (hdr.flags & abi.HIX2_HI2V7_FLAG_HAS_CB3) == 0 and
+        hdr.rot_out == 1 and
+        hdr.k_out == 0 and
+        hdr.rot_in > 0;
+}
+
+pub fn isV7NativePlain8LmHeadName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "model.llm.unembed.hi2v7blob") or
+        std.mem.eql(u8, name, "lm_head.hi2v7blob");
+}
+
+pub fn isV7NativePlain8DenseName(name: []const u8) bool {
+    if (!std.mem.endsWith(u8, name, ".hi2v7blob")) return false;
+    return std.mem.endsWith(u8, name, ".attn.wq_du.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".attn.wk_dv.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".attn.wv_dv.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".attn.gate_attn.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".attn.wo_ud.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".w_q.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".w_k.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".w_v.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".w_gate.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".w_o.hi2v7blob");
+}
+
+pub fn isV7NativePlain8ColShardName(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".attn.wo_ud.hi2v7blob") or
+        std.mem.endsWith(u8, name, ".w_o.hi2v7blob");
+}
+
+fn hasPlain8Sidecars(stream: *const hix2pack.Hix2PackStream, blob_name: []const u8) bool {
+    const suffix = ".hi2v7blob";
+    if (!std.mem.endsWith(u8, blob_name, suffix)) return false;
+    const prefix = blob_name[0 .. blob_name.len - suffix.len];
+    var sbuf: [320]u8 = undefined;
+    const sm_name = std.fmt.bufPrint(&sbuf, "{s}.hi2v7_scale_mult", .{prefix}) catch return true;
+    if (stream.getEntry(sm_name) != null) return true;
+    const ics_name = std.fmt.bufPrint(&sbuf, "{s}.hi2v7_inv_col_scale", .{prefix}) catch return true;
+    if (stream.getEntry(ics_name) != null) return true;
+    return false;
+}
+
+/// Returns true when `e` is a native `plain8` `HI2BLOB7` static dense/lm_head blob
+/// eligible to stay quantized on device without FP16 decoding or sym-I8 shadow allocation.
+pub fn isNativePlain8BlobEntry(
+    stream: *const hix2pack.Hix2PackStream,
+    e: *const hix2pack.Hix2PackEntry,
+    tp_world: u32,
+) !bool {
+    const is_lm = isV7NativePlain8LmHeadName(e.name);
+    const is_dense = isV7NativePlain8DenseName(e.name);
+    if (!is_lm and !is_dense) return false;
+    if (hasPlain8Sidecars(stream, e.name)) return false;
+    var hdr_buf: [@sizeOf(hi2_v7.Hi2V7BlobHeader)]u8 = undefined;
+    try stream.readEntryRange(e, 0, &hdr_buf);
+    var hdr: hi2_v7.Hi2V7BlobHeader = undefined;
+    @memcpy(std.mem.asBytes(&hdr), &hdr_buf);
+    _ = try hi2_v7.validateBlobHeader(&hdr);
+    if (!isNativePlain8Header(&hdr)) return false;
+    const w: u32 = @max(@as(u32, 1), tp_world);
+    if (isV7NativePlain8ColShardName(e.name)) {
+        if ((hdr.k_pad % w) != 0) return false;
+        const k_loc = hdr.k_pad / w;
+        return (k_loc % hi2_v7.TILE_W_V7) == 0 and (k_loc % hdr.rot_in) == 0 and (hdr.r_slice % hi2_v7.TILE_H_V7) == 0;
+    }
+    if ((hdr.r_slice % w) != 0) return false;
+    const r_loc = hdr.r_slice / w;
+    return (r_loc % hi2_v7.TILE_H_V7) == 0 and (hdr.k_pad % hi2_v7.TILE_W_V7) == 0;
+}
+
+/// Loads a `plain8` `HI2BLOB7` static dense/unembed tensor directly onto device VRAM,
+/// row-sharding or K-sharding cleanly without FP16 dequantization.
+/// Returns `null` if no eligible native `plain8` blob exists so callers keep FP16 fallback.
+pub fn tryLoadPlain8BlobMat(
+    allocator: std.mem.Allocator,
+    device: hal.DeviceHAL,
+    arena: anytype,
+    stream: *const hix2pack.Hix2PackStream,
+    is_v7: bool,
+    blob_alts: []const []const u8,
+    glob_rows: u32,
+    glob_cols: u32,
+    row_lo: u32,
+    row_count: u32,
+    col_lo: u32,
+    col_count: u32,
+) !?hi2_v7_loader.Hi2V7Mat {
+    if (!is_v7) return null;
+    const be = resolveEntry(stream, blob_alts) orelse return null;
+    if (hasPlain8Sidecars(stream, be.name)) return null;
+    var hdr_buf: [@sizeOf(hi2_v7.Hi2V7BlobHeader)]u8 = undefined;
+    try stream.readEntryRange(be, 0, &hdr_buf);
+    var hdr: hi2_v7.Hi2V7BlobHeader = undefined;
+    @memcpy(std.mem.asBytes(&hdr), &hdr_buf);
+    _ = try hi2_v7.validateBlobHeader(&hdr);
+    if (!isNativePlain8Header(&hdr)) return null;
+    if (hdr.r_slice != glob_rows or hdr.k_pad != glob_cols) return null;
+    if ((row_lo % hi2_v7.TILE_H_V7) != 0 or (row_count % hi2_v7.TILE_H_V7) != 0 or row_lo + row_count > glob_rows) return null;
+    if ((col_lo % hi2_v7.TILE_W_V7) != 0 or (col_count % hi2_v7.TILE_W_V7) != 0 or col_lo + col_count > glob_cols) return null;
+    const is_row_shard = (row_lo != 0 or row_count != glob_rows);
+    const is_col_shard = (col_lo != 0 or col_count != glob_cols);
+    if (is_row_shard and is_col_shard) return null;
+    if (is_col_shard and ((col_lo % hdr.rot_in) != 0 or (col_count % hdr.rot_in) != 0)) return null;
+
+    const raw = try stream.readEntryAlloc(allocator, be.name);
+    defer allocator.free(raw);
+    if (is_row_shard) {
+        const sliced = try hi2_v7.sliceHi2V7BlobRowSharded(allocator, raw, row_lo, row_count);
+        defer allocator.free(sliced);
+        return try hi2_v7_loader.uploadHi2V7Blob(device, arena, sliced, .{}, row_count, col_count);
+    }
+    if (is_col_shard) {
+        const sliced = try hi2_v7.sliceHi2V7BlobKShard(allocator, raw, col_lo, col_count);
+        defer allocator.free(sliced);
+        return try hi2_v7_loader.uploadHi2V7Blob(device, arena, sliced, .{}, row_count, col_count);
+    }
+    return try hi2_v7_loader.uploadHi2V7Blob(device, arena, raw, .{}, row_count, col_count);
+}
+
+pub fn canSharePlain8ActQuant(a: hi2_v7_loader.Hi2V7Mat, b: hi2_v7_loader.Hi2V7Mat) bool {
+    return a.cols == b.cols and
+        a.rot_in == b.rot_in and
+        a.col_off == b.col_off and
+        a.col_seed == b.col_seed and
+        a.inv_col_scale_va == b.inv_col_scale_va;
+}
+
+pub fn dispatchPlain8MatPreQuanted(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: hi2_v7_loader.Hi2V7Kernels,
+    mat: hi2_v7_loader.Hi2V7Mat,
+    x_i8_va: u64,
+    x_sc_va: u64,
+    out_va: u64,
+    m_tokens: u32,
+    out_f32: bool,
+    use_slc: bool,
+    opts: hal.DispatchOpts,
+) !void {
+    try hi2_v7_loader.launchMatmul(
+        device,
+        q,
+        k,
+        mat,
+        x_i8_va,
+        x_sc_va,
+        0,
+        out_va,
+        m_tokens,
+        mat.rows,
+        mat.cols,
+        mat.cols,
+        out_f32,
+        false,
+        use_slc,
+        opts,
+    );
+}
+
+pub fn dispatchPlain8Mat(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    k: hi2_v7_loader.Hi2V7Kernels,
+    mat: hi2_v7_loader.Hi2V7Mat,
+    x_va: u64,
+    x_i8_va: u64,
+    x_sc_va: u64,
+    out_va: u64,
+    m_tokens: u32,
+    out_f32: bool,
+    use_slc: bool,
+    opts: hal.DispatchOpts,
+) !void {
+    try hi2_v7_loader.launchFwhtQuantI8WithColOff(
+        device,
+        q,
+        k,
+        x_va,
+        mat.inv_col_scale_va,
+        x_i8_va,
+        x_sc_va,
+        m_tokens,
+        mat.cols,
+        mat.rot_in,
+        mat.col_off,
+        mat.col_seed,
+        opts,
+    );
+    try dispatchPlain8MatPreQuanted(
+        device,
+        q,
+        k,
+        mat,
+        x_i8_va,
+        x_sc_va,
+        out_va,
+        m_tokens,
+        out_f32,
+        use_slc,
+        .{ .barrier = true, .flush_doorbell = false },
+    );
+}
+
 pub fn formatShapeMismatch(buf: []u8, name: []const u8, expected: usize, got: usize) []const u8 {
     return std.fmt.bufPrint(buf, "inkling2 shape mismatch for '{s}': expected {d}, got {d}", .{ name, expected, got }) catch "inkling2 shape mismatch";
 }
@@ -211,6 +428,28 @@ pub fn dispatchExpertProjV7(
 /// `rot_out = 128` unrotation via `f32_scratch_va`). Under `tp_world > 1`, executes
 /// expert-parallel ownership (`eid % tp_world == tp_rank`) after asynchronously zeroing
 /// `exp_outs_va` via `zero_u32_k` so the caller's weighted-sum + all-reduce sums cleanly.
+fn zeroGpuBytes(
+    device: hal.DeviceHAL,
+    q: hal.QueueHandle,
+    z_k: hal.KernelDesc,
+    va: u64,
+    out_bytes: usize,
+    cu_count: u32,
+    opts: hal.DispatchOpts,
+) !void {
+    if (out_bytes == 0) return;
+    if ((out_bytes & 3) != 0) return error.InvalidHi2V7Shape;
+    const n_words: u32 = @intCast(out_bytes / 4);
+    const z_args = abi.Hix2ZeroU32Args{
+        .va = va,
+        .n_words = n_words,
+        .pad = 0,
+    };
+    const cta_cap: u32 = if (cu_count > 0) cu_count else 64;
+    const grid_x: u32 = @max(@as(u32, 1), @min(cta_cap, (n_words + 255) / 256));
+    try device.submitKernelEx(q, z_k, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&z_args), null, opts);
+}
+
 pub fn dispatchMoeExpertsV7(
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
@@ -244,16 +483,8 @@ pub fn dispatchMoeExpertsV7(
         if (tp_rank >= tp_world) return error.InvalidTpGeometry;
         const out_bytes = try std.math.mul(usize, rids_host.len, @as(usize, hidden_size) * @sizeOf(u16));
         if (out_bytes > 0) {
-            if ((out_bytes & 3) != 0) return error.InvalidHi2V7Shape;
             const z_k = zero_u32_k orelse return error.MissingZeroKernel;
-            const n_words: u32 = @intCast(out_bytes / 4);
-            const z_args = abi.Hix2ZeroU32Args{
-                .va = exp_outs_va,
-                .n_words = n_words,
-                .pad = 0,
-            };
-            const grid_x: u32 = @max(@as(u32, 1), @min(@as(u32, 64), (n_words + 255) / 256));
-            try device.submitKernelEx(q, z_k, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&z_args), null, first_opts);
+            try zeroGpuBytes(device, q, z_k, exp_outs_va, out_bytes, 0, first_opts);
         } else {
             try device.submitBarrierEx(q, &.{}, null, first_opts);
         }
@@ -346,7 +577,171 @@ pub const GroupedV7Scratch = struct {
     num_ctas_va: u64 = 0,
     sorted_ids_bytes: usize = 0,
     cta_info_bytes: usize = 0,
+    gu_bytes: usize = 0,
+    moe_sort_hist_k: ?hal.KernelDesc = null,
+    moe_sort_scatter_k: ?hal.KernelDesc = null,
+    zero_u32_k: ?hal.KernelDesc = null,
+    softcap_swiglu_fwht_k: ?hal.KernelDesc = null,
+    tp_world: u32 = 1,
+    tp_rank: u32 = 0,
+    cu_count: u32 = 0,
 };
+
+pub fn moeMaxCtas(pairs: u32, n_exp: u32, bm: u32) u32 {
+    const nonempty: u64 = @min(pairs, n_exp);
+    return @intCast((@as(u64, pairs) + (@as(u64, bm) - 1) * nonempty) / bm);
+}
+
+pub fn moeSortedW13Flags(ep_bits: u32, w13_has_k_out: bool, top_k: u32) u32 {
+    if (!w13_has_k_out or top_k <= 1) return ep_bits;
+    std.debug.assert(top_k <= abi.HIX2_HI2V7_X_RAW_DIV_MASK);
+    return ep_bits | (top_k << abi.HIX2_HI2V7_X_RAW_DIV_SHIFT);
+}
+
+pub fn hipSortedEpBits(tp_world: u32, tp_rank: u32) u32 {
+    if (tp_world <= 1) return 0;
+    return (tp_world << 8) | (tp_rank << 16);
+}
+
+pub fn hipSortedSortCtas(pairs: u32, eff_exp: u32, cu_count: u32, gu_bytes: usize) u32 {
+    if (eff_exp == 0 or pairs == 0) return 0;
+    const max_g_mem: u32 = @intCast(@min(@as(usize, 32), gu_bytes / (@as(usize, eff_exp) * @sizeOf(u32))));
+    if (max_g_mem == 0) return 0;
+    const pairs_ctas: u32 = (pairs + 255) / 256;
+    const eff_cu: u32 = if (cu_count > 0) cu_count else pairs_ctas;
+    return @max(@as(u32, 1), @min(pairs_ctas, @min(eff_cu, max_g_mem)));
+}
+
+pub const HipSortedMoePlan = struct {
+    tile_bm: u32,
+    use_wmma: bool,
+    p3tri_w13_ok: bool,
+    p3tri_w2_ok: bool,
+    w13_has_k_out: bool,
+    ref_rot_in: u16,
+    ref_col_seed: u32,
+    ref_col_off: u32,
+    eff_exp: u32,
+    ep_bits: u32,
+    g_sort_par: u32,
+    moe_grid_y: u32,
+};
+
+fn isP3TriCodec(cid: u8) bool {
+    return cid == 5 or cid == 6 or cid == 9 or cid == 10 or cid == 17 or cid == 18 or cid == 38 or cid == abi.HIX2_HI2V7_CID_PLAIN8;
+}
+
+pub fn planHipSortedMoeV7(
+    k: hi2_v7_loader.Hi2V7Kernels,
+    w13_mats: []const hi2_v7_loader.Hi2V7Mat,
+    w2_mats: []const hi2_v7_loader.Hi2V7Mat,
+    m_tokens: u32,
+    top_k: u32,
+    hidden_size: u32,
+    inter_size: u32,
+    sc: GroupedV7Scratch,
+) ?HipSortedMoePlan {
+    if (k.is_metal) return null;
+    if (sc.moe_sort_hist_k == null or sc.moe_sort_scatter_k == null) return null;
+    const n_exp: u32 = @intCast(w13_mats.len);
+    const pairs: u32 = m_tokens * top_k;
+    if (m_tokens < 16 or pairs < 64 or n_exp == 0 or n_exp != w2_mats.len or n_exp > 512) return null;
+    if (((2 * inter_size) % 128) != 0 or (hidden_size % 128) != 0) return null;
+    if (sc.sorted_ids_va == 0 or sc.cta_info_va == 0 or sc.num_ctas_va == 0) return null;
+    if (sc.sorted_ids_bytes < @as(usize, pairs) * @sizeOf(i32)) return null;
+
+    if (sc.tp_world > 1) {
+        if (sc.tp_world > 255 or sc.tp_rank >= sc.tp_world or (n_exp % sc.tp_world) != 0) return null;
+        if (sc.zero_u32_k == null or ((@as(usize, pairs) * hidden_size * @sizeOf(u16)) % 4) != 0) return null;
+    }
+    const eff_exp: u32 = if (sc.tp_world > 1) (n_exp / sc.tp_world) else n_exp;
+    if (eff_exp == 0 or eff_exp > 512) return null;
+
+    const want_wmma = k.is_rdna3 and
+        k.moe_gemm_sorted_wmma_bm32 != null and
+        k.moe_gemm_sorted_wmma_bm64 != null and
+        k.moe_gemm_sorted_wmma_bm32_unrot128 != null and
+        k.moe_gemm_sorted_wmma_bm64_unrot128 != null;
+    const want_sdot4 = k.moe_gemm_sorted_sdot4_bm32 != null and k.moe_gemm_sorted_sdot4_bm32_unrot128 != null;
+    if (!want_wmma and !want_sdot4) return null;
+
+    var bm128_codecs_ok = true;
+    var p3tri_w13_ok = true;
+    var p3tri_w2_ok = true;
+    var uniform_w13_fwht = true;
+    var ref_rot_in: u16 = 0;
+    var ref_col_seed: u32 = 0;
+    var ref_col_off: u32 = 0;
+    var has_ref = false;
+    var w13_has_k_out = false;
+    var owned_w13: usize = 0;
+    var owned_w2: usize = 0;
+
+    for (w13_mats) |m13| {
+        if (m13.desc_va == 0) continue;
+        owned_w13 += 1;
+        if (m13.k_out > 0) w13_has_k_out = true;
+        if (m13.uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID or (m13.blk_k != 0 and m13.exp_u4_va != 0)) return null;
+        if (!isP3TriCodec(m13.uniform_cid)) {
+            p3tri_w13_ok = false;
+            bm128_codecs_ok = false;
+        }
+        if (m13.inv_col_scale_va != 0) {
+            uniform_w13_fwht = false;
+        } else if (!has_ref) {
+            ref_rot_in = m13.rot_in;
+            ref_col_seed = m13.col_seed;
+            ref_col_off = m13.col_off;
+            has_ref = true;
+        } else if (m13.rot_in != ref_rot_in or m13.col_seed != ref_col_seed or m13.col_off != ref_col_off) {
+            uniform_w13_fwht = false;
+        }
+    }
+    for (w2_mats) |m2| {
+        if (m2.desc_va == 0) continue;
+        owned_w2 += 1;
+        if (m2.uniform_cid == hi2_v7.V7_DRAFT_U2_CODE_ID or m2.rot_out != 128 or (m2.blk_k != 0 and m2.exp_u4_va != 0)) return null;
+        if (!isP3TriCodec(m2.uniform_cid)) {
+            p3tri_w2_ok = false;
+            bm128_codecs_ok = false;
+        }
+    }
+    if (owned_w13 == 0 or owned_w2 == 0) return null;
+    if (w13_has_k_out and top_k > abi.HIX2_HI2V7_X_RAW_DIV_MASK) return null;
+    if (!w13_has_k_out and (!uniform_w13_fwht or !has_ref or ref_rot_in == 0 or (hidden_size % ref_rot_in) != 0)) return null;
+
+    const can_bm128 = want_wmma and bm128_codecs_ok and pairs >= 24576 and
+        k.moe_gemm_sorted_wmma_bm128 != null and k.moe_gemm_sorted_wmma_bm128_unrot128 != null;
+    const can_sdot4_bm64 = !want_wmma and p3tri_w13_ok and p3tri_w2_ok and
+        @as(u64, pairs) >= @as(u64, eff_exp) * 24 and
+        k.moe_gemm_sorted_sdot4_bm64_p3tri != null and k.moe_gemm_sorted_sdot4_bm64_unrot128_p3tri != null;
+    const tile_bm: u32 = if (want_wmma)
+        (if (can_bm128) 128 else if (pairs >= 12288) 64 else 32)
+    else if (can_sdot4_bm64)
+        64
+    else
+        32;
+
+    const moe_grid_y = moeMaxCtas(pairs, eff_exp, tile_bm);
+    if (sc.cta_info_bytes < @as(usize, moe_grid_y) * @sizeOf(abi.Hix2MoeCtaInfo)) return null;
+    const g_sort_par = hipSortedSortCtas(pairs, eff_exp, sc.cu_count, sc.gu_bytes);
+    if (g_sort_par == 0) return null;
+
+    return .{
+        .tile_bm = tile_bm,
+        .use_wmma = want_wmma,
+        .p3tri_w13_ok = p3tri_w13_ok,
+        .p3tri_w2_ok = p3tri_w2_ok,
+        .w13_has_k_out = w13_has_k_out,
+        .ref_rot_in = ref_rot_in,
+        .ref_col_seed = ref_col_seed,
+        .ref_col_off = ref_col_off,
+        .eff_exp = eff_exp,
+        .ep_bits = hipSortedEpBits(sc.tp_world, sc.tp_rank),
+        .g_sort_par = g_sort_par,
+        .moe_grid_y = moe_grid_y,
+    };
+}
 
 /// Dispatches an entire routed-expert MoE layer on Metal 4 or HIP using the shared
 /// model-agnostic grouped `hi2_v7` kernels with ZERO host round-trips:
@@ -440,23 +835,109 @@ pub fn dispatchMoeExpertsV7Grouped(
     const pairs: u32 = m_tokens * top_k;
     if (pairs == 0 or n_exp == 0) return;
     const pipe_opts = hal.DispatchOpts{ .barrier = true, .flush_doorbell = false };
+    const par_opts = hal.DispatchOpts{ .barrier = false, .flush_doorbell = false };
     const k_fwht = k.moe_fwht_i8 orelse return error.MissingHi2V7Kernels;
 
-    // 1. Batched w13 FWHT + int8 quant (swiglu_mode = 0).
-    const fw13 = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
-        .x_va = ln2_va,
-        .expert_tbl_va = w13_tbl_va,
-        .router_ids_va = sc.rids_va,
-        .out_i8_va = sc.x_i8_va,
-        .out_sc_va = sc.x_sc_va,
-        .pairs = pairs,
-        .x_src_div = top_k,
-        .x_stride = hidden_size,
-        .k_cols = hidden_size,
-        .expert_mod = n_exp,
-        .swiglu_mode = 0,
-    };
-    try device.submitKernelEx(q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13), null, first_opts);
+    const hip_sorted_opt = planHipSortedMoeV7(k, w13_mats, w2_mats, m_tokens, top_k, hidden_size, inter_size, sc);
+    if (hip_sorted_opt) |hp| {
+        const spa = abi.Hix2Qwen4MoeSortParArgs{
+            .router_ids_va = sc.rids_va,
+            .sorted_ids_va = sc.sorted_ids_va,
+            .cta_info_va = sc.cta_info_va,
+            .num_ctas_va = sc.num_ctas_va,
+            .cta_hist_va = gu_va,
+            .m_tokens = m_tokens,
+            .top_k = top_k,
+            .expert_mod = n_exp,
+            .tile_bm = hp.tile_bm,
+            .num_ctas_sort = hp.g_sort_par,
+            .pad = hp.ep_bits,
+        };
+        try device.submitKernelEx(q, sc.moe_sort_hist_k.?, .{ hp.g_sort_par, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, first_opts);
+        if (hp.ep_bits != 0) {
+            const out_bytes: usize = @as(usize, pairs) * @as(usize, hidden_size) * @sizeOf(u16);
+            try zeroGpuBytes(device, q, sc.zero_u32_k.?, exp_outs_va, out_bytes, sc.cu_count, par_opts);
+        }
+        try device.submitKernelEx(q, sc.moe_sort_scatter_k.?, .{ hp.g_sort_par, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&spa), null, pipe_opts);
+
+        if (hp.w13_has_k_out) {
+            const fw13 = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
+                .x_va = ln2_va,
+                .expert_tbl_va = w13_tbl_va,
+                .router_ids_va = sc.rids_va,
+                .out_i8_va = sc.x_i8_va,
+                .out_sc_va = sc.x_sc_va,
+                .pairs = pairs,
+                .x_src_div = top_k,
+                .x_stride = hidden_size,
+                .k_cols = hidden_size,
+                .expert_mod = n_exp,
+                .swiglu_mode = 0,
+            };
+            try device.submitKernelEx(q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13), null, par_opts);
+        } else {
+            try hi2_v7_loader.launchFwhtQuantI8WithColOff(
+                device,
+                q,
+                k,
+                ln2_va,
+                0,
+                sc.x_i8_va,
+                sc.x_sc_va,
+                m_tokens,
+                hidden_size,
+                hp.ref_rot_in,
+                hp.ref_col_off,
+                hp.ref_col_seed,
+                par_opts,
+            );
+        }
+
+        const k_w13_sorted = if (hp.use_wmma)
+            (if (hp.tile_bm == 128) k.moe_gemm_sorted_wmma_bm128.? else if (hp.tile_bm == 64) k.moe_gemm_sorted_wmma_bm64.? else k.moe_gemm_sorted_wmma_bm32.?)
+        else if (hp.tile_bm == 64)
+            k.moe_gemm_sorted_sdot4_bm64_p3tri.?
+        else if (hp.p3tri_w13_ok and k.moe_gemm_sorted_sdot4_bm32_p3tri != null)
+            k.moe_gemm_sorted_sdot4_bm32_p3tri.?
+        else
+            k.moe_gemm_sorted_sdot4_bm32.?;
+        const block_t: u32 = if (hp.use_wmma and hp.tile_bm >= 64) 512 else 256;
+        const w13_mm = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeGemmArgs{
+            .x_i8_va = sc.x_i8_va,
+            .x_sc_va = sc.x_sc_va,
+            .x_raw_va = ln2_va,
+            .expert_tbl_va = w13_tbl_va,
+            .sorted_ids_va = sc.sorted_ids_va,
+            .cta_info_va = sc.cta_info_va,
+            .num_ctas_va = sc.num_ctas_va,
+            .out_va = gu_va,
+            .pairs = pairs,
+            .x_src_div = if (hp.w13_has_k_out) 1 else top_k,
+            .out_stride = 2 * inter_size,
+            .x_stride = hidden_size,
+            .x_raw_stride = hidden_size,
+            .expert_mod = n_exp,
+            .flags = moeSortedW13Flags(hp.ep_bits, hp.w13_has_k_out, top_k),
+            .r_total = 2 * inter_size,
+        };
+        try device.submitKernelEx(q, k_w13_sorted, .{ (2 * inter_size) / 128, hp.moe_grid_y, 1 }, .{ block_t, 1, 1 }, 0, std.mem.asBytes(&w13_mm), null, pipe_opts);
+    } else {
+        // 1. Batched w13 FWHT + int8 quant (swiglu_mode = 0).
+        const fw13 = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
+            .x_va = ln2_va,
+            .expert_tbl_va = w13_tbl_va,
+            .router_ids_va = sc.rids_va,
+            .out_i8_va = sc.x_i8_va,
+            .out_sc_va = sc.x_sc_va,
+            .pairs = pairs,
+            .x_src_div = top_k,
+            .x_stride = hidden_size,
+            .k_cols = hidden_size,
+            .expert_mod = n_exp,
+            .swiglu_mode = 0,
+        };
+        try device.submitKernelEx(q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw13), null, first_opts);
+    }
 
     const nax_codecs_ok: bool = blk: {
         if (!k.is_metal) break :blk false;
@@ -479,7 +960,9 @@ pub fn dispatchMoeExpertsV7Grouped(
         sc.sorted_ids_bytes >= @as(usize, pairs) * @sizeOf(i32) and
         sc.cta_info_bytes >= @as(usize, max_tiles) * @sizeOf(abi.Hix2MoeCtaInfo);
 
-    if (use_nax_prefill) {
+    if (hip_sorted_opt != null) {
+        // w13 sorted GEMM already submitted above.
+    } else if (use_nax_prefill) {
         const sa = abi.Hix2MoeSortTilesArgs{
             .router_ids_va = sc.rids_va,
             .sorted_ids_va = sc.sorted_ids_va,
@@ -571,43 +1054,105 @@ pub fn dispatchMoeExpertsV7Grouped(
         }
     }
 
-    // 2. Softcapped SwiGLU (Inkling-2 gate_cap=4, up_cap=25) -> [pairs, inter] FP16.
-    const sw_args = extern struct {
-        gate_up_va: u64,
-        out_va: u64,
-        n_rows: u32,
-        inter_size: u32,
-        gate_cap: f32,
-        up_cap: f32,
-    }{
-        .gate_up_va = gu_va,
-        .out_va = sc.swiglu_f16_va,
-        .n_rows = pairs,
-        .inter_size = inter_size,
-        .gate_cap = gate_cap,
-        .up_cap = up_cap,
-    };
-    const sw_elems: u64 = @as(u64, pairs) * @as(u64, inter_size);
-    try device.submitKernelEx(q, softcap_swiglu_k, .{ @intCast((sw_elems + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, pipe_opts);
+    // 2+3. Fused softcapped SwiGLU + optional inv_col_scale + FWHT-128 + int8 quant (zero DRAM round-trip).
+    // Fallback to separate softcapped_swiglu_f16 + moe_fwht_i8 when kernel unavailable or inter > 4096.
+    const can_fuse_sw_fw2: bool = !k.is_metal and
+        sc.softcap_swiglu_fwht_k != null and
+        inter_size > 0 and (inter_size & 127) == 0 and inter_size <= 4096;
+    if (can_fuse_sw_fw2) {
+        const swf_args = extern struct {
+            gate_up_va: u64,
+            expert_tbl_va: u64,
+            router_ids_va: u64,
+            out_i8_va: u64,
+            out_sc_va: u64,
+            n_rows: u32,
+            inter_size: u32,
+            expert_mod: u32,
+            gate_cap: f32,
+            up_cap: f32,
+            pad0: u32 = 0,
+        }{
+            .gate_up_va = gu_va,
+            .expert_tbl_va = w2_tbl_va,
+            .router_ids_va = sc.rids_va,
+            .out_i8_va = sc.x_i8_va,
+            .out_sc_va = sc.x_sc_va,
+            .n_rows = pairs,
+            .inter_size = inter_size,
+            .expert_mod = n_exp,
+            .gate_cap = gate_cap,
+            .up_cap = up_cap,
+        };
+        try device.submitKernelEx(q, sc.softcap_swiglu_fwht_k.?, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&swf_args), null, pipe_opts);
+    } else {
+        // 2. Softcapped SwiGLU (Inkling-2 gate_cap=4, up_cap=25) -> [pairs, inter] FP16.
+        const sw_args = extern struct {
+            gate_up_va: u64,
+            out_va: u64,
+            n_rows: u32,
+            inter_size: u32,
+            gate_cap: f32,
+            up_cap: f32,
+        }{
+            .gate_up_va = gu_va,
+            .out_va = sc.swiglu_f16_va,
+            .n_rows = pairs,
+            .inter_size = inter_size,
+            .gate_cap = gate_cap,
+            .up_cap = up_cap,
+        };
+        const sw_elems: u64 = @as(u64, pairs) * @as(u64, inter_size);
+        try device.submitKernelEx(q, softcap_swiglu_k, .{ @intCast((sw_elems + 255) / 256), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&sw_args), null, pipe_opts);
 
-    // 3. Batched w2 FWHT + int8 quant (swiglu_mode = 0 on softcapped output).
-    const fw2 = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
-        .x_va = sc.swiglu_f16_va,
-        .expert_tbl_va = w2_tbl_va,
-        .router_ids_va = sc.rids_va,
-        .out_i8_va = sc.x_i8_va,
-        .out_sc_va = sc.x_sc_va,
-        .pairs = pairs,
-        .x_src_div = 1,
-        .x_stride = inter_size,
-        .k_cols = inter_size,
-        .expert_mod = n_exp,
-        .swiglu_mode = 0,
-    };
-    try device.submitKernelEx(q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null, pipe_opts);
+        // 3. Batched w2 FWHT + int8 quant (swiglu_mode = 0 on softcapped output).
+        const fw2 = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeFwhtArgs{
+            .x_va = sc.swiglu_f16_va,
+            .expert_tbl_va = w2_tbl_va,
+            .router_ids_va = sc.rids_va,
+            .out_i8_va = sc.x_i8_va,
+            .out_sc_va = sc.x_sc_va,
+            .pairs = pairs,
+            .x_src_div = 1,
+            .x_stride = inter_size,
+            .k_cols = inter_size,
+            .expert_mod = n_exp,
+            .swiglu_mode = 0,
+        };
+        try device.submitKernelEx(q, k_fwht, .{ pairs, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&fw2), null, pipe_opts);
+    }
 
     // 4. Batched w2 GEMM/GEMV + fused in-register FWHT-128 unrotation.
-    if (use_nax_prefill) {
+    if (hip_sorted_opt) |hp| {
+        const k_w2_sorted = if (hp.use_wmma)
+            (if (hp.tile_bm == 128) k.moe_gemm_sorted_wmma_bm128_unrot128.? else if (hp.tile_bm == 64) k.moe_gemm_sorted_wmma_bm64_unrot128.? else k.moe_gemm_sorted_wmma_bm32_unrot128.?)
+        else if (hp.tile_bm == 64)
+            k.moe_gemm_sorted_sdot4_bm64_unrot128_p3tri.?
+        else if (hp.p3tri_w2_ok and k.moe_gemm_sorted_sdot4_bm32_unrot128_p3tri != null)
+            k.moe_gemm_sorted_sdot4_bm32_unrot128_p3tri.?
+        else
+            k.moe_gemm_sorted_sdot4_bm32_unrot128.?;
+        const block_t: u32 = if (hp.use_wmma and hp.tile_bm >= 64) 512 else 256;
+        const w2_mm = qwen4_v7_moe_abi.Hix2Qwen4Hi2V7MoeGemmArgs{
+            .x_i8_va = sc.x_i8_va,
+            .x_sc_va = sc.x_sc_va,
+            .x_raw_va = 0,
+            .expert_tbl_va = w2_tbl_va,
+            .sorted_ids_va = sc.sorted_ids_va,
+            .cta_info_va = sc.cta_info_va,
+            .num_ctas_va = sc.num_ctas_va,
+            .out_va = exp_outs_va,
+            .pairs = pairs,
+            .x_src_div = 1,
+            .out_stride = hidden_size,
+            .x_stride = inter_size,
+            .x_raw_stride = 0,
+            .expert_mod = n_exp,
+            .flags = hp.ep_bits,
+            .r_total = hidden_size,
+        };
+        try device.submitKernelEx(q, k_w2_sorted, .{ hidden_size / 128, hp.moe_grid_y, 1 }, .{ block_t, 1, 1 }, 0, std.mem.asBytes(&w2_mm), null, pipe_opts);
+    } else if (use_nax_prefill) {
         const w2_nax = hi2_v7_loader.Hix2Qwen4Hi2V7MoeSortedArgs{
             .x_i8_va = sc.x_i8_va,
             .x_sc_va = sc.x_sc_va,
@@ -2794,4 +3339,135 @@ test "inkling2 hi2_v7_pack diagnostics, EP ownership partitioning, and zero-guar
     try std.testing.expectEqual(@as(usize, 0), mock.other_calls);
     try std.testing.expect(mock.first_barrier);
     try std.testing.expectEqual(@as(u32, (2 * 128 * 2) / 4), mock.last_zero_words);
+}
+
+test "planHipSortedMoeV7 handles EP, k_out, dynamic CU sort CTAs, and rejects invalid shapes" {
+    var k = std.mem.zeroes(hi2_v7_loader.Hi2V7Kernels);
+    k.is_metal = false;
+    k.moe_fwht_i8 = std.mem.zeroes(hal.KernelDesc);
+    k.moe_gemv_pair = std.mem.zeroes(hal.KernelDesc);
+    k.moe_gemv_pair_unrot128 = std.mem.zeroes(hal.KernelDesc);
+    k.moe_gemm_sorted_sdot4_bm32 = std.mem.zeroes(hal.KernelDesc);
+    k.moe_gemm_sorted_sdot4_bm32_unrot128 = std.mem.zeroes(hal.KernelDesc);
+    k.moe_gemm_sorted_sdot4_bm32_p3tri = std.mem.zeroes(hal.KernelDesc);
+    k.moe_gemm_sorted_sdot4_bm32_unrot128_p3tri = std.mem.zeroes(hal.KernelDesc);
+    k.moe_gemm_sorted_sdot4_bm64_p3tri = std.mem.zeroes(hal.KernelDesc);
+    k.moe_gemm_sorted_sdot4_bm64_unrot128_p3tri = std.mem.zeroes(hal.KernelDesc);
+
+    var w13: [128]hi2_v7_loader.Hi2V7Mat = undefined;
+    var w2: [128]hi2_v7_loader.Hi2V7Mat = undefined;
+    for (0..128) |e| {
+        const owned = (e % 2) == 1;
+        w13[e] = std.mem.zeroes(hi2_v7_loader.Hi2V7Mat);
+        w13[e].desc_va = if (owned) 0x10000 + e else 0;
+        w13[e].uniform_cid = 17;
+        w13[e].rot_in = 128;
+        w13[e].rot_out = 1;
+        w13[e].k_out = if (owned) 4 else 0;
+        w13[e].col_seed = 0x1234;
+        w2[e] = std.mem.zeroes(hi2_v7_loader.Hi2V7Mat);
+        w2[e].desc_va = if (owned) 0x20000 + e else 0;
+        w2[e].uniform_cid = 38;
+        w2[e].rot_in = 128;
+        w2[e].rot_out = 128;
+        w2[e].k_out = 0;
+        w2[e].col_seed = 0x5678;
+    }
+
+    const fake_kd = std.mem.zeroes(hal.KernelDesc);
+    const sc = GroupedV7Scratch{
+        .rids_va = 0x1000,
+        .x_i8_va = 0x2000,
+        .x_sc_va = 0x3000,
+        .swiglu_f16_va = 0x4000,
+        .sorted_ids_va = 0x5000,
+        .cta_info_va = 0x6000,
+        .num_ctas_va = 0x7000,
+        .sorted_ids_bytes = 6144 * @sizeOf(i32),
+        .cta_info_bytes = 1024 * @sizeOf(abi.Hix2MoeCtaInfo),
+        .gu_bytes = 6144 * 2304 * 2,
+        .moe_sort_hist_k = fake_kd,
+        .moe_sort_scatter_k = fake_kd,
+        .zero_u32_k = fake_kd,
+        .tp_world = 2,
+        .tp_rank = 1,
+        .cu_count = 72,
+    };
+
+    const plan = planHipSortedMoeV7(k, &w13, &w2, 768, 8, 2304, 1152, sc) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 64), plan.tile_bm);
+    try std.testing.expect(!plan.use_wmma);
+    try std.testing.expect(plan.p3tri_w13_ok);
+    try std.testing.expect(plan.p3tri_w2_ok);
+    try std.testing.expect(plan.w13_has_k_out);
+    try std.testing.expectEqual(@as(u32, 64), plan.eff_exp);
+    try std.testing.expectEqual(@as(u32, (2 << 8) | (1 << 16)), plan.ep_bits);
+    try std.testing.expectEqual(@as(u32, 24), plan.g_sort_par);
+    try std.testing.expectEqual(moeMaxCtas(6144, 64, 64), plan.moe_grid_y);
+    try std.testing.expectEqual(plan.ep_bits | (8 << abi.HIX2_HI2V7_X_RAW_DIV_SHIFT), moeSortedW13Flags(plan.ep_bits, plan.w13_has_k_out, 8));
+
+    // Dynamic CU cap clamps g_sort_par cleanly on smaller GPUs.
+    var sc_small = sc;
+    sc_small.cu_count = 16;
+    const plan_small = planHipSortedMoeV7(k, &w13, &w2, 768, 8, 2304, 1152, sc_small) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 16), plan_small.g_sort_par);
+
+    // Small DSpark verify / decode stays on GEMV path (m_tokens < 16).
+    try std.testing.expect(planHipSortedMoeV7(k, &w13, &w2, 7, 8, 2304, 1152, sc) == null);
+
+    // Metal stays on NAX path.
+    var km = k;
+    km.is_metal = true;
+    try std.testing.expect(planHipSortedMoeV7(km, &w13, &w2, 768, 8, 2304, 1152, sc) == null);
+
+    // blk_k != 0 with exp_u4_va != 0 safely bails to GEMV.
+    var w13_u4 = w13;
+    w13_u4[1].blk_k = 16;
+    w13_u4[1].exp_u4_va = 0x9999;
+    try std.testing.expect(planHipSortedMoeV7(k, &w13_u4, &w2, 768, 8, 2304, 1152, sc) == null);
+
+    // EP (tp_world > 1) requires zero_u32_k so unowned pair rows in exp_outs_va never carry stale sums.
+    var sc_no_zero = sc;
+    sc_no_zero.zero_u32_k = null;
+    try std.testing.expect(planHipSortedMoeV7(k, &w13, &w2, 768, 8, 2304, 1152, sc_no_zero) == null);
+}
+
+test "native plain8 dense/lm_head helpers classify names, headers, and shared act quant" {
+    try std.testing.expect(isV7NativePlain8LmHeadName("model.llm.unembed.hi2v7blob"));
+    try std.testing.expect(isV7NativePlain8LmHeadName("lm_head.hi2v7blob"));
+    try std.testing.expect(!isV7NativePlain8LmHeadName("model.llm.unembed.weight"));
+
+    try std.testing.expect(isV7NativePlain8DenseName("model.llm.layers.0.attn.wq_du.hi2v7blob"));
+    try std.testing.expect(isV7NativePlain8DenseName("model.llm.layers.3.attn.wo_ud.hi2v7blob"));
+    try std.testing.expect(isV7NativePlain8ColShardName("model.llm.layers.3.attn.wo_ud.hi2v7blob"));
+    try std.testing.expect(!isV7NativePlain8ColShardName("model.llm.layers.3.attn.wq_du.hi2v7blob"));
+    try std.testing.expect(!isV7NativePlain8DenseName("model.llm.embed.hi2v7blob"));
+    try std.testing.expect(!isV7NativePlain8DenseName("L0.moe.e0.w13.hi2v7blob"));
+
+    var hdr = std.mem.zeroes(hi2_v7.Hi2V7BlobHeader);
+    hdr.uniform_cid = abi.HIX2_HI2V7_CID_PLAIN8;
+    hdr.num_slices = 1;
+    hdr.rot_in = 128;
+    hdr.rot_out = 1;
+    try std.testing.expect(isNativePlain8Header(&hdr));
+    hdr.flags = abi.HIX2_HI2V7_FLAG_SOA;
+    try std.testing.expect(!isNativePlain8Header(&hdr));
+    hdr.flags = 0;
+    hdr.k_out = 4;
+    try std.testing.expect(!isNativePlain8Header(&hdr));
+    hdr.k_out = 0;
+    hdr.uniform_cid = 17;
+    try std.testing.expect(!isNativePlain8Header(&hdr));
+
+    var a = std.mem.zeroes(hi2_v7_loader.Hi2V7Mat);
+    a.cols = 2304;
+    a.rot_in = 128;
+    a.col_seed = 0x1111;
+    var b = a;
+    try std.testing.expect(canSharePlain8ActQuant(a, b));
+    b.col_seed = 0x2222;
+    try std.testing.expect(!canSharePlain8ActQuant(a, b));
+    b.col_seed = 0x1111;
+    b.col_off = 1536;
+    try std.testing.expect(!canSharePlain8ActQuant(a, b));
 }

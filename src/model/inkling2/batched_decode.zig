@@ -14,6 +14,7 @@ const aql_graph = @import("../../hal/aql_graph.zig");
 const dense_gemm = @import("../dense_gemm.zig");
 const visit_ops = @import("visit_ops.zig");
 const expert_pager = @import("../../mem/expert_pager.zig");
+const hi2_v7_loader = @import("../../quant/hi2_v7_loader.zig");
 const hi2_v7_pack = @import("hi2_v7_pack.zig");
 const steer_mod = @import("steer.zig");
 
@@ -91,6 +92,7 @@ pub const BatchedDecodeKernels = struct {
     softcap_argmax_final: ?hal.KernelDesc = null,
     fitq2: fitq_loader_common.Fitq2Kernels = .{},
     softcap_swiglu: ?hal.KernelDesc = null,
+    softcap_swiglu_fwht_i8: ?hal.KernelDesc = null,
     build_moe_groups: ?hal.KernelDesc = null,
     rkv_batched_kv_prep: ?hal.KernelDesc = null,
     rkv_batched_attn: [5]?hal.KernelDesc = .{ null, null, null, null, null },
@@ -138,6 +140,7 @@ pub fn loadBatchedDecodeKernelsForDev(
         .softcap_argmax_final = p3_k.softcap_argmax_final,
         .fitq2 = p3_k.fitq2,
         .softcap_swiglu = p3_k.softcap_swiglu,
+        .softcap_swiglu_fwht_i8 = p3_k.softcap_swiglu_fwht_i8,
         .build_moe_groups = p3_k.build_moe_groups,
         .rkv_batched_kv_prep = p3_k.rkv_batched_kv_prep,
         .rkv_batched_attn = p3_k.rkv_batched_attn,
@@ -740,6 +743,8 @@ fn submitVisitPreD1(
             }
         }
         try submitFitq2BatchedStageB(m, ws, q, k, fl, lay, v, B, nh, nkv);
+    } else if (m.has_plain8_dense and m.hi2_v7_k != null and ws.v7_x_i8_s != null and ws.v7_x_sc_s != null and (try submitPlain8BatchedStageB(m, ws, q, k, lay, v, B, nh, nkv, n_blocks.*))) {
+        // Native plain8 sdot4 Stage A+B submitted.
     } else {
         try visit_ops.submitVisitStageAandB(.batched, m.device, q, ops, ws_vas, lay, v, B, nh, nkv, w8, n_blocks.*);
     }
@@ -912,6 +917,16 @@ fn submitVisitPreD1(
         try submitFitq2BatchedDenseMat(m, ws, q, k, m.fitq2_layers.?[ve.layer_idx].w_o, ws.attn_out_s.va, if (o_out_f32) ws.moe_sum_s.va else ws.o_out_s.va, B, o_out_f32, null);
         return;
     }
+    if (m.hi2_v7_dense[ve.layer_idx].w_o) |wo_v7| {
+        if (m.hi2_v7_k) |v7k| {
+            if (ws.v7_x_i8_s) |xi8| {
+                if (ws.v7_x_sc_s) |xsc| {
+                    try hi2_v7_pack.dispatchPlain8Mat(m.device, q, v7k, wo_v7, ws.attn_out_s.va, xi8.va, xsc.va, if (o_out_f32) ws.moe_sum_s.va else ws.o_out_s.va, B, o_out_f32, true, q_pipe);
+                    return;
+                }
+            }
+        }
+    }
     const o_seg = [_]abi.Hix2BatchedDenseSeg{
         .{
             .x_va = ws.attn_out_s.va,
@@ -948,6 +963,152 @@ fn submitFitq2BatchedDenseMat(
     try fitq2_loader.dispatchQuantA8(m.device, q, &k.fitq2, x_va, fm.desc.sign_in_va, x_i8.va, x_sc.va, x_sum.va, m_tokens, fm.desc.k_cols, fm.desc.rot_in, 0, q_pipe);
     try fitq2_loader.dispatchDenseMatPreQuanted(m.device, q, &k.fitq2, fm, x_i8.va, x_sc.va, x_sum.va, out_va, m_tokens, out_f32, 0, false, false, cu_count, q_pipe);
     if (sig) |s| try m.device.submitBarrier(q, &.{}, s);
+}
+
+fn submitPlain8BatchedStageB(
+    m: *const decode.MegaModel,
+    ws: *const BatchedDecodeWorkspace,
+    q: hal.QueueHandle,
+    k: BatchedDecodeKernels,
+    lay: *const abi.Hix2LayerDesc,
+    v: usize,
+    B: u32,
+    nh: u32,
+    nkv: u32,
+    n_blocks: u32,
+) !bool {
+    const v7k = m.hi2_v7_k orelse return false;
+    const x_i8 = ws.v7_x_i8_s orelse return false;
+    const x_sc = ws.v7_x_sc_s orelse return false;
+    const ve = PagerMod.VISIT_TABLE[v];
+    const vd = &m.hi2_v7_dense[ve.layer_idx];
+    if (vd.w_q == null and vd.w_k == null and vd.w_v == null and vd.w_gate == null) return false;
+
+    const ops = batchedStageOps(k);
+    const ws_vas = batchedWsVas(ws);
+    try visit_ops.submitVisitStageA(.batched, m.device, q, ops, ws_vas, lay, v, B, false, n_blocks);
+
+    const H: u32 = cfg.hidden_size;
+    const D: u32 = cfg.head_dim;
+    const q_ch: u32 = nh * D;
+    const kv_ch: u32 = nkv * D;
+    const one_stream = (lay.is_sliding != 0) and !ve.has_msgs;
+    const hq_ptr = ws.hq_s.va;
+    const hk_ptr = if (one_stream) ws.hq_s.va else (ws.hq_s.va + @as(u64, B) * H * @sizeOf(u16));
+    const hv_ptr = if (one_stream) ws.hq_s.va else (ws.hq_s.va + 2 * @as(u64, B) * H * @sizeOf(u16));
+
+    const Item = struct { mat: ?hi2_v7_loader.Hi2V7Mat, f16_va: u64, x_va: u64, out_va: u64, n_rows: u32, out_f32: bool };
+    const items = [_]Item{
+        .{ .mat = vd.w_q, .f16_va = lay.w_q_va, .x_va = hq_ptr, .out_va = ws.q_raw_s.va, .n_rows = q_ch, .out_f32 = false },
+        .{ .mat = vd.w_gate, .f16_va = lay.w_gate_va, .x_va = hq_ptr, .out_va = ws.gate_raw_s.va, .n_rows = q_ch, .out_f32 = false },
+        .{ .mat = vd.w_k, .f16_va = lay.w_k_va, .x_va = hk_ptr, .out_va = ws.k_raw_s.va, .n_rows = kv_ch, .out_f32 = false },
+        .{ .mat = vd.w_v, .f16_va = lay.w_v_va, .x_va = hv_ptr, .out_va = ws.v_raw_s.va, .n_rows = kv_ch, .out_f32 = false },
+    };
+
+    // 2-phase barrier-collapsed Stage B:
+    // Phase 1 runs all disjoint FWHT-128 quantizations + one fused FP16 multi-seg (rel/sink/dyn_k/dyn_v) in parallel.
+    // Phase 2 runs all plain8 sdot4 projections in parallel behind one single barrier.
+    var slot_i8_va: [items.len]u64 = @splat(0);
+    var slot_sc_va: [items.len]u64 = @splat(0);
+    var slot_assigned: [items.len]bool = @splat(false);
+    var i8_cursor: usize = 0;
+    var sc_cursor: usize = 0;
+    var can_overlap = true;
+    for (items, 0..) |first, i| {
+        if (slot_assigned[i]) continue;
+        const first_m = first.mat orelse {
+            slot_assigned[i] = true;
+            continue;
+        };
+        const i8_need = std.mem.alignForward(usize, @as(usize, B) * @as(usize, first_m.cols), 64);
+        const sc_need = std.mem.alignForward(usize, @as(usize, B) * @sizeOf(f32), 64);
+        if (i8_cursor + i8_need > x_i8.size or sc_cursor + sc_need > x_sc.size) {
+            can_overlap = false;
+            break;
+        }
+        const cur_i8 = x_i8.va + i8_cursor;
+        const cur_sc = x_sc.va + sc_cursor;
+        i8_cursor += i8_need;
+        sc_cursor += sc_need;
+        for (items[i..], i..) |it, j| {
+            if (slot_assigned[j] or it.x_va != first.x_va) continue;
+            const im = it.mat orelse continue;
+            if (!hi2_v7_pack.canSharePlain8ActQuant(first_m, im)) continue;
+            slot_i8_va[j] = cur_i8;
+            slot_sc_va[j] = cur_sc;
+            slot_assigned[j] = true;
+        }
+    }
+
+    var fp16_buf: [4]abi.Hix2BatchedDenseSeg = undefined;
+    var n_fp16: usize = 0;
+    fp16_buf[n_fp16] = .{ .x_va = hq_ptr, .w_va = lay.w_rel_va, .w_scale_va = 0, .out_va = ws.rel_raw_s.va, .n_rows = nh * cfg.d_rel, .ldx = H, .ldo = nh * cfg.d_rel, .out_f32 = 0 };
+    n_fp16 += 1;
+    fp16_buf[n_fp16] = .{ .x_va = hq_ptr, .w_va = lay.w_sink_va, .w_scale_va = 0, .out_va = ws.sinks_s.va, .n_rows = nh, .ldx = H, .ldo = nh, .out_f32 = 1 };
+    n_fp16 += 1;
+    if (lay.is_sliding == 0) {
+        fp16_buf[n_fp16] = .{ .x_va = hk_ptr, .w_va = lay.w_dyn_k_va, .w_scale_va = 0, .out_va = ws.dyn_k_s.va, .n_rows = nkv * 4, .ldx = H, .ldo = nkv * 4, .out_f32 = 1 };
+        n_fp16 += 1;
+        fp16_buf[n_fp16] = .{ .x_va = hv_ptr, .w_va = lay.w_dyn_v_va, .w_scale_va = 0, .out_va = ws.dyn_v_s.va, .n_rows = nkv * 4, .ldx = H, .ldo = nkv * 4, .out_f32 = 1 };
+        n_fp16 += 1;
+    }
+
+    if (can_overlap) {
+        var did_p1 = false;
+        var q_done: [items.len]bool = @splat(false);
+        for (items, 0..) |first, i| {
+            if (q_done[i]) continue;
+            const first_m = first.mat orelse {
+                q_done[i] = true;
+                const seg = [_]abi.Hix2BatchedDenseSeg{
+                    .{ .x_va = first.x_va, .w_va = first.f16_va, .w_scale_va = 0, .out_va = first.out_va, .n_rows = first.n_rows, .ldx = H, .ldo = first.n_rows, .out_f32 = @intFromBool(first.out_f32) },
+                };
+                try submitBatchedDenseMultiEx(m.device, q, k, B, H, 1, &seg, null, if (!did_p1) q_pipe else q_par);
+                did_p1 = true;
+                continue;
+            };
+            try hi2_v7_loader.launchFwhtQuantI8WithColOff(m.device, q, v7k, first.x_va, first_m.inv_col_scale_va, slot_i8_va[i], slot_sc_va[i], B, first_m.cols, first_m.rot_in, first_m.col_off, first_m.col_seed, if (!did_p1) q_pipe else q_par);
+            did_p1 = true;
+            for (items[i..], i..) |it, j| {
+                if (q_done[j] or it.x_va != first.x_va or slot_i8_va[j] != slot_i8_va[i]) continue;
+                q_done[j] = true;
+            }
+        }
+        try submitBatchedDenseMultiEx(m.device, q, k, B, H, 1, fp16_buf[0..n_fp16], null, if (!did_p1) q_pipe else q_par);
+
+        var did_p2 = false;
+        for (items, 0..) |it, i| {
+            const im = it.mat orelse continue;
+            try hi2_v7_pack.dispatchPlain8MatPreQuanted(m.device, q, v7k, im, slot_i8_va[i], slot_sc_va[i], it.out_va, B, it.out_f32, true, if (!did_p2) q_pipe else q_par);
+            did_p2 = true;
+        }
+        return true;
+    }
+
+    var done: [items.len]bool = @splat(false);
+    for (items, 0..) |first, i| {
+        if (done[i]) continue;
+        const first_m = first.mat orelse {
+            done[i] = true;
+            const seg = [_]abi.Hix2BatchedDenseSeg{
+                .{ .x_va = first.x_va, .w_va = first.f16_va, .w_scale_va = 0, .out_va = first.out_va, .n_rows = first.n_rows, .ldx = H, .ldo = first.n_rows, .out_f32 = @intFromBool(first.out_f32) },
+            };
+            try submitBatchedDenseMulti(m.device, q, k, B, H, 1, &seg, null);
+            continue;
+        };
+        try hi2_v7_loader.launchFwhtQuantI8WithColOff(m.device, q, v7k, first.x_va, first_m.inv_col_scale_va, x_i8.va, x_sc.va, B, first_m.cols, first_m.rot_in, first_m.col_off, first_m.col_seed, q_pipe);
+        var sib_idx: usize = 0;
+        for (items[i..], i..) |it, j| {
+            if (done[j] or it.x_va != first.x_va) continue;
+            const im = it.mat orelse continue;
+            if (!hi2_v7_pack.canSharePlain8ActQuant(first_m, im)) continue;
+            try hi2_v7_pack.dispatchPlain8MatPreQuanted(m.device, q, v7k, im, x_i8.va, x_sc.va, it.out_va, B, it.out_f32, true, if (sib_idx == 0) q_pipe else q_par);
+            sib_idx += 1;
+            done[j] = true;
+        }
+    }
+    try submitBatchedDenseMultiEx(m.device, q, k, B, H, 1, fp16_buf[0..n_fp16], null, q_pipe);
+    return true;
 }
 
 fn submitFitq2BatchedStageB(
@@ -1571,6 +1732,11 @@ fn submitVisitD2ToMoE(
                                     .x_i8_va = xi8.va,
                                     .x_sc_va = xsc.va,
                                     .swiglu_f16_va = ws.x_rot_s.va,
+                                    .zero_u32_k = m.hi2_v7_zero_u32_k,
+                                    .softcap_swiglu_fwht_k = k.softcap_swiglu_fwht_i8,
+                                    .tp_world = m.tp_world,
+                                    .tp_rank = m.tp_rank,
+                                    .cu_count = prefill.cuCountForDevice(m.device, m.dev_idx),
                                 },
                                 .{ .barrier = true },
                             );
@@ -2459,6 +2625,10 @@ fn runBatchedDecodeStepCore(
 
                 if (m.source_format == .fitq2_dir and m.fitq2_globals != null and m.fitq2_globals.?.lm_head.hasDesc()) {
                     try submitFitq2BatchedDenseMat(m, ws, queues[r], k, m.fitq2_globals.?.lm_head, ws.hq_s.va, ws.logits_s.va, B, true, if (host_sample_tp and !all_staged and !cap) &sigs[r] else null);
+                } else if (m.lm_head_v7 != null and m.hi2_v7_k != null and ws.v7_x_i8_s != null and ws.v7_x_sc_s != null) {
+                    const lm_sig = if (host_sample_tp and !all_staged and !cap) &sigs[r] else null;
+                    try hi2_v7_pack.dispatchPlain8Mat(m.device, queues[r], m.hi2_v7_k.?, m.lm_head_v7.?, ws.hq_s.va, ws.v7_x_i8_s.?.va, ws.v7_x_sc_s.?.va, ws.logits_s.va, B, true, true, q_pipe);
+                    if (lm_sig) |s| try m.device.submitBarrier(queues[r], &.{}, s);
                 } else {
                     const lm_seg = [_]abi.Hix2BatchedDenseSeg{
                         .{ .x_va = ws.hq_s.va, .w_va = m.lm_head_w_va, .w_scale_va = 0, .out_va = ws.logits_s.va, .n_rows = v_loc, .ldx = H, .ldo = v_loc, .out_f32 = 1 },
