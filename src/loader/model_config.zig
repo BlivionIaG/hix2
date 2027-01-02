@@ -2000,12 +2000,16 @@ pub fn parseConfigJson(allocator: std.mem.Allocator, json_bytes: []const u8) !Mo
             mc.hidden_size = x;
             mc.mtp_hidden_size = x;
         };
+        var has_hidden_dim = false;
         if (m5_src.get("hidden_dim")) |v| if (jsonIntU32(v)) |x| {
             mc.d_rel = x; // Dense `-` block intermediate_size (12288)
+            has_hidden_dim = true;
         };
-        if (m5_src.get("intermediate_size")) |v| if (jsonIntU32(v)) |x| {
-            if (x > 4096 or !has_m5_params) mc.d_rel = x;
-        };
+        if (!has_hidden_dim) {
+            if (m5_src.get("intermediate_size")) |v| if (jsonIntU32(v)) |x| {
+                if (x > 4096 or !has_m5_params) mc.d_rel = x;
+            };
+        }
         if (obj.get("intermediate_size")) |v| if (jsonIntU32(v)) |x| {
             if (x > 4096) mc.d_rel = x;
         };

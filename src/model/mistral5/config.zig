@@ -60,6 +60,21 @@ pub const LayerBlock = struct {
     moe_idx: u32,
 };
 
+pub fn countSplitBlocks(pattern: []const u8) u32 {
+    var count: u32 = 0;
+    var i: usize = 0;
+    while (i < pattern.len) {
+        const ch = pattern[i];
+        if ((ch == 'M' or ch == '*') and i + 1 < pattern.len and pattern[i + 1] == 'E') {
+            i += 2;
+        } else {
+            i += 1;
+        }
+        count += 1;
+    }
+    return count;
+}
+
 pub fn countPairedBlocks(pattern: []const u8) u32 {
     var count: u32 = 0;
     var i: usize = 0;
@@ -196,7 +211,10 @@ test "parsePattern decodes Mistral-5-Nano 72-slot pattern into 44 populated bloc
 test "parsePatternWithMode pairs M- blocks into 40 HF layers matching NemoChonk" {
     const allocator = std.testing.allocator;
     const pat = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+    try std.testing.expectEqual(@as(u32, 44), countSplitBlocks(pat));
     try std.testing.expectEqual(@as(u32, 40), countPairedBlocks(pat));
+    try std.testing.expectEqual(@as(u32, 2), countSplitBlocks("*E*E"));
+    try std.testing.expectEqual(@as(u32, 2), countPairedBlocks("*E*E"));
     const blocks = try parsePatternWithMode(allocator, pat, true);
     defer allocator.free(blocks);
 

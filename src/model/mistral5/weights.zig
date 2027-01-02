@@ -1356,9 +1356,10 @@ fn findM5ExpertRecName(
 fn parseM5FitqBlocks(allocator: std.mem.Allocator, idx: fitq2.Index, mc: *const model_config.ModelConfig) ![]cfgm.LayerBlock {
     const pat = mc.hybridLayerPatternSlice();
     const paired_cnt = cfgm.countPairedBlocks(pat);
+    const split_cnt = cfgm.countSplitBlocks(pat);
     const pair_dense = (idx.find("model.language_model.layers.0.mixer.conv1d.weight") != null) or
         (idx.find("model.language_model.layers.0.mixer.conv1d") != null) or
-        (mc.num_hidden_layers == paired_cnt and paired_cnt != 0);
+        (paired_cnt != split_cnt and mc.num_hidden_layers == paired_cnt and paired_cnt != 0);
     return cfgm.parsePatternWithMode(allocator, pat, pair_dense);
 }
 
