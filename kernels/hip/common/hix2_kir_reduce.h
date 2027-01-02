@@ -427,4 +427,19 @@ __device__ __forceinline__ void block_argmax(
     best_idx = gi;
 }
 
+// Inclusive prefix sum across Wave32 lanes (requires uniform/active lanes >= offset).
+__device__ __forceinline__ uint32_t wave_inc_scan_u32(uint32_t v, uint32_t lane) {
+#if defined(HIX2_RDNA)
+    #pragma unroll
+    for (int off = 1; off < kWaveSize; off <<= 1) {
+        const uint32_t up = static_cast<uint32_t>(__shfl_up(static_cast<int>(v), off, kWaveSize));
+        if (lane >= static_cast<uint32_t>(off)) v += up;
+    }
+    return v;
+#else
+    (void)lane;
+    return v;
+#endif
+}
+
 } // namespace hix2_kir

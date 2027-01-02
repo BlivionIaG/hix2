@@ -4,6 +4,7 @@
 #include "hix2_common.h"
 #include "hix2_kir_dsv41_comm.h"
 #include "hix2_kir_mma.h"
+#include "hix2_kir_reduce.h"
 #include "hix2_kir_sched.h"
 #include "hix2_kir_ds41_indexer_narrow.h"
 
@@ -519,12 +520,7 @@ __device__ __forceinline__ uint32_t ds41_wave_min_u32(uint32_t v) {
 }
 
 __device__ __forceinline__ uint32_t ds41_wave_inc_scan_u32(uint32_t v, uint32_t lane) {
-    #pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-        const uint32_t up = static_cast<uint32_t>(__shfl_up(static_cast<int>(v), off, HIX2_WAVE_SIZE));
-        if (lane >= static_cast<uint32_t>(off)) v += up;
-    }
-    return v;
+    return hix2_kir::wave_inc_scan_u32(v, lane);
 }
 
 template <uint32_t PER>
