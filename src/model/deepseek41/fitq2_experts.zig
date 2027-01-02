@@ -3242,6 +3242,7 @@ pub const ColdHostSlab = struct {
             .{
                 .try_hugetlb = try_hugetlb,
                 .try_mlock = try_mlock,
+                .try_populate_write = true,
             },
         );
         return .{

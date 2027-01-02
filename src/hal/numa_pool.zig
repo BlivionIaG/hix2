@@ -26,6 +26,10 @@ pub const PAGE_4K_BYTES: usize = 4096;
 pub const HUGEPAGE_2M_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_NUMA_NODES: usize = 64;
 
+/// Linux `madvise(2)` constant (`linux/mman.h`, Linux 5.14+) to eagerly
+/// fault-in page tables for write without zero-copying user buffers.
+pub const MADV_POPULATE_WRITE: c_int = 23;
+
 /// Linux `mempolicy.h` constants for raw `mbind(2)` syscalls.
 pub const MPOL_DEFAULT: c_int = 0;
 pub const MPOL_PREFERRED: c_int = 1;
@@ -79,6 +83,10 @@ pub const AllocOpts = struct {
     /// cannot trigger KFD queue eviction bursts. Fails gracefully (`mlocked = false`) when
     /// `RLIMIT_MEMLOCK` or seccomp denies locking.
     try_mlock: bool = true,
+    /// Attempt Linux `madvise(MADV_POPULATE_WRITE)` (Linux 5.14+) after allocation so
+    /// cold-expert RAM slabs avoid lazy first-touch page faults during H2D DMA or CPU-tail
+    /// compute. Fails gracefully (`populated = false`) on older kernels or non-Linux hosts.
+    try_populate_write: bool = false,
 };
 
 pub const Error = error{
@@ -100,6 +108,8 @@ pub const NumaSlab = struct {
     bound_node: ?u16,
     /// True iff `mlock(2)` succeeded on `[ptr, ptr + mapped_len)` (or always false on non-Linux / hugetlb).
     mlocked: bool = false,
+    /// True iff `madvise(MADV_POPULATE_WRITE)` succeeded on `[ptr, ptr + mapped_len)`.
+    populated: bool = false,
     /// Non-null only for `.portable_aligned` allocations backed by a Zig allocator.
     allocator: ?std.mem.Allocator = null,
 
@@ -352,6 +362,8 @@ pub fn allocWithOpts(
         errdefer _ = linux.munmap(ptr, mapped_len);
 
         const bind_res = applyLinuxNumaBind(ptr, mapped_len, plan, fallback_interleave, opts);
+        // Eagerly populate page tables on opt-in cold slabs before first H2D/CPU touch.
+        const populated = opts.try_populate_write and tryPopulateWriteRange(ptr, mapped_len);
         // `MAP_HUGETLB` pages are already unswappable/uncompactable; lock exact range on THP/4K slabs.
         const mlocked = opts.try_mlock and backing != .hugetlb_2m and tryMlockRange(ptr, mapped_len);
 
@@ -363,8 +375,34 @@ pub fn allocWithOpts(
             .bind_policy = bind_res.policy,
             .bound_node = bind_res.bound_node,
             .mlocked = mlocked,
+            .populated = populated,
             .allocator = null,
         };
+    }
+}
+
+/// Gracefully pre-faults `[ptr, ptr + len)` for writing via Linux
+/// `madvise(MADV_POPULATE_WRITE)`. Returns `false` on non-Linux hosts or
+/// kernels older than 5.14 (`EINVAL`/`ENOSYS`) without failing allocation.
+pub fn tryPopulateWriteRange(ptr: ?*const anyopaque, len: usize) bool {
+    const addr = if (ptr) |p| @intFromPtr(p) else return false;
+    if (len == 0) return false;
+    const span = pageAlignedMlockSpan(addr, len, PAGE_4K_BYTES) orelse return false;
+    if (comptime !is_linux) return false;
+    const rc = linux.madvise(@ptrFromInt(span.start), span.len, MADV_POPULATE_WRITE);
+    return linux.errno(rc) == .SUCCESS;
+}
+
+test "tryPopulateWriteRange degrades gracefully and defaults off" {
+    const t = std.testing;
+    const default_opts: AllocOpts = .{};
+    try t.expect(!default_opts.try_populate_write);
+    try t.expect(!tryPopulateWriteRange(null, 4096));
+    var buf: [PAGE_4K_BYTES]u8 align(PAGE_4K_BYTES) = @splat(0);
+    try t.expect(!tryPopulateWriteRange(&buf, 0));
+    const pop_ok = tryPopulateWriteRange(&buf, buf.len);
+    if (comptime !is_linux) {
+        try t.expect(!pop_ok);
     }
 }
 

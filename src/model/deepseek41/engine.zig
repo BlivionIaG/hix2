@@ -701,6 +701,19 @@ const HostPrefixCache = struct {
         return true;
     }
 
+    fn byteBalanceHolds(self: *const HostPrefixCache) bool {
+        var sum: usize = 0;
+        for (self.entries.items) |*e| {
+            sum = std.math.add(usize, sum, e.total_bytes) catch return false;
+        }
+        if (sum != self.used_bytes) return false;
+        if (self.max_bytes > 0) {
+            const total = std.math.add(usize, self.used_bytes, self.pending_ckpt_bytes) catch return false;
+            if (total > self.max_bytes) return false;
+        }
+        return true;
+    }
+
     fn insert(
         self: *HostPrefixCache,
         allocator: std.mem.Allocator,
@@ -723,7 +736,7 @@ const HostPrefixCache = struct {
                         ck.deinit(allocator);
                     }
                     e.ckpts.clearRetainingCapacity();
-                    for (snap.ckpts.items) |ck| {
+                    for (snap.ckpts.items, 0..) |ck, ci| {
                         if (self.used_bytes - old_used +| self.pending_ckpt_bytes +| e.total_bytes +| ck.total_bytes > self.max_bytes) {
                             var tmp = ck;
                             tmp.deinit(allocator);
@@ -732,8 +745,7 @@ const HostPrefixCache = struct {
                         e.total_bytes += ck.total_bytes;
                         e.ckpts.append(allocator, ck) catch {
                             e.total_bytes -= ck.total_bytes;
-                            var tmp = ck;
-                            tmp.deinit(allocator);
+                            for (snap.ckpts.items[ci..]) |*rem| rem.deinit(allocator);
                             break;
                         };
                     }
@@ -6480,6 +6492,19 @@ test "deepseek41 autoHostPrefixCacheBudgetBytes reserves safety headroom and cap
     try std.testing.expectEqual(@as(?u64, 0), parseCgroupAvailable("100\n", "250\n"));
     try std.testing.expectEqual(@as(?u64, null), parseCgroupAvailable("bad\n", "0\n"));
     try std.testing.expectEqual(@as(?u64, null), parseCgroupAvailable("1024\n", "bad\n"));
+}
+
+test "deepseek41 HostPrefixCache byteBalanceHolds detects drift and enforces max_bytes" {
+    const t = std.testing;
+    var cache: HostPrefixCache = .{ .max_bytes = 4096 };
+    try t.expect(cache.byteBalanceHolds());
+    cache.used_bytes = 128;
+    try t.expect(!cache.byteBalanceHolds());
+    cache.used_bytes = 0;
+    cache.pending_ckpt_bytes = 4097;
+    try t.expect(!cache.byteBalanceHolds());
+    cache.pending_ckpt_bytes = 4096;
+    try t.expect(cache.byteBalanceHolds());
 }
 
 test "deepseek41 hasColdMoeExperts distinguishes resident vs cold FITQ2 banks" {
