@@ -1732,7 +1732,7 @@ pub fn printUsage(cmd: Command, out: anytype) !void {
             \\  --sdma | --no-sdma                Enable/disable KFD SDMA DMA queues (env: HIX2_SDMA=1|0, default: off)
             \\  --decode-qos <auto|on|off>        Multi-ACE realtime decode QoS & auto CU mask (default: off; serve queue split pending)
             \\  --p2p <auto|on|off>               P2P transport or host-mailbox fallback (env: HIX2_P2P, default: auto)
-            \\  --p2p-cached <auto|on|off>        3-kernel cached ti8_f16 TP=4 all-reduce (auto: RDNA1 only, default: auto)
+            \\  --p2p-cached <auto|on|off>        3-kernel cached ti8_f16 & lossless f32 TP=4 all-reduce (auto: RDNA1 only, default: auto)
             \\  --wmma <auto|on|off> | --no-wmma  Toggle RDNA3 WMMA kernels vs Wave32 dot2/sdot4 fallback (default: auto)
             \\
             \\Memory & Capacity (all optimization paths auto-selected):

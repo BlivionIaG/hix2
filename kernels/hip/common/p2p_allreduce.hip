@@ -2133,22 +2133,29 @@ void hix2_p2p_f32_ag(Hix2P2pTi8PhaseArgs args) {
     const uint32_t gid = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
     const uint32_t stride = static_cast<uint32_t>(gridDim.x) * 256u;
     const uint32_t sg = args.sg;
+    const uint32_t rank = args.rank;
     const uint32_t rot = static_cast<uint32_t>(blockIdx.x) % 3u;
-    G_CPTR(float4) my_in = reinterpret_cast<G_CPTR(float4)>(args.in_va) + static_cast<uint64_t>(args.rank) * sg;
-    G_PTR(float4) my_out = reinterpret_cast<G_PTR(float4)>(args.out_va) + static_cast<uint64_t>(args.rank) * sg;
+    G_CPTR(float4) my_in = reinterpret_cast<G_CPTR(float4)>(args.in_va) + static_cast<uint64_t>(rank) * sg;
+    G_PTR(float4) my_out = reinterpret_cast<G_PTR(float4)>(args.out_va) + static_cast<uint64_t>(rank) * sg;
     G_CPTR(float4) b0 = reinterpret_cast<G_CPTR(float4)>(args.buf_va[0]);
     G_CPTR(float4) b1 = reinterpret_cast<G_CPTR(float4)>(args.buf_va[1]);
     G_CPTR(float4) b2 = reinterpret_cast<G_CPTR(float4)>(args.buf_va[2]);
+    // Order pointers by global rank 0,1,2,3 (buf_va[s] holds peer rank^(s+1)) so every rank
+    // accumulates in identical ascending order with zero per-element branching.
+    G_CPTR(float4) s0 = (rank == 0u) ? my_in : ((rank == 1u) ? b0 : ((rank == 2u) ? b1 : b2));
+    G_CPTR(float4) s1 = (rank == 1u) ? my_in : ((rank == 0u) ? b0 : ((rank == 3u) ? b1 : b2));
+    G_CPTR(float4) s2 = (rank == 2u) ? my_in : ((rank == 3u) ? b0 : ((rank == 0u) ? b1 : b2));
+    G_CPTR(float4) s3 = (rank == 3u) ? my_in : ((rank == 2u) ? b0 : ((rank == 1u) ? b1 : b2));
     for (uint32_t i = gid; i < sg; i += stride) {
-        const float4 a = my_in[i];
-        const float4 p0 = b0[i];
-        const float4 p1 = b1[i];
-        const float4 p2 = b2[i];
+        const float4 r0 = s0[i];
+        const float4 r1 = s1[i];
+        const float4 r2 = s2[i];
+        const float4 r3 = s3[i];
         const float4 sum = {
-            ((a.x + p0.x) + p1.x) + p2.x,
-            ((a.y + p0.y) + p1.y) + p2.y,
-            ((a.z + p0.z) + p1.z) + p2.z,
-            ((a.w + p0.w) + p1.w) + p2.w,
+            ((r0.x + r1.x) + r2.x) + r3.x,
+            ((r0.y + r1.y) + r2.y) + r3.y,
+            ((r0.z + r1.z) + r2.z) + r3.z,
+            ((r0.w + r1.w) + r2.w) + r3.w,
         };
         my_out[i] = sum;
         const v4u32 sv = {__float_as_uint(sum.x), __float_as_uint(sum.y), __float_as_uint(sum.z), __float_as_uint(sum.w)};

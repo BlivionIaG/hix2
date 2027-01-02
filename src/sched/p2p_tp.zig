@@ -1361,6 +1361,10 @@ pub const TpGroup = struct {
                     .release = .system,
                     .flush_doorbell = true,
                 });
+                if (sync_host) {
+                    try self.device.waitSignal(q, &ss[r], 65_000_000_000);
+                    self.ti8_3k_armed[r][rs_slot] = false;
+                }
             } else if (sync_host) {
                 try self.device.waitSignal(q, &self.ti8_3k_p3_sigs[r][rs_slot], 65_000_000_000);
                 self.ti8_3k_armed[r][rs_slot] = false;
