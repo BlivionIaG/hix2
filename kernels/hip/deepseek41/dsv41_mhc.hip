@@ -250,7 +250,7 @@ void hix2_ds41_mhc_gates(Hix2Ds41MhcGatesArgs a) {
         const float s = hix2_kir::wave_sum_f32(p[r]);
         if (lane == 0u) s_red[wave][r] = s;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (tid < 25u) {
         float tot = 0.0f;
@@ -259,7 +259,7 @@ void hix2_ds41_mhc_gates(Hix2Ds41MhcGatesArgs a) {
         if (tid == 24u) s_inv = rsqrtf(tot / static_cast<float>(dim4) + a.rms_eps);
         else s_proj[tid] = tot;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (tid == 0u) {
         G_PTR(float) out_g = reinterpret_cast<G_PTR(float)>(a.out_gates_va) + static_cast<uint64_t>(m) * 24u;
@@ -424,7 +424,7 @@ void hix2_ds41_mhc_gates_p1(Hix2Ds41MhcGatesSplitArgs a) {
         const float s = hix2_kir::wave_sum_f32(p[r]);
         if (lane == 0u) s_red[wave][r] = s;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (tid < 25u) {
         const float tot = (s_red[0][tid] + s_red[1][tid]) + (s_red[2][tid] + s_red[3][tid]);
@@ -555,7 +555,7 @@ __device__ __forceinline__ void ds41_mhc_p1_tile_impl(Hix2Ds41MhcGatesSplitArgs 
             if (lane == 0u) s_red[wave][t][r] = s;
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     if (tid < m_cnt * 8u) {
         const uint32_t t = tid >> 3;
         const uint32_t r = tid & 7u;
@@ -695,7 +695,7 @@ void hix2_ds41_mhc_gates_p1_gemm(Hix2Ds41MhcGatesSplitArgs a) {
             uint4 rv_pref, fv_pref;
             prefetch_step(cv_start, rv_pref, fv_pref);
             store_lds(rv_pref, fv_pref);
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
 
             for (uint32_t cv0 = cv_start; cv0 < cv_end; cv0 += 8u) {
                 const bool has_next = (cv0 + 8u < cv_end);
@@ -713,9 +713,9 @@ void hix2_ds41_mhc_gates_p1_gemm(Hix2Ds41MhcGatesSplitArgs a) {
                     acc2 = fmaf(xv.x, f2.x, fmaf(xv.y, f2.y, fmaf(xv.z, f2.z, fmaf(xv.w, f2.w, acc2))));
                 }
                 if (has_next) {
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                     store_lds(rv_pref, fv_pref);
-                    __syncthreads();
+                    hix2_kir::kir_lds_barrier();
                 }
             }
         }
@@ -750,7 +750,7 @@ void hix2_ds41_mhc_gates_p1_gemm(Hix2Ds41MhcGatesSplitArgs a) {
                 }
                 sFn[f_k4][f_r] = make_float4(fv[0], fv[1], fv[2], fv[3]);
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             #pragma unroll 2
             for (int k4 = 0; k4 < 8; ++k4) {
                 const float4 xv = sRes[m_l][k4];
@@ -761,7 +761,7 @@ void hix2_ds41_mhc_gates_p1_gemm(Hix2Ds41MhcGatesSplitArgs a) {
                 acc1 = fmaf(xv.x, f1.x, fmaf(xv.y, f1.y, fmaf(xv.z, f1.z, fmaf(xv.w, f1.w, acc1))));
                 acc2 = fmaf(xv.x, f2.x, fmaf(xv.y, f2.y, fmaf(xv.z, f2.z, fmaf(xv.w, f2.w, acc2))));
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
     }
 
@@ -879,7 +879,7 @@ void hix2_ds41_mhc_gates_p1_pre_mix(Hix2Ds41MhcGatesPreMixArgs a) {
                 const float sm = hix2_kir::wave_sum_f32(p[r]);
                 if (lane == 0u) s_red[wave][r] = sm;
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             if (wave == 0u && active) {
                 const float4 m0 = s_mix[0][lane];
                 const float4 m1 = s_mix[1][lane];
@@ -989,7 +989,7 @@ void hix2_ds41_mhc_gates_p1_pre_mix(Hix2Ds41MhcGatesPreMixArgs a) {
         const float s = hix2_kir::wave_sum_f32(p[r]);
         if (lane == 0u) s_red[wave][r] = s;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (tid < 25u) {
         const float tot = (s_red[0][tid] + s_red[1][tid]) + (s_red[2][tid] + s_red[3][tid]);
