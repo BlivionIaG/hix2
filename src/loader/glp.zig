@@ -787,7 +787,7 @@ pub fn parseAndValidate(
                 },
                 .u64_t => blk: {
                     const v = try rd.readInt(u64);
-                    if (v > 5) return error.GlpUnsupportedSpecVersion;
+                    if (v > 7) return error.GlpUnsupportedSpecVersion;
                     break :blk @intCast(v);
                 },
                 else => return error.GlpUnsupportedSpecVersion,
@@ -897,9 +897,15 @@ pub fn parseAndValidate(
         return error.GlpUnsupportedMode;
     } else .add;
 
-    // spec_version 1..5 validation and feature gates
-    if (spec_version == 0 or spec_version > 5) return error.GlpUnsupportedSpecVersion;
+    // spec_version 1..7 validation and feature gates
+    if (spec_version == 0 or spec_version > 7) return error.GlpUnsupportedSpecVersion;
+    if (spec_version == 7 and mode != .set and mode != .basis) {
+        return error.GlpV7RequiresSetOrBasis;
+    }
     const gate: Gate = if (gate_opt) |gs| try Gate.fromStr(gs) else .none;
+    if (spec_version == 7 and gate != .none) {
+        return error.GlpV7UnsupportedGate;
+    }
     const gate_activation: GateActivation = if (gate_activation_opt) |gs|
         try GateActivation.fromStr(gs)
     else
