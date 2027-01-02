@@ -1502,10 +1502,11 @@ void hix2_mistral5_dsa_idx_scores_i8(Hix2Mistral5DsaIdxScoresArgs args) {
     m5_dsa_idx_scores_impl<true>(args);
 }
 
-// Dynamic symmetric INT8 sdot4 indexer scoring for prefill (leaves lossless FP16 KV untouched).
+// Dynamic symmetric INT8 sdot4 indexer scoring for opted-in `--kv-cache int8` prefill.
+// Reads already-quantized per-32 INT8 K_idx directly (zero requantization, lossless FP16 KV never uses this).
 // Grid: (ceil(scores_stride / 64), ceil(m_tokens / 32), 1), Block: (256)
 extern "C" __global__ __launch_bounds__(256)
-void hix2_mistral5_dsa_idx_scores_sdot4(Hix2Mistral5DsaIdxScoresArgs args) {
+void hix2_mistral5_dsa_idx_scores_i8_sdot4(Hix2Mistral5DsaIdxScoresArgs args) {
     const uint32_t k0 = static_cast<uint32_t>(blockIdx.x) * 64u;
     const uint32_t t0 = static_cast<uint32_t>(blockIdx.y) * 32u;
     if (t0 >= args.m_tokens || k0 >= args.scores_stride) return;
@@ -1527,13 +1528,12 @@ void hix2_mistral5_dsa_idx_scores_sdot4(Hix2Mistral5DsaIdxScoresArgs args) {
 
     G_CPTR(uint16_t) q_idx = reinterpret_cast<G_CPTR(uint16_t)>(args.q_idx_va);
     G_CPTR(uint16_t) w_proj = reinterpret_cast<G_CPTR(uint16_t)>(args.w_proj_va);
-    G_CPTR(uint16_t) k_cache = reinterpret_cast<G_CPTR(uint16_t)>(args.k_idx_cache_va);
     G_PTR(float) sc_out = reinterpret_cast<G_PTR(float)>(args.scores_out_va);
 
-    // sK_i8[64][36] (9 KiB) + sQ_i8[32][36] (4.5 KiB) + scales (384 B) + sW (1 KiB) ~= 15 KiB -> 4 CTAs/CU
+    // sK_i8[64][36] (9 KiB) + sQ_i8[32][36] (4.5 KiB) + sK_sc32[64][4] (1 KiB) + sQ_sc + sW ~= 16 KiB -> 4 CTAs/CU
     __shared__ __attribute__((aligned(16))) uint32_t sK_i8[64][36];
     __shared__ __attribute__((aligned(16))) uint32_t sQ_i8[32][36];
-    __shared__ float sK_sc[64];
+    __shared__ float sK_sc32[64][4];
     __shared__ float sQ_sc[32];
     __shared__ float sW[32][8];
     __shared__ uint32_t sBlk[4];
@@ -1555,32 +1555,26 @@ void hix2_mistral5_dsa_idx_scores_sdot4(Hix2Mistral5DsaIdxScoresArgs args) {
     }
     hix2_kir::kir_lds_barrier();
 
-    // Dynamic per-key symmetric INT8 quant of K[64, 128] (8 keys per wave)
+    // Load pre-quantized per-32 INT8 K_idx[64, 128] + FP16 group scales directly (8 keys per wave)
     #pragma unroll 1
     for (uint32_t r = 0u; r < 8u; ++r) {
         const uint32_t kb = wave * 8u + r;
         const uint32_t kp = k0 + kb;
-        uint32_t packed = 0u;
-        float sc = 0.0f;
+        uint32_t w4 = 0u;
         if (kp <= q_abs_max && kp < args.scores_stride) {
-            const uint64_t phys_pos = static_cast<uint64_t>(sBlk[kb >> 4]) * 16ull + (kb & 15u);
-            const uint2 kv = reinterpret_cast<G_CPTR(uint2)>(k_cache + phys_pos * 128u)[lane];
-            float x0, x1, x2, x3;
-            hix2_kir::unpack_h2_word(kv.x, x0, x1);
-            hix2_kir::unpack_h2_word(kv.y, x2, x3);
-            const float amax = hix2_kir::wave_max_f32(
-                fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3))));
-            const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-            sc = amax * (1.0f / 127.0f);
-            auto q8 = [](float v) __attribute__((always_inline)) -> uint32_t {
-                int32_t qi = __float2int_rn(v);
-                qi = (qi > 127) ? 127 : ((qi < -127) ? -127 : qi);
-                return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi)));
-            };
-            packed = q8(x0 * inv) | (q8(x1 * inv) << 8) | (q8(x2 * inv) << 16) | (q8(x3 * inv) << 24);
+            const uint64_t blk_off = static_cast<uint64_t>(sBlk[kb >> 4]) * (128ull * 17ull);
+            const uint32_t off = kb & 15u;
+            w4 = reinterpret_cast<G_CPTR(uint32_t)>(
+                args.k_idx_cache_va + blk_off + static_cast<uint64_t>(off) * 128u)[lane];
+            if (lane < 4u) {
+                const uint16_t sc_h = reinterpret_cast<G_CPTR(uint16_t)>(
+                    args.k_idx_cache_va + blk_off + 2048ull)[static_cast<uint64_t>(off) * 4u + lane];
+                sK_sc32[kb][lane] = hix2_h_bits2f(sc_h);
+            }
+        } else if (lane < 4u) {
+            sK_sc32[kb][lane] = 0.0f;
         }
-        sK_i8[kb][lane] = packed;
-        if (lane == 0u) sK_sc[kb] = sc;
+        sK_i8[kb][lane] = w4;
     }
 
     const uint32_t m_base = wave * 4u;
@@ -1625,36 +1619,47 @@ void hix2_mistral5_dsa_idx_scores_sdot4(Hix2Mistral5DsaIdxScoresArgs args) {
         hix2_kir::kir_lds_barrier();
 
         if (m_base < m_rem && (k0_live || k1_live)) {
-            int32_t dot0[4] = {0, 0, 0, 0};
-            int32_t dot1[4] = {0, 0, 0, 0};
-            #pragma unroll 2
-            for (uint32_t c4 = 0u; c4 < 8u; ++c4) {
-                const uint4 ka = *reinterpret_cast<const uint4*>(&sK_i8[kl0][c4 * 4u]);
-                const uint4 kb = *reinterpret_cast<const uint4*>(&sK_i8[kl1][c4 * 4u]);
+            float dot0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float dot1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (uint32_t g = 0u; g < 4u; ++g) {
+                const uint4 ka0 = *reinterpret_cast<const uint4*>(&sK_i8[kl0][g * 8u]);
+                const uint4 ka1 = *reinterpret_cast<const uint4*>(&sK_i8[kl0][g * 8u + 4u]);
+                const uint4 kb0 = *reinterpret_cast<const uint4*>(&sK_i8[kl1][g * 8u]);
+                const uint4 kb1 = *reinterpret_cast<const uint4*>(&sK_i8[kl1][g * 8u + 4u]);
+                const float ksc0 = sK_sc32[kl0][g];
+                const float ksc1 = sK_sc32[kl1][g];
                 #pragma unroll
                 for (uint32_t r = 0u; r < 4u; ++r) {
-                    const uint4 qw4 = *reinterpret_cast<const uint4*>(&sQ_i8[m_base + r][c4 * 4u]);
-                    int32_t a = dot0[r];
-                    a = hix2_kir::kir_dot4_i8(qw4.x, ka.x, a);
-                    a = hix2_kir::kir_dot4_i8(qw4.y, ka.y, a);
-                    a = hix2_kir::kir_dot4_i8(qw4.z, ka.z, a);
-                    a = hix2_kir::kir_dot4_i8(qw4.w, ka.w, a);
-                    dot0[r] = a;
-                    int32_t b = dot1[r];
-                    b = hix2_kir::kir_dot4_i8(qw4.x, kb.x, b);
-                    b = hix2_kir::kir_dot4_i8(qw4.y, kb.y, b);
-                    b = hix2_kir::kir_dot4_i8(qw4.z, kb.z, b);
-                    b = hix2_kir::kir_dot4_i8(qw4.w, kb.w, b);
-                    dot1[r] = b;
+                    const uint4 q0 = *reinterpret_cast<const uint4*>(&sQ_i8[m_base + r][g * 8u]);
+                    const uint4 q1 = *reinterpret_cast<const uint4*>(&sQ_i8[m_base + r][g * 8u + 4u]);
+                    int32_t a = 0;
+                    a = hix2_kir::kir_dot4_i8(q0.x, ka0.x, a);
+                    a = hix2_kir::kir_dot4_i8(q0.y, ka0.y, a);
+                    a = hix2_kir::kir_dot4_i8(q0.z, ka0.z, a);
+                    a = hix2_kir::kir_dot4_i8(q0.w, ka0.w, a);
+                    a = hix2_kir::kir_dot4_i8(q1.x, ka1.x, a);
+                    a = hix2_kir::kir_dot4_i8(q1.y, ka1.y, a);
+                    a = hix2_kir::kir_dot4_i8(q1.z, ka1.z, a);
+                    a = hix2_kir::kir_dot4_i8(q1.w, ka1.w, a);
+                    dot0[r] = fmaf(static_cast<float>(a), ksc0, dot0[r]);
+                    int32_t b = 0;
+                    b = hix2_kir::kir_dot4_i8(q0.x, kb0.x, b);
+                    b = hix2_kir::kir_dot4_i8(q0.y, kb0.y, b);
+                    b = hix2_kir::kir_dot4_i8(q0.z, kb0.z, b);
+                    b = hix2_kir::kir_dot4_i8(q0.w, kb0.w, b);
+                    b = hix2_kir::kir_dot4_i8(q1.x, kb1.x, b);
+                    b = hix2_kir::kir_dot4_i8(q1.y, kb1.y, b);
+                    b = hix2_kir::kir_dot4_i8(q1.z, kb1.z, b);
+                    b = hix2_kir::kir_dot4_i8(q1.w, kb1.w, b);
+                    dot1[r] = fmaf(static_cast<float>(b), ksc1, dot1[r]);
                 }
             }
-            const float ksc0 = sK_sc[kl0];
-            const float ksc1 = sK_sc[kl1];
             #pragma unroll
             for (uint32_t r = 0u; r < 4u; ++r) {
                 const float qsw = sQ_sc[m_base + r] * sW[m_base + r][h];
-                if (dot0[r] > 0) total0[r] = fmaf(static_cast<float>(dot0[r]) * ksc0, qsw, total0[r]);
-                if (dot1[r] > 0) total1[r] = fmaf(static_cast<float>(dot1[r]) * ksc1, qsw, total1[r]);
+                if (dot0[r] > 0.0f) total0[r] = fmaf(dot0[r], qsw, total0[r]);
+                if (dot1[r] > 0.0f) total1[r] = fmaf(dot1[r], qsw, total1[r]);
             }
         }
         hix2_kir::kir_lds_barrier();

@@ -1954,7 +1954,7 @@ fn buildAllHipModulesForArch(
         // 2 CTAs/CU (16 waves/CU = 8 waves/SIMD), so any budget <= 128 VGPRs costs no occupancy.
         .{ .name = "hix2_mistral5_dsa_idx_scores_f16", .max_vgprs = "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_idx_scores_i8", .max_vgprs = "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        .{ .name = "hix2_mistral5_dsa_idx_scores_sdot4", .max_vgprs = "80", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_mistral5_dsa_idx_scores_i8_sdot4", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_idx_topk_select", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_mqa_decode_splitk_f16", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_mqa_decode_splitk_i8", .max_vgprs = "48", .forbid_insns = &.{"flat_load_|flat_store_"} },

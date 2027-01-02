@@ -2792,8 +2792,8 @@ pub const Runner = struct {
                     };
                     const sc_gy: u32 = if (is_hi2) bm else (bm + 31) / 32;
                     const idx_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
-                    const k_sc_cur = if (!is_hi2 and !is_i8 and bm >= 32 and idx_hd == 128 and idx_nh <= 8 and idx_spec.has_dot4_i8)
-                        (rk.k.dsa_idx_scores_sdot4 orelse k_scores)
+                    const k_sc_cur = if (is_i8 and bm >= 32 and idx_hd == 128 and idx_nh <= 8 and idx_spec.has_dot4_i8)
+                        (rk.k.dsa_idx_scores_i8_sdot4 orelse k_scores)
                     else
                         k_scores;
                     try self.submitKernel(rk, k_sc_cur, .{ (stride + 63) / 64, sc_gy, 1 }, .{ 256, 1, 1 }, &sc_a);
