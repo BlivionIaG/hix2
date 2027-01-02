@@ -13,6 +13,22 @@ using namespace metal;
 
 constant float HIX2_LOG2E = 1.44269504088896340736f;
 
+/// Role-typed L2/L3 (MALL) cache hint shared verbatim with Zig and HIP (`tools/kir/abi_emit.zig`).
+enum class KirCacheHint : uint32_t {
+    Cached = 0u,
+    StreamWeight = 1u,
+    StreamStoreNt = 2u,
+    CachedCoherent = 3u,
+};
+static_assert(static_cast<uint32_t>(KirCacheHint::Cached) == 0u, "KirCacheHint::Cached");
+static_assert(static_cast<uint32_t>(KirCacheHint::StreamWeight) == 1u, "KirCacheHint::StreamWeight");
+static_assert(static_cast<uint32_t>(KirCacheHint::StreamStoreNt) == 2u, "KirCacheHint::StreamStoreNt");
+static_assert(static_cast<uint32_t>(KirCacheHint::CachedCoherent) == 3u, "KirCacheHint::CachedCoherent");
+
+static inline uint32_t hix2_kir_cache_hint_legacy_slc_flags(KirCacheHint hint, bool has_mall) {
+    return (has_mall && hint == KirCacheHint::StreamWeight) ? 3u : 0u;
+}
+
 static inline float hix2_bf16_bits2f(uint16_t b) {
     return as_type<float>(static_cast<uint32_t>(b) << 16);
 }
