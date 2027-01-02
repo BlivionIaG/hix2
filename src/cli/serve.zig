@@ -4021,7 +4021,16 @@ fn runDeepSeek41ServeImpl(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 }
             }
         }
-        if (!dup) rk_w.host_embed_mlocked = ebpf_monitor.tryMlockRange(addr, ea.buf.size);
+        if (!dup) {
+            const res = ebpf_monitor.tryMlockRegion(hp, ea.buf.size);
+            rk_w.host_embed_mlocked = res.ok;
+            if (!res.ok) {
+                const integ = ebpf_monitor.checkHostIntegrity(null, false);
+                var wbuf: [160]u8 = undefined;
+                const msg = ebpf_monitor.formatMlockWarning(&wbuf, "host_embed", res, integ.memlock_cur);
+                try out.print("{s} (compact_unevictable={})\n", .{ msg, integ.compact_unevictable_allowed });
+            }
+        }
     }
 
     try serveHttpWithModel(
@@ -4069,11 +4078,6 @@ fn runDeepSeek41ServeImpl(opts: DeepSeek41ServeOpts, out: anytype) !void {
                 );
                 try writeAutotuneBannerInfo(at, w);
                 try w.writeAll("\n");
-                if (eng_ptr.w.host_embed and !he_mlocked and !integ.memlock_unlimited) {
-                    try w.print("[WARN] host_embed mlock() skipped/denied (memlock_unlimited={} compact_unevictable={})\n", .{
-                        integ.memlock_unlimited, integ.compact_unevictable_allowed,
-                    });
-                }
             }
         }.log,
         out,
