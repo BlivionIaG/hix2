@@ -255,7 +255,7 @@ pub fn estimateScratchBytes(
         m * (H + l_lat) * 2 +
         max_logits * (H * 2 + vocab_loc * 4 + 64 * 8 + 16) +
         (m + 1) * 3 * H * 2 +
-        4 * 1024 * 1024;
+        types.GEMM_PARTIAL_BYTES;
     const gdp_raw: u64 =
         m * gdp_h * (128 + 3 * 128 + 3 * 64 + 64 + 1 + 3 + 64) * 2 +
         m * gdp_h * (128 * 2 + 3 * 128 * 2 + 3 * 64 * 2 + 4 * 128 * 4 + 16 * 4 + 64 * 4) +
