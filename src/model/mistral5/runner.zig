@@ -1155,7 +1155,7 @@ pub const Runner = struct {
         }
 
         if (tp_world > 1) {
-            const tp_bytes = @max(@as(usize, 4 * 1024 * 1024), @as(usize, max_m) * mc.hidden_size * 4);
+            const tp_bytes = @import("engine.zig").tpMaxBytes(&mc, max_m);
             // Opt in to init-time all-reduce autotune: prefill-chunk-sized and MTP-verify-sized payloads.
             res.tp_group = try tp_group_mod.TpGroup.initWithOpts(allocator, io, device, hsaco_dir, topo, mem_kind, dev_indices, tp_bytes, .{
                 .autotune = .{
