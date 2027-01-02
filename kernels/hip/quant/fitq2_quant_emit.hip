@@ -110,6 +110,57 @@ void hix2_fitq2_unrot_quant_a8_blk128_rot128_2d(Hix2FitqUnrotQuantA8Blk128Args a
     hix2_kir::kir_unrot_quant_a8_blk128_rot128_run<true>(args);
 }
 
+extern "C" __global__ __launch_bounds__(256, 4)
+void hix2_fitq2_unrot_clamped_relu2_quant_a8_blk128_rot128_1d(Hix2FitqUnrotQuantA8Blk128Args args) {
+    hix2_kir::kir_unrot_quant_a8_blk128_rot128_run<false, Hix2FitqUnrotQuantA8Blk128Args, true>(args);
+}
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void hix2_fitq2_unrot_clamped_relu2_quant_a8_blk128_rot128_2d(Hix2FitqUnrotQuantA8Blk128Args args) {
+    hix2_kir::kir_unrot_quant_a8_blk128_rot128_run<true, Hix2FitqUnrotQuantA8Blk128Args, true>(args);
+}
+
+// Per-row descriptor variant for routed MoE w1 (supports per-expert rot_out, out_signs, and HIX2_FITQ_FLAG_OUT_MASK).
+extern "C" __global__ __launch_bounds__(128, 4)
+void hix2_fitq2_moe_unrot_clamped_relu2_quant_a8_blk128_rot128_2d(Hix2FitqMoeUnrotActQuantArgs args) {
+    const uint32_t row = static_cast<uint32_t>(blockIdx.y);
+    if (row >= args.n_rows || args.descs_va == 0ull || args.eids_va == 0ull) return;
+    const int32_t eid = hix2_kir::fitq_resolve_local_eid(
+        reinterpret_cast<G_CPTR(int32_t)>(args.eids_va)[row],
+        args.expert_mod);
+    if (eid < 0) return;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t k_cols = args.k_cols;
+    const uint32_t k_blk = (k_cols + 127u) >> 7;
+    const uint32_t kb = static_cast<uint32_t>(blockIdx.x) * 4u + wave;
+    if (kb >= k_blk) return;
+
+    G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(args.descs_va) + static_cast<uint32_t>(eid);
+    const uint32_t rot_out = desc->rot_out;
+    const uint32_t desc_flags = desc->flags;
+    const uint64_t out_signs_va = desc->out_signs_va;
+    Hix2FitqUnrotQuantA8Blk128Args uqa{};
+    uqa.y_va = args.y_va;
+    uqa.out_signs_va = out_signs_va;
+    uqa.sign_in_va = args.sign_in_va;
+    uqa.out_i8_va = args.out_i8_va;
+    uqa.out_sc_va = args.out_sc_va;
+    uqa.out_sum_va = args.out_sum_va;
+    uqa.n_rows = args.n_rows;
+    uqa.k_cols = k_cols;
+    uqa.rot_out = rot_out;
+    uqa.rot_in = args.rot_in;
+    uqa.y_stride = args.y_stride;
+    uqa.write_unrot = ((desc_flags & HIX2_FITQ_FLAG_OUT_MASK) != 0u && out_signs_va != 0ull) ? 2u : 0u;
+    uqa.out_k_stride = k_cols;
+    uqa._pad = args.clamp_scale_bits;
+    const uint32_t stride = (args.y_stride != 0u) ? args.y_stride : k_cols;
+    hix2_kir::kir_unrot_quant_a8_blk128_rot128_tile<true, Hix2FitqUnrotQuantA8Blk128Args, true>(
+        uqa, row, kb, k_cols, k_blk, stride, lane);
+}
+
 __device__ __forceinline__ float fitq2_clamped_relu2_scalar(float v, float clamp_scale) {
     if (v <= 0.0f) return 0.0f;
     const float z = (clamp_scale > 0.0f) ? (clamp_scale * tanhf(v / clamp_scale)) : v;

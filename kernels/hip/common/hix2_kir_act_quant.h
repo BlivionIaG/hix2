@@ -425,9 +425,16 @@ __device__ __forceinline__ void kir_quant_a8_blk128_rot128_fast_run(const ArgsT&
     }
 }
 
-// Fused zero-LDS unrot_out (rot_out in [1..128]) + exact f16 round-trip + quant_a8_blk128 (rot_in in {1, 128}).
-// Eliminates one launch, one global barrier, and one f16 VRAM round-trip when write_unrot == 0.
-template <bool Grid2D, typename ArgsT>
+__device__ __forceinline__ float kir_clamped_relu2_f32(float v, float clamp_scale) {
+    if (v <= 0.0f) return 0.0f;
+    const float z = (clamp_scale > 0.0f) ? (clamp_scale * tanhf(v / clamp_scale)) : v;
+    return z * z;
+}
+
+// Fused zero-LDS unrot_out (rot_out in [1..128]) + optional output_mask (write_unrot bit1)
+// + exact f16 round-trip + optional clamped_relu2 + quant_a8_blk128 (rot_in in {1, 128}).
+// Eliminates one launch, one global barrier, and one f16 VRAM round-trip when (write_unrot & 1) == 0.
+template <bool Grid2D, typename ArgsT, bool ApplyClampedRelu2 = false>
 __device__ __forceinline__ void kir_unrot_quant_a8_blk128_rot128_tile(
     const ArgsT& args,
     uint32_t row,
@@ -453,12 +460,20 @@ __device__ __forceinline__ void kir_unrot_quant_a8_blk128_rot128_tile(
             for (uint32_t i = 0u; i < 4u; ++i) v[i] = hix2_apply_sign_word(v[i], sw, col + i);
         }
     }
+    if ((args.write_unrot & 2u) != 0u && args.out_signs_va != 0ull && valid) {
+        const uint32_t mask_word_off = (k_cols + 31u) >> 5;
+        const uint32_t mw = reinterpret_cast<G_CPTR(uint32_t)>(args.out_signs_va)[mask_word_off + (col >> 5)];
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            if (((mw >> ((col + i) & 31u)) & 1u) == 0u) v[i] = 0.0f;
+        }
+    }
     // Exact f16 round-trip matches standalone unrot_out -> quant_a8_blk128 bit-for-bit.
     uint16_t h[4] = {0u, 0u, 0u, 0u};
     if (valid) {
         #pragma unroll
         for (uint32_t i = 0u; i < 4u; ++i) h[i] = hix2_f2h_bits(v[i]);
-        if (args.write_unrot != 0u) {
+        if ((args.write_unrot & 1u) != 0u) {
             uint2 pv;
             pv.x = static_cast<uint32_t>(h[0]) | (static_cast<uint32_t>(h[1]) << 16);
             pv.y = static_cast<uint32_t>(h[2]) | (static_cast<uint32_t>(h[3]) << 16);
@@ -466,6 +481,12 @@ __device__ __forceinline__ void kir_unrot_quant_a8_blk128_rot128_tile(
         }
         #pragma unroll
         for (uint32_t i = 0u; i < 4u; ++i) v[i] = hix2_h_bits2f(h[i]);
+        if constexpr (ApplyClampedRelu2) {
+            float clamp_scale = 0.0f;
+            __builtin_memcpy(&clamp_scale, &args._pad, sizeof(clamp_scale));
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) v[i] = kir_clamped_relu2_f32(v[i], clamp_scale);
+        }
     } else {
         #pragma unroll
         for (uint32_t i = 0u; i < 4u; ++i) v[i] = 0.0f;
@@ -492,7 +513,7 @@ __device__ __forceinline__ void kir_unrot_quant_a8_blk128_rot128_tile(
     kir_quantize_blk128_wave32_fast(v, out_w, out_sc_row, out_sum_row, kb, col, k_cols, lane);
 }
 
-template <bool Grid2D, typename ArgsT>
+template <bool Grid2D, typename ArgsT, bool ApplyClampedRelu2 = false>
 __device__ __forceinline__ void kir_unrot_quant_a8_blk128_rot128_run(const ArgsT& args) {
     const uint32_t row = Grid2D ? static_cast<uint32_t>(blockIdx.y) : static_cast<uint32_t>(blockIdx.x);
     if (row >= args.n_rows) return;
@@ -506,10 +527,10 @@ __device__ __forceinline__ void kir_unrot_quant_a8_blk128_rot128_run(const ArgsT
     if constexpr (Grid2D) {
         const uint32_t kb = static_cast<uint32_t>(blockIdx.x) * 4u + wave;
         if (kb >= k_blk) return;
-        kir_unrot_quant_a8_blk128_rot128_tile<true>(args, row, kb, k_cols, k_blk, stride, lane);
+        kir_unrot_quant_a8_blk128_rot128_tile<true, ArgsT, ApplyClampedRelu2>(args, row, kb, k_cols, k_blk, stride, lane);
     } else {
         for (uint32_t kb = wave; kb < k_blk; kb += 8u) {
-            kir_unrot_quant_a8_blk128_rot128_tile<false>(args, row, kb, k_cols, k_blk, stride, lane);
+            kir_unrot_quant_a8_blk128_rot128_tile<false, ArgsT, ApplyClampedRelu2>(args, row, kb, k_cols, k_blk, stride, lane);
         }
     }
 }
