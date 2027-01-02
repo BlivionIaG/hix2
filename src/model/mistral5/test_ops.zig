@@ -4141,7 +4141,7 @@ fn testDecodeKernelsWave1b(c: Ctx, out: anytype) !void {
                 const gx_ref = if (mc == 1) (n_rows + 1) / 2 else (n_rows + 3) / 4;
                 const blk_ref: u32 = if (mc == 1) 64 else 128;
                 try launch(c, k_ref, .{ gx_ref, 1, 1 }, .{ blk_ref, 1, 1 }, a_ref);
-                try launch(c, c.k.dense_gemv_smalln, .{ n_rows, 1, 1 }, .{ 512, 1, 1 }, a_got);
+                try launch(c, c.k.dense_gemv_smalln, .{ n_rows, 1, 1 }, .{ 256, 1, 1 }, a_got);
                 const g_r = try c.allocator.alloc(u16, mc * n_rows);
                 defer c.allocator.free(g_r);
                 const g_g = try c.allocator.alloc(u16, mc * n_rows);

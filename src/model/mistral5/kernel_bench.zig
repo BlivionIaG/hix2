@@ -1328,7 +1328,7 @@ pub fn runBenchMistral5Kernels(
                         .kern = k_ref, .grid = .{ gx_ref, 1, 1 }, .block = .{ blk_ref, 1, 1 }, .args_bytes = std.mem.asBytes(&da),
                     }});
                     const st_sm = try benchKernelList(device, q, sig, &pool, sys_freq, iters, &.{.{
-                        .kern = k.dense_gemv_smalln, .grid = .{ sn, 1, 1 }, .block = .{ 512, 1, 1 }, .args_bytes = std.mem.asBytes(&da),
+                        .kern = k.dense_gemv_smalln, .grid = .{ sn, 1, 1 }, .block = .{ 256, 1, 1 }, .args_bytes = std.mem.asBytes(&da),
                     }});
                     var eb: [64]u8 = undefined;
                     try printLine(out, try std.fmt.bufPrint(&eb, "dense_f16   {d}x3K m={d}", .{ sn, m }), st_ref, "");
