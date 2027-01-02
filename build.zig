@@ -1964,9 +1964,10 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_mistral5_dsa_mqa_decode_4h_f16", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_mqa_decode_4h_i8", .max_vgprs = "96", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_mqa_reduce_f16", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
-        // Hoisted shared tile (8.25 KiB LDS vs 16.3 KiB), SGPR-hoisted scores + fast_exp2f, and batched
-        // direct-V loop drop f16 130 -> 98 VGPRs (under 128-VGPR cliff) and i8 77 -> 53 VGPRs (0 spills).
-        .{ .name = "hix2_mistral5_dsa_mqa_prefill_f16", .max_vgprs = "104", .forbid_insns = &.{"flat_load_|flat_store_"} },
+        // 4 Q heads/wave x 4 K-split waves, BK=2 double-buffered V, hoisted 4.2 KiB LDS (half of
+        // baseline 8.4 KiB), zero loop barriers, 4x fewer K/V global loads on TP=4: 85v (gfx1011/1030)
+        // / 84v (gfx1100), 0 spills (was 98v / 104 gl / 128 loop barriers). i8 stays 53v, 0 spills.
+        .{ .name = "hix2_mistral5_dsa_mqa_prefill_f16", .max_vgprs = "88", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_mqa_prefill_i8", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_kv_resolve_meta", .max_vgprs = "64", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_mistral5_dsa_kv_copy_misses", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
