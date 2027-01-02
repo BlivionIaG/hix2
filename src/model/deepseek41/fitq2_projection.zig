@@ -518,9 +518,10 @@ pub const Projection = struct {
         const multi = multiRowGemv(matmul, tokens, self.multi_row_gemv and !ordered);
         const dispatch = if (self.row_select_world != 0 and tile != null) RowDispatch.select(true, self.row_select_world, device.gfxTarget(0) == hal.parseGfxTarget("gfx1030"), self.byte_desc_va != 0, self.desc.code, tokens, k, n) else RowDispatch.unchanged;
         const spec = arch_spec.specForGfxTarget(device.gfxTarget(q.dev_idx));
+        const has_mall_bypass = (spec.family == .rdna3 or spec.family == .rdna4) and spec.hasMall();
         const bpw_x16 = fitq.fitqBpwX16(true, self.desc.code);
         const tile_bm: u32 = if (multi != null and tokens > 4) 8 else if (tile != null) 16 else 4;
-        const slc_on = arch_spec.useSlcForMatrix(spec, tokens, tile_bm, n, k, bpw_x16, false);
+        const slc_on = has_mall_bypass and arch_spec.useSlcForMatrix(spec, tokens, tile_bm, n, k, bpw_x16, false);
         if (!dispatch.useWide(matmul) and (tokens <= 4 or ordered or multi != null or tile != null)) {
             const gemv = abi.Hix2FitqGemvA8Args{
                 .x_i8_va = scratch.activation.va,

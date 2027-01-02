@@ -2116,10 +2116,11 @@ pub const Forward = struct {
             try device.submitBarrierEx(q, &.{signal}, null, .{ .acquire = .system, .flush_doorbell = false });
         }
         const spec = arch_spec.specForGfxTarget(device.gfxTarget(q.dev_idx));
+        const has_mall_bypass = (spec.family == .rdna3 or spec.family == .rdna4) and spec.hasMall();
         const gu_bpw_x16 = if (bank.gate_up_codes != 0) fitq.fitqBpwX16(true, @as(u32, 31) - @clz(bank.gate_up_codes)) else 64;
         const dn_bpw_x16 = if (bank.down_codes != 0) fitq.fitqBpwX16(true, @as(u32, 31) - @clz(bank.down_codes)) else 64;
-        const gu_slc_on = (dispatch != .grouped_prefill) and arch_spec.useSlcForMoeInBatch(spec, tokens, 8, bank.n_experts_local, 2 * inter, hidden, gu_bpw_x16);
-        const dn_slc_on = (dispatch != .grouped_prefill) and arch_spec.useSlcForMoeInBatch(spec, tokens, 8, bank.n_experts_local, hidden, inter, dn_bpw_x16);
+        const gu_slc_on = has_mall_bypass and (dispatch != .grouped_prefill) and arch_spec.useSlcForMoeInBatch(spec, tokens, 8, bank.n_experts_local, 2 * inter, hidden, gu_bpw_x16);
+        const dn_slc_on = has_mall_bypass and (dispatch != .grouped_prefill) and arch_spec.useSlcForMoeInBatch(spec, tokens, 8, bank.n_experts_local, hidden, inter, dn_bpw_x16);
         const gu_use_slc: u32 = switch (dispatch) {
             .grouped_verify => arch_spec.fitq2MultiUseSlcFlag(spec, gu_slc_on),
             .routed => @intFromBool(gu_slc_on),
