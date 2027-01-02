@@ -2057,6 +2057,7 @@ pub const SpotlightMlaArgs = struct {
     n_rows: u32,
     n_slots: u32,
     main_kv_is_i8: bool,
+    kv_mode: kv_pager.KvCacheMode = .fp16,
     q_m: u32,
     q_pos_start: u32,
 };
@@ -9262,6 +9263,7 @@ pub const Runner = struct {
         n_rows: u32,
         n_slots: u32,
         main_kv_is_i8: bool,
+        kv_mode: kv_pager.KvCacheMode,
     ) !void {
         const sp = self.spotlight orelse return;
         if (chunk_m == 0) return;
@@ -9292,6 +9294,7 @@ pub const Runner = struct {
             .n_rows = n_rows,
             .n_slots = n_slots,
             .main_kv_is_i8 = main_kv_is_i8,
+            .kv_mode = kv_mode,
             .q_m = p_m,
             .q_pos_start = ov_start,
         });
@@ -9929,6 +9932,7 @@ pub const Runner = struct {
                         @intCast(lo.n_host_blocks),
                         @intCast(lo.n_ring_slots),
                         rkv.main_kv_is_i8,
+                        rkv.kv_mode,
                     );
                     if (need_mid_win_store) {
                         const sub_win_rows = @min(sub_m, slot_kv.window_cap);
@@ -10068,7 +10072,7 @@ pub const Runner = struct {
             if (can_record_patch) try recordPatch(patches_out, active_graph, .{ .ka_off = 0, .kind = .sparse_mla_pos });
         }
 
-        if (!did_ring_spotlight and !rkv.main_kv_is_rkv) {
+        if (!did_ring_spotlight and (!rkv.main_kv_is_rkv or rkv.kv_mode == .hi2_8b)) {
             try self.maybeInvokeSpotlight(
                 rk,
                 ri,
@@ -10091,6 +10095,7 @@ pub const Runner = struct {
                 0,
                 0,
                 rkv.main_kv_is_i8,
+                rkv.kv_mode,
             );
         }
 
