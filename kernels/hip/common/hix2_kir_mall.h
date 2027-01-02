@@ -167,15 +167,69 @@ __device__ __forceinline__ uint32_t kir_load_u32_dlc(G_CPTR(uint32_t) p) {
 #endif
 }
 
-__device__ __forceinline__ uint32_t kir_load_u32_glc(G_CPTR(uint32_t) p) {
+// ---------------------------------------------------------------------------
+// Split async streaming loads vs coherent synchronous polling loads:
+//   - kir_load_stream_async<T>: compile-time streaming path; NO trailing "+v"
+//     barrier, preserves s_clause back-to-back batching and emits `slc` (RDNA2)
+//     or `slc dlc` (RDNA3/4).
+//   - kir_load_stream_async_rt<T>: runtime-branched streaming path; direct
+//     global_load_* slc/dlc inline asm avoids LLVM 23/24 branch merging WITHOUT
+//     forcing s_waitcnt vmcnt(0) after every load.
+//   - kir_load_coherent_sync<T>: explicit `glc dlc` + `s_waitcnt vmcnt(0)` for
+//     P2P peer and host-visible polling only.
+// ---------------------------------------------------------------------------
+template <typename T>
+__device__ __forceinline__ T kir_load_stream_async(G_CPTR(T) __restrict__ p) {
+    static_assert(sizeof(T) == 4 || sizeof(T) == 8 || sizeof(T) == 16, "kir_load_stream_async supports 4/8/16 B");
+#if defined(HIX2_RDNA)
+    return __builtin_nontemporal_load(p);
+#else
+    return *p;
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ T kir_load_stream_async_rt(G_CPTR(T) __restrict__ p, uint32_t stream_flag) {
+    static_assert(sizeof(T) == 4 || sizeof(T) == 8 || sizeof(T) == 16, "kir_load_stream_async_rt supports 4/8/16 B");
+    if (__builtin_expect(stream_flag != 0u, 0)) {
+#if defined(HIX2_RDNA3) || defined(HIX2_RDNA4)
+        T v;
+        if constexpr (sizeof(T) == 4) {
+            asm volatile("global_load_b32 %0, %1, off slc dlc" : "=v"(v) : "v"(p));
+        } else if constexpr (sizeof(T) == 8) {
+            asm volatile("global_load_b64 %0, %1, off slc dlc" : "=v"(v) : "v"(p));
+        } else {
+            asm volatile("global_load_b128 %0, %1, off slc dlc" : "=v"(v) : "v"(p));
+        }
+        return v;
+#elif defined(HIX2_RDNA2)
+        T v;
+        if constexpr (sizeof(T) == 4) {
+            asm volatile("global_load_dword %0, %1, off slc" : "=v"(v) : "v"(p));
+        } else if constexpr (sizeof(T) == 8) {
+            asm volatile("global_load_dwordx2 %0, %1, off slc" : "=v"(v) : "v"(p));
+        } else {
+            asm volatile("global_load_dwordx4 %0, %1, off slc" : "=v"(v) : "v"(p));
+        }
+        return v;
+#else
+        return __builtin_nontemporal_load(p);
+#endif
+    }
+    return *p;
+}
+
+template <typename T>
+__device__ __forceinline__ T kir_load_coherent_sync(G_CPTR(T) p) {
+    static_assert(sizeof(T) == 4, "kir_load_coherent_sync currently specializes 32-bit polling words");
 #if defined(HIX2_RDNA1) || defined(HIX2_RDNA2)
-    uint32_t v;
+    T v;
     asm volatile(
         "global_load_dword %0, %1, off glc dlc\n\ts_waitcnt vmcnt(0)"
         : "=v"(v) : "v"(p) : "memory");
     return v;
-#elif defined(HIX2_RDNA3)
-    uint32_t v;
+#elif defined(HIX2_RDNA3) || defined(HIX2_RDNA4)
+    T v;
     asm volatile(
         "global_load_b32 %0, %1, off glc dlc\n\ts_waitcnt vmcnt(0)"
         : "=v"(v) : "v"(p) : "memory");
@@ -183,6 +237,10 @@ __device__ __forceinline__ uint32_t kir_load_u32_glc(G_CPTR(uint32_t) p) {
 #else
     return *p;
 #endif
+}
+
+__device__ __forceinline__ uint32_t kir_load_u32_glc(G_CPTR(uint32_t) p) {
+    return kir_load_coherent_sync<uint32_t>(p);
 }
 
 // ---------------------------------------------------------------------------
