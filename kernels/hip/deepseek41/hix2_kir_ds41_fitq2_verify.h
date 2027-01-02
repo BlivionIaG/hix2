@@ -274,7 +274,7 @@ __device__ __forceinline__ void ds41_groups_lo_code(
             const float scale = reinterpret_cast<G_CPTR(float)>(d->eff_scale_va)[col];
             fitq_store_elem(args.out_va, static_cast<uint64_t>(row) * args.out_stride + col, args.out_f32, acc.finish() * scale);
         }
-    } else if constexpr (ExactCode == 0u) {
+    } else if constexpr (ExactCode == 0u || !split4) {
         const uint32_t op0 = hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(group->out_pid)[0]);
         const uint32_t op1 = hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(group->out_pid)[1]);
         const uint32_t xr0 = args.x_is_pid ? op0 : hix2_readfirst_u32(reinterpret_cast<G_CPTR(uint32_t)>(group->xrow)[0]);
@@ -404,7 +404,7 @@ __device__ __forceinline__ void ds41_verify_groups_lo(const Hix2FitqGemvA8Groupe
         if (blockIdx.x * 32u >= n) continue;
         const uint32_t tiles = k >> 4u;
         const uint32_t nk = (k + 127u) >> 7u;
-        const bool do_spec = (entries <= 4u);
+        const bool do_spec = (!split4 || entries <= 4u);
         if (do_spec && code == HIX2_FITQ_CODE_FQ2) {
             ds41_groups_lo_code<HIX2_FITQ_CODE_FQ2, split4>(args, group, d, code, n, k, tiles, nk, wave, lane, col, entries, dots);
         } else if (do_spec && code == HIX2_FITQ_CODE_FQ3) {
