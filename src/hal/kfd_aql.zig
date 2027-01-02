@@ -50,6 +50,47 @@ fn buildBarrierHeader(opts: hal.DispatchOpts, acq: hal.FenceScope, rel: hal.Fenc
     return buildPacketHeader(HSA_PACKET_TYPE_BARRIER_AND, opts, acq, rel);
 }
 
+/// Returns default `(acquire, release)` fence scopes for a kernel dispatch when the caller
+/// leaves `opts.acquire` / `opts.release` null.
+/// - Non-barrier dispatches (parallel siblings like Q/K/V, multi-code MoE splits, `hix2_aql_chain`
+///   linked packets) skip redundant `.agent` GL0/GL1 acquire+release when not first in graph and
+///   when no host write / completion signal requires visibility.
+/// - Intra-rank barrier dispatches use `.agent` (keeps GL2/MALL hot, avoids `.system` flush).
+fn defaultDispatchFenceScopes(
+    opts: hal.DispatchOpts,
+    is_first_in_graph: bool,
+    need_sys_acq: bool,
+    has_signal: bool,
+) struct { acq: hal.FenceScope, rel: hal.FenceScope } {
+    const default_acq: hal.FenceScope = if (need_sys_acq)
+        .system
+    else if (opts.barrier or is_first_in_graph)
+        .agent
+    else
+        .none;
+    const default_rel: hal.FenceScope = if (has_signal)
+        .system
+    else if (opts.barrier)
+        .agent
+    else
+        .none;
+    return .{
+        .acq = opts.acquire orelse default_acq,
+        .rel = opts.release orelse default_rel,
+    };
+}
+
+/// Returns default `acquire` fence scope for a barrier packet when `opts.acquire` is null.
+/// Pure intra-rank barriers (`!has_deps && !need_sys_acq`) use `.agent` instead of forcing
+/// `.system` GL2/MALL invalidation across the whole GPU.
+fn defaultBarrierAcquireScope(
+    explicit_acq: ?hal.FenceScope,
+    has_deps: bool,
+    need_sys_acq: bool,
+) hal.FenceScope {
+    return explicit_acq orelse if (has_deps or need_sys_acq) .system else .agent;
+}
+
 const QUEUE_PACKETS: u32 = 65536;
 const RING_BYTES: usize = @as(usize, QUEUE_PACKETS) * 64;
 const KERNARG_RING_BYTES: usize = 64 * 1024 * 1024;
@@ -3142,9 +3183,8 @@ pub const KfdAql = struct {
             pkt.kernarg_address = ka_va;
             pkt.reserved2 = 0;
             pkt.completion_signal = 0;
-            const acq: hal.FenceScope = effective_opts.acquire orelse .agent;
-            const rel: hal.FenceScope = effective_opts.release orelse .agent;
-            pkt.header = buildDispatchHeader(effective_opts, acq, rel);
+            const scopes = defaultDispatchFenceScopes(effective_opts, g.packets.items.len == 0, false, false);
+            pkt.header = buildDispatchHeader(effective_opts, scopes.acq, scopes.rel);
             g.packets.append(g.allocator, raw) catch return error.OutOfMemory;
             g.last_is_barrier_safe = effective_opts.barrier;
             return;
@@ -3229,10 +3269,10 @@ pub const KfdAql = struct {
         }
 
         const hgen = self.host_write_gen.load(.acquire);
-        const acq: hal.FenceScope = opts.acquire orelse if (q.seen_host_gen != hgen) .system else .agent;
-        if (acq == .system) q.seen_host_gen = hgen;
-        const rel: hal.FenceScope = opts.release orelse if (signal != null) .system else .agent;
-        const header = buildDispatchHeader(opts, acq, rel);
+        const need_sys_acq = (q.seen_host_gen != hgen);
+        const scopes = defaultDispatchFenceScopes(opts, false, need_sys_acq, signal != null);
+        if (scopes.acq == .system) q.seen_host_gen = hgen;
+        const header = buildDispatchHeader(opts, scopes.acq, scopes.rel);
         @atomicStore(u16, &pkt.header, header, .release);
 
         if (opts.flush_doorbell or (signal != null and !opts.suppress_doorbell) or (q.write_idx - q.last_flushed_idx) >= 16) {
@@ -3247,7 +3287,8 @@ pub const KfdAql = struct {
         completion_sig_va: u64,
         opts: hal.DispatchOpts,
     ) hal.Error!void {
-        const acq: hal.FenceScope = opts.acquire orelse .system;
+        const hgen = self.host_write_gen.load(.acquire);
+        const acq: hal.FenceScope = defaultBarrierAcquireScope(opts.acquire, deps.len > 0, q.seen_host_gen != hgen);
         const rel: hal.FenceScope = opts.release orelse if (completion_sig_va != 0) .system else .none;
         try waitRingSpace(q);
 
@@ -3285,8 +3326,9 @@ pub const KfdAql = struct {
         if (q_handle.idx >= self.queues.items.len) return error.InvalidGpu;
         const q = &(self.queues.items[q_handle.idx] orelse return error.InvalidGpu);
 
-        const acq: hal.FenceScope = opts.acquire orelse .system;
         if (q.capture_graph) |g| {
+            // During replay, packet[0] is promoted to `.system` acquire when host writes or patches occurred.
+            const acq: hal.FenceScope = defaultBarrierAcquireScope(opts.acquire, deps.len > 0, false);
             const preserve_sig = opts.preserve_signal_on_capture and signal != null;
             const rel: hal.FenceScope = opts.release orelse (if (preserve_sig) .system else .none);
             var effective_opts = opts;
@@ -4412,6 +4454,28 @@ test "buildDispatchHeader encodes barrier and fence scopes" {
     try std.testing.expectEqual(@as(u16, 2 | (1 << 8) | (1 << 9) | (1 << 11)), h_agent);
     const h_nobar = buildDispatchHeader(.{ .barrier = false }, .none, .system);
     try std.testing.expectEqual(@as(u16, 2 | (0 << 8) | (0 << 9) | (2 << 11)), h_nobar);
+
+    // Default dispatch fence scopes: drop redundant .agent on non-barrier siblings/chains, keep .agent/.system where required.
+    const s_par = defaultDispatchFenceScopes(.{ .barrier = false }, false, false, false);
+    try std.testing.expectEqual(hal.FenceScope.none, s_par.acq);
+    try std.testing.expectEqual(hal.FenceScope.none, s_par.rel);
+    const s_first = defaultDispatchFenceScopes(.{ .barrier = false }, true, false, false);
+    try std.testing.expectEqual(hal.FenceScope.agent, s_first.acq);
+    try std.testing.expectEqual(hal.FenceScope.none, s_first.rel);
+    const s_bar = defaultDispatchFenceScopes(.{ .barrier = true }, false, false, false);
+    try std.testing.expectEqual(hal.FenceScope.agent, s_bar.acq);
+    try std.testing.expectEqual(hal.FenceScope.agent, s_bar.rel);
+    const s_sys = defaultDispatchFenceScopes(.{ .barrier = false }, false, true, true);
+    try std.testing.expectEqual(hal.FenceScope.system, s_sys.acq);
+    try std.testing.expectEqual(hal.FenceScope.system, s_sys.rel);
+    const s_exp = defaultDispatchFenceScopes(.{ .barrier = false, .acquire = .agent, .release = .system }, false, false, false);
+    try std.testing.expectEqual(hal.FenceScope.agent, s_exp.acq);
+    try std.testing.expectEqual(hal.FenceScope.system, s_exp.rel);
+
+    try std.testing.expectEqual(hal.FenceScope.agent, defaultBarrierAcquireScope(null, false, false));
+    try std.testing.expectEqual(hal.FenceScope.system, defaultBarrierAcquireScope(null, true, false));
+    try std.testing.expectEqual(hal.FenceScope.system, defaultBarrierAcquireScope(null, false, true));
+    try std.testing.expectEqual(hal.FenceScope.none, defaultBarrierAcquireScope(.none, true, true));
 }
 
 test "buildBarrierHeader encodes barrier and fence scopes" {
