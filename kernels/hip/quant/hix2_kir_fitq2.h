@@ -1201,6 +1201,14 @@ __device__ __forceinline__ void fitq_moe_unrot_reduce_impl(const Hix2FitqMoeUnro
                 for (uint32_t i = 0u; i < 4u; ++i) v[i] = hix2_apply_sign_word(v[i], sw, col + i);
             }
         }
+        if ((desc.flags & HIX2_FITQ_FLAG_OUT_MASK) != 0u && desc.out_signs_va != 0ull) {
+            const uint32_t mask_word_off = (args.n_cols + 31u) >> 5;
+            const uint32_t mw = reinterpret_cast<G_CPTR(uint32_t)>(desc.out_signs_va)[mask_word_off + (col >> 5)];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                if (((mw >> ((col + i) & 31u)) & 1u) == 0u) v[i] = 0.0f;
+            }
+        }
         #pragma unroll
         for (uint32_t i = 0u; i < 4u; ++i) acc[i] += wt * v[i];
     }

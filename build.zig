@@ -2986,7 +2986,7 @@ fn buildAllHipModulesForArch(
         "fq5",   "fq5p5",  "fq6", "v4_lo",
         "v4_hi",
     };
-    const fitq2_fixed_audits = 8;
+    const fitq2_fixed_audits = 11;
     const fitq_codecs = [_][]const u8{ "t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6", "plain8" };
     var fitq2_audit_specs: [fitq2_fixed_audits + fitq2_codecs.len * 12 + 6 + fitq2_bn128_codecs.len * 2 + fitq2_decode_i8_codecs.len + 2 + 5 + fitq_codecs.len * 10 + 9]KernelAuditSpec = undefined;
     fitq2_audit_specs[0] = .{
@@ -3039,6 +3039,24 @@ fn buildAllHipModulesForArch(
         .max_vgprs = "80",
         .max_sgprs = "92",
         .require_insns = &.{DOT4_I8},
+        .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" },
+    };
+    fitq2_audit_specs[8] = .{
+        .name = "hix2_fitq2_unrot_clamped_relu2_quant_a8_blk128_rot128_1d",
+        .max_vgprs = "64",
+        .max_sgprs = "92",
+        .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" },
+    };
+    fitq2_audit_specs[9] = .{
+        .name = "hix2_fitq2_unrot_clamped_relu2_quant_a8_blk128_rot128_2d",
+        .max_vgprs = "64",
+        .max_sgprs = "92",
+        .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" },
+    };
+    fitq2_audit_specs[10] = .{
+        .name = "hix2_fitq2_moe_unrot_clamped_relu2_quant_a8_blk128_rot128_2d",
+        .max_vgprs = "64",
+        .max_sgprs = "92",
         .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_", "v_movrel" },
     };
     inline for (fitq2_codecs, 0..) |fc, fi| {

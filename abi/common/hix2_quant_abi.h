@@ -685,9 +685,25 @@ struct Hix2FitqUnrotQuantA8Blk128Args {
     uint32_t rot_out;      /* power of 2 in [1..128] */
     uint32_t rot_in;       /* 1 or 128 */
     uint32_t y_stride;     /* 0 => k_cols */
-    uint32_t write_unrot;  /* 0 => quantize only, 1 => also write unrotated f16 to y_va */
+    uint32_t write_unrot;  /* bit0: write unrotated f16 to y_va; bit1: apply HIX2_FITQ_FLAG_OUT_MASK */
     uint32_t out_k_stride; /* 0 => k_cols; enables strided column-group writes */
-    uint32_t _pad;
+    uint32_t _pad;         /* bit-cast float clamp_scale for clamped_relu2 variants */
+};
+
+struct Hix2FitqMoeUnrotActQuantArgs {
+    uint64_t y_va;             /* uint16_t[n_rows, y_stride] */
+    uint64_t descs_va;         /* Hix2FitqDesc[expert_mod] */
+    uint64_t eids_va;          /* int32_t[n_rows] */
+    uint64_t sign_in_va;       /* uint32_t[k_cols/32] for next matmul, or 0 */
+    uint64_t out_i8_va;        /* int8_t[n_rows, k_cols] */
+    uint64_t out_sc_va;        /* float[n_rows, ceil(k_cols / 128)] */
+    uint64_t out_sum_va;       /* int32_t[n_rows, ceil(k_cols / 128)] */
+    uint32_t n_rows;
+    uint32_t k_cols;
+    uint32_t rot_in;           /* 1 or 128 */
+    uint32_t y_stride;         /* 0 => k_cols */
+    uint32_t expert_mod;
+    uint32_t clamp_scale_bits; /* IEEE-754 float clamp_scale */
 };
 
 struct Hix2FitqSwigluQuantA8Args {
@@ -1127,6 +1143,7 @@ static_assert(sizeof(struct Hix2FitqDesc) == 64, "Hix2FitqDesc size");
 static_assert(sizeof(struct Hix2FitqQuantA8Args) == 56, "Hix2FitqQuantA8Args size");
 static_assert(sizeof(struct Hix2FitqQuantA8Blk128Args) == 64, "Hix2FitqQuantA8Blk128Args size");
 static_assert(sizeof(struct Hix2FitqUnrotQuantA8Blk128Args) == 80, "Hix2FitqUnrotQuantA8Blk128Args size");
+static_assert(sizeof(struct Hix2FitqMoeUnrotActQuantArgs) == 80, "Hix2FitqMoeUnrotActQuantArgs size");
 static_assert(sizeof(struct Hix2FitqSwigluQuantA8Args) == 72, "Hix2FitqSwigluQuantA8Args size");
 static_assert(sizeof(struct Hix2FitqClampedSwigluQuantA8Args) == 80, "Hix2FitqClampedSwigluQuantA8Args size");
 static_assert(sizeof(struct Hix2FitqUnrotOutArgs) == 56, "Hix2FitqUnrotOutArgs size");

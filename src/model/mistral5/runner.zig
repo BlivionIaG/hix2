@@ -2020,6 +2020,65 @@ pub const Runner = struct {
         return self.quantizeInputFitq2Into(rk, x_va, rk.scratch.x_i8.va, rk.scratch.x_sc.va, rk.scratch.x_sum.va, m_tokens, k_cols, rot_in, sign_in_va);
     }
 
+    fn canFuseUnrotRelu2Quant(
+        rk: *const RankState,
+        w1: types.FitqMat,
+        w2: types.FitqMat,
+        m_tokens: u32,
+    ) bool {
+        if (rk.k.fitq2.is_metal or m_tokens == 0) return false;
+        const k_cols = w2.desc.k_cols;
+        const k_blk = (k_cols + 127) / 128;
+        if (k_blk == 0 or w1.desc.r_total != k_cols) return false;
+        if (w1.desc.rot_out > 1 and (w1.desc.rot_out > 128 or !std.math.isPowerOfTwo(w1.desc.rot_out))) return false;
+        if (w2.desc.rot_in > 1 and w2.desc.rot_in != 128) return false;
+        if (m_tokens <= 64 and rk.k.unrot_clamped_relu2_quant_a8_blk128_rot128_2d != null) return true;
+        return rk.k.unrot_clamped_relu2_quant_a8_blk128_rot128_1d != null;
+    }
+
+    fn submitFitq2W1Relu2W2(
+        self: *Runner,
+        rk: *RankState,
+        w1: types.FitqMat,
+        w2: types.FitqMat,
+        x_va: u64,
+        h_va: u64,
+        out_va: u64,
+        m_tokens: u32,
+        clamp_scale: f32,
+    ) !void {
+        try self.quantizeInputFitq2(rk, x_va, m_tokens, w1.desc.k_cols, w1.desc.rot_in, w1.desc.sign_in_va);
+        try self.submitFitq2MatOpts(rk, w1, h_va, m_tokens, false, pipe_opts, true);
+        const k_cols = w2.desc.k_cols;
+        const k_blk = (k_cols + 127) / 128;
+        const has_mask = (w1.desc.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0;
+        const uqa = abi.Hix2FitqUnrotQuantA8Blk128Args{
+            .y_va = h_va,
+            .out_signs_va = w1.desc.out_signs_va,
+            .sign_in_va = w2.desc.sign_in_va,
+            .out_i8_va = rk.scratch.x_i8.va,
+            .out_sc_va = rk.scratch.x_sc.va,
+            .out_sum_va = rk.scratch.x_sum.va,
+            .n_rows = m_tokens,
+            .k_cols = k_cols,
+            .rot_out = w1.desc.rot_out,
+            .rot_in = w2.desc.rot_in,
+            .y_stride = k_cols,
+            .write_unrot = if (has_mask) 2 else 0,
+            .out_k_stride = k_cols,
+            ._pad = @bitCast(clamp_scale),
+        };
+        if (m_tokens <= 64) {
+            if (rk.k.unrot_clamped_relu2_quant_a8_blk128_rot128_2d) |kd| {
+                try self.submitKernel(rk, kd, .{ (k_blk + 3) / 4, m_tokens, 1 }, .{ 128, 1, 1 }, &uqa);
+                try self.submitFitq2Mat(rk, w2, out_va, m_tokens, false);
+                return;
+            }
+        }
+        try self.submitKernel(rk, rk.k.unrot_clamped_relu2_quant_a8_blk128_rot128_1d.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &uqa);
+        try self.submitFitq2Mat(rk, w2, out_va, m_tokens, false);
+    }
+
     fn quantizeClampedRelu2Fitq2(
         self: *Runner,
         rk: *RankState,
@@ -3181,43 +3240,47 @@ pub const Runner = struct {
         // 2) Shared expert + routed_down overlap behind Rank 0 router & host TP=2 SDMA expert staging.
         for (self.ranks, 0..) |*rk, ri| {
             const moe = if (is_mtp) rk.w.mtp.?.moe else rk.w.blocks[block_idx].moe.?;
-            try self.submitMat(rk, moe.shared_w1, ffn_in_va[ri], rk.scratch.ffn_h.va, m_tokens, 0, ffn_prequantized and (moe.shared_w1 == .hi2v6));
-            const can_fuse_sh = (moe.shared_w2 == .hi2v6) and
-                (moe.shared_inter_local >= 128) and (moe.shared_inter_local <= 3072) and ((moe.shared_inter_local & 127) == 0);
-            if (can_fuse_sh) {
-                const fq_sh = abi.Hix2FwhtQuantI8Args{
-                    .x_va = rk.scratch.ffn_h.va,
-                    .inv_col_scale_va = 0,
-                    .experts_desc_va = 0,
-                    .router_ids_va = 0,
-                    .out_i8_va = rk.scratch.x_i8.va,
-                    .out_sc_va = rk.scratch.x_sc.va,
-                    .n_rows = m_tokens,
-                    .x_src_div = 1,
-                    .expert_mod = 0,
-                    .k_cols = moe.shared_inter_local,
-                    .rot_in = 128,
-                    .swiglu_mode = 0,
-                    .gate_cap = mc0.squared_relu_clamp_scale,
-                    .up_cap = 0.0,
-                    .col_off = moe.shared_w2_col_off,
-                    .seed = rk.w.hi2_col_seed,
-                };
-                try self.submitKernel(rk, rk.k.clamped_relu2_fwht, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &fq_sh);
-                try self.submitMat(rk, moe.shared_w2, rk.scratch.ffn_h.va, shared_out_va[ri], m_tokens, moe.shared_w2_col_off, true);
-            } else if (moe.shared_w2 == .fitq2) {
-                const fm2 = moe.shared_w2.fitq2;
-                try self.quantizeClampedRelu2Fitq2(rk, rk.scratch.ffn_h.va, m_tokens, fm2.desc.k_cols, fm2.desc.rot_in, fm2.desc.sign_in_va, mc0.squared_relu_clamp_scale);
-                try self.submitMat(rk, moe.shared_w2, rk.scratch.ffn_h.va, shared_out_va[ri], m_tokens, moe.shared_w2_col_off, true);
+            if (moe.shared_w1 == .fitq2 and moe.shared_w2 == .fitq2 and canFuseUnrotRelu2Quant(rk, moe.shared_w1.fitq2, moe.shared_w2.fitq2, m_tokens)) {
+                try self.submitFitq2W1Relu2W2(rk, moe.shared_w1.fitq2, moe.shared_w2.fitq2, ffn_in_va[ri], rk.scratch.ffn_h.va, shared_out_va[ri], m_tokens, mc0.squared_relu_clamp_scale);
             } else {
-                const act_sh = abi.Hix2Mistral5ActArgs{
-                    .x_va = rk.scratch.ffn_h.va,
-                    .out_va = rk.scratch.ffn_h.va,
-                    .n_elems = m_tokens * moe.shared_inter_local,
-                    .clamp_scale = mc0.squared_relu_clamp_scale,
-                };
-                try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act_sh.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act_sh);
-                try self.submitMat(rk, moe.shared_w2, rk.scratch.ffn_h.va, shared_out_va[ri], m_tokens, moe.shared_w2_col_off, false);
+                try self.submitMat(rk, moe.shared_w1, ffn_in_va[ri], rk.scratch.ffn_h.va, m_tokens, 0, ffn_prequantized and (moe.shared_w1 == .hi2v6));
+                const can_fuse_sh = (moe.shared_w2 == .hi2v6) and
+                    (moe.shared_inter_local >= 128) and (moe.shared_inter_local <= 3072) and ((moe.shared_inter_local & 127) == 0);
+                if (can_fuse_sh) {
+                    const fq_sh = abi.Hix2FwhtQuantI8Args{
+                        .x_va = rk.scratch.ffn_h.va,
+                        .inv_col_scale_va = 0,
+                        .experts_desc_va = 0,
+                        .router_ids_va = 0,
+                        .out_i8_va = rk.scratch.x_i8.va,
+                        .out_sc_va = rk.scratch.x_sc.va,
+                        .n_rows = m_tokens,
+                        .x_src_div = 1,
+                        .expert_mod = 0,
+                        .k_cols = moe.shared_inter_local,
+                        .rot_in = 128,
+                        .swiglu_mode = 0,
+                        .gate_cap = mc0.squared_relu_clamp_scale,
+                        .up_cap = 0.0,
+                        .col_off = moe.shared_w2_col_off,
+                        .seed = rk.w.hi2_col_seed,
+                    };
+                    try self.submitKernel(rk, rk.k.clamped_relu2_fwht, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &fq_sh);
+                    try self.submitMat(rk, moe.shared_w2, rk.scratch.ffn_h.va, shared_out_va[ri], m_tokens, moe.shared_w2_col_off, true);
+                } else if (moe.shared_w2 == .fitq2) {
+                    const fm2 = moe.shared_w2.fitq2;
+                    try self.quantizeClampedRelu2Fitq2(rk, rk.scratch.ffn_h.va, m_tokens, fm2.desc.k_cols, fm2.desc.rot_in, fm2.desc.sign_in_va, mc0.squared_relu_clamp_scale);
+                    try self.submitMat(rk, moe.shared_w2, rk.scratch.ffn_h.va, shared_out_va[ri], m_tokens, moe.shared_w2_col_off, true);
+                } else {
+                    const act_sh = abi.Hix2Mistral5ActArgs{
+                        .x_va = rk.scratch.ffn_h.va,
+                        .out_va = rk.scratch.ffn_h.va,
+                        .n_elems = m_tokens * moe.shared_inter_local,
+                        .clamp_scale = mc0.squared_relu_clamp_scale,
+                    };
+                    try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act_sh.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act_sh);
+                    try self.submitMat(rk, moe.shared_w2, rk.scratch.ffn_h.va, shared_out_va[ri], m_tokens, moe.shared_w2_col_off, false);
+                }
             }
             rk.moe_latent_prequant = false;
             const fused_rd_to_w1 = blk_fu: {
@@ -3486,22 +3549,47 @@ pub const Runner = struct {
                     w1_bn128,
                     tile_bm,
                 );
-                if (eb.w1_has_out_rot) {
-                    const ua1 = abi.Hix2FitqUnrotOutArgs{
+                const k_blk_w2 = (eb.w2_cols_local + 127) / 128;
+                const can_fuse_moe_w1 = !rk.k.fitq2.is_metal and
+                    rk.k.moe_unrot_clamped_relu2_quant_a8_blk128_rot128_2d != null and
+                    eb.w1_rows_local == eb.w2_cols_local and k_blk_w2 > 0 and
+                    (eb.w2_desc0.rot_in <= 1 or eb.w2_desc0.rot_in == 128) and
+                    eb.w1_descs_va != 0 and ids_sub_va != 0;
+                if (can_fuse_moe_w1) {
+                    const mqa = abi.Hix2FitqMoeUnrotActQuantArgs{
                         .y_va = rk.scratch.moe_slot_w1.va,
-                        .out_signs_va = 0,
                         .descs_va = eb.w1_descs_va,
                         .eids_va = ids_sub_va,
+                        .sign_in_va = eb.w2_desc0.sign_in_va,
+                        .out_i8_va = rk.scratch.x_i8.va,
+                        .out_sc_va = rk.scratch.x_sc.va,
+                        .out_sum_va = rk.scratch.x_sum.va,
                         .n_rows = sub_pairs,
-                        .n_cols = eb.w1_rows_local,
-                        .rot_out = eb.w1_desc0.rot_out,
-                        .out_stride = eb.w1_rows_local,
+                        .k_cols = eb.w2_cols_local,
+                        .rot_in = eb.w2_desc0.rot_in,
+                        .y_stride = eb.w1_rows_local,
                         .expert_mod = n_exp,
-                        .is_f32 = 0,
+                        .clamp_scale_bits = @bitCast(mc0.squared_relu_clamp_scale),
                     };
-                    try self.submitKernel(rk, rk.k.fitq2.unrot_out, .{ (eb.w1_rows_local + 511) / 512, sub_pairs, 1 }, .{ 128, 1, 1 }, &ua1);
+                    try self.submitKernel(rk, rk.k.moe_unrot_clamped_relu2_quant_a8_blk128_rot128_2d.?, .{ (k_blk_w2 + 3) / 4, sub_pairs, 1 }, .{ 128, 1, 1 }, &mqa);
+                } else {
+                    if (eb.w1_has_out_rot) {
+                        const ua1 = abi.Hix2FitqUnrotOutArgs{
+                            .y_va = rk.scratch.moe_slot_w1.va,
+                            .out_signs_va = 0,
+                            .descs_va = eb.w1_descs_va,
+                            .eids_va = ids_sub_va,
+                            .n_rows = sub_pairs,
+                            .n_cols = eb.w1_rows_local,
+                            .rot_out = eb.w1_desc0.rot_out,
+                            .out_stride = eb.w1_rows_local,
+                            .expert_mod = n_exp,
+                            .is_f32 = 0,
+                        };
+                        try self.submitKernel(rk, rk.k.fitq2.unrot_out, .{ (eb.w1_rows_local + 511) / 512, sub_pairs, 1 }, .{ 128, 1, 1 }, &ua1);
+                    }
+                    try self.quantizeClampedRelu2Fitq2(rk, rk.scratch.moe_slot_w1.va, sub_pairs, eb.w2_cols_local, eb.w2_desc0.rot_in, eb.w2_desc0.sign_in_va, mc0.squared_relu_clamp_scale);
                 }
-                try self.quantizeClampedRelu2Fitq2(rk, rk.scratch.moe_slot_w1.va, sub_pairs, eb.w2_cols_local, eb.w2_desc0.rot_in, eb.w2_desc0.sign_in_va, mc0.squared_relu_clamp_scale);
 
                 try self.submitFitq2MoeExpertMat(
                     rk,
@@ -4882,43 +4970,47 @@ pub const Runner = struct {
                             };
                             try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr);
                         }
-                        try self.submitMat(rk, dn.w1, rk.scratch.x_in.va, rk.scratch.ffn_h.va, m_tokens, 0, fuse_dn_wr);
-                        const can_fuse_dn = (rk.w.quant_mode == .hi2_v6) and
-                            (dn.inter_local >= 128) and (dn.inter_local <= 3072) and ((dn.inter_local & 127) == 0);
-                        if (can_fuse_dn) {
-                            const fq_dn = abi.Hix2FwhtQuantI8Args{
-                                .x_va = rk.scratch.ffn_h.va,
-                                .inv_col_scale_va = 0,
-                                .experts_desc_va = 0,
-                                .router_ids_va = 0,
-                                .out_i8_va = rk.scratch.x_i8.va,
-                                .out_sc_va = rk.scratch.x_sc.va,
-                                .n_rows = m_tokens,
-                                .x_src_div = 1,
-                                .expert_mod = 0,
-                                .k_cols = dn.inter_local,
-                                .rot_in = 128,
-                                .swiglu_mode = 0,
-                                .gate_cap = mc0.squared_relu_clamp_scale,
-                                .up_cap = 0.0,
-                                .col_off = dn.w2_col_off,
-                                .seed = rk.w.hi2_col_seed,
-                            };
-                            try self.submitKernel(rk, rk.k.clamped_relu2_fwht, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &fq_dn);
-                            try self.submitMat(rk, dn.w2, rk.scratch.ffn_h.va, rk.scratch.moe_shared_out.va, m_tokens, dn.w2_col_off, true);
-                        } else if (dn.w2 == .fitq2) {
-                            const fm2 = dn.w2.fitq2;
-                            try self.quantizeClampedRelu2Fitq2(rk, rk.scratch.ffn_h.va, m_tokens, fm2.desc.k_cols, fm2.desc.rot_in, fm2.desc.sign_in_va, mc0.squared_relu_clamp_scale);
-                            try self.submitMat(rk, dn.w2, rk.scratch.ffn_h.va, rk.scratch.moe_shared_out.va, m_tokens, dn.w2_col_off, true);
+                        if (dn.w1 == .fitq2 and dn.w2 == .fitq2 and canFuseUnrotRelu2Quant(rk, dn.w1.fitq2, dn.w2.fitq2, m_tokens)) {
+                            try self.submitFitq2W1Relu2W2(rk, dn.w1.fitq2, dn.w2.fitq2, rk.scratch.x_in.va, rk.scratch.ffn_h.va, rk.scratch.moe_shared_out.va, m_tokens, mc0.squared_relu_clamp_scale);
                         } else {
-                            const act = abi.Hix2Mistral5ActArgs{
-                                .x_va = rk.scratch.ffn_h.va,
-                                .out_va = rk.scratch.ffn_h.va,
-                                .n_elems = m_tokens * dn.inter_local,
-                                .clamp_scale = mc0.squared_relu_clamp_scale,
-                            };
-                            try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act);
-                            try self.submitMat(rk, dn.w2, rk.scratch.ffn_h.va, rk.scratch.moe_shared_out.va, m_tokens, dn.w2_col_off, false);
+                            try self.submitMat(rk, dn.w1, rk.scratch.x_in.va, rk.scratch.ffn_h.va, m_tokens, 0, fuse_dn_wr);
+                            const can_fuse_dn = (rk.w.quant_mode == .hi2_v6) and
+                                (dn.inter_local >= 128) and (dn.inter_local <= 3072) and ((dn.inter_local & 127) == 0);
+                            if (can_fuse_dn) {
+                                const fq_dn = abi.Hix2FwhtQuantI8Args{
+                                    .x_va = rk.scratch.ffn_h.va,
+                                    .inv_col_scale_va = 0,
+                                    .experts_desc_va = 0,
+                                    .router_ids_va = 0,
+                                    .out_i8_va = rk.scratch.x_i8.va,
+                                    .out_sc_va = rk.scratch.x_sc.va,
+                                    .n_rows = m_tokens,
+                                    .x_src_div = 1,
+                                    .expert_mod = 0,
+                                    .k_cols = dn.inter_local,
+                                    .rot_in = 128,
+                                    .swiglu_mode = 0,
+                                    .gate_cap = mc0.squared_relu_clamp_scale,
+                                    .up_cap = 0.0,
+                                    .col_off = dn.w2_col_off,
+                                    .seed = rk.w.hi2_col_seed,
+                                };
+                                try self.submitKernel(rk, rk.k.clamped_relu2_fwht, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &fq_dn);
+                                try self.submitMat(rk, dn.w2, rk.scratch.ffn_h.va, rk.scratch.moe_shared_out.va, m_tokens, dn.w2_col_off, true);
+                            } else if (dn.w2 == .fitq2) {
+                                const fm2 = dn.w2.fitq2;
+                                try self.quantizeClampedRelu2Fitq2(rk, rk.scratch.ffn_h.va, m_tokens, fm2.desc.k_cols, fm2.desc.rot_in, fm2.desc.sign_in_va, mc0.squared_relu_clamp_scale);
+                                try self.submitMat(rk, dn.w2, rk.scratch.ffn_h.va, rk.scratch.moe_shared_out.va, m_tokens, dn.w2_col_off, true);
+                            } else {
+                                const act = abi.Hix2Mistral5ActArgs{
+                                    .x_va = rk.scratch.ffn_h.va,
+                                    .out_va = rk.scratch.ffn_h.va,
+                                    .n_elems = m_tokens * dn.inter_local,
+                                    .clamp_scale = mc0.squared_relu_clamp_scale,
+                                };
+                                try self.submitKernel(rk, rk.k.clamped_relu2, .{ (act.n_elems + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, &act);
+                                try self.submitMat(rk, dn.w2, rk.scratch.ffn_h.va, rk.scratch.moe_shared_out.va, m_tokens, dn.w2_col_off, false);
+                            }
                         }
                     }
                     try self.allReduceF16(struct {

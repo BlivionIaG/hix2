@@ -435,6 +435,9 @@ pub const Kernels = struct {
     vocab_head: VocabHeadKernels = .{},
     fitq2: fitq_loader_common.Fitq2Kernels = .{},
     clamped_relu2_fitq2_quant_a8_blk128: ?hal.KernelDesc = null,
+    unrot_clamped_relu2_quant_a8_blk128_rot128_1d: ?hal.KernelDesc = null,
+    unrot_clamped_relu2_quant_a8_blk128_rot128_2d: ?hal.KernelDesc = null,
+    moe_unrot_clamped_relu2_quant_a8_blk128_rot128_2d: ?hal.KernelDesc = null,
 
     // mxfp_gemm.hsaco
     mxfp4_quant_act_i8: hal.KernelDesc,
@@ -459,6 +462,11 @@ pub fn loadFitq2Into(
     try kernel_bundle.loadOptionalInto(k, device, fitq2_mod, .{
         .clamped_relu2_fitq2_quant_a8_blk128 = "hix2_clamped_relu2_fitq2_quant_a8_blk128",
     }, .require_on_rocm);
+    try kernel_bundle.loadOptionalInto(k, device, fitq2_mod, .{
+        .unrot_clamped_relu2_quant_a8_blk128_rot128_1d = "hix2_fitq2_unrot_clamped_relu2_quant_a8_blk128_rot128_1d",
+        .unrot_clamped_relu2_quant_a8_blk128_rot128_2d = "hix2_fitq2_unrot_clamped_relu2_quant_a8_blk128_rot128_2d",
+        .moe_unrot_clamped_relu2_quant_a8_blk128_rot128_2d = "hix2_fitq2_moe_unrot_clamped_relu2_quant_a8_blk128_rot128_2d",
+    }, .allow_missing);
 }
 
 pub fn loadKernels(
