@@ -2624,6 +2624,11 @@ pub const Runner = struct {
         dual: bool = false,
     } = .{},
     span_shared_predecoded: bool = false,
+    span_attn_norm_prefused: bool = false,
+    span_fuse_next_li: ?usize = null,
+    span_next_attn_fused_out: bool = false,
+    span_ffn_norm_fused_in: bool = false,
+    span_ffn_norm_fused_out: bool = false,
     prof_sys_freq: u64 = 100_000_000,
     prof_ts_sigs: []hal.Signal = &.{},
     prof_ts_buckets: []u8 = &.{},
@@ -3181,6 +3186,56 @@ pub const Runner = struct {
 
     pub fn spanSubBytes(row_count: usize, row_bytes: usize) usize {
         return std.mem.alignForward(usize, row_count * row_bytes, 256);
+    }
+
+    pub const SpanNormSlot = struct {
+        va: u64,
+        preserved_in_phase_a: bool,
+        preserved_in_phase_b: bool,
+    };
+
+    /// Maps span sub-chunk `si` to a zero-extra-VRAM norm buffer by aliasing
+    /// `norm_out_va` (preserved across `phase_a -> phase_b` for the last sub-chunk
+    /// and across descending `phase_b -> phase_a` for `si == 0`) and the two unused
+    /// halves of `layer_in_va` (`m * h * 4 B`) on FITQ2 `res_f32` sharded spans (`si = 1, 2`).
+    pub fn resolveSpanNormAlias(
+        allow_layer_in_alias: bool,
+        n_subs: usize,
+        si: usize,
+        norm_out_va: u64,
+        layer_in_va: u64,
+        m_cap: usize,
+        h: usize,
+        res_f32: bool,
+    ) SpanNormSlot {
+        if (allow_layer_in_alias and res_f32 and (layer_in_va & 15) == 0 and m_cap > 0 and h > 0 and n_subs >= 2) {
+            const mh = std.math.mul(u64, @as(u64, m_cap), @as(u64, h)) catch 0;
+            const norm_raw = std.math.mul(u64, mh, 2) catch 0;
+            const layer_in_bytes = std.math.mul(u64, mh, 4) catch 0;
+            if (norm_raw > 0 and layer_in_bytes > 0) {
+                const norm_stride: u64 = std.mem.alignForward(u64, norm_raw, 256);
+                if (si == 1 and norm_stride <= layer_in_bytes) {
+                    return .{ .va = layer_in_va, .preserved_in_phase_a = true, .preserved_in_phase_b = true };
+                }
+                const two_norm = std.math.mul(u64, norm_stride, 2) catch std.math.maxInt(u64);
+                if (si == 2 and two_norm <= layer_in_bytes) {
+                    return .{ .va = layer_in_va + norm_stride, .preserved_in_phase_a = true, .preserved_in_phase_b = true };
+                }
+            }
+        }
+        return .{
+            .va = norm_out_va,
+            .preserved_in_phase_a = (si + 1 == n_subs),
+            .preserved_in_phase_b = (si == 0 and n_subs >= 2),
+        };
+    }
+
+    pub fn spanPhaseBSubIdx(n_subs: usize, pb_idx: usize, is_final_layer: bool) usize {
+        return if (is_final_layer) pb_idx else (n_subs - 1 - pb_idx);
+    }
+
+    pub fn spanSlotBit(si: usize) u64 {
+        return if (si < 64) (@as(u64, 1) << @intCast(si)) else 0;
     }
 
     pub fn estimateSpanScratchBytes(mc: *const model_config.ModelConfig, max_chunk: u32, prefill_span: u32) usize {
@@ -11282,7 +11337,7 @@ pub const Runner = struct {
                         mc.hc_eps,
                     );
                 }
-                const attn_norm_prefused = prev_attn_norm_fused;
+                const attn_norm_prefused = prev_attn_norm_fused or (span_mode == .phase_a and self.span_attn_norm_prefused);
                 prev_attn_norm_fused = false;
                 for (self.ranks, 0..) |*rk, ri| {
                     const patches_out: ?*std.ArrayList(DecodePatch) = if (parity_graph) |pg| &pg.ranks[ri].patches else null;
@@ -12601,6 +12656,7 @@ pub const Runner = struct {
                         mc.hc_eps,
                     );
                 }
+                if (span_mode == .phase_a) self.span_ffn_norm_fused_out = did_ffn_combine_collapse;
 
                 for (self.ranks, 0..) |*rk, ri| {
                     // 6. FFN Delayed mHC + router + shared expert
@@ -13147,7 +13203,7 @@ pub const Runner = struct {
                     const ffn_res_eb: u64 = if (res_f32 != 0) 4 else 2;
                     const ffn_mhc_sub_cap: u32 = if (rk.k.metal != null) m_tokens else deriveMhcNormSubChunk(rk.arch_spec_v, m_tokens, hc, h, res_f32 != 0);
                     var ffn_m0: u32 = 0;
-                    while (ffn_m0 < m_tokens) : (ffn_m0 += ffn_mhc_sub_cap) {
+                    while (ffn_m0 < m_tokens and !(self.span_ffn_norm_fused_in and rk.w.quant_mode == .fitq2)) : (ffn_m0 += ffn_mhc_sub_cap) {
                         const sm: u32 = @min(ffn_mhc_sub_cap, m_tokens - ffn_m0);
                         const sub_res_va = rk.res_va + @as(u64, ffn_m0) * hc * h * ffn_res_eb;
                         const sub_gates_va = cur_gates_va + @as(u64, ffn_m0) * 24 * 4;
@@ -14152,9 +14208,16 @@ pub const Runner = struct {
                 if (do_prof) try profTick.tick(self, &p_acc, 12, &t_ph, use_gpu_ts, all_ranks, &ts_len);
 
                 if (!ffn_ar_mhc_fused) {
-                    var can_fuse_next = (li + 1 < layer_count) and tail_step == null and !taper and
-                        !steer_post_active and !capture_dspark_taps and self.d7_native == null and
-                        parity_graph == null and self.ranks[0].w.layers[li + 1].engram == null and
+                    const next_li_opt: ?usize = if (li + 1 < layer_count)
+                        li + 1
+                    else if (span_mode == .phase_b)
+                        self.span_fuse_next_li
+                    else
+                        null;
+                    // d7_native reads post/gates at li == 39 and identical in-place res_va at li <= 38.
+                    var can_fuse_next = (next_li_opt != null) and tail_step == null and !taper and
+                        !steer_post_active and !capture_dspark_taps and
+                        parity_graph == null and self.ranks[0].w.layers[next_li_opt.?].engram == null and
                         self.ranks[0].w.quant_mode == .fitq2 and
                         shouldShardMhcGates(
                             self.is_metal,
@@ -14166,7 +14229,7 @@ pub const Runner = struct {
                         );
                     if (can_fuse_next) {
                         for (self.ranks, 0..) |*rk, ri| {
-                            const nlay = &rk.w.layers[li + 1];
+                            const nlay = &rk.w.layers[next_li_opt.?];
                             if (!self.canUseMhcCombineCollapse(rk, cur_prev_gates_vas[ri], nlay.attn_norm_va, h, res_f32)) {
                                 can_fuse_next = false;
                                 break;
@@ -14175,7 +14238,7 @@ pub const Runner = struct {
                     }
                     if (can_fuse_next) {
                         for (self.ranks, 0..) |*rk, ri| {
-                            const nlay = &rk.w.layers[li + 1];
+                            const nlay = &rk.w.layers[next_li_opt.?];
                             try self.submitMhcCombineCollapseChunked(
                                 rk,
                                 cur_prev_gates_vas[ri],
@@ -14189,6 +14252,7 @@ pub const Runner = struct {
                             );
                         }
                         prev_attn_norm_fused = true;
+                        if (span_mode == .phase_b) self.span_next_attn_fused_out = true;
                     } else {
                         const mhc_gy = if (self.is_metal) (h + 255) / 256 else (h + 511) / 512;
                         for (self.ranks, 0..) |*rk, ri| {
@@ -15519,6 +15583,7 @@ pub const Runner = struct {
             res_va: u64,
             gates_va: u64,
             prev_gates_va: u64,
+            norm_out_va: u64,
             eids_va: u64,
             eids_offset: usize,
             eids_s: VramSlice,
@@ -15531,6 +15596,7 @@ pub const Runner = struct {
                 .res_va = rk.res_va,
                 .gates_va = rk.gates_va,
                 .prev_gates_va = rk.prev_gates_va,
+                .norm_out_va = rk.norm_out_va,
                 .eids_va = rk.eids_va,
                 .eids_offset = rk.eids_offset,
                 .eids_s = rk.eids_s,
@@ -15543,6 +15609,7 @@ pub const Runner = struct {
             rk.res_va = sp.res_va;
             rk.gates_va = sp.gates_va;
             rk.prev_gates_va = sp.prev_gates_va;
+            rk.norm_out_va = sp.norm_out_va;
             rk.eids_va = sp.eids_va;
             rk.eids_offset = sp.eids_offset;
             rk.eids_s = sp.eids_s;
@@ -15551,21 +15618,26 @@ pub const Runner = struct {
         };
 
         const bindSpanSlot = struct {
-            fn bind(ranks: []RankState, si: usize, eids_size: usize, eweights_size: usize) void {
-                for (ranks) |*rk| {
+            fn bind(ranks: []RankState, saved: []const SavedSpanPtrs, allow_layer_in_alias: bool, n_subs_arg: usize, si: usize, m_cap: usize, h_arg: usize, res_f32_on: bool, eids_size: usize, eweights_size: usize) SpanNormSlot {
+                var slot0: SpanNormSlot = .{ .va = 0, .preserved_in_phase_a = false, .preserved_in_phase_b = false };
+                for (ranks, 0..) |*rk, ri| {
                     const res_off: u64 = @intCast(si * rk.span_sub_res_bytes);
                     const gates_off: u64 = @intCast(si * rk.span_sub_gates_bytes);
                     const eids_off: usize = si * rk.span_sub_eids_bytes;
                     const eweights_off: usize = si * rk.span_sub_eweights_bytes;
+                    const norm_slot = resolveSpanNormAlias(allow_layer_in_alias, n_subs_arg, si, saved[ri].norm_out_va, rk.layer_in_va, m_cap, h_arg, res_f32_on);
+                    if (ri == 0) slot0 = norm_slot;
                     rk.res_va = rk.span_res_va + res_off;
                     rk.gates_va = rk.span_gates_va + gates_off;
                     rk.prev_gates_va = rk.span_prev_gates_va + gates_off;
+                    rk.norm_out_va = norm_slot.va;
                     rk.eids_va = rk.span_eids_s.va + @as(u64, eids_off);
                     rk.eids_offset = rk.span_eids_s.offset + eids_off;
                     rk.eids_s = .{ .va = rk.eids_va, .offset = rk.eids_offset, .size = eids_size };
                     rk.eweights_va = rk.span_eweights_s.va + @as(u64, eweights_off);
                     rk.eweights_s = .{ .va = rk.eweights_va, .offset = rk.span_eweights_s.offset + eweights_off, .size = eweights_size };
                 }
+                return slot0;
             }
         }.bind;
 
@@ -15635,6 +15707,52 @@ pub const Runner = struct {
         const ktrace_span = self.prof_session != null;
         var ktrace_layer_open = false;
         errdefer if (ktrace_span and ktrace_layer_open) self.prof_session.?.endKernelTraceStep(rk0.dev_idx, false);
+        const span_res_f32: bool = !self.is_metal;
+        const span_m_cap: usize = self.rcfg.max_chunk;
+        var allow_layer_in_alias = span_res_f32 and !self.fitq2_ordered_verify and h == 5120 and
+            self.ranks.len > 1 and self.tp_group != null;
+        if (allow_layer_in_alias) {
+            for (self.ranks, 0..) |*rk, ri| {
+                if (rk.w.quant_mode != .fitq2 or
+                    rk.mhc_gates_shard_va == 0 or
+                    rk.k.mhc_combine_collapse == null or
+                    (rk.layer_in_va & 15) != 0 or
+                    (saved_ptrs[ri].norm_out_va & 7) != 0)
+                {
+                    allow_layer_in_alias = false;
+                    break;
+                }
+                const o_groups_loc = rk.w.tp_plan.o_groups_local;
+                for (0..layer_count) |cli| {
+                    for (0..o_groups_loc) |g| {
+                        // wo_a fallback writes rk.norm_out_va when mat_g == .f16_or_bf16.
+                        if (rk.w.layers[cli].wo_a_groups[g] == .f16_or_bf16) {
+                            allow_layer_in_alias = false;
+                            break;
+                        }
+                    }
+                    if (!allow_layer_in_alias) break;
+                }
+                if (!allow_layer_in_alias) break;
+            }
+        }
+        if (allow_layer_in_alias) {
+            for (0..n_subs) |si| {
+                const sub_r = computeSpanSubChunkRangeBalanced(tokens.len, sub_max, si, eff_min_tail);
+                if (sub_r.len > span_m_cap or !shouldShardMhcGates(false, self.ranks.len, true, false, @intCast(sub_r.len), rk0.mhc_gates_shard_va != 0)) {
+                    allow_layer_in_alias = false;
+                    break;
+                }
+            }
+        }
+        var prev_attn_norm_mask: u64 = 0;
+        defer {
+            self.span_attn_norm_prefused = false;
+            self.span_fuse_next_li = null;
+            self.span_next_attn_fused_out = false;
+            self.span_ffn_norm_fused_in = false;
+            self.span_ffn_norm_fused_out = false;
+        }
         try spanMark(self, do_span_prof, 0xFF, &span_ts_len);
 
         for (0..layer_count) |li| {
@@ -15652,6 +15770,7 @@ pub const Runner = struct {
 
             // Phase A: run Engram + attention/MLA/indexer/wo/AR + FFN mHC/router directly in span_* slots (zero-copy).
             const ebuf_count: usize = @max(@as(usize, 2), rk0.engram_buf_count);
+            var ffn_norm_mask: u64 = 0;
             for (0..n_subs) |si| {
                 const sub_r = computeSpanSubChunkRangeBalanced(tokens.len, sub_max, si, eff_min_tail);
                 const sub_toks = tokens[sub_r.start .. sub_r.start + sub_r.len];
@@ -15662,9 +15781,11 @@ pub const Runner = struct {
                     if (si >= ebuf_count) try self.syncAll();
                     try self.prepareEngramSlot(eslot, ebuf, sub_toks, sub_pos, ngram_opt);
                 }
-                bindSpanSlot(self.ranks, si, sub_r.len * tk * @sizeOf(i32), sub_r.len * tk * @sizeOf(f32));
+                const norm_slot = bindSpanSlot(self.ranks, saved_ptrs[0..self.ranks.len], allow_layer_in_alias, n_subs, si, span_m_cap, h, span_res_f32, sub_r.len * tk * @sizeOf(i32), sub_r.len * tk * @sizeOf(f32));
                 const steer_ctx = try self.prepareSteerUniform(@intCast(sub_r.len), req_alpha, true);
                 const is_last_sub = (si + 1 == n_subs);
+                self.span_attn_norm_prefused = norm_slot.preserved_in_phase_b and si < 64 and ((prev_attn_norm_mask & spanSlotBit(si)) != 0);
+                self.span_ffn_norm_fused_out = false;
                 try self.runForwardCore(
                     kv,
                     sub_toks,
@@ -15689,6 +15810,11 @@ pub const Runner = struct {
                     false,
                     false,
                 );
+                if (norm_slot.preserved_in_phase_a and si < 64 and self.span_ffn_norm_fused_out) {
+                    ffn_norm_mask |= spanSlotBit(si);
+                }
+                self.span_attn_norm_prefused = false;
+                self.span_ffn_norm_fused_out = false;
             }
             try spanMark(self, do_span_prof, 0, &span_ts_len);
 
@@ -15699,7 +15825,9 @@ pub const Runner = struct {
             try spanMark(self, do_span_prof, 1, &span_ts_len);
 
             // Phase B: pre-decode shared_w1/w3/w2 ONCE per layer into disjoint 4 MiB twopass slots,
-            // then run shared expert + routed MoE + AR2 + FFN mHC combine directly in span_* slots (zero-copy).
+            // then run shared expert + routed MoE + AR2 + FFN mHC combine(+collapse for next layer) directly in span_* slots (zero-copy).
+            // Non-final layers run descending (n_subs-1..0) so si=n_subs-1 reuses phase_a's norm_out_va
+            // and si=0 leaves attn_norm(li+1) in norm_out_va for phase_a(li+1), all at 0 MiB extra VRAM.
             var shared_predecoded = (tokens.len >= fitq2_twopass.DEFAULT_MIN_M * 2);
             if (shared_predecoded) {
                 for (self.ranks) |*rk| {
@@ -15712,13 +15840,20 @@ pub const Runner = struct {
             const prev_predecoded = self.span_shared_predecoded;
             self.span_shared_predecoded = shared_predecoded;
             errdefer self.span_shared_predecoded = prev_predecoded;
-            for (0..n_subs) |si| {
+            const is_final_layer = (li + 1 == layer_count);
+            const next_li_for_span: ?usize = if (!is_final_layer and rk0.w.layers[li + 1].engram == null) li + 1 else null;
+            var next_attn_norm_mask: u64 = 0;
+            for (0..n_subs) |pb_idx| {
+                const si = spanPhaseBSubIdx(n_subs, pb_idx, is_final_layer);
                 const sub_r = computeSpanSubChunkRangeBalanced(tokens.len, sub_max, si, eff_min_tail);
                 const sub_toks = tokens[sub_r.start .. sub_r.start + sub_r.len];
                 const sub_pos: u32 = start_pos + @as(u32, @intCast(sub_r.start));
-                const is_final_sub = (li + 1 == layer_count and si + 1 == n_subs);
-                bindSpanSlot(self.ranks, si, sub_r.len * tk * @sizeOf(i32), sub_r.len * tk * @sizeOf(f32));
+                const is_final_sub = (is_final_layer and si + 1 == n_subs);
+                const norm_slot = bindSpanSlot(self.ranks, saved_ptrs[0..self.ranks.len], allow_layer_in_alias, n_subs, si, span_m_cap, h, span_res_f32, sub_r.len * tk * @sizeOf(i32), sub_r.len * tk * @sizeOf(f32));
                 const steer_ctx = try self.prepareSteerUniform(@intCast(sub_r.len), req_alpha, true);
+                self.span_ffn_norm_fused_in = norm_slot.preserved_in_phase_a and si < 64 and ((ffn_norm_mask & spanSlotBit(si)) != 0);
+                self.span_fuse_next_li = if (norm_slot.preserved_in_phase_b and si < 64) next_li_for_span else null;
+                self.span_next_attn_fused_out = false;
                 try self.runForwardCore(
                     kv,
                     sub_toks,
@@ -15743,6 +15878,12 @@ pub const Runner = struct {
                     false,
                     is_final_sub,
                 );
+                if (norm_slot.preserved_in_phase_b and si < 64 and self.span_next_attn_fused_out) {
+                    next_attn_norm_mask |= spanSlotBit(si);
+                }
+                self.span_ffn_norm_fused_in = false;
+                self.span_fuse_next_li = null;
+                self.span_next_attn_fused_out = false;
                 if (si == 0 and ep_span_sample_toks > 0) {
                     if (self.expert_profile_sampler) |*ep| {
                         const rk0_ep = &self.ranks[0];
@@ -15752,6 +15893,7 @@ pub const Runner = struct {
                     }
                 }
             }
+            prev_attn_norm_mask = next_attn_norm_mask;
             self.span_shared_predecoded = prev_predecoded;
             try spanMark(self, do_span_prof, 2, &span_ts_len);
 
@@ -18259,6 +18401,41 @@ test "RunnerConfig span scratch sizing and sub-chunk partitioning" {
     try std.testing.expectEqual(@as(usize, 0), Runner.spanSubBytes(2048, 24) % 256);
     try std.testing.expectEqual(@as(usize, 0), Runner.spanSubBytes(2001, 96) % 256);
     try std.testing.expect(Runner.spanSubBytes(2001, 96) >= 2001 * 96);
+
+    // Zero-VRAM norm aliasing across phase_a/phase_b (n_subs=2, 3, 4, 8):
+    const norm_va: u64 = 0x1000_0000;
+    const lin_va: u64 = 0x2000_0000;
+    const stride: u64 = std.mem.alignForward(u64, 2048 * 5120 * 2, 256);
+    // n_subs=4: si=0 norm_out (phase_b->a), si=1/2 layer_in halves (both), si=3 norm_out (phase_a->b).
+    const s0 = Runner.resolveSpanNormAlias(true, 4, 0, norm_va, lin_va, 2048, 5120, true);
+    const s1 = Runner.resolveSpanNormAlias(true, 4, 1, norm_va, lin_va, 2048, 5120, true);
+    const s2 = Runner.resolveSpanNormAlias(true, 4, 2, norm_va, lin_va, 2048, 5120, true);
+    const s3 = Runner.resolveSpanNormAlias(true, 4, 3, norm_va, lin_va, 2048, 5120, true);
+    try std.testing.expectEqual(norm_va, s0.va);
+    try std.testing.expect(!s0.preserved_in_phase_a and s0.preserved_in_phase_b);
+    try std.testing.expectEqual(lin_va, s1.va);
+    try std.testing.expect(s1.preserved_in_phase_a and s1.preserved_in_phase_b);
+    try std.testing.expectEqual(lin_va + stride, s2.va);
+    try std.testing.expect(s2.preserved_in_phase_a and s2.preserved_in_phase_b);
+    try std.testing.expectEqual(norm_va, s3.va);
+    try std.testing.expect(s3.preserved_in_phase_a and !s3.preserved_in_phase_b);
+    // Disabled alias, res_f32=false, unaligned layer_in_va, or zero cap never touch layer_in_va.
+    try std.testing.expectEqual(norm_va, Runner.resolveSpanNormAlias(false, 4, 1, norm_va, lin_va, 2048, 5120, true).va);
+    try std.testing.expectEqual(norm_va, Runner.resolveSpanNormAlias(true, 4, 1, norm_va, lin_va, 2048, 5120, false).va);
+    try std.testing.expectEqual(norm_va, Runner.resolveSpanNormAlias(true, 4, 1, norm_va, lin_va + 8, 2048, 5120, true).va);
+    try std.testing.expectEqual(norm_va, Runner.resolveSpanNormAlias(true, 4, 2, norm_va, lin_va, 0, 5120, true).va);
+    // n_subs=2 and n_subs=3 keep every sub-chunk slot disjoint across phase_b->phase_a.
+    try std.testing.expectEqual(lin_va, Runner.resolveSpanNormAlias(true, 2, 1, norm_va, lin_va, 2048, 5120, true).va);
+    try std.testing.expectEqual(lin_va + stride, Runner.resolveSpanNormAlias(true, 3, 2, norm_va, lin_va, 2048, 5120, true).va);
+    // n_subs=8 preserves si=1,2 in layer_in halves and si=7 (phase_a) / si=0 (phase_b) in norm_out.
+    try std.testing.expect(Runner.resolveSpanNormAlias(true, 8, 7, norm_va, lin_va, 2048, 5120, true).preserved_in_phase_a);
+    try std.testing.expect(!Runner.resolveSpanNormAlias(true, 8, 6, norm_va, lin_va, 2048, 5120, true).preserved_in_phase_a);
+    // Non-final phase_b descends (3,2,1,0); final layer ascends (0,1,2,3) for head on last token.
+    try std.testing.expectEqual(@as(usize, 3), Runner.spanPhaseBSubIdx(4, 0, false));
+    try std.testing.expectEqual(@as(usize, 0), Runner.spanPhaseBSubIdx(4, 3, false));
+    try std.testing.expectEqual(@as(usize, 0), Runner.spanPhaseBSubIdx(4, 0, true));
+    try std.testing.expectEqual(@as(usize, 3), Runner.spanPhaseBSubIdx(4, 3, true));
+    try std.testing.expectEqual(@as(u64, 0), Runner.spanSlotBit(64));
 }
 
 test "HI2-KV DSv4.1 MLA geometry guards, row strides, and 262K VRAM savings" {
