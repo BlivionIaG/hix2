@@ -3469,7 +3469,7 @@ pub const Runner = struct {
                 else
                     fk.gemm_a8;
                 const gy: u32 = if (is_bm16 or use_code_bn128 or bm32_bn128) (n_rows + 127) / 128 else g_r;
-                const nt: u32 = if (is_bm64 or bm32_bn128) @as(u32, 256) else 128;
+                const nt: u32 = if (is_bm64 or bm32_k != null) @as(u32, 256) else 128;
                 try self.device.submitKernelEx(rk.q, gk, .{ max_ctas, gy, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&mm), null, launch_opts);
             }
         }
