@@ -358,6 +358,7 @@ pub const Kernels = struct {
     dsa_kv_commit_i8: hal.KernelDesc,
     dsa_idx_scores: hal.KernelDesc,
     dsa_idx_scores_i8: hal.KernelDesc,
+    dsa_idx_scores_sdot4: ?hal.KernelDesc = null,
     dsa_idx_topk: hal.KernelDesc,
     dsa_mqa_decode_splitk: hal.KernelDesc,
     dsa_mqa_decode_splitk_i8: hal.KernelDesc,
@@ -551,6 +552,7 @@ pub fn loadKernelsEx(
         .mxfp_moe_sort_1cta = "hix2_mistral5_mxfp_moe_sort_1cta",
         .moe_weighted_reduce = "hix2_mistral5_moe_weighted_reduce_f16",
     });
+    k.dsa_idx_scores_sdot4 = device.getKernel(m5_mod, "hix2_mistral5_dsa_idx_scores_sdot4") catch null;
     if (m5_rkv_mod_opt) |rm| {
         k.dsa_kv_commit_rkv = device.getKernel(rm, "hix2_mistral5_dsa_kv_commit_rkv") catch null;
         k.dsa_idx_scores_rkv_8b = device.getKernel(rm, "hix2_mistral5_dsa_idx_scores_rkv_8b") catch null;
@@ -646,6 +648,7 @@ pub fn loadKernelsEx(
 }
 
 pub const KV_BLOCK_SIZE: u32 = abi.HIX2_M5_KV_BLOCK_SIZE;
+pub const GEMM_PARTIAL_BYTES: usize = 16 * 1024 * 1024;
 pub const KvCacheMode = kv_pager.KvCacheMode;
 pub const DSA_RKV_SINK_ROWS: u32 = 4;
 pub const DSA_RKV_WIN_CAP: u32 = 32;

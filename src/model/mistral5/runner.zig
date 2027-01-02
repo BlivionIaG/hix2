@@ -174,7 +174,7 @@ pub const Scratch = struct {
         const out_tok = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 4, 256);
         const mtp_h_scratch = try arena.alloc(@as(usize, max_m + 1) * H * 2, 256);
         const mtp_concat = try arena.alloc(@as(usize, max_m + 1) * 2 * H * 2, 256);
-        const gemm_partial = try arena.alloc(4 * 1024 * 1024, 256);
+        const gemm_partial = try arena.alloc(types.GEMM_PARTIAL_BYTES, 256);
 
         // Mutually exclusive phase scratch (GDP vs DSA vs MoE) aliased on phase_mark
         const phase_mark = arena.mark();
@@ -2791,7 +2791,12 @@ pub const Runner = struct {
                         .kv_mode = kv_mode_u32,
                     };
                     const sc_gy: u32 = if (is_hi2) bm else (bm + 31) / 32;
-                    try self.submitKernel(rk, k_scores, .{ (stride + 63) / 64, sc_gy, 1 }, .{ 256, 1, 1 }, &sc_a);
+                    const idx_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
+                    const k_sc_cur = if (!is_hi2 and !is_i8 and bm >= 32 and idx_hd == 128 and idx_nh <= 8 and idx_spec.has_dot4_i8)
+                        (rk.k.dsa_idx_scores_sdot4 orelse k_scores)
+                    else
+                        k_scores;
+                    try self.submitKernel(rk, k_sc_cur, .{ (stride + 63) / 64, sc_gy, 1 }, .{ 256, 1, 1 }, &sc_a);
 
                     const tk_a = abi.Hix2Mistral5DsaIdxTopkArgs{
                         .scores_va = rk.scratch.dsa_idx_scores.va,

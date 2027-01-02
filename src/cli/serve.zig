@@ -6009,6 +6009,13 @@ fn runMistral5ServeImpl(opts: Mistral5ServeOpts, out: anytype) !void {
         }
     };
 
+    // When chunk is auto-selected on resident configs, try 4096 first to halve prefill weight
+    // reads, decode_to_i8 work, and all-reduce launches; resolveChunk falls back 4096->2048->1024->512
+    // so lossless fp16 KV is always preferred over a larger chunk when VRAM is tight.
+    if (m5_chunk_auto and ecfg.moe_offload_vram_mb == 0 and ecfg.max_chunk < 4096) {
+        ecfg.max_chunk = 4096;
+    }
+
     if (opts.kv_cache_mode_opt == null) {
         const fp16_chunk = M5FitCtx.resolveChunk(&info, ecfg, c.tp_world, budget, m5_chunk_auto);
         var fp16_cfg = ecfg;
