@@ -773,18 +773,51 @@ fn cmdVerifyGraph(
 ) !u8 {
     var root: []const u8 = ".";
     var json_mode = false;
+    var audit_fences_opt: ?[]const u8 = null;
     while (it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--root")) {
             root = try nextArgVal(it, arg, err_w);
+        } else if (std.mem.eql(u8, arg, "--audit-fences")) {
+            audit_fences_opt = try nextArgVal(it, arg, err_w);
         } else if (std.mem.eql(u8, arg, "--json")) {
             json_mode = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            try out.writeAll("Usage: kir verify-graph [--root <dir>] [--json]\n");
+            try out.writeAll("Usage: kir verify-graph [--root <dir>] [--audit-fences <file>] [--json]\n");
             return 0;
         } else {
             try err_w.print("Unknown verify-graph flag: {s}\n", .{arg});
             return 2;
         }
+    }
+
+    if (audit_fences_opt) |fence_path| {
+        const src = try std.Io.Dir.cwd().readFileAlloc(io, fence_path, allocator, .limited(8 * 1024 * 1024));
+        defer allocator.free(src);
+        var fa = try graph_contract.auditGraphFenceScopes(allocator, fence_path, src);
+        defer fa.deinit(allocator);
+        if (json_mode) {
+            try out.print(
+                "{{\"passed\":{s},\"path\":",
+                .{if (fa.passed) "true" else "false"},
+            );
+            try writeJsonStr(out, fa.path);
+            try out.print(
+                ",\"total_system_fences\":{d},\"tagged_boundary_fences\":{d},\"violations\":{d}}}\n",
+                .{ fa.total_system_fences, fa.tagged_boundary_fences, fa.violations.len },
+            );
+        } else {
+            for (fa.violations) |v| {
+                try err_w.print("[FENCE-FAIL] {s}:{d}: untagged intra-rank .system fence: {s}\n", .{ fa.path, v.line_no, v.snippet });
+            }
+            try out.print("kir verify-graph --audit-fences {s}: {d} system ({d} tagged, {d} violations) ({s})\n", .{
+                fa.path,
+                fa.total_system_fences,
+                fa.tagged_boundary_fences,
+                fa.violations.len,
+                if (fa.passed) "PASS" else "FAIL",
+            });
+        }
+        return if (fa.passed) 0 else 1;
     }
 
     var report = try graph_contract.verifyRepo(allocator, io, root);

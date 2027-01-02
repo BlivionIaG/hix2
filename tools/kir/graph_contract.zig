@@ -518,3 +518,108 @@ test "KirGraphContract accepts compliant snippets and rejects forbidden eager fa
     defer std.testing.allocator.free(bad_glimmer.detail);
     try std.testing.expect(!bad_glimmer.passed);
 }
+
+pub const FenceViolation = struct {
+    line_no: usize,
+    snippet: []u8,
+};
+
+pub const FenceScopeAudit = struct {
+    path: []const u8,
+    total_system_fences: usize,
+    tagged_boundary_fences: usize,
+    violations: []FenceViolation,
+    passed: bool,
+
+    pub fn deinit(self: *FenceScopeAudit, allocator: std.mem.Allocator) void {
+        for (self.violations) |v| allocator.free(v.snippet);
+        allocator.free(self.violations);
+        self.violations = &.{};
+    }
+};
+
+fn isSystemFenceLine(trimmed: []const u8) bool {
+    if (std.mem.startsWith(u8, trimmed, "//")) return false;
+    return std.mem.indexOf(u8, trimmed, ".acquire = .system") != null or
+        std.mem.indexOf(u8, trimmed, ".release = .system") != null;
+}
+
+fn hasBoundaryTag(line: []const u8) bool {
+    return std.mem.indexOf(u8, line, "p2p_peer") != null or
+        std.mem.indexOf(u8, line, "host_visible") != null;
+}
+
+/// Audits captured decode/verify graph source for intra-rank `.system` acquire/release
+/// fences that needlessly flush GL2/MALL. `.system` is allowed only when the fence line
+/// or either of its two preceding lines carries an explicit `p2p_peer` or `host_visible` tag.
+pub fn auditGraphFenceScopes(
+    allocator: std.mem.Allocator,
+    rel_path: []const u8,
+    source: []const u8,
+) !FenceScopeAudit {
+    var violations: std.ArrayList(FenceViolation) = .empty;
+    errdefer {
+        for (violations.items) |v| allocator.free(v.snippet);
+        violations.deinit(allocator);
+    }
+
+    var total_sys: usize = 0;
+    var tagged: usize = 0;
+    var prev2: []const u8 = "";
+    var prev1: []const u8 = "";
+    var line_no: usize = 0;
+    var it = std.mem.splitScalar(u8, source, '\n');
+    while (it.next()) |line| {
+        line_no += 1;
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (isSystemFenceLine(trimmed)) {
+            total_sys += 1;
+            if (hasBoundaryTag(trimmed) or hasBoundaryTag(prev1) or hasBoundaryTag(prev2)) {
+                tagged += 1;
+            } else {
+                try violations.append(allocator, .{
+                    .line_no = line_no,
+                    .snippet = try allocator.dupe(u8, trimmed),
+                });
+            }
+        }
+        prev2 = prev1;
+        prev1 = trimmed;
+    }
+
+    return .{
+        .path = rel_path,
+        .total_system_fences = total_sys,
+        .tagged_boundary_fences = tagged,
+        .violations = try violations.toOwnedSlice(allocator),
+        .passed = violations.items.len == 0,
+    };
+}
+
+test "auditGraphFenceScopes allows agent and tagged p2p/host boundaries, rejects untagged intra-rank system fences" {
+    const a = std.testing.allocator;
+    const t = std.testing;
+
+    const clean_src =
+        \\try dev.submitBarrierEx(q, &.{sig}, null, .{ .acquire = .agent });
+        \\// p2p_peer boundary before cross-GPU read
+        \\try dev.submitBarrierEx(q, &.{p2p}, null, .{ .acquire = .system });
+        \\try dev.submitBarrierEx(q, &.{hsig}, null, .{ .release = .system }); // host_visible
+        \\// commented .release = .system ignored
+    ;
+    var ok = try auditGraphFenceScopes(a, "sample.zig", clean_src);
+    defer ok.deinit(a);
+    try t.expect(ok.passed);
+    try t.expectEqual(@as(usize, 2), ok.total_system_fences);
+    try t.expectEqual(@as(usize, 2), ok.tagged_boundary_fences);
+
+    const bad_src =
+        \\try dev.submitBarrierEx(q, &.{sig}, null, .{ .acquire = .agent });
+        \\try dev.submitBarrierEx(q, &.{intra}, null, .{ .release = .system });
+    ;
+    var bad = try auditGraphFenceScopes(a, "intra.zig", bad_src);
+    defer bad.deinit(a);
+    try t.expect(!bad.passed);
+    try t.expectEqual(@as(usize, 1), bad.violations.len);
+    try t.expectEqual(@as(usize, 2), bad.violations[0].line_no);
+}
