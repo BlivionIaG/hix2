@@ -1420,6 +1420,7 @@ pub const Ds41Kernels = struct {
     clamped_swiglu: hal.KernelDesc,
     moe_accum: hal.KernelDesc,
     moe_accum_vec8: ?hal.KernelDesc = null,
+    moe_unrot_accum: ?hal.KernelDesc = null,
     moe_accum_vec8_p2p_stage: ?hal.KernelDesc = null,
     dense_bf16_gemv: hal.KernelDesc,
     dense_bf16_gemm: ?hal.KernelDesc = null,
@@ -1591,6 +1592,7 @@ pub const Ds41Kernels = struct {
         try kernel_bundle.loadOptionalInto(&out, device, moe_mod, .{
             .dense_bf16_gemm = "hix2_ds41_dense_bf16_gemm",
             .moe_accum_vec8 = "hix2_ds41_moe_accum_vec8",
+            .moe_unrot_accum = "hix2_ds41_moe_unrot_accum",
         }, .allow_missing);
 
         if (!is_metal) {
@@ -5794,7 +5796,7 @@ pub const Runner = struct {
                     bank = staged_bank.?;
                 }
             }
-            try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, clamp_lim, rk.wave_eids_va, bank.n_experts_local, pairs, false, staged_bank);
+            try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, clamp_lim, rk.wave_eids_va, bank.n_experts_local, pairs, false, staged_bank, null);
             if (cpu_job_count > 0) {
                 if (st.gpu_done_sigs[ri]) |*sig| {
                     try self.device.submitBarrierEx(rk.q, &.{}, sig, .{ .flush_doorbell = true });
@@ -6029,7 +6031,7 @@ pub const Runner = struct {
                 .mxfp => |eb| eb.n_vram_slots,
                 .fitq2 => return error.InvalidFitq2ExpertDispatch,
             };
-            try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, plan.moe_inter_local, h, clamp_lim, rk.eids_va, n_exp_arg, pairs, false, null);
+            try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, plan.moe_inter_local, h, clamp_lim, rk.eids_va, n_exp_arg, pairs, false, null, null);
             if (w_end < uniq_n) try self.syncRank(rk);
             w_start = w_end;
         }
@@ -7866,6 +7868,7 @@ pub const Runner = struct {
         active_pairs_for_mxfp: u32,
         fitq2_staged: bool,
         overlap_bank: ?fitq2_experts.Bank,
+        unrot_out: ?*?fitq2_experts.Forward.UnrotInfo,
     ) !void {
         _ = active_pairs_for_mxfp;
         const pairs = m_tokens * tk;
@@ -7927,7 +7930,8 @@ pub const Runner = struct {
                     try tiles.sort(self.device, rk.q, sort, rids_va, m_tokens, tk, bank.n_experts_local);
                     break :mode .{ .grouped_prefill = tiles };
                 };
-                try forward.submit(self.device, rk.q, bank, rk.norm_out_va, rids_va, rk.routed_out_va, m_tokens, tk, h, inter_loc, clamp_lim, dispatch);
+                const deferred = try forward.submitOpts(self.device, rk.q, bank, rk.norm_out_va, rids_va, rk.routed_out_va, m_tokens, tk, h, inter_loc, clamp_lim, dispatch, unrot_out != null);
+                if (unrot_out) |slot| slot.* = deferred;
             },
             .trellismx => |tb| {
                 try self.sub(rk, rk.k.trellis_input_boundary_i8.?, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41TrellisInputArgs{
@@ -12933,7 +12937,7 @@ pub const Runner = struct {
                                             rk.fitq2_decode_stage.?.partition_kernel != null)
                                         {
                                             try rk.fitq2_decode_stage.?.partition(self.device, rk.q, bank, routes_va, rk.moe_sorted_ids_va, rk.moe_cta_info_va, pairs);
-                                            try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, plan.moe_inter_local, h, mc.swiglu_limit, rk.moe_sorted_ids_va, bank.n_experts_local, pairs, false, bank);
+                                            try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, plan.moe_inter_local, h, mc.swiglu_limit, rk.moe_sorted_ids_va, bank.n_experts_local, pairs, false, bank, null);
                                             cold_routes[ri] = rk.moe_cta_info_va;
                                         }
                                     }
@@ -13242,11 +13246,27 @@ pub const Runner = struct {
                 .mxfp => |eb| eb.offloaded,
                 .trellismx, .fitq2 => false,
             };
+            const steer_ffn_active = steer_ctx.wantsFfnHook(&self.steer, &self.act_prog, li);
+            var can_prestage_l1 = (!steer_ffn_active and !self.is_metal and self.ranks.len > 1 and m_tokens >= 64 and
+                (h & 7) == 0 and tk <= 16 and self.tp_group != null and
+                self.tp_group.?.canPrestageHierMhcL1(@as(usize, m_tokens) * h));
+            if (can_prestage_l1) {
+                for (self.ranks) |*rk| {
+                    if (rk.k.moe_accum_vec8_p2p_stage == null or ((rk.routed_out_va | rk.shared_out_va) & 15) != 0) {
+                        can_prestage_l1 = false;
+                        break;
+                    }
+                }
+            }
+            var deferred_unrot: [abi.HIX2_TP_MAX_WORLD]?fitq2_experts.Forward.UnrotInfo = @splat(null);
+            var deferred_release_stage: [abi.HIX2_TP_MAX_WORLD]bool = @splat(false);
+            const can_fuse_unrot_accum = (!self.is_metal and lay0.experts == .fitq2 and !steer_ffn_active and
+                !can_prestage_l1 and (h & 127) == 0 and tk <= 16);
             if (self.is_metal) {
                 const rk = &self.ranks[0];
                 const lay = &rk.w.layers[li];
                 switch (lay.experts) {
-                    .fitq2 => |bank| try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rk.eids_va, bank.n_experts_local, pairs, false, null),
+                    .fitq2 => |bank| try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rk.eids_va, bank.n_experts_local, pairs, false, null, null),
                     .trellismx => |tb| {
                         const inter_loc = tb.w1_rows_local;
                         const max_act_u = @min(pairs, ne);
@@ -13926,8 +13946,17 @@ pub const Runner = struct {
                         if (mark_waits) try self.device.submitBarrierEx(rk.q, &.{}, PrefillCopies.waitMark(self, ri, li, false), .{ .flush_doorbell = false });
                         if (manage_cold_stage and fitq2_stage and (tail_step == null or tail_step.?.lane == 0)) try rk.w.fitq2_pager.?.waitPrefillColdStage(li, rk.q);
                         if (mark_waits) try self.device.submitBarrierEx(rk.q, &.{}, PrefillCopies.waitMark(self, ri, li, true), .{ .flush_doorbell = false });
-                        try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rids_va, n_exp_arg, pairs, fitq2_stage, staged_banks[ri]);
-                        if (manage_cold_stage and fitq2_stage and (tail_step == null or tail_step.?.last)) try rk.w.fitq2_pager.?.releasePrefillColdStage(li, rk.q);
+                        const fuse_rank_unrot = (can_fuse_unrot_accum and cold_routes[ri] == null and
+                            rk.k.moe_unrot_accum != null and
+                            ((rk.routed_out_va | rk.shared_out_va | rk.delta_va) & 7) == 0);
+                        try self.submitRdnaRoutedMoeDispatch(rk, lay, m_tokens, tk, rk.w.tp_plan.moe_inter_local, h, mc.swiglu_limit, rids_va, n_exp_arg, pairs, fitq2_stage, staged_banks[ri], if (fuse_rank_unrot) &deferred_unrot[ri] else null);
+                        if (manage_cold_stage and fitq2_stage and (tail_step == null or tail_step.?.last)) {
+                            if (deferred_unrot[ri] != null) {
+                                deferred_release_stage[ri] = true;
+                            } else {
+                                try rk.w.fitq2_pager.?.releasePrefillColdStage(li, rk.q);
+                            }
+                        }
                     }
                 }
                 if (do_prof) {
@@ -13984,7 +14013,6 @@ pub const Runner = struct {
                 if (do_prof) try profTick.tick(self, &p_acc, 10, &t_ph, use_gpu_ts, all_ranks, &ts_len);
             }
 
-            const steer_ffn_active = steer_ctx.wantsFfnHook(&self.steer, &self.act_prog, li);
             const steer_post_active = steer_ctx.wantsPostLayerHook(&self.steer, &self.act_prog, li);
             if (!steer_ffn_active and self.ranks.len == 1 and lay0.experts != .trellismx and self.ranks[0].k.metal != null and self.ranks[0].k.metal.?.moe_accum_mhc_combine != null) {
                 const rk = &self.ranks[0];
@@ -14029,17 +14057,6 @@ pub const Runner = struct {
                         }
                     },
                     else => {
-                        var can_prestage_l1 = (!steer_ffn_active and !self.is_metal and self.ranks.len > 1 and m_tokens >= 64 and
-                            (h & 7) == 0 and tk <= 16 and self.tp_group != null and
-                            self.tp_group.?.canPrestageHierMhcL1(@as(usize, m_tokens) * h));
-                        if (can_prestage_l1) {
-                            for (self.ranks) |*rk| {
-                                if (rk.k.moe_accum_vec8_p2p_stage == null or ((rk.routed_out_va | rk.shared_out_va) & 15) != 0) {
-                                    can_prestage_l1 = false;
-                                    break;
-                                }
-                            }
-                        }
                         if (can_prestage_l1) {
                             const tp = &self.tp_group.?;
                             const topo_pad = tp.hierTopoPadForPrestage();
@@ -14060,7 +14077,27 @@ pub const Runner = struct {
                             }
                             prestaged_ar2 = true;
                         } else {
-                            for (self.ranks) |*rk| {
+                            for (self.ranks, 0..) |*rk, ri| {
+                                if (deferred_unrot[ri]) |uinfo| {
+                                    try self.sub(rk, rk.k.moe_unrot_accum.?, .{ m_tokens, (h + 1023) / 1024, 1 }, .{ 256, 1, 1 }, abi.Hix2Ds41MoeUnrotAccumArgs{
+                                        .routed_va = rk.routed_out_va,
+                                        .shared_va = rk.shared_out_va,
+                                        .weights_va = if (accum_use_wave_wts) rk.wave_eweights_va else rk.eweights_va,
+                                        .descs_va = uinfo.descs_va,
+                                        .eids_va = uinfo.eids_va,
+                                        .out_va = rk.delta_va,
+                                        .m_tokens = m_tokens,
+                                        .hidden = h,
+                                        .top_k = tk,
+                                        .has_shared = @intFromBool(rk.w.tp_plan.shared_active),
+                                        .expert_mod = uinfo.expert_mod,
+                                        .pad0 = 0,
+                                    });
+                                    if (deferred_release_stage[ri]) {
+                                        try rk.w.fitq2_pager.?.releasePrefillColdStage(li, rk.q);
+                                    }
+                                    continue;
+                                }
                                 const use_accum_vec8 = ((h & 7) == 0 and tk <= 16 and rk.k.moe_accum_vec8 != null and ((rk.routed_out_va | rk.shared_out_va | rk.delta_va) & 15) == 0);
                                 const accum_k = if (use_accum_vec8) rk.k.moe_accum_vec8.? else rk.k.moe_accum;
                                 const accum_gy: u32 = if (use_accum_vec8) (h + 2047) / 2048 else (h + 255) / 256;

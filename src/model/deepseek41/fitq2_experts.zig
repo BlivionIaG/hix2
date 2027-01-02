@@ -2047,6 +2047,12 @@ pub const Forward = struct {
         };
     }
 
+    pub const UnrotInfo = struct {
+        descs_va: u64,
+        eids_va: u64,
+        expert_mod: u32,
+    };
+
     pub fn submit(
         self: *const Forward,
         device: hal.DeviceHAL,
@@ -2062,6 +2068,25 @@ pub const Forward = struct {
         limit: f32,
         dispatch: Dispatch,
     ) !void {
+        _ = try self.submitOpts(device, q, bank, norm_va, eids_va, output_va, tokens, top_k, hidden, inter, limit, dispatch, false);
+    }
+
+    pub fn submitOpts(
+        self: *const Forward,
+        device: hal.DeviceHAL,
+        q: hal.QueueHandle,
+        bank: Bank,
+        norm_va: u64,
+        eids_va: u64,
+        output_va: u64,
+        tokens: u32,
+        top_k: u32,
+        hidden: u32,
+        inter: u32,
+        limit: f32,
+        dispatch: Dispatch,
+        skip_unrot: bool,
+    ) !?UnrotInfo {
         const pairs = tokens * top_k;
         const opts: hal.DispatchOpts = .{ .flush_doorbell = false };
         const quant: abi.Hix2FitqQuantA8Blk128Args = .{
@@ -2138,6 +2163,13 @@ pub const Forward = struct {
             .out_f32 = 0,
             .use_slc = 0,
         }, dispatch, opts);
+        if (skip_unrot and bank.down_descs_va != 0 and eids_va != 0) {
+            return .{
+                .descs_va = bank.down_descs_va,
+                .eids_va = eids_va,
+                .expert_mod = bank.n_experts_local,
+            };
+        }
         const unrot: abi.Hix2FitqUnrotOutArgs = .{
             .y_va = output_va,
             .out_signs_va = 0,
@@ -2151,6 +2183,7 @@ pub const Forward = struct {
             .is_f32 = 0,
         };
         try device.submitKernelEx(q, self.kernels.unrot_out, .{ (hidden + 511) / 512, pairs, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&unrot), null, opts);
+        return null;
     }
 
     fn submitMixedMatmul(
