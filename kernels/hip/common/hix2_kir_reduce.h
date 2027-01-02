@@ -96,12 +96,15 @@ __device__ __forceinline__ uint32_t dpp_row_share_fast(uint32_t v) {
 // Fast exact xor-16 across Wave32 half-waves via v_permlanex16_b32 (zero LDS).
 __device__ __forceinline__ int shfl_xor16_i32_permlane(int v) {
 #if defined(HIX2_RDNA)
-    return __builtin_amdgcn_permlanex16(
-        v, v,
-        dpp_ctrl::kPermLaneX16SelLo,
-        dpp_ctrl::kPermLaneX16SelHi,
-        false,
-        false);
+    // Inline asm volatile prevents LLVM MachineSink / SIOptimizeExecMasking from sinking
+    // v_permlanex16_b32 (and its producer) inside `if (lane == 0u)`, where EXEC=0x1 leaves
+    // lane 16 unwritten/stale and silently corrupts Wave32 reductions.
+    int out;
+    const uint32_t sel_lo = dpp_ctrl::kPermLaneX16SelLo;
+    asm volatile("v_permlanex16_b32 %0, %1, %2, %3"
+                 : "=v"(out)
+                 : "v"(v), "s"(sel_lo), "i"(dpp_ctrl::kPermLaneX16SelHi));
+    return out;
 #else
     return v;
 #endif

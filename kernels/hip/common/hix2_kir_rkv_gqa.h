@@ -301,7 +301,16 @@ __device__ __forceinline__ uint32_t rkv_gqa_dpp_row_xor_u32(uint32_t v) {
 
 template <int Mask>
 __device__ __forceinline__ float rkv_gqa_dpp_row_max_f32(float v) {
+#if defined(HIX2_RDNA)
+    static_assert(Mask >= 1 && Mask <= 15, "row_xmask requires 1..15");
+    float out;
+    // Emit v_max_f32_dpp directly (1 inst vs v_mov_b32_dpp + NaN-canon v_max + v_max).
+    asm("v_max_f32_dpp %0, %1, %2 row_xmask:%3 row_mask:0xf bank_mask:0xf bound_ctrl:1"
+        : "=v"(out) : "v"(v), "v"(v), "n"(Mask));
+    return out;
+#else
     return fmaxf(v, rkv_gqa_dpp_row_xor_f32<Mask>(v));
+#endif
 }
 
 __device__ __forceinline__ uint32_t rkv_gqa_pack_i8x4_f16x2(uint32_t h01, uint32_t h23, float inv) {

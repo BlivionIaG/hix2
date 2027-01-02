@@ -1499,7 +1499,14 @@ pub fn launchMatmulWithScratch(
                 grid = .{ (mat.rows + 127) / 128, (mc + 63) / 64, 1 };
                 block = .{ 256, 1, 1 };
             }
-        } else if (p8_fast_ok and mc >= 256 and (mat.rows % 128) == 0 and (mat.cols % 64) == 0 and k.gemm_plain8_sdot4_bm64_bn128 != null) {
+        } else if (p8_fast_ok and mc >= 256 and (mat.rows % 128) == 0 and (mat.cols % 64) == 0 and k.gemm_plain8_sdot4_bm64_bn128 != null and blk: {
+            if (k.gemm_plain8_sdot4_bm64_bn64 == null) break :blk true;
+            const gpu = device.gpuInfo(k.dev_idx);
+            const simd_per_cu: u32 = @max(@as(u32, 1), gpu.simd_per_cu);
+            const cu_count: u32 = if (gpu.simd_count > 0) @max(@as(u32, 1), gpu.simd_count / simd_per_cu) else 72;
+            const bn128_ctas: u32 = ((mat.rows + 127) / 128) * ((mc + 63) / 64);
+            break :blk bn128_ctas >= cu_count;
+        }) {
             kd = k.gemm_plain8_sdot4_bm64_bn128.?;
             grid = .{ (mat.rows + 127) / 128, (mc + 63) / 64, 1 };
             block = .{ 256, 1, 1 };

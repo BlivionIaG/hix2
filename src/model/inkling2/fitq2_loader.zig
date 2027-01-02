@@ -1777,6 +1777,33 @@ pub fn dispatchUnrotOut(
     try device.submitKernelEx(q, k.unrot_out, .{ (n_cols + 511) / 512, n_rows, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&args), null, opts);
 }
 
+pub const M1SpecializedGemv = struct {
+    kern: hal.KernelDesc,
+    grid_x: u32,
+    block_x: u32,
+    is_r8_sk8: bool,
+};
+
+pub fn selectM1SpecializedGemv(
+    k: *const fitq_loader_common.Fitq2Kernels,
+    is_metal: bool,
+    m_tokens: u32,
+    code: u32,
+    k_cols: u32,
+    r_total: u32,
+    g_r: u32,
+    cu_count: u32,
+) ?M1SpecializedGemv {
+    if (m_tokens != 1) return null;
+    if (k.selectPlain8R8Sk8(is_metal, m_tokens, code, k_cols, r_total)) |rk| {
+        return .{ .kern = rk, .grid_x = (r_total + 7) / 8, .block_x = 256, .is_r8_sk8 = true };
+    }
+    if (k.selectCtaSk4U4(is_metal, m_tokens, code, g_r, cu_count)) |sk| {
+        return .{ .kern = sk, .grid_x = g_r, .block_x = 256, .is_r8_sk8 = false };
+    }
+    return null;
+}
+
 pub fn dispatchDenseMatPreQuanted(
     device: hal.DeviceHAL,
     q: hal.QueueHandle,
@@ -1808,16 +1835,9 @@ pub fn dispatchDenseMatPreQuanted(
     switch (route) {
         .gemv_sk4, .gemv, .gemv_m4, .gemv_m8 => {
             const is_metal = (device.gfxTarget(q.dev_idx) == hal.METAL_GFX_TARGET);
-            const use_v2_multi = (route == .gemv_m4 or route == .gemv_m8);
-            const use_sk4 = (route == .gemv_sk4);
-            const r8_sk8 = if (!use_v2_multi)
-                k.selectPlain8R8Sk8(is_metal, m_tokens, fd.code, fd.k_cols, fd.r_total)
-            else
-                null;
-            const sk4_u4 = if (r8_sk8 == null and use_sk4)
-                k.selectCtaSk4U4(is_metal, m_tokens, fd.code, g_r, cu_count)
-            else
-                null;
+            const m1_spec = selectM1SpecializedGemv(k, is_metal, m_tokens, fd.code, fd.k_cols, fd.r_total, g_r, cu_count);
+            const use_v2_multi = (m1_spec == null) and (route == .gemv_m4 or route == .gemv_m8);
+            const use_sk4 = (m1_spec != null) or (!use_v2_multi and route == .gemv_sk4);
             const dv = abi.Hix2FitqGemvA8Args{
                 .x_i8_va = x_i8_va,
                 .x_sc_va = x_sc_va,
@@ -1832,16 +1852,16 @@ pub fn dispatchDenseMatPreQuanted(
                 .out_f32 = @intFromBool(out_f32),
                 .use_slc = @intFromBool(use_slc),
             };
-            const dv_kern = if (r8_sk8) |rk| rk else switch (route) {
+            const dv_kern = if (m1_spec) |ms| ms.kern else switch (route) {
                 .gemv_m4 => fk.gemv_a8_m4,
                 .gemv_m8 => fk.gemv_a8_m8,
-                .gemv_sk4 => sk4_u4 orelse fk.gemv_a8_cta_sk4,
+                .gemv_sk4 => fk.gemv_a8_cta_sk4,
                 .gemv => fk.gemv_a8,
                 else => unreachable,
             };
-            const dv_gx: u32 = if (r8_sk8 != null) (fd.r_total + 7) / 8 else g_r;
+            const dv_gx: u32 = if (m1_spec) |ms| ms.grid_x else g_r;
             const dv_gy: u32 = if (use_v2_multi) 1 else m_tokens;
-            const nt: u32 = if (use_sk4 or r8_sk8 != null) 256 else 64;
+            const nt: u32 = if (m1_spec) |ms| ms.block_x else if (use_sk4) 256 else 64;
             try device.submitKernelEx(q, dv_kern, .{ dv_gx, dv_gy, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&dv), null, opts);
         },
         .gemm_bm16, .gemm_bm32, .gemm_bm64, .gemm_bm64_bn128 => {
@@ -3802,4 +3822,33 @@ test "Inkling2Fitq2Pager rejects split W1/W3 merge with distinct sign_in payload
             .min_slots_per_layer = 1,
         }),
     );
+}
+
+test "selectM1SpecializedGemv prioritizes r8_sk8 and cta_sk4_u4 ahead of m4/m8" {
+    var k: fitq_loader_common.Fitq2Kernels = .{};
+    const r8_kd: hal.KernelDesc = .{ .module_idx = 1, .symbol_ptr = 11, .kernarg_size = 0, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null };
+    const u4_kd: hal.KernelDesc = .{ .module_idx = 1, .symbol_ptr = 22, .kernarg_size = 0, .group_segment_size = 0, .private_segment_size = 0, .hidden_offset = null };
+    k.by_code[abi.HIX2_FITQ_CODE_V2_PLAIN8 - abi.HIX2_FITQ_CODE_V2_BASE].gemv_a8_r8_sk8 = r8_kd;
+    k.by_code[abi.HIX2_FITQ_CODE_FQ4P5 - abi.HIX2_FITQ_CODE_V2_BASE].gemv_a8_cta_sk4_u4 = u4_kd;
+
+    var fm: Fitq2Mat = .{};
+    fm.desc.code = abi.HIX2_FITQ_CODE_V2_PLAIN8;
+    fm.desc.k_cols = 2304;
+    fm.desc.r_total = 768;
+    try std.testing.expectEqual(DenseDispatchRoute.gemv_m4, selectDenseDispatchRoute(fm, 1, 36, true, true));
+
+    const p8 = selectM1SpecializedGemv(&k, false, 1, abi.HIX2_FITQ_CODE_V2_PLAIN8, 2304, 768, 12, 36) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(p8.is_r8_sk8);
+    try std.testing.expectEqual(@as(u32, 96), p8.grid_x);
+    try std.testing.expectEqual(@as(u32, 256), p8.block_x);
+    try std.testing.expectEqual(@as(u64, 11), p8.kern.symbol_ptr);
+
+    const fq = selectM1SpecializedGemv(&k, false, 1, abi.HIX2_FITQ_CODE_FQ4P5, 2304, 768, 12, 36) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!fq.is_r8_sk8);
+    try std.testing.expectEqual(@as(u32, 12), fq.grid_x);
+    try std.testing.expectEqual(@as(u32, 256), fq.block_x);
+    try std.testing.expectEqual(@as(u64, 22), fq.kern.symbol_ptr);
+
+    try std.testing.expect(selectM1SpecializedGemv(&k, false, 4, abi.HIX2_FITQ_CODE_V2_PLAIN8, 2304, 768, 12, 36) == null);
+    try std.testing.expect(selectM1SpecializedGemv(&k, true, 1, abi.HIX2_FITQ_CODE_V2_PLAIN8, 2304, 768, 12, 36) == null);
 }
