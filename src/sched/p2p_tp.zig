@@ -347,6 +347,7 @@ pub const TpGroup = struct {
     ar_hier_mhc_f16: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     ar_tp4_wide_wr_norm_q: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     ar_tp4_dual_norm_q: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
+    ar_tp_sconv_res_f32: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     hier_mode: util.env.AutoToggle = .auto,
     hier_prefill_mode: util.env.HierPrefillMode = .auto,
     hier_group_size: u32 = 0,
@@ -569,6 +570,9 @@ pub const TpGroup = struct {
             if (w == 4) {
                 self.ar_tp4_wide_wr_norm_q[r] = device.getKernel(mod, "hix2_p2p_tp4_ar_wide_wr_rmsnorm_fitq2_quant_f16") catch null;
                 self.ar_tp4_dual_norm_q[r] = device.getKernel(mod, "hix2_p2p_tp4_dual_ar_rmsnorm_fitq2_quant_f16") catch null;
+            }
+            if (w == 2 or w == 4) {
+                self.ar_tp_sconv_res_f32[r] = device.getKernel(mod, "hix2_p2p_tp_ar_sconv_res_f32") catch null;
             }
             self.ar_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_f16");
             self.ar_ti8_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_ti8_f16");
@@ -1844,6 +1848,71 @@ pub const TpGroup = struct {
         ext_queues: []const hal.QueueHandle,
     ) !bool {
         return self.submitTp4FusedNormQuantAsync(&self.ar_tp4_wide_wr_norm_q, ranks, m_tokens, hidden_size, 0, num_streams, rot_in, max_forget, eps, ext_queues);
+    }
+
+    pub const TpArSconvResRank = struct {
+        o_in_va: u64,
+        attn_state_va: u64,
+        conv_w_va: u64,
+        hidden_va: u64,
+        residual_va: u64,
+        block_states_va: u64,
+        seq_pos_va: u64,
+        seq_ids_va: u64,
+        is_boundary: u32,
+        n_blocks: u32,
+        block_stride_elems: u32,
+    };
+
+    /// Fused TP=2/4 FP32 all-reduce + 4-tap depthwise SConv + state commit + residual (single CTA).
+    /// Bit-exact with allReduceF32Async -> hix2_batched_sconv_res_{attn_f32,f32}.
+    /// mode == 1: post_attn (RN FP16 round), mode == 2: post_mlp (FP32).
+    pub fn tryAllReduceTpSconvResF32Async(
+        self: *TpGroup,
+        ranks: []const TpArSconvResRank,
+        m_batch: u32,
+        hidden_size: u32,
+        mode: u32,
+        ext_queues: []const hal.QueueHandle,
+    ) !bool {
+        if ((self.world != 2 and self.world != 4) or m_batch == 0 or m_batch > 8 or hidden_size == 0 or
+            (mode != 1 and mode != 2) or self.has_asymmetric_shards or self.coded_mode != .off) return false;
+        const tot_elems: usize = @as(usize, m_batch) * @as(usize, hidden_size);
+        if (tot_elems > self.max_bytes / 4 or self.hierWireModeIfActive(.f32, tot_elems) != null) return false;
+        if (ranks.len < self.world or ext_queues.len < self.world) return error.InvalidArgs;
+        for (0..self.world) |r| {
+            if (self.ar_tp_sconv_res_f32[r] == null) return false;
+            if ((ranks[r].o_in_va & 3) != 0) return false;
+        }
+        const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
+        self.handoff_seq +%= 1;
+        const held_n = try self.holdAllLinks(ext_queues, false);
+        var released = false;
+        errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
+        for (0..self.world) |r| {
+            const rk = ranks[r];
+            const args = abi.Hix2P2pAllReduceSconvResArgs{
+                .p2p_state_va = self.state_vas[r],
+                .o_in_va = rk.o_in_va,
+                .attn_state_va = rk.attn_state_va,
+                .conv_w_va = rk.conv_w_va,
+                .hidden_va = rk.hidden_va,
+                .residual_va = rk.residual_va,
+                .block_states_va = rk.block_states_va,
+                .seq_pos_va = rk.seq_pos_va,
+                .seq_ids_va = rk.seq_ids_va,
+                .m_batch = m_batch,
+                .hidden_size = hidden_size,
+                .is_boundary = rk.is_boundary,
+                .n_blocks = rk.n_blocks,
+                .block_stride_elems = rk.block_stride_elems,
+                .mode = mode,
+            };
+            _ = try self.dispatchCollectiveKernel(r, self.ar_tp_sconv_res_f32[r].?, 1, std.mem.asBytes(&args), ext_queues, null, false, slot_idx);
+        }
+        released = true;
+        try self.releaseAllLinks(ext_queues, held_n);
+        return true;
     }
 
     pub fn tryAllReduceTp4DualArNormFitq2QuantF16Async(

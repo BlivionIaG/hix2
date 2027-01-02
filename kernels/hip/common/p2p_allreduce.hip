@@ -5611,3 +5611,95 @@ void hix2_p2p_tp4_dual_ar_rmsnorm_fitq2_quant_f16(Hix2P2pTp4WideWriteReadNormQua
         if (t + 1u < a.m_tokens) hix2_kir::kir_lds_barrier();
     }
 }
+
+// Fused TP=2/4 FP32 all-reduce + 4-tap depthwise SConv + state commit + residual.
+// Single CTA (n_blocks = 1) uses p2p_barrier_sync_mask's single-flag fast path.
+// Bit-exact with hix2_p2p_allreduce_f32 -> hix2_batched_sconv_res_{attn_f32,f32}.
+// mode == 1: post_attn (RN FP16 round before SConv, write residual + optional boundary block save).
+// mode == 2: post_mlp  (exact FP32 input to SConv, write hidden = residual + p).
+extern "C" __global__ __launch_bounds__(256)
+void hix2_p2p_tp_ar_sconv_res_f32(Hix2P2pAllReduceSconvResArgs a) {
+    G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(a.p2p_state_va);
+    const uint32_t world = ps->world;
+    const uint32_t H = a.hidden_size;
+    if ((world != 2u && world != 4u) || a.m_batch == 0u || a.m_batch > 8u || H == 0u ||
+        (a.mode != 1u && a.mode != 2u)) {
+        return;
+    }
+    const uint32_t n_elems = a.m_batch * H;
+    G_CPTR(float) in_p = reinterpret_cast<G_CPTR(float)>(a.o_in_va);
+    uint32_t parity = 0u;
+    const bool local = p2p_exchange_barrier<float>(ps, DirectLoad<float>{in_p}, n_elems, 1u, parity);
+
+    const uint32_t rank = ps->rank;
+    const bool host_mb = (ps->pad & HIX2_P2P_FLAG_HOST_MAILBOX) != 0u;
+    const uint64_t pitch = ps->max_bytes / sizeof(float);
+    G_CPTR(float) srcs[4];
+    for (uint32_t j = 0u; j < world; ++j) {
+        G_CPTR(float) stage = reinterpret_cast<G_CPTR(float)>(ps->peer_stage_va[host_mb ? j : rank]);
+        srcs[j] = (j == rank) ? in_p : (stage + (static_cast<uint64_t>(world) * parity + j) * pitch);
+    }
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    G_CPTR(uint32_t) seq_pos_p = reinterpret_cast<G_CPTR(uint32_t)>(a.seq_pos_va);
+    G_CPTR(uint32_t) seq_ids_p = reinterpret_cast<G_CPTR(uint32_t)>(a.seq_ids_va);
+    G_CPTR(float) cw_base = reinterpret_cast<G_CPTR(float)>(a.conv_w_va);
+    G_PTR(float) st_base = reinterpret_cast<G_PTR(float)>(a.attn_state_va);
+    G_PTR(float) hid_p = reinterpret_cast<G_PTR(float)>(a.hidden_va);
+    G_PTR(float) res_p = reinterpret_cast<G_PTR(float)>(a.residual_va);
+    G_PTR(float) bs_p = (a.mode == 1u && a.is_boundary != 0u)
+        ? (reinterpret_cast<G_PTR(float)>(a.block_states_va) + static_cast<uint64_t>(a.n_blocks) * a.block_stride_elems)
+        : nullptr;
+    const float inv_sqrt5 = rsqrtf(5.0f);
+
+    for (uint32_t b = 0u; b < a.m_batch; ++b) {
+        const uint32_t pos = seq_pos_p[b];
+        const uint32_t sid = seq_ids_p[b];
+        const uint64_t row_off = static_cast<uint64_t>(b) * H;
+        G_PTR(float) st_row = st_base + static_cast<uint64_t>(sid) * 3u * H;
+
+        for (uint32_t c = tid; c < H; c += kP2pThreads) {
+            const uint64_t idx = row_off + c;
+            float acc = 0.0f;
+            if (local) {
+                acc = in_p[idx];
+            } else if (world == 2u) {
+                const float v0 = srcs[0][idx];
+                const float v1 = srcs[1][idx];
+                acc = v0 + v1;
+            } else {
+                const float v0 = srcs[0][idx];
+                const float v1 = srcs[1][idx];
+                const float v2 = srcs[2][idx];
+                const float v3 = srcs[3][idx];
+                acc = ((v0 + v1) + v2) + v3;
+            }
+            float x0 = acc;
+            if (a.mode == 1u) {
+                float dummy = 0.0f;
+                const uint32_t h_bits = hix2_kir::pack_h2_bits_rn(acc, 0.0f);
+                hix2_kir::unpack_h2_word(h_bits, x0, dummy);
+            }
+            G_CPTR(float) cw = cw_base + static_cast<uint64_t>(c) * 4u;
+            const float h1 = (pos >= 1u) ? st_row[0u * H + c] : 0.0f;
+            const float h2 = (pos >= 2u) ? st_row[1u * H + c] : 0.0f;
+            const float h3 = (pos >= 3u) ? st_row[2u * H + c] : 0.0f;
+            const float p = (x0 * cw[3] + h1 * cw[2] + h2 * cw[1] + h3 * cw[0] + x0) * inv_sqrt5;
+            st_row[0u * H + c] = x0;
+            st_row[1u * H + c] = h1;
+            st_row[2u * H + c] = h2;
+
+            if (a.mode == 2u) {
+                hid_p[idx] = res_p[idx] + p;
+            } else {
+                const float hv = hid_p[idx];
+                if (bs_p != nullptr) {
+                    bs_p[idx] = hv;
+                    res_p[idx] = p;
+                } else {
+                    res_p[idx] = hv + p;
+                }
+            }
+        }
+    }
+}

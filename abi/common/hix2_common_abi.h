@@ -299,6 +299,24 @@ struct Hix2P2pTp4WideWriteReadNormQuantArgs {
     uint32_t pad;
 };
 
+struct Hix2P2pAllReduceSconvResArgs {
+    uint64_t p2p_state_va;
+    uint64_t o_in_va;          /* f32[m_batch * H] local partial input */
+    uint64_t attn_state_va;    /* f32[seq, 3, H] */
+    uint64_t conv_w_va;        /* f32[H, 4] */
+    uint64_t hidden_va;        /* f32[m_batch * H] */
+    uint64_t residual_va;      /* f32[m_batch * H] */
+    uint64_t block_states_va;  /* f32[n_blocks, block_stride_elems] */
+    uint64_t seq_pos_va;       /* u32[m_batch] */
+    uint64_t seq_ids_va;       /* u32[m_batch] */
+    uint32_t m_batch;          /* 1..8 */
+    uint32_t hidden_size;      /* H */
+    uint32_t is_boundary;      /* 0 or 1 (mode == 1) */
+    uint32_t n_blocks;
+    uint32_t block_stride_elems;
+    uint32_t mode;             /* 1 = post_attn (f16 round, write residual/block), 2 = post_mlp (f32, write hidden) */
+};
+
 struct Hix2P2pAllReducePipeArgs {
     uint64_t p2p_state_va;
     uint64_t in_va;
@@ -451,6 +469,7 @@ static_assert(sizeof(Hix2AqlChainTicket) == 24, "Hix2AqlChainTicket size");
 static_assert(sizeof(Hix2P2pAllReducePipeArgs) == 88, "Hix2P2pAllReducePipeArgs size");
 static_assert(sizeof(Hix2P2pAllReduceMhcArgs) == 64, "Hix2P2pAllReduceMhcArgs size");
 static_assert(sizeof(Hix2P2pTp4WideWriteReadNormQuantArgs) == 128, "Hix2P2pTp4WideWriteReadNormQuantArgs size");
+static_assert(sizeof(Hix2P2pAllReduceSconvResArgs) == 96, "Hix2P2pAllReduceSconvResArgs size");
 static_assert(sizeof(Hix2MetalVisionPrepArgs) == 64, "Hix2MetalVisionPrepArgs size");
 static_assert(sizeof(Hix2MpkStepState) == 128, "Hix2MpkStepState size");
 static_assert(alignof(Hix2MpkStepState) == 8, "Hix2MpkStepState align");
