@@ -2337,7 +2337,36 @@ pub const Runner = struct {
                 )
             else
                 null;
-            if (sk_unrot_plan) |up| {
+            const multi_sk_unrot_plan: ?fitq_loader_common.Fitq2Kernels.MultiSkUnrot128Plan = if (allow_fused_unrot and use_v2_multi and m_tokens >= 2 and m_tokens <= 8 and sk_slot < 4)
+                rk.k.fitq2.selectMultiUnrot128U4(
+                    is_metal,
+                    m_tokens,
+                    fd.code,
+                    fd.r_total,
+                    fd.k_cols,
+                    fd.rot_out,
+                    fd.flags,
+                    fd.r_total,
+                    rk.cu_count,
+                    8,
+                    rk.scratch.gemm_partial.size / 4,
+                    128,
+                )
+            else
+                null;
+            if (multi_sk_unrot_plan) |mp| {
+                const slot_part_bytes: u64 = rk.scratch.gemm_partial.size / 4;
+                const slot_cnt_bytes: u64 = 128 * 4;
+                const su = abi.Hix2FitqGemvA8SkUnrotArgs{
+                    .base = dv,
+                    .partials_va = if (mp.split_k > 1) rk.scratch.gemm_partial.va + @as(u64, sk_slot) * slot_part_bytes else 0,
+                    .counters_va = if (mp.split_k > 1) rk.scratch.sk_unrot_counters.va + @as(u64, sk_slot) * slot_cnt_bytes else 0,
+                    .split_k = mp.split_k,
+                    ._pad = 0,
+                };
+                try self.device.submitKernelEx(rk.q, mp.kern, .{ mp.grid_x, mp.grid_y, mp.split_k }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&su), null, gemv_opts);
+                fused_unrot = true;
+            } else if (sk_unrot_plan) |up| {
                 if (up.split_k == 1) {
                     try self.device.submitKernelEx(rk.q, up.kern, .{ up.grid_x, 1, 1 }, .{ up.block_x, 1, 1 }, 0, std.mem.asBytes(&dv), null, gemv_opts);
                 } else {

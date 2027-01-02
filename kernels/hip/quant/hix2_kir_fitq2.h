@@ -3067,6 +3067,7 @@ __device__ __forceinline__ void fitq2_v4_lo_gemv_a8_sk_unrot128_u4_impl(const Hi
     fitq2_gemv_cta_sk_unrot128_epilogue<2u>(acc_f32, desc, sa, rt, sk_y, sk_part, half4, tid, wave, lane);
 }
 
+
 template <uint32_t CodeId>
 __device__ __forceinline__ void fitq2_hi_gemv_a8_sk_unrot128_u4_impl(const Hix2FitqGemvA8SkUnrotArgs& sa) {
     const auto& args = sa.base;
@@ -3108,6 +3109,7 @@ __device__ __forceinline__ void fitq2_hi_gemv_a8_sk_unrot128_u4_impl(const Hix2F
 
     fitq2_gemv_cta_sk_unrot128_epilogue<2u>(acc_f32, desc, sa, rt, sk_y, sk_part, half4, tid, wave, lane);
 }
+
 
 // Batched-4 grouped m4 variant for v4_lo MoE decode (CtaSk=4, MChunk=4, FQ2..FQ4).
 // Hides HBM2 latency across 4 weight tiles per step while keeping op_lo out of the K-loop.
@@ -3558,7 +3560,7 @@ __device__ __forceinline__ void fitq2_gemv_a8_multi_dense_impl(const Hix2FitqGem
 
 // Batched-4 multi-token dense v4_lo GEMV (MMax in {4, 8}, CtaSk=8, FQ2..FQ4).
 // Async SLC hints apply strictly to packed weights (`args.use_slc != 0`); activations stay L3-cached.
-template <uint32_t MMax, uint32_t CtaSk, uint32_t BatchK, bool UseSlc>
+template <uint32_t MMax, uint32_t CtaSk, uint32_t BatchK, bool UseSlc, bool DynamicStride = false>
 __device__ __forceinline__ void fitq2_v4_lo_multi_u4_body(
     const Hix2FitqGemvA8Args& args,
     uint64_t qdata_va,
@@ -3573,12 +3575,14 @@ __device__ __forceinline__ void fitq2_v4_lo_multi_u4_body(
     uint32_t lane,
     const Fitq2V4Dyn& dyn,
     uint32_t code,
-    float (&acc_f32)[MMax]) {
+    float (&acc_f32)[MMax],
+    uint32_t kb_start = 0u,
+    uint32_t kb_step = CtaSk) {
     const uint32_t r = lane & 15u;
     const uint32_t half_base = lane & 16u;
-    const uint32_t tile_r = (CtaSk == 8u)
-        ? (rt * 2u + (lane >> 4))
-        : (rt * 4u + half * 2u + (lane >> 4));
+    const uint32_t tile_r = DynamicStride
+        ? (rt * 8u + half * 2u + (lane >> 4))
+        : ((CtaSk == 8u) ? (rt * 2u + (lane >> 4)) : (rt * 4u + half * 2u + (lane >> 4)));
     const uint32_t n_rt_16 = r_total >> 4;
     if (tile_r >= n_rt_16) return;
 
@@ -3627,8 +3631,10 @@ __device__ __forceinline__ void fitq2_v4_lo_multi_u4_body(
         dot_tile(q, kt_cur, blk_dot);
     };
 
+    const uint32_t kb0 = DynamicStride ? kb_start : sk_part;
+    const uint32_t kbs = DynamicStride ? kb_step : CtaSk;
     if (code == HIX2_FITQ_CODE_FQ4) {
-        for (uint32_t kb = sk_part; kb < k_blk; kb += CtaSk) {
+        for (uint32_t kb = kb0; kb < k_blk; kb += kbs) {
             const uint32_t kt_begin = kb * 8u;
             int32_t blk_dot[MMax] = {};
             if (kt_begin + 8u <= k_tiles) {
@@ -3655,7 +3661,7 @@ __device__ __forceinline__ void fitq2_v4_lo_multi_u4_body(
             flush_blk(kb, blk_dot);
         }
     } else if (code == HIX2_FITQ_CODE_FQ3) {
-        for (uint32_t kb = sk_part; kb < k_blk; kb += CtaSk) {
+        for (uint32_t kb = kb0; kb < k_blk; kb += kbs) {
             const uint32_t kt_begin = kb * 8u;
             int32_t blk_dot[MMax] = {};
             if (kt_begin + 8u <= k_tiles) {
@@ -3682,7 +3688,7 @@ __device__ __forceinline__ void fitq2_v4_lo_multi_u4_body(
             flush_blk(kb, blk_dot);
         }
     } else if (code == HIX2_FITQ_CODE_FQ3P5) {
-        for (uint32_t kb = sk_part; kb < k_blk; kb += CtaSk) {
+        for (uint32_t kb = kb0; kb < k_blk; kb += kbs) {
             const uint32_t kt_begin = kb * 8u;
             int32_t blk_dot[MMax] = {};
             if (kt_begin + 8u <= k_tiles) {
@@ -3713,7 +3719,7 @@ __device__ __forceinline__ void fitq2_v4_lo_multi_u4_body(
             flush_blk(kb, blk_dot);
         }
     } else if (code == HIX2_FITQ_CODE_FQ2P5) {
-        for (uint32_t kb = sk_part; kb < k_blk; kb += CtaSk) {
+        for (uint32_t kb = kb0; kb < k_blk; kb += kbs) {
             const uint32_t kt_begin = kb * 8u;
             int32_t blk_dot[MMax] = {};
             if (kt_begin + 8u <= k_tiles) {
@@ -3745,7 +3751,7 @@ __device__ __forceinline__ void fitq2_v4_lo_multi_u4_body(
             flush_blk(kb, blk_dot);
         }
     } else if (code == HIX2_FITQ_CODE_FQ2) {
-        for (uint32_t kb = sk_part; kb < k_blk; kb += CtaSk) {
+        for (uint32_t kb = kb0; kb < k_blk; kb += kbs) {
             const uint32_t kt_begin = kb * 8u;
             int32_t blk_dot[MMax] = {};
             if (kt_begin + 8u <= k_tiles) {
@@ -3776,7 +3782,7 @@ __device__ __forceinline__ void fitq2_v4_lo_multi_u4_body(
             flush_blk(kb, blk_dot);
         }
     } else {
-        for (uint32_t kb = sk_part; kb < k_blk; kb += CtaSk) {
+        for (uint32_t kb = kb0; kb < k_blk; kb += kbs) {
             const uint32_t kt_begin = kb * 8u;
             const uint32_t kt_end = ((kt_begin + 8u) < k_tiles) ? (kt_begin + 8u) : k_tiles;
             int32_t blk_dot[MMax] = {};
@@ -3832,8 +3838,11 @@ __device__ __forceinline__ void fitq2_v4_lo_multi_u4_impl(const Hix2FitqGemvA8Ar
         m_cnt, m_base, 0u, 0u, tile_valid, col, sk_part, half_w, lane);
 }
 
+
+
+
 // Batched-4 multi-token dense HI GEMV (FQ4.5..FQ6, MMax in {4, 8}, CtaSk=8).
-template <uint32_t CodeId, uint32_t MMax, uint32_t CtaSk, uint32_t BatchK, bool UseSlc>
+template <uint32_t CodeId, uint32_t MMax, uint32_t CtaSk, uint32_t BatchK, bool UseSlc, bool DynamicStride = false>
 __device__ __forceinline__ void fitq2_hi_multi_u4_body(
     const Hix2FitqGemvA8Args& args,
     uint64_t qdata_va,
@@ -3846,13 +3855,15 @@ __device__ __forceinline__ void fitq2_hi_multi_u4_body(
     uint32_t sk_part,
     uint32_t half_w,
     uint32_t lane,
-    float (&acc_f32)[MMax]) {
+    float (&acc_f32)[MMax],
+    uint32_t kb_start = 0u,
+    uint32_t kb_step = CtaSk) {
     using M = Fitq2CodeMeta<CodeId>;
     const uint32_t r = lane & 15u;
     const uint32_t half_base = lane & 16u;
-    const uint32_t tile_r = (CtaSk == 8u)
-        ? (rt * 2u + (lane >> 4))
-        : (rt * 4u + half_w * 2u + (lane >> 4));
+    const uint32_t tile_r = DynamicStride
+        ? (rt * 8u + half_w * 2u + (lane >> 4))
+        : ((CtaSk == 8u) ? (rt * 2u + (lane >> 4)) : (rt * 4u + half_w * 2u + (lane >> 4)));
     const uint32_t n_rt_16 = r_total >> 4;
     if (tile_r >= n_rt_16) return;
 
@@ -3869,7 +3880,9 @@ __device__ __forceinline__ void fitq2_hi_multi_u4_body(
     const uint64_t kt_stride = static_cast<uint64_t>(n_rt_16) * M::W;
     const bool r_odd = ((r & 1u) != 0u);
 
-    for (uint32_t kb = sk_part; kb < k_blk; kb += CtaSk) {
+    const uint32_t kb0 = DynamicStride ? kb_start : sk_part;
+    const uint32_t kbs = DynamicStride ? kb_step : CtaSk;
+    for (uint32_t kb = kb0; kb < k_blk; kb += kbs) {
         const uint32_t kt_begin = kb * 8u;
         int32_t blk_dot[MMax] = {};
         if (kt_begin + 8u <= k_tiles) {
@@ -4025,6 +4038,206 @@ __device__ __forceinline__ void fitq2_hi_multi_u4_impl(const Hix2FitqGemvA8Args&
     fitq2_gemv_cta_epilogue<CtaSk, MMax, true, ROW_HALVES>(
         acc_f32, desc, args.out_va, args.out_stride, args.out_f32,
         m_cnt, m_base, 0u, 0u, tile_valid, col, sk_part, half_w, lane);
+}
+
+// Multi-token (MMax in {4, 8}) dynamic SplitK last-CTA fused unrot128 epilogue.
+// 256t (8 waves): CtaSk=2 (sk_part=wave>>2), half4=wave&3 covers all 128 output rows per CTA.
+// Waves 0..m_cnt-1 run FWHT-128 + sign flip + uint2 store in parallel.
+template <uint32_t MMax>
+__device__ __forceinline__ void fitq2_gemv_multi_sk_unrot128_epilogue(
+    const float (&acc_f32)[MMax],
+    G_CPTR(Hix2FitqDesc) desc,
+    const Hix2FitqGemvA8SkUnrotArgs& sa,
+    uint32_t rt,
+    uint32_t m_base,
+    uint32_t m_cnt,
+    uint32_t sk_y,
+    uint32_t sk_part,
+    uint32_t half4,
+    uint32_t tid,
+    uint32_t wave,
+    uint32_t lane) {
+    const auto& args = sa.base;
+    const uint32_t split_k = sa.split_k;
+    const uint32_t slot_idx = rt * static_cast<uint32_t>(gridDim.y) + static_cast<uint32_t>(blockIdx.y);
+    __shared__ float lds_red[MMax][4][32];
+    __shared__ float lds_u[MMax][128];
+    __shared__ uint32_t s_is_last;
+
+    if (sk_part > 0u) {
+        #pragma unroll
+        for (uint32_t m = 0u; m < MMax; ++m) {
+            if (m < m_cnt) lds_red[m][half4][lane] = acc_f32[m];
+        }
+    }
+    hix2_kir::kir_lds_barrier();
+
+    if (sk_part == 0u) {
+        const uint32_t idx128 = half4 * 32u + lane;
+        const uint32_t col = rt * 128u + idx128;
+        if (split_k == 1u) {
+            const float s_row = reinterpret_cast<G_CPTR(float)>(desc->eff_scale_va)[col];
+            #pragma unroll
+            for (uint32_t m = 0u; m < MMax; ++m) {
+                if (m < m_cnt) {
+                    float val = (acc_f32[m] + lds_red[m][half4][lane]) * s_row;
+                    if (args.out_f32 == 0u) val = hix2_h_bits2f(hix2_f2h_bits(val));
+                    lds_u[m][idx128] = val;
+                }
+            }
+        } else {
+            G_PTR(float) part = reinterpret_cast<G_PTR(float)>(sa.partials_va) +
+                (static_cast<uint64_t>(slot_idx) * split_k + sk_y) * (MMax * 128u);
+            #pragma unroll
+            for (uint32_t m = 0u; m < MMax; ++m) {
+                if (m < m_cnt) {
+                    __hip_atomic_store(
+                        &part[m * 128u + idx128],
+                        acc_f32[m] + lds_red[m][half4][lane],
+                        __ATOMIC_RELAXED,
+                        __HIP_MEMORY_SCOPE_AGENT);
+                }
+            }
+            // Drain every wave's global partial stores out of vscnt before tid 0 signals counter.
+            __threadfence();
+        }
+    }
+    if (split_k > 1u) {
+        hix2_kir::kir_lds_barrier();
+        if (tid == 0u) {
+            G_PTR(uint32_t) cnt = reinterpret_cast<G_PTR(uint32_t)>(sa.counters_va) + slot_idx;
+            const uint32_t prev = __hip_atomic_fetch_add(cnt, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+            s_is_last = (prev + 1u == split_k) ? 1u : 0u;
+            if (s_is_last != 0u) {
+                __hip_atomic_store(cnt, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+        hix2_kir::kir_lds_barrier();
+        if (s_is_last == 0u) return;
+        if (sk_part == 0u) {
+            const uint32_t idx128 = half4 * 32u + lane;
+            const uint32_t col = rt * 128u + idx128;
+            const float s_row = reinterpret_cast<G_CPTR(float)>(desc->eff_scale_va)[col];
+            G_PTR(float) pbase = reinterpret_cast<G_PTR(float)>(sa.partials_va) +
+                static_cast<uint64_t>(slot_idx) * split_k * (MMax * 128u);
+            #pragma unroll
+            for (uint32_t m = 0u; m < MMax; ++m) {
+                if (m < m_cnt) {
+                    float tot = 0.0f;
+                    for (uint32_t s = 0u; s < split_k; ++s) {
+                        tot += __hip_atomic_load(
+                            &pbase[static_cast<uint64_t>(s) * (MMax * 128u) + m * 128u + idx128],
+                            __ATOMIC_ACQUIRE,
+                            __HIP_MEMORY_SCOPE_AGENT);
+                    }
+                    float val = tot * s_row;
+                    if (args.out_f32 == 0u) val = hix2_h_bits2f(hix2_f2h_bits(val));
+                    lds_u[m][idx128] = val;
+                }
+            }
+        }
+    }
+    hix2_kir::kir_lds_barrier();
+    if (wave < m_cnt) {
+        const uint32_t out_col = rt * 128u + lane * 4u;
+        const uint64_t row_off = static_cast<uint64_t>(m_base + wave) * args.out_stride;
+        float v[4];
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) v[i] = lds_u[wave][lane * 4u + i];
+        hix2_fwht_block_wave32_regs(v, lane, 128u);
+        if (desc->out_signs_va != 0ull) {
+            const uint32_t sw = reinterpret_cast<G_CPTR(uint32_t)>(desc->out_signs_va)[out_col >> 5];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) v[i] = hix2_apply_sign_word(v[i], sw, out_col + i);
+        }
+        kir_store_unrot4(args.out_va, row_off + out_col, args.out_f32, v);
+    }
+}
+
+template <uint32_t MMax, uint32_t BatchK>
+__device__ __forceinline__ void fitq2_v4_lo_multi_sk_unrot128_u4_impl(const Hix2FitqGemvA8SkUnrotArgs& sa) {
+    const auto& args = sa.base;
+    if (args.router_ids_va != 0ull) return;
+    const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t m_base = static_cast<uint32_t>(blockIdx.y) * MMax;
+    const uint32_t sk_y = static_cast<uint32_t>(blockIdx.z);
+    if (m_base >= args.m_tokens || sa.split_k == 0u || sk_y >= sa.split_k) return;
+    const uint32_t rem = args.m_tokens - m_base;
+    const uint32_t m_cnt = (rem < MMax) ? rem : MMax;
+
+    G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(args.desc_va);
+    const uint32_t code = hix2_readfirst_u32(desc->code);
+    if (!fitq2_matches_code<kFitq2V4LoId>(code)) return;
+    const uint32_t r_total = desc->r_total;
+    if ((rt + 1u) * 128u > r_total || desc->rot_out != 128u ||
+        (desc->flags & HIX2_FITQ_FLAG_OUT_MASK) != 0u || (args.out_stride & 3u) != 0u) {
+        return;
+    }
+    const uint64_t qdata_va = desc->qdata_va;
+    const uint32_t k_cols = desc->k_cols;
+    const float unit = fitq2_desc_unit<kFitq2V4LoId>(desc);
+    const Fitq2V4Dyn dyn = fitq2_make_v4_dyn<kFitq2V4LoId>(code);
+    const uint32_t use_slc = hix2_readfirst_u32(args.use_slc);
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t half4 = wave & 3u;
+    const uint32_t sk_part = wave >> 2;
+    const uint32_t kb_start = sk_y * 2u + sk_part;
+    const uint32_t kb_step = sa.split_k * 2u;
+
+    float acc_f32[MMax] = {};
+    if (use_slc != 0u) {
+        fitq2_v4_lo_multi_u4_body<MMax, 2u, BatchK, true, true>(
+            args, qdata_va, r_total, k_cols, unit, rt, m_base, m_cnt, sk_part, half4, lane, dyn, code, acc_f32, kb_start, kb_step);
+    } else {
+        fitq2_v4_lo_multi_u4_body<MMax, 2u, BatchK, false, true>(
+            args, qdata_va, r_total, k_cols, unit, rt, m_base, m_cnt, sk_part, half4, lane, dyn, code, acc_f32, kb_start, kb_step);
+    }
+    fitq2_gemv_multi_sk_unrot128_epilogue<MMax>(acc_f32, desc, sa, rt, m_base, m_cnt, sk_y, sk_part, half4, tid, wave, lane);
+}
+
+template <uint32_t CodeId, uint32_t MMax, uint32_t BatchK>
+__device__ __forceinline__ void fitq2_hi_multi_sk_unrot128_u4_impl(const Hix2FitqGemvA8SkUnrotArgs& sa) {
+    const auto& args = sa.base;
+    if (args.router_ids_va != 0ull) return;
+    const uint32_t rt = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t m_base = static_cast<uint32_t>(blockIdx.y) * MMax;
+    const uint32_t sk_y = static_cast<uint32_t>(blockIdx.z);
+    if (m_base >= args.m_tokens || sa.split_k == 0u || sk_y >= sa.split_k) return;
+    const uint32_t rem = args.m_tokens - m_base;
+    const uint32_t m_cnt = (rem < MMax) ? rem : MMax;
+
+    G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(args.desc_va);
+    if (hix2_readfirst_u32(desc->code) != CodeId) return;
+    const uint32_t r_total = desc->r_total;
+    if ((rt + 1u) * 128u > r_total || desc->rot_out != 128u ||
+        (desc->flags & HIX2_FITQ_FLAG_OUT_MASK) != 0u || (args.out_stride & 3u) != 0u) {
+        return;
+    }
+    const uint64_t qdata_va = desc->qdata_va;
+    const uint32_t k_cols = desc->k_cols;
+    const float unit = fitq2_desc_unit<CodeId>(desc);
+    const uint32_t use_slc = hix2_readfirst_u32(args.use_slc);
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t half4 = wave & 3u;
+    const uint32_t sk_part = wave >> 2;
+    const uint32_t kb_start = sk_y * 2u + sk_part;
+    const uint32_t kb_step = sa.split_k * 2u;
+
+    float acc_f32[MMax] = {};
+    if (use_slc != 0u) {
+        fitq2_hi_multi_u4_body<CodeId, MMax, 2u, BatchK, true, true>(
+            args, qdata_va, r_total, k_cols, unit, rt, m_base, m_cnt, sk_part, half4, lane, acc_f32, kb_start, kb_step);
+    } else {
+        fitq2_hi_multi_u4_body<CodeId, MMax, 2u, BatchK, false, true>(
+            args, qdata_va, r_total, k_cols, unit, rt, m_base, m_cnt, sk_part, half4, lane, acc_f32, kb_start, kb_step);
+    }
+    fitq2_gemv_multi_sk_unrot128_epilogue<MMax>(acc_f32, desc, sa, rt, m_base, m_cnt, sk_y, sk_part, half4, tid, wave, lane);
 }
 
 // High-occupancy M=2..8 plain8 GEMV: 8 output rows per CTA, 8 Wave32 split-K waves (256 threads).
