@@ -2977,6 +2977,9 @@ __device__ __forceinline__ void fitq2_gemv_cta_sk_unrot128_epilogue(
             G_PTR(float) part = reinterpret_cast<G_PTR(float)>(sa.partials_va) +
                 (static_cast<uint64_t>(rt) * split_k + sk_y) * 128u;
             __hip_atomic_store(&part[idx128], tot, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            // Ensure every wave's global partial store drains out of vscnt to L2 before tid 0
+            // signals the cross-CTA atomic counter (kir_lds_barrier only waits on lgkmcnt).
+            __threadfence();
         }
     }
     if (split_k > 1u) {
