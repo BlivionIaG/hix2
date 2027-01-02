@@ -19,6 +19,7 @@ const vocab_head = @import("../../loader/vocab_head.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const fitq2_twopass = @import("../fitq2_twopass.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
+const prof_mod = @import("../../sched/prof.zig");
 const sparse_bypass = @import("../../sched/sparse_bypass.zig");
 const pp_plan = @import("../../sched/pp_plan.zig");
 const p2p_pp = @import("../../hal/p2p_pp.zig");
@@ -798,6 +799,7 @@ pub const Runner = struct {
     last_layer_eids_len: []u32 = &.{},
     steer: ?types.Mistral5SteerRuntime = null,
     spotlight: ?SpotlightHook = null,
+    prof_session: ?*prof_mod.ProfSession = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -1162,6 +1164,12 @@ pub const Runner = struct {
             });
         }
         try res.graphs.ensureTotalCapacity(allocator, MAX_CACHED_GRAPHS_MAIN + MAX_CACHED_GRAPHS_MTP);
+        if (prof_mod.parseProfModeEnv() == .full and device.vtable.setQueueKernelTrace != null) {
+            res.prof_session = prof_mod.ProfSession.initOnDevice(allocator, device, res.ranks[0].q, dev_indices[0], .full) catch |err| blk_ps: {
+                std.debug.print("[mistral5-prof] warning: failed to init --profile full kernel trace on dev {d}: {s}\n", .{ dev_indices[0], @errorName(err) });
+                break :blk_ps null;
+            };
+        }
         return res;
     }
 
@@ -1276,6 +1284,11 @@ pub const Runner = struct {
     }
 
     pub fn deinit(self: *Runner) void {
+        if (self.prof_session) |ps| {
+            ps.printSummaryDebug();
+            ps.deinit(true);
+            self.prof_session = null;
+        }
         for (self.graphs.items) |*ge| {
             for (0..ge.n_ranks) |ri| {
                 ge.graphs[ri].deinit();
@@ -4339,7 +4352,14 @@ pub const Runner = struct {
             self.pp_seq = if (pp_seq_cur == std.math.maxInt(u32)) 1 else pp_seq_cur + 1;
         };
 
-        const eff_capture_sink: ?*aql_graph.GraphCaptureSink = if (kvo1_tier0_on or is_pp_partial) null else capture_sink;
+        const ktrace_on = self.prof_session != null;
+        var ktrace_ok = false;
+        if (ktrace_on) self.prof_session.?.beginKernelTraceStep();
+        defer if (ktrace_on) {
+            self.syncAll() catch {};
+            self.prof_session.?.endKernelTraceStep(self.ranks[0].dev_idx, ktrace_ok);
+        };
+        const eff_capture_sink: ?*aql_graph.GraphCaptureSink = if (kvo1_tier0_on or is_pp_partial or ktrace_on) null else capture_sink;
         const use_split_graph = (eff_capture_sink != null and is_decode and seqs.len >= 1 and self.ranks[0].w.expert_pager != null);
         const opt_steer: ?[]const glp_runtime.GlpStepCtx = if (steer_active) steer_ctxs[0..w] else null;
         var base_gkey: ?GraphKey = null;
@@ -5294,6 +5314,7 @@ pub const Runner = struct {
         } else if (self.ranks[0].kv_o1 != null and self.ranks[0].kv_o1.?.opts.mode == .shadow_observe) {
             try self.finishKvO1ShadowStep(seqs, toks_per_seq, want_logits, kvo1_shadow_replayed);
         }
+        ktrace_ok = true;
     }
 
     fn finishKvO1ShadowStep(
