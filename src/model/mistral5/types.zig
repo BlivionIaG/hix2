@@ -399,6 +399,8 @@ pub const Kernels = struct {
     argmax_part: hal.KernelDesc,
     argmax_final: hal.KernelDesc,
     sample_logits: hal.KernelDesc,
+    sample_logits_part: ?hal.KernelDesc = null,
+    sample_logits_final: ?hal.KernelDesc = null,
     copy_bytes_u32: hal.KernelDesc,
 
     // hi2_v5.hsaco + hi2_v6_gemm.hsaco + qwen4_moe.hsaco (optional unless HI2 mode)
@@ -584,6 +586,10 @@ pub fn loadKernelsEx(
         .sample_logits = "hix2_sample_logits_f32",
         .copy_bytes_u32 = "hix2_copy_bytes_u32",
     });
+    try kernel_bundle.loadOptionalInto(&k, device, common_mod, .{
+        .sample_logits_part = "hix2_sample_logits_part_f32",
+        .sample_logits_final = "hix2_sample_logits_final_f32",
+    }, .allow_missing);
     try kernel_bundle.loadRequiredInto(&k, device, mxfp_mod, .{
         .mxfp4_quant_act_i8 = "hix2_mxfp4_quant_act_i8",
         .mxfp4_moe_gemv_f16 = "hix2_mxfp4_moe_gemv_f16",

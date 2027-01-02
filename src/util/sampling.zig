@@ -1349,3 +1349,73 @@ test "sampling and logprob edge cases: odd SIMD tails, NaN, +/-inf, all-equal ti
         try std.testing.expectEqual(@as(u32, 0), sampleFromLogits(lg, .{ .temperature = 0.0, .top_k = 5 }, 30.0, 0.99));
     }
 }
+
+/// Derives the Stage-1 split-CTA count for `hix2_sample_logits_part_f32` from the live CU count
+/// and vocabulary size (never hardcodes a GPU CU count), bounded by `max_parts` (<= 64).
+pub fn sampleLogitsNumParts(vocab_size: u32, cu_count: u32, max_parts: u32) u32 {
+    if (vocab_size == 0 or max_parts == 0) return 1;
+    const by_vocab: u32 = @max(@as(u32, 1), (vocab_size + 1023) / 1024);
+    const by_cu: u32 = if (cu_count > 0) @max(@as(u32, 1), cu_count) else by_vocab;
+    return @min(@min(max_parts, by_cu), by_vocab);
+}
+
+/// Scratch layout (byte offsets and total size) for the 2-stage split-CTA sampler.
+pub const SamplePartLayout = struct {
+    max_parts: u32,
+    max_k: u32,
+    part_max_off: usize,
+    part_idx_off: usize,
+    part_min_off: usize,
+    part_sum_off: usize,
+    cand_cnt_off: usize,
+    cand_val_off: usize,
+    cand_idx_off: usize,
+    total_bytes: usize,
+
+    pub fn init(max_parts: u32, max_k: u32) SamplePartLayout {
+        const p: usize = max_parts;
+        const k: usize = max_k;
+        var off: usize = 0;
+        const part_max_off = off;
+        off += std.mem.alignForward(usize, p * 4, 256);
+        const part_idx_off = off;
+        off += std.mem.alignForward(usize, p * 4, 256);
+        const part_min_off = off;
+        off += std.mem.alignForward(usize, p * 4, 256);
+        const part_sum_off = off;
+        off += std.mem.alignForward(usize, p * 4, 256);
+        const cand_cnt_off = off;
+        off += std.mem.alignForward(usize, p * 4, 256);
+        const cand_val_off = off;
+        off += std.mem.alignForward(usize, p * k * 4, 256);
+        const cand_idx_off = off;
+        off += std.mem.alignForward(usize, p * k * 4, 256);
+        return .{
+            .max_parts = max_parts,
+            .max_k = max_k,
+            .part_max_off = part_max_off,
+            .part_idx_off = part_idx_off,
+            .part_min_off = part_min_off,
+            .part_sum_off = part_sum_off,
+            .cand_cnt_off = cand_cnt_off,
+            .cand_val_off = cand_val_off,
+            .cand_idx_off = cand_idx_off,
+            .total_bytes = off,
+        };
+    }
+};
+
+test "sampleLogitsNumParts derives split-CTA count dynamically from live CU count and vocab" {
+    try std.testing.expectEqual(@as(u32, 1), sampleLogitsNumParts(0, 72, 64));
+    try std.testing.expectEqual(@as(u32, 1), sampleLogitsNumParts(512, 72, 64));
+    try std.testing.expectEqual(@as(u32, 2), sampleLogitsNumParts(131072, 2, 64));
+    try std.testing.expectEqual(@as(u32, 36), sampleLogitsNumParts(131072, 36, 64));
+    try std.testing.expectEqual(@as(u32, 64), sampleLogitsNumParts(131072, 72, 64));
+    try std.testing.expectEqual(@as(u32, 64), sampleLogitsNumParts(248320, 96, 64));
+    try std.testing.expectEqual(@as(u32, 16), sampleLogitsNumParts(16000, 72, 64));
+
+    const lay = SamplePartLayout.init(64, 64);
+    try std.testing.expect(lay.part_idx_off >= lay.part_max_off + 256);
+    try std.testing.expect(lay.cand_idx_off >= lay.cand_val_off + 64 * 64 * 4);
+    try std.testing.expectEqual(@as(usize, 0), lay.total_bytes % 256);
+}

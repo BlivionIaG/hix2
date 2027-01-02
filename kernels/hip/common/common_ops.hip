@@ -1334,3 +1334,43 @@ static __device__ __forceinline__ void hix2_sample_logits_f32_body(Hix2SampleLog
     }
 }
 HIX2_KIR_CHAIN_KERNEL(hix2_sample_logits_f32, 256, Hix2SampleLogitsArgs, hix2_sample_logits_f32_body)
+
+static __device__ __forceinline__ void hix2_sample_logits_part_f32_body(Hix2SampleLogitsPartArgs args) {
+    __shared__ Hix2SamplePartSmem sm;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t bid = static_cast<uint32_t>(blockIdx.x);
+    const uint32_t num_parts = static_cast<uint32_t>(gridDim.x);
+    if (args.vocab_size == 0u || num_parts == 0u) return;
+    hix2_sample_logits_part_block256(
+        reinterpret_cast<G_PTR(float)>(args.logits_va),
+        reinterpret_cast<G_PTR(float)>(args.part_max_va),
+        reinterpret_cast<G_PTR(uint32_t)>(args.part_idx_va),
+        reinterpret_cast<G_PTR(float)>(args.part_min_va),
+        reinterpret_cast<G_PTR(float)>(args.part_sum_va),
+        reinterpret_cast<G_PTR(float)>(args.cand_val_va),
+        reinterpret_cast<G_PTR(uint32_t)>(args.cand_idx_va),
+        reinterpret_cast<G_PTR(uint32_t)>(args.cand_cnt_va),
+        args.vocab_size, bid, num_parts, args.softcap, args.temperature,
+        args.top_p, args.top_k, args.k_cap, tid, &sm);
+}
+HIX2_KIR_CHAIN_KERNEL(hix2_sample_logits_part_f32, 256, Hix2SampleLogitsPartArgs, hix2_sample_logits_part_f32_body)
+
+static __device__ __forceinline__ void hix2_sample_logits_final_f32_body(Hix2SampleLogitsFinalArgs args) {
+    __shared__ Hix2SampleSmem sm;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    if (args.vocab_size != 0u && args.num_parts != 0u) {
+        const uint32_t tok = hix2_sample_logits_final_block256(
+            reinterpret_cast<G_PTR(float)>(args.logits_va),
+            reinterpret_cast<G_CPTR(float)>(args.part_max_va),
+            reinterpret_cast<G_CPTR(uint32_t)>(args.part_idx_va),
+            reinterpret_cast<G_CPTR(float)>(args.part_min_va),
+            reinterpret_cast<G_CPTR(float)>(args.part_sum_va),
+            reinterpret_cast<G_CPTR(float)>(args.cand_val_va),
+            reinterpret_cast<G_CPTR(uint32_t)>(args.cand_idx_va),
+            reinterpret_cast<G_CPTR(uint32_t)>(args.cand_cnt_va),
+            args.vocab_size, args.num_parts, args.top_k, args.k_cap,
+            args.temperature, args.top_p, args.rand_u01, tid, &sm);
+        if (tid == 0u) *reinterpret_cast<G_PTR(uint32_t)>(args.out_tok_va) = tok;
+    }
+}
+HIX2_KIR_CHAIN_KERNEL(hix2_sample_logits_final_f32, 256, Hix2SampleLogitsFinalArgs, hix2_sample_logits_final_f32_body)

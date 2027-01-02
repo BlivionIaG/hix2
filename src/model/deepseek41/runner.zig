@@ -1912,6 +1912,9 @@ pub const RankState = struct {
     engram_dequant_k: ?hal.KernelDesc = null,
     engram_gate_k: ?hal.KernelDesc = null,
     engram_copy_k: ?hal.KernelDesc = null,
+    sample_logits_part_k: ?hal.KernelDesc = null,
+    sample_logits_final_k: ?hal.KernelDesc = null,
+    cu_count: u32 = 0,
     engram_fitq2: ?struct { kernels: fitq_loader_common.Fitq2Kernels, scratch: fitq2_projection.Scratch } = null,
     fitq2_expert_forward: ?fitq2_experts.Forward = null,
     fitq2_decode_stage: ?fitq2_experts.DecodeStage = null,
@@ -2026,6 +2029,7 @@ pub const RankState = struct {
     logits_s: VramSlice,
     argmax_val_s: VramSlice,
     next_tok_s: VramSlice,
+    sample_part_s: VramSlice = .{ .va = 0, .offset = 0, .size = 0 },
     mega_argmax_val_va: u64 = 0,
     mega_argmax_idx_va: u64 = 0,
     host_wave_rids: []u32 = &.{},
@@ -3342,6 +3346,9 @@ pub const Runner = struct {
             var rk_engram_dequant_k: ?hal.KernelDesc = null;
             var rk_engram_gate_k: ?hal.KernelDesc = null;
             var rk_engram_copy_k: ?hal.KernelDesc = null;
+            var rk_sample_part_k: ?hal.KernelDesc = null;
+            var rk_sample_final_k: ?hal.KernelDesc = null;
+            var rk_common_mod: ?hal.ModuleHandle = null;
             var rk_dspark_concat_taps_k: ?hal.KernelDesc = null;
             const need_dspark_taps = (w_r.mtp != null);
             if ((is_metal and (w_r.mc.quant_format.isMxfp() or w_r.mc.quant_format.isTrellisMx())) or w_r.has_offloaded_moe or w_r.engram != null or need_dspark_taps) {
@@ -3355,13 +3362,22 @@ pub const Runner = struct {
                         rk_engram_dequant_k = try device.getKernel(em_mod, "hix2_ds41_engram_dequant_f8_to_f16");
                         rk_engram_gate_k = try device.getKernel(em_mod, "hix2_ds41_engram_gate_add");
                         if (!is_metal) {
-                            const common_mod = device.loadHsacoFile(allocator, io, dev_i, hsaco_dir, "common_ops.hsaco") catch null;
-                            if (common_mod) |cm| rk_engram_copy_k = device.getKernel(cm, "hix2_copy_bytes_u32") catch null;
+                            rk_common_mod = device.loadHsacoFile(allocator, io, dev_i, hsaco_dir, "common_ops.hsaco") catch null;
+                            if (rk_common_mod) |cm| rk_engram_copy_k = device.getKernel(cm, "hix2_copy_bytes_u32") catch null;
                         }
                     }
                     if (need_dspark_taps) {
                         rk_dspark_concat_taps_k = try device.getKernel(em_mod, "hix2_ds41_dspark_concat_taps");
                     }
+                }
+            }
+            if (!is_metal and ri == 0 and !(w_r.tp_plan.tp_world > 1 and w_r.tp_plan.head_sharded)) {
+                if (rk_common_mod == null) {
+                    rk_common_mod = device.loadHsacoFile(allocator, io, dev_i, hsaco_dir, "common_ops.hsaco") catch null;
+                }
+                if (rk_common_mod) |cm| {
+                    rk_sample_part_k = device.getKernel(cm, "hix2_sample_logits_part_f32") catch null;
+                    rk_sample_final_k = device.getKernel(cm, "hix2_sample_logits_final_f32") catch null;
                 }
             }
             var engram_fitq_k: u32 = 0;
@@ -3603,6 +3619,15 @@ pub const Runner = struct {
             const logits_s: VramSlice = if (head_vocab_loc > 0) try arena.alloc(verify_cap * head_vocab_loc * 4, 256) else .{ .va = 0, .offset = 0, .size = 0 };
             const argmax_val_s: VramSlice = if (head_vocab_loc > 0) try arena.alloc(verify_cap * 4 + 64, 64) else .{ .va = 0, .offset = 0, .size = 0 };
             const next_tok_s = try arena.alloc(verify_cap * 4 + 64, 64);
+            const sample_part_layout = util.sampling.SamplePartLayout.init(abi.HIX2_SAMPLE_PART_MAX_PARTS, abi.HIX2_SAMPLE_PART_MAX_K);
+            const sample_part_s: VramSlice = if (rk_sample_part_k != null and rk_sample_final_k != null and head_vocab_loc > 0)
+                try arena.alloc(sample_part_layout.total_bytes + 256, 256)
+            else
+                .{ .va = 0, .offset = 0, .size = 0 };
+            const rk_cu_count: u32 = if (!is_metal)
+                @max(@as(u32, 1), device.simdCount(dev_i) / @max(rk_spec.simds_per_cu, 1))
+            else
+                0;
             const mega_am_bytes: usize = @as(usize, megakernel.MEGA_MAX_M) * @as(usize, megakernel.MEGA_MAX_CTAS) * 4;
             const mega_argmax_val_va: u64 = if (!is_metal) (try arena.alloc(mega_am_bytes, 256)).va else 0;
             const mega_argmax_idx_va: u64 = if (!is_metal) (try arena.alloc(mega_am_bytes, 256)).va else 0;
@@ -3709,6 +3734,9 @@ pub const Runner = struct {
                 .engram_dequant_k = rk_engram_dequant_k,
                 .engram_gate_k = rk_engram_gate_k,
                 .engram_copy_k = rk_engram_copy_k,
+                .sample_logits_part_k = rk_sample_part_k,
+                .sample_logits_final_k = rk_sample_final_k,
+                .cu_count = rk_cu_count,
                 .engram_fitq2 = engram_fitq2,
                 .fitq2_expert_forward = fitq2_expert_forward,
                 .fitq2_decode_stage = fitq2_decode_stage,
@@ -3819,6 +3847,7 @@ pub const Runner = struct {
                 .logits_s = logits_s,
                 .argmax_val_s = argmax_val_s,
                 .next_tok_s = next_tok_s,
+                .sample_part_s = sample_part_s,
                 .mega_argmax_val_va = mega_argmax_val_va,
                 .mega_argmax_idx_va = mega_argmax_idx_va,
                 .host_wave_rids = rk_wave_rids,
@@ -16364,6 +16393,72 @@ pub const Runner = struct {
                 });
             }
         }
+    }
+
+    /// Executes 2-stage split-CTA GPU sampling when logits are full on rank 0 and
+    /// `hix2_sample_logits_{part,final}_f32` are loaded; returns `null` to fall back to host sampling.
+    pub fn trySampleTokenAtRow(
+        self: *Runner,
+        row_idx: usize,
+        sp: util.sampling.SamplingParams,
+        rand_u01: f32,
+    ) !?u32 {
+        const rk0 = &self.ranks[0];
+        if (self.ranks.len > 1 and rk0.w.tp_plan.head_sharded) return null;
+        const kp = rk0.sample_logits_part_k orelse return null;
+        const kf = rk0.sample_logits_final_k orelse return null;
+        if (rk0.sample_part_s.va == 0 or row_idx >= self.verify_logits_cap) return null;
+        const vocab_sz: u32 = rk0.w.mc.vocab_size;
+        const lay = util.sampling.SamplePartLayout.init(abi.HIX2_SAMPLE_PART_MAX_PARTS, abi.HIX2_SAMPLE_PART_MAX_K);
+        const base_va = rk0.sample_part_s.va;
+        const out_tok_off = lay.total_bytes;
+        const logits_va = rk0.logits_s.va + @as(u64, row_idx) * vocab_sz * 4;
+        const n_parts = util.sampling.sampleLogitsNumParts(vocab_sz, rk0.cu_count, abi.HIX2_SAMPLE_PART_MAX_PARTS);
+        try self.sub(rk0, kp, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2SampleLogitsPartArgs{
+            .logits_va = logits_va,
+            .part_max_va = base_va + lay.part_max_off,
+            .part_idx_va = base_va + lay.part_idx_off,
+            .part_min_va = base_va + lay.part_min_off,
+            .part_sum_va = base_va + lay.part_sum_off,
+            .cand_val_va = base_va + lay.cand_val_off,
+            .cand_idx_va = base_va + lay.cand_idx_off,
+            .cand_cnt_va = base_va + lay.cand_cnt_off,
+            .vocab_size = vocab_sz,
+            .top_k = sp.top_k,
+            .softcap = 0.0,
+            .temperature = sp.temperature,
+            .top_p = sp.top_p,
+            .k_cap = abi.HIX2_SAMPLE_PART_MAX_K,
+        });
+        try self.sub(rk0, kf, .{ 1, 1, 1 }, .{ 256, 1, 1 }, abi.Hix2SampleLogitsFinalArgs{
+            .logits_va = logits_va,
+            .part_max_va = base_va + lay.part_max_off,
+            .part_idx_va = base_va + lay.part_idx_off,
+            .part_min_va = base_va + lay.part_min_off,
+            .part_sum_va = base_va + lay.part_sum_off,
+            .cand_val_va = base_va + lay.cand_val_off,
+            .cand_idx_va = base_va + lay.cand_idx_off,
+            .cand_cnt_va = base_va + lay.cand_cnt_off,
+            .out_tok_va = base_va + out_tok_off,
+            .vocab_size = vocab_sz,
+            .num_parts = n_parts,
+            .top_k = sp.top_k,
+            .k_cap = abi.HIX2_SAMPLE_PART_MAX_K,
+            .temperature = sp.temperature,
+            .top_p = sp.top_p,
+            .rand_u01 = rand_u01,
+            .pad = 0,
+        });
+        try self.device.submitBarrier(rk0.q, &.{}, rk0.sig_ptr);
+        self.device.flushQueue(rk0.q);
+        try self.device.waitSignal(rk0.q, rk0.sig_ptr, 60_000_000_000);
+        var tok: [1]u32 = undefined;
+        try rk0.scratch_arena.copyOut(self.device, std.mem.sliceAsBytes(&tok), .{
+            .va = base_va + out_tok_off,
+            .offset = rk0.sample_part_s.offset + out_tok_off,
+            .size = 4,
+        });
+        return tok[0];
     }
 
     pub fn readLogitRow(self: *const Runner, row_idx: usize, out_logits: []f32) !void {

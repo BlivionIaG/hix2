@@ -125,6 +125,7 @@ pub const Scratch = struct {
     argmax_part_idx: arena_mod.VramSlice,
     argmax_tp_val: arena_mod.VramSlice,
     argmax_tp_idx: arena_mod.VramSlice,
+    sample_part: arena_mod.VramSlice,
     out_tok: arena_mod.VramSlice,
     mtp_h_scratch: arena_mod.VramSlice,
     mtp_concat: arena_mod.VramSlice,
@@ -172,6 +173,11 @@ pub const Scratch = struct {
         const argmax_part_idx = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 64 * 4, 256);
         const argmax_tp_val = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 4, 256);
         const argmax_tp_idx = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 4, 256);
+        const sample_part_layout = util.sampling.SamplePartLayout.init(abi.HIX2_SAMPLE_PART_MAX_PARTS, abi.HIX2_SAMPLE_PART_MAX_K);
+        const sample_part: arena_mod.VramSlice = if (tp_world == 1)
+            try arena.alloc(sample_part_layout.total_bytes, 256)
+        else
+            .{ .va = 0, .offset = 0, .size = 0 };
         const out_tok = try arena.alloc(@as(usize, MAX_LOGIT_ROWS) * 4, 256);
         const mtp_h_scratch = try arena.alloc(@as(usize, max_m + 1) * H * 2, 256);
         const mtp_concat = try arena.alloc(@as(usize, max_m + 1) * 2 * H * 2, 256);
@@ -294,6 +300,7 @@ pub const Scratch = struct {
             .argmax_part_idx = argmax_part_idx,
             .argmax_tp_val = argmax_tp_val,
             .argmax_tp_idx = argmax_tp_idx,
+            .sample_part = sample_part,
             .out_tok = out_tok,
             .mtp_h_scratch = mtp_h_scratch,
             .mtp_concat = mtp_concat,
@@ -5132,7 +5139,7 @@ pub const Runner = struct {
                             const can_defer_gdp_ww = (blk0.ffn_kind == .dense and self.ranks[0].k.wide_write_read_rmsnorm_fitq2_quant != null and
                                 self.canFuseWideReadNormFitq2(&self.ranks[0], self.ranks[0].w.blocks[bi].dense.?.w1, H, S)) or
                                 (blk0.ffn_kind == .shortcut_moe and self.ranks[0].k.wide_write_read_rmsnorm_fitq2_quant != null and
-                                self.canFuseWideReadNormFitq2(&self.ranks[0], self.ranks[0].w.blocks[bi].moe.?.shared_w1, H, S));
+                                    self.canFuseWideReadNormFitq2(&self.ranks[0], self.ranks[0].w.blocks[bi].moe.?.shared_w1, H, S));
                             if (can_defer_gdp_ww) {
                                 deferred_attn_ww_ret = 1;
                             } else {
@@ -5230,7 +5237,7 @@ pub const Runner = struct {
                             const can_defer_dsa_ww = (blk0.ffn_kind == .dense and self.ranks[0].k.wide_write_read_rmsnorm_fitq2_quant != null and
                                 self.canFuseWideReadNormFitq2(&self.ranks[0], self.ranks[0].w.blocks[bi].dense.?.w1, H, S)) or
                                 (blk0.ffn_kind == .shortcut_moe and self.ranks[0].k.wide_write_read_rmsnorm_fitq2_quant != null and
-                                self.canFuseWideReadNormFitq2(&self.ranks[0], self.ranks[0].w.blocks[bi].moe.?.shared_w1, H, S));
+                                    self.canFuseWideReadNormFitq2(&self.ranks[0], self.ranks[0].w.blocks[bi].moe.?.shared_w1, H, S));
                             if (can_defer_dsa_ww) {
                                 deferred_attn_ww_ret = 2;
                             } else {
@@ -5403,63 +5410,63 @@ pub const Runner = struct {
                     if (!seg_replayed) {
                         if (!attn_fused_to_ffn_quant) {
                             for (self.ranks) |*rk| {
-                            const moe_r = rk.w.blocks[bi].moe.?;
-                            if (fuse_sc_wr) {
-                                const wrf = abi.Hix2Mistral5WideReadNormFwhtArgs{
-                                    .streams_va = rk.scratch.streams.va,
-                                    .read_logit_va = moe_r.conn_read_va,
-                                    .norm_w_va = moe_r.ffn_norm_va,
-                                    .out_f16_va = 0,
-                                    .out_i8_va = rk.scratch.x_i8.va,
-                                    .out_sc_va = rk.scratch.x_sc.va,
-                                    .m_tokens = m_tokens,
-                                    .hidden_size = H,
-                                    .num_streams = S,
-                                    .col_off = 0,
-                                    .seed = rk.w.hi2_col_seed,
-                                    .eps = mc0.rms_norm_eps,
-                                };
-                                try self.submitKernel(rk, rk.k.wide_read_rmsnorm_fwht, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wrf);
-                            } else if (fuse_sc_fq) {
-                                const w1_fm = moe_r.shared_w1.fitq2;
-                                const has_def = (deferred_attn_ww_ret != 0);
-                                const att_ret_va: u64 = if (deferred_attn_ww_ret == 1) rk.w.blocks[bi].gdp.?.conn_ret_va else if (deferred_attn_ww_ret == 2) rk.w.blocks[bi].dsa.?.conn_ret_va else 0;
-                                const att_wrt_va: u64 = if (deferred_attn_ww_ret == 1) rk.w.blocks[bi].gdp.?.conn_write_va else if (deferred_attn_ww_ret == 2) rk.w.blocks[bi].dsa.?.conn_write_va else 0;
-                                const wrq = abi.Hix2Mistral5WideWriteReadNormFitq2QuantArgs{
-                                    .streams_va = rk.scratch.streams.va,
-                                    .y0_va = if (has_def) rk.scratch.moe_shared_out.va else 0,
-                                    .y1_va = 0,
-                                    .ret_logit_va = att_ret_va,
-                                    .write_logit_va = att_wrt_va,
-                                    .read_logit_va = moe_r.conn_read_va,
-                                    .norm_w_va = moe_r.ffn_norm_va,
-                                    .sign_in_va = w1_fm.desc.sign_in_va,
-                                    .out_f16_va = 0,
-                                    .out_i8_va = rk.scratch.x_i8.va,
-                                    .out_sc_va = rk.scratch.x_sc.va,
-                                    .out_sum_va = rk.scratch.x_sum.va,
-                                    .m_tokens = m_tokens,
-                                    .hidden_size = H,
-                                    .num_streams = S,
-                                    .rot_in = w1_fm.desc.rot_in,
-                                    .max_forget = mc0.wide_residual_max_forget,
-                                    .eps = mc0.rms_norm_eps,
-                                };
-                                const kern = if (has_def) rk.k.wide_write_read_rmsnorm_fitq2_quant.? else rk.k.wide_read_rmsnorm_fitq2_quant.?;
-                                try self.submitKernel(rk, kern, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wrq);
-                            } else {
-                                const wr = abi.Hix2Mistral5WideReadNormArgs{
-                                    .streams_va = rk.scratch.streams.va,
-                                    .read_logit_va = moe_r.conn_read_va,
-                                    .norm_w_va = moe_r.ffn_norm_va,
-                                    .out_va = rk.scratch.x_in.va,
-                                    .m_tokens = m_tokens,
-                                    .hidden_size = H,
-                                    .num_streams = S,
-                                    .eps = mc0.rms_norm_eps,
-                                };
-                                try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr);
-                            }
+                                const moe_r = rk.w.blocks[bi].moe.?;
+                                if (fuse_sc_wr) {
+                                    const wrf = abi.Hix2Mistral5WideReadNormFwhtArgs{
+                                        .streams_va = rk.scratch.streams.va,
+                                        .read_logit_va = moe_r.conn_read_va,
+                                        .norm_w_va = moe_r.ffn_norm_va,
+                                        .out_f16_va = 0,
+                                        .out_i8_va = rk.scratch.x_i8.va,
+                                        .out_sc_va = rk.scratch.x_sc.va,
+                                        .m_tokens = m_tokens,
+                                        .hidden_size = H,
+                                        .num_streams = S,
+                                        .col_off = 0,
+                                        .seed = rk.w.hi2_col_seed,
+                                        .eps = mc0.rms_norm_eps,
+                                    };
+                                    try self.submitKernel(rk, rk.k.wide_read_rmsnorm_fwht, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wrf);
+                                } else if (fuse_sc_fq) {
+                                    const w1_fm = moe_r.shared_w1.fitq2;
+                                    const has_def = (deferred_attn_ww_ret != 0);
+                                    const att_ret_va: u64 = if (deferred_attn_ww_ret == 1) rk.w.blocks[bi].gdp.?.conn_ret_va else if (deferred_attn_ww_ret == 2) rk.w.blocks[bi].dsa.?.conn_ret_va else 0;
+                                    const att_wrt_va: u64 = if (deferred_attn_ww_ret == 1) rk.w.blocks[bi].gdp.?.conn_write_va else if (deferred_attn_ww_ret == 2) rk.w.blocks[bi].dsa.?.conn_write_va else 0;
+                                    const wrq = abi.Hix2Mistral5WideWriteReadNormFitq2QuantArgs{
+                                        .streams_va = rk.scratch.streams.va,
+                                        .y0_va = if (has_def) rk.scratch.moe_shared_out.va else 0,
+                                        .y1_va = 0,
+                                        .ret_logit_va = att_ret_va,
+                                        .write_logit_va = att_wrt_va,
+                                        .read_logit_va = moe_r.conn_read_va,
+                                        .norm_w_va = moe_r.ffn_norm_va,
+                                        .sign_in_va = w1_fm.desc.sign_in_va,
+                                        .out_f16_va = 0,
+                                        .out_i8_va = rk.scratch.x_i8.va,
+                                        .out_sc_va = rk.scratch.x_sc.va,
+                                        .out_sum_va = rk.scratch.x_sum.va,
+                                        .m_tokens = m_tokens,
+                                        .hidden_size = H,
+                                        .num_streams = S,
+                                        .rot_in = w1_fm.desc.rot_in,
+                                        .max_forget = mc0.wide_residual_max_forget,
+                                        .eps = mc0.rms_norm_eps,
+                                    };
+                                    const kern = if (has_def) rk.k.wide_write_read_rmsnorm_fitq2_quant.? else rk.k.wide_read_rmsnorm_fitq2_quant.?;
+                                    try self.submitKernel(rk, kern, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wrq);
+                                } else {
+                                    const wr = abi.Hix2Mistral5WideReadNormArgs{
+                                        .streams_va = rk.scratch.streams.va,
+                                        .read_logit_va = moe_r.conn_read_va,
+                                        .norm_w_va = moe_r.ffn_norm_va,
+                                        .out_va = rk.scratch.x_in.va,
+                                        .m_tokens = m_tokens,
+                                        .hidden_size = H,
+                                        .num_streams = S,
+                                        .eps = mc0.rms_norm_eps,
+                                    };
+                                    try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr);
+                                }
                             }
                         }
                         const emit_router_sig = (!use_split_graph and self.ranks[0].w.expert_pager != null);
@@ -6657,7 +6664,9 @@ pub const Runner = struct {
         try self.syncAndReadArgmaxTokens(n_sample, out_toks);
     }
 
-    /// Reads TP-sharded logits `[vocab_size]` for row `row_idx` to host and samples stochastically.
+    /// Reads logits `[vocab_size]` for row `row_idx` and samples stochastically.
+    /// On TP=1 with split-CTA sampler kernels available, executes 2-stage GPU sampling and
+    /// copies back only 4 bytes instead of pulling the full vocab D2H.
     pub fn sampleStepTokenHost(
         self: *Runner,
         row_idx: u32,
@@ -6669,6 +6678,60 @@ pub const Runner = struct {
             if (row_idx >= MAX_LOGIT_ROWS) return error.InvalidBatchSize;
             try self.argmaxStepTokens(row_idx + 1, out[0 .. row_idx + 1]);
             return out[row_idx];
+        }
+        if (self.ranks.len == 1) {
+            const rk = &self.ranks[0];
+            if (rk.k.sample_logits_part != null and rk.k.sample_logits_final != null and rk.scratch.sample_part.va != 0) {
+                if (row_idx >= MAX_LOGIT_ROWS) return error.InvalidBatchSize;
+                const v_loc: u32 = @intCast(rk.w.vocab_local);
+                const lay = util.sampling.SamplePartLayout.init(abi.HIX2_SAMPLE_PART_MAX_PARTS, abi.HIX2_SAMPLE_PART_MAX_K);
+                const base_va = rk.scratch.sample_part.va;
+                const logits_va = rk.scratch.logits.va + @as(u64, row_idx) * v_loc * 4;
+                const out_tok_va = rk.scratch.out_tok.va + @as(u64, row_idx) * 4;
+                const n_parts = util.sampling.sampleLogitsNumParts(v_loc, rk.cu_count, abi.HIX2_SAMPLE_PART_MAX_PARTS);
+                const pa = abi.Hix2SampleLogitsPartArgs{
+                    .logits_va = logits_va,
+                    .part_max_va = base_va + lay.part_max_off,
+                    .part_idx_va = base_va + lay.part_idx_off,
+                    .part_min_va = base_va + lay.part_min_off,
+                    .part_sum_va = base_va + lay.part_sum_off,
+                    .cand_val_va = base_va + lay.cand_val_off,
+                    .cand_idx_va = base_va + lay.cand_idx_off,
+                    .cand_cnt_va = base_va + lay.cand_cnt_off,
+                    .vocab_size = v_loc,
+                    .top_k = sp.top_k,
+                    .softcap = 0.0,
+                    .temperature = sp.temperature,
+                    .top_p = sp.top_p,
+                    .k_cap = abi.HIX2_SAMPLE_PART_MAX_K,
+                };
+                try self.submitKernel(rk, rk.k.sample_logits_part.?, .{ n_parts, 1, 1 }, .{ 256, 1, 1 }, &pa);
+                const fa = abi.Hix2SampleLogitsFinalArgs{
+                    .logits_va = logits_va,
+                    .part_max_va = base_va + lay.part_max_off,
+                    .part_idx_va = base_va + lay.part_idx_off,
+                    .part_min_va = base_va + lay.part_min_off,
+                    .part_sum_va = base_va + lay.part_sum_off,
+                    .cand_val_va = base_va + lay.cand_val_off,
+                    .cand_idx_va = base_va + lay.cand_idx_off,
+                    .cand_cnt_va = base_va + lay.cand_cnt_off,
+                    .out_tok_va = out_tok_va,
+                    .vocab_size = v_loc,
+                    .num_parts = n_parts,
+                    .top_k = sp.top_k,
+                    .k_cap = abi.HIX2_SAMPLE_PART_MAX_K,
+                    .temperature = sp.temperature,
+                    .top_p = sp.top_p,
+                    .rand_u01 = @floatCast(rand_u01),
+                    .pad = 0,
+                };
+                try self.submitKernel(rk, rk.k.sample_logits_final.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, &fa);
+                try self.syncAll();
+                try self.unpinAndRebalancePagedExperts();
+                var tok: [1]u32 = undefined;
+                try self.device.copyD2H(std.mem.sliceAsBytes(&tok), rk.arena_scratch.buf, rk.scratch.out_tok.offset + @as(usize, row_idx) * 4);
+                return tok[0];
+            }
         }
         const mc0 = &self.ranks[0].w.mc;
         const v_tot: usize = mc0.vocab_size;
