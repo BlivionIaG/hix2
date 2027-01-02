@@ -1882,6 +1882,8 @@ pub const RankState = struct {
     fitq2_decode_stage: ?fitq2_experts.DecodeStage = null,
     fitq2_bytes: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     fitq2_stage_overlap: ?fitq2_experts.DecodeStageOverlap = null,
+    fitq2_loan_guard: ?*fitq2_experts.LoanCacheGuard = null,
+    fitq2_loan_step: u32 = 0,
     /// FITQ2 dense projections (`Ds41Mat.fitq2`): kernels plus activation scratch for the widest K.
     dense_fitq2: ?struct {
         kernels: fitq_loader_common.Fitq2Kernels,
@@ -4040,6 +4042,7 @@ pub const Runner = struct {
         self.allocator.free(self.host_rids);
         for (self.ranks) |*rk| {
             rk.fitq2_bytes.deinit(self.allocator);
+            if (rk.fitq2_loan_guard) |lg| lg.deinit(self.allocator);
             if (rk.fitq2_stage_overlap) |stage| stage.deinit(self.allocator, self.device, rk.dev_idx);
             if (rk.host_uniq_eids.len > 0) self.allocator.free(rk.host_uniq_eids);
             if (rk.host_wave_wts.len > 0) self.allocator.free(rk.host_wave_wts);
@@ -5774,12 +5777,40 @@ pub const Runner = struct {
             if (rk.fitq2_decode_stage) |stage| {
                 const pager = rk.w.fitq2_pager.?;
                 if (pager.idlePrefillBank()) |loan| {
+                    if (li == 0) rk.fitq2_loan_step +%= 1;
+                    var eff_min_uses: u8 = self.fitq2_stage_min_uses;
+                    if (self.fitq2_adaptive_loan and eff_min_uses > 0 and bank.cold_pages_va != 0 and bank.host_experts > 0 and
+                        rk.w.layers.len <= fitq2_experts.LoanCacheGuard.MAX_LAYERS and
+                        bank.n_experts_local <= fitq2_experts.LoanCacheGuard.MAX_EXPERTS)
+                    {
+                        if (rk.fitq2_loan_guard == null) {
+                            rk.fitq2_loan_guard = try fitq2_experts.LoanCacheGuard.init(self.allocator, .{
+                                .num_layers = rk.w.layers.len,
+                                .experts_per_rank = bank.n_experts_local,
+                                .dynamic_slots_per_layer = @min(@as(usize, loan.slots), fitq2_experts.LoanCacheGuard.MAX_DYNAMIC_SLOTS),
+                                .expert_page_bytes = @max(loan.slot_bytes, 1),
+                                .base_min_uses = eff_min_uses,
+                                .has_cold = true,
+                            });
+                        }
+                        if (rk.fitq2_loan_guard) |lg| {
+                            var static_words: [fitq2_experts.LoanCacheGuard.MAX_EXPERTS / 64]u64 = @splat(0);
+                            const n_loc: usize = @min(@as(usize, bank.n_experts_local), bank.host_page_ids.len);
+                            for (0..n_loc) |eid| {
+                                if (pager.isExpertResidentInVram(li, bank.host_page_ids[eid])) {
+                                    static_words[eid >> 6] |= @as(u64, 1) << @intCast(eid & 63);
+                                }
+                            }
+                            lg.setStaticMask(li, &static_words);
+                            eff_min_uses = lg.observeAndGate(li, rk.fitq2_loan_step, gpu_rids[ri][0..p_us], eff_min_uses);
+                        }
+                    }
                     const preserve = self.fitq2_preserve_hot and self.ranks.len == 4 and
                         self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030") and
                         self.fitq2_adaptive_loan and !self.fitq2_frequency and bank.packed_loan != null and
                         bank.packed_loan.?.untouched(loan.slot_bytes, bank.n_experts_local);
                     const stage_opts = fitq2_experts.gateDecodeStageOptions(.{
-                        .min_uses = self.fitq2_stage_min_uses,
+                        .min_uses = eff_min_uses,
                         .mask_copy = self.fitq2_mask_copy,
                         .copy_blocks = if (self.ranks.len == 4 and self.device.gfxTarget(rk.dev_idx) == hal.parseGfxTarget("gfx1030")) self.fitq2_copy_blocks else 16,
                         .pipelined_copy = self.fitq2_pipelined_copy,
