@@ -1131,7 +1131,9 @@ pub const Mistral5Engine = struct {
         if (!self.isHybridSuffixEnabled()) return;
         if (sl.suffix_automaton == null) {
             sl.suffix_automaton = try spec.suffix_recycle.SuffixAutomaton.init(self.allocator, .{});
+            // `emitToken` appends `tok` to `sl.history` before calling us, so seed once and return.
             for (sl.history.items) |ht| sl.suffix_automaton.?.observe(ht);
+            return;
         }
         sl.suffix_automaton.?.observe(tok);
     }
@@ -3576,6 +3578,24 @@ test "mistral5 resolvedMtpMaxK and effectiveGdpBanks keep TP=1/2 zero-extra-VRAM
     d_noisy[1] = 998;
     d_noisy[2] = 10;
     try std.testing.expectEqual(@as(u32, 3), Mistral5Engine.extendDraftsWithSuffix(&sam, &[_]u32{ 500, 600 }, &d_noisy, 3, 5, 2));
+
+    // Lazy suffix seeding when `sl.history` already ends with `tok` must not double-observe `tok`.
+    var mock_eng: Mistral5Engine = undefined;
+    mock_eng.allocator = std.testing.allocator;
+    mock_eng.info.mc.mtp_depth = 3;
+    mock_eng.mtp_max_k = 8;
+    mock_eng.active_mtp = true;
+    var mock_slot: Slot = .{ .seq = undefined };
+    defer {
+        if (mock_slot.suffix_automaton) |*s| s.deinit();
+        mock_slot.history.deinit(std.testing.allocator);
+    }
+    try mock_slot.history.appendSlice(std.testing.allocator, &[_]u32{ 7, 8, 9, 10 });
+    try mock_eng.observeSuffixToken(&mock_slot, 10);
+    try std.testing.expectEqual(@as(usize, 4), mock_slot.suffix_automaton.?.token_len);
+    try mock_slot.history.append(std.testing.allocator, 11);
+    try mock_eng.observeSuffixToken(&mock_slot, 11);
+    try std.testing.expectEqual(@as(usize, 5), mock_slot.suffix_automaton.?.token_len);
 
     // Verify 2-bank wrapper matches K=1 identically on TP=1 and TP=2, and scales proportionally for 1/3/4 banks.
     for ([_]u32{ 1, 2 }) |tp| {
