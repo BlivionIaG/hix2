@@ -2125,6 +2125,7 @@ pub const TpGroup = struct {
         ext_queues: []const hal.QueueHandle,
     ) bool {
         if (self.world != 4 or !self.use_ti8 or self.host_mailbox or self.has_asymmetric_shards) return false;
+        if (self.ti8_3k_ok) return false; // keep RDNA1 .device_cached 3-kernel fast path
         if (self.coded_mode != .auto or self.piecewise_mode == .on) return false;
         if (self.hier_mode == .on or self.hier_group_size >= 2) return false;
         if (ext_queues.len < 4 or n0_elems == 0) return false;
@@ -2151,6 +2152,9 @@ pub const TpGroup = struct {
         ext_queues: []const hal.QueueHandle,
     ) !void {
         if (!self.canUseSplitMoeTi8(n0_elems, n1_elems, ext_queues)) return error.UnsupportedTopology;
+        for (0..4) |r| {
+            if ((in0_vas[r] & 15) != 0 or (n1_elems > 0 and (in1_vas[r] & 15) != 0)) return error.InvalidArgs;
+        }
         const nblocks = @min(pickBlocks((n0_elems + n1_elems) * 2, 4), self.max_ar_blocks);
         const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
         self.handoff_seq +%= 1;
@@ -2185,6 +2189,12 @@ pub const TpGroup = struct {
         ext_queues: []const hal.QueueHandle,
     ) !void {
         if (!self.canUseSplitMoeTi8(n0_elems, 0, ext_queues)) return error.UnsupportedTopology;
+        for (0..4) |r| {
+            if (((in0_vas[r] | out_vas[r]) & 15) != 0) return error.InvalidArgs;
+            if (add_vas) |av| {
+                if ((av[r] & 15) != 0) return error.InvalidArgs;
+            }
+        }
         const nblocks = @min(pickBlocks(n0_elems * 2, 4), self.max_ar_blocks);
         const slot_idx = self.handoff_seq % HANDOFF_RING_LEN;
         self.handoff_seq +%= 1;
