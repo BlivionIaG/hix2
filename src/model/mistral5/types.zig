@@ -334,6 +334,8 @@ pub const Kernels = struct {
     embed_inject: hal.KernelDesc,
     wide_read_rmsnorm: hal.KernelDesc,
     wide_read_rmsnorm_fwht: hal.KernelDesc,
+    wide_read_rmsnorm_fitq2_quant: ?hal.KernelDesc = null,
+    wide_write_read_rmsnorm_fitq2_quant: ?hal.KernelDesc = null,
     wide_write: hal.KernelDesc,
     wide_write_steered: hal.KernelDesc,
     vec_add_f32: hal.KernelDesc,
@@ -507,6 +509,8 @@ pub fn loadKernelsEx(
     }
     k.vocab_head = .{};
     k.fitq2 = .{};
+    k.wide_read_rmsnorm_fitq2_quant = device.getKernel(m5_mod, "hix2_mistral5_wide_read_rmsnorm_fitq2_quant_i8") catch null;
+    k.wide_write_read_rmsnorm_fitq2_quant = device.getKernel(m5_mod, "hix2_mistral5_wide_write_read_rmsnorm_fitq2_quant_i8") catch null;
 
     try kernel_bundle.loadRequiredInto(&k, device, m5_mod, .{
         .wide_embed_init = "hix2_mistral5_wide_embed_init_f16",
