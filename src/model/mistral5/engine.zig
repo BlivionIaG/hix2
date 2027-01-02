@@ -109,10 +109,17 @@ pub fn resolvedMtpMaxKForMode(
 ) u32 {
     if (!cfg.use_mtp or !has_mtp) return 0;
     const mode_k: u32 = switch (mode) {
-        .auto => if (mc.mtp_depth > 0) @min(mc.mtp_depth, types.MAX_MTP_K) else types.MAX_MTP_K,
+        .auto => if (cfg.mtp_max_k > mc.mtp_depth)
+            @min(cfg.mtp_max_k, types.MAX_MTP_K)
+        else if (mc.mtp_depth > 0)
+            @min(mc.mtp_depth, types.MAX_MTP_K)
+        else
+            types.MAX_MTP_K,
         .k1 => 1,
         .k2 => 2,
-        .k3, .k4, .k5 => 3,
+        .k3 => 3,
+        .k4 => 4,
+        .k5 => 5,
     };
     const cfg_cap: u32 = if (cfg.mtp_max_k > 0) @min(cfg.mtp_max_k, types.MAX_MTP_K) else types.MAX_MTP_K;
     const max_m_cap: u32 = if (cfg.max_chunk > 1) @min(types.MAX_MTP_K, cfg.max_chunk - 1) else 0;
@@ -486,6 +493,7 @@ const Slot = struct {
     draft_toks: [types.MAX_MTP_K]u32 = @splat(0),
     num_drafts: u32 = 0,
     mtp_tracker: MtpSlotTracker = .{},
+    suffix_automaton: ?spec.suffix_recycle.SuffixAutomaton = null,
 
     fn freeVision(sl: *Slot, allocator: std.mem.Allocator) void {
         if (sl.vis_emb.len > 0) allocator.free(sl.vis_emb);
@@ -833,8 +841,8 @@ pub const Mistral5Engine = struct {
         const n_gdp_banks = effectiveGdpBanks(cfg, &info.mc, info.has_mtp);
         const mtp_k_mode: spec.MtpStepsMode = if (cfg.mtp_steps != .auto)
             cfg.mtp_steps
-        else if (cfg.mtp_max_k > 0)
-            @fromBackingInt(@intCast(@min(cfg.mtp_max_k, types.MAX_MTP_K)))
+        else if (cfg.mtp_max_k > 0 and cfg.mtp_max_k <= @backingInt(spec.MtpStepsMode.k5))
+            @fromBackingInt(@intCast(cfg.mtp_max_k))
         else
             .auto;
         const offload_cfg_opt: ?expert_pager.MoeOffloadConfig = if (cfg.moe_offload_vram_mb > 0 and (info.quant_mode == .hi2_v6 or info.quant_mode == .fitq2) and info.n_moe > 0) .{
@@ -1056,6 +1064,10 @@ pub const Mistral5Engine = struct {
         self.waiting.deinit(self.allocator);
         self.deltas.deinit(self.allocator);
         for (self.slots) |*sl| {
+            if (sl.suffix_automaton) |*sam| {
+                sam.deinit();
+                sl.suffix_automaton = null;
+            }
             sl.freeVision(self.allocator);
             sl.history.deinit(self.allocator);
             sl.seq.deinit(self.allocator);
@@ -1069,8 +1081,97 @@ pub const Mistral5Engine = struct {
         return self.eos.contains(sl.eos_token_id, tok);
     }
 
+    fn isHybridSuffixEnabled(self: *const Mistral5Engine) bool {
+        return self.active_mtp and self.mtp_max_k > self.info.mc.mtp_depth;
+    }
+
+    pub const HYBRID_SUFFIX_MIN_MATCH_LEN: usize = 2;
+    pub const HYBRID_SUFFIX_MIN_ALPHA: f64 = 0.40;
+
+    /// Returns the maximum extra suffix-recycle draft tokens allowed after MTP drafts.
+    /// Applies confidence early-stop (`alpha_ema < min_alpha`) and hard caps
+    /// (`MAX_MTP_K`, `max_k_cap`, `room_cap`, `radix_cap`).
+    pub fn hybridSuffixCap(
+        mtp_drafted: u32,
+        max_k_cap: u32,
+        room_cap: u32,
+        radix_cap: u32,
+        alpha_ema: f64,
+        min_alpha: f64,
+    ) usize {
+        if (alpha_ema < min_alpha) return 0;
+        const hard_cap: u32 = @min(types.MAX_MTP_K, @min(max_k_cap, @min(room_cap, radix_cap)));
+        return hard_cap -| mtp_drafted;
+    }
+
+    /// Extends `draft_toks[0..mtp_drafted]` with exact suffix-automaton continuations
+    /// (verified losslessly by target exact rejection sampling). Returns new total drafts.
+    pub fn extendDraftsWithSuffix(
+        automaton: *const spec.suffix_recycle.SuffixAutomaton,
+        history: []const u32,
+        draft_toks: []u32,
+        mtp_drafted: u32,
+        max_ext: usize,
+        min_match_len: usize,
+    ) u32 {
+        if (max_ext == 0 or mtp_drafted >= draft_toks.len) return mtp_drafted;
+        const lim = @min(max_ext, draft_toks.len - mtp_drafted);
+        var qbuf: [64 + types.MAX_MTP_K]u32 = undefined;
+        const h_keep = @min(history.len, 64);
+        @memcpy(qbuf[0..h_keep], history[history.len - h_keep ..]);
+        const d_keep = @min(@as(usize, mtp_drafted), types.MAX_MTP_K);
+        @memcpy(qbuf[h_keep..][0..d_keep], draft_toks[0..d_keep]);
+        var budget = spec.suffix_recycle.LookupBudget{ .max_visits = 128 };
+        const res = automaton.proposeBounded(qbuf[0 .. h_keep + d_keep], draft_toks[mtp_drafted..][0..lim], &budget);
+        if (res.len == 0 or res.match_len < min_match_len) return mtp_drafted;
+        return mtp_drafted + @as(u32, @intCast(res.len));
+    }
+
+    fn observeSuffixToken(self: *Mistral5Engine, sl: *Slot, tok: u32) !void {
+        if (!self.isHybridSuffixEnabled()) return;
+        if (sl.suffix_automaton == null) {
+            sl.suffix_automaton = try spec.suffix_recycle.SuffixAutomaton.init(self.allocator, .{});
+            for (sl.history.items) |ht| sl.suffix_automaton.?.observe(ht);
+        }
+        sl.suffix_automaton.?.observe(tok);
+    }
+
+    fn maybeExtendSlotWithSuffix(self: *Mistral5Engine, sl: *Slot) void {
+        if (!self.isHybridSuffixEnabled()) return;
+        const sam = if (sl.suffix_automaton) |*s| s else return;
+        const seq_room: u32 = @intCast(@min(@as(usize, self.cfg.max_seq_len) -| (@as(usize, sl.seq.pos) + 1), types.MAX_MTP_K));
+        const gen_room: u32 = @intCast(@min(sl.sampling.max_tokens -| sl.generated_count, types.MAX_MTP_K));
+        const room_cap: u32 = @min(seq_room, gen_room);
+        const radix_dist = radixDistToNextCheckpoint(sl.seq.pos, sl.last_captured_prefix_pos, self.radix != null);
+        const radix_cap: u32 = @intCast(@min(radix_dist -| 1, types.MAX_MTP_K));
+        const max_m_cap: u32 = if (self.rn.max_m > 1) self.rn.max_m - 1 else 0;
+        const eff_cap: u32 = @min(self.mtp_max_k, max_m_cap);
+        const max_ext = hybridSuffixCap(
+            sl.num_drafts,
+            eff_cap,
+            room_cap,
+            radix_cap,
+            sl.mtp_tracker.alpha_ema,
+            HYBRID_SUFFIX_MIN_ALPHA,
+        );
+        if (max_ext == 0) return;
+        const prev_n = sl.num_drafts;
+        const next_n = extendDraftsWithSuffix(sam, sl.history.items, &sl.draft_toks, prev_n, max_ext, HYBRID_SUFFIX_MIN_MATCH_LEN);
+        if (next_n > prev_n) {
+            var valid_n = prev_n;
+            var s_k: u32 = prev_n;
+            while (s_k < next_n) : (s_k += 1) {
+                if (!self.ensureExtraBlocksOrEvict(&sl.seq, sl.seq.pos + s_k)) break;
+                valid_n = s_k + 1;
+            }
+            sl.num_drafts = valid_n;
+            sl.has_draft = (valid_n > 0);
+        }
+    }
+
     fn emitToken(self: *Mistral5Engine, sl: *Slot, tok: u32) !void {
         try sl.history.append(self.allocator, tok);
+        try self.observeSuffixToken(sl, tok);
         sl.generated_count += 1;
         const stop_eos = self.isEos(sl, tok);
         const hit_len = (sl.generated_count >= sl.sampling.max_tokens) or (sl.history.items.len >= self.cfg.max_seq_len);
@@ -1314,6 +1415,10 @@ pub const Mistral5Engine = struct {
             }
             try self.rn.resetKvO1Slot(sl.seq.slot_idx);
             try self.rn.ensureSeqBlocks(&sl.seq, min_need);
+            if (sl.suffix_automaton) |*sam| {
+                sam.deinit();
+                sl.suffix_automaton = null;
+            }
             sl.freeVision(self.allocator);
             sl.history.clearRetainingCapacity();
             try sl.history.appendSlice(self.allocator, wr.prompt_tokens);
@@ -1667,16 +1772,21 @@ pub const Mistral5Engine = struct {
                 const d0 = try self.rn.forwardMtpDraftStepEx(&sl.seq, 0, y0, end_pos - 1, .from_pending_h, null, k_init > 0);
                 sl.mtp_kv_valid = true;
                 if (k_init > 0) {
+                    const mtp_chain_cap: u32 = if (self.isHybridSuffixEnabled() and self.info.mc.mtp_depth > 0)
+                        @min(k_init, self.info.mc.mtp_depth)
+                    else
+                        k_init;
                     sl.draft_toks[0] = d0;
                     sl.num_drafts = 1;
                     sl.has_draft = true;
                     var step_k: u32 = 1;
-                    while (step_k < k_init) : (step_k += 1) {
+                    while (step_k < mtp_chain_cap) : (step_k += 1) {
                         if (!self.ensureExtraBlocksOrEvict(&sl.seq, end_pos + step_k)) break;
                         const dk = try self.rn.forwardMtpDraftStepEx(&sl.seq, 0, sl.draft_toks[step_k - 1], end_pos - 1 + step_k, .from_mtp_stream, null, true);
                         sl.draft_toks[step_k] = dk;
                         sl.num_drafts = step_k + 1;
                     }
+                    self.maybeExtendSlotWithSuffix(sl);
                 }
                 self.rn.rewindSeqBlocks(&sl.seq, end_pos + sl.num_drafts);
             } else {
@@ -1770,11 +1880,15 @@ pub const Mistral5Engine = struct {
             sl.mtp_kv_valid = true;
 
             if (k_next > 0) {
+                const mtp_chain_cap: u32 = if (self.isHybridSuffixEnabled() and self.info.mc.mtp_depth > 0)
+                    @min(k_next, self.info.mc.mtp_depth)
+                else
+                    k_next;
                 sl.draft_toks[0] = d0;
                 sl.num_drafts = 1;
                 sl.has_draft = true;
                 var step_k: u32 = 1;
-                while (step_k < k_next) : (step_k += 1) {
+                while (step_k < mtp_chain_cap) : (step_k += 1) {
                     if (!self.ensureExtraBlocksOrEvict(&sl.seq, new_pos + step_k)) break;
                     var step_sink = try aql_graph.GraphCaptureSink.init(mode, true);
                     const step_sink_ptr: ?*aql_graph.GraphCaptureSink = if (self.rn.m5_graph_mtp) &step_sink else null;
@@ -1783,6 +1897,7 @@ pub const Mistral5Engine = struct {
                     sl.draft_toks[step_k] = dk;
                     sl.num_drafts = step_k + 1;
                 }
+                self.maybeExtendSlotWithSuffix(sl);
             }
             if (self.prof) |p| {
                 p.endKernelTraceStep(self.rn.ranks[0].dev_idx, true);
@@ -3432,6 +3547,35 @@ test "mistral5 resolvedMtpMaxK and effectiveGdpBanks keep TP=1/2 zero-extra-VRAM
     try std.testing.expectEqual(@as(u32, 2), effectiveGdpBanks(cfg_k1, &mc, true));
     try std.testing.expectEqual(@as(u32, 3), effectiveGdpBanks(cfg_k2, &mc, true));
     try std.testing.expectEqual(@as(u32, 4), effectiveGdpBanks(cfg_auto, &mc, true));
+
+    // Extended hybrid spec (k=4..8) stays opt-in: default mtp_depth=3 stays 4 banks (zero VRAM regression).
+    var cfg_k8 = cfg_auto;
+    cfg_k8.mtp_max_k = 8;
+    try std.testing.expectEqual(@as(u32, 8), resolvedMtpMaxK(cfg_k8, &mc, true));
+    try std.testing.expectEqual(@as(u32, 9), effectiveGdpBanks(cfg_k8, &mc, true));
+    try std.testing.expectEqual(@as(u32, 4), resolvedMtpMaxKForMode(cfg_auto, &mc, true, .k4));
+    try std.testing.expectEqual(@as(u32, 5), resolvedMtpMaxKForMode(cfg_auto, &mc, true, .k5));
+
+    // Hybrid suffix extension respects confidence gate, min_match_len, and MAX_MTP_K=8 cap.
+    try std.testing.expectEqual(@as(usize, 0), Mistral5Engine.hybridSuffixCap(3, 8, 8, 8, 0.35, 0.40));
+    try std.testing.expectEqual(@as(usize, 5), Mistral5Engine.hybridSuffixCap(3, 8, 8, 8, 0.72, 0.40));
+    try std.testing.expectEqual(@as(usize, 2), Mistral5Engine.hybridSuffixCap(3, 8, 5, 8, 0.72, 0.40));
+    var sam = try spec.suffix_recycle.SuffixAutomaton.init(std.testing.allocator, .{});
+    defer sam.deinit();
+    for (&[_]u32{ 10, 20, 30, 40, 50, 60, 70, 80, 90 }) |tok| sam.observe(tok);
+    var d_buf: [types.MAX_MTP_K]u32 = @splat(0);
+    d_buf[0] = 20;
+    d_buf[1] = 30;
+    d_buf[2] = 40;
+    const n_ext = Mistral5Engine.extendDraftsWithSuffix(&sam, &[_]u32{ 1, 2, 10 }, &d_buf, 3, 5, 2);
+    try std.testing.expectEqual(@as(u32, 8), n_ext);
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 20, 30, 40, 50, 60, 70, 80, 90 }, d_buf[0..8]);
+    // Noisy 1-token match is rejected when min_match_len=2.
+    var d_noisy: [types.MAX_MTP_K]u32 = @splat(0);
+    d_noisy[0] = 999;
+    d_noisy[1] = 998;
+    d_noisy[2] = 10;
+    try std.testing.expectEqual(@as(u32, 3), Mistral5Engine.extendDraftsWithSuffix(&sam, &[_]u32{ 500, 600 }, &d_noisy, 3, 5, 2));
 
     // Verify 2-bank wrapper matches K=1 identically on TP=1 and TP=2, and scales proportionally for 1/3/4 banks.
     for ([_]u32{ 1, 2 }) |tp| {

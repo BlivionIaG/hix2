@@ -4576,7 +4576,7 @@ pub const Runner = struct {
 
                             const n_banks: u32 = @max(@as(u32, 1), @min(seqs[0].ranks[rk.rank].n_gdp_banks, @as(u32, @intCast(types.MAX_GDP_BANKS))));
                             const can_split_gdp = is_decode and self.m5_gdp_split and (seqs.len >= 1) and (seqs.len <= 8) and
-                                ((!use_banked_gdp) or (m_tokens <= MAX_DECODE_M and max_seq_m <= n_banks and max_seq_m <= 4));
+                                ((!use_banked_gdp) or (m_tokens <= MAX_DECODE_M and max_seq_m <= n_banks));
                             if (can_split_gdp) {
                                 const gi = blk0.gdp_idx;
                                 var tok_off: u32 = 0;
