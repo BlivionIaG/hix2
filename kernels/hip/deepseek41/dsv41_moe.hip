@@ -3,6 +3,7 @@
 #include "hix2_arch_spec.h"
 #include "hix2_common.h"
 #include "hix2_fwht.h"
+#include "hix2_kir_codec_policy.h"
 #include "hix2_kir_sched.h"
 #include "hix2_p2p_common.h"
 
@@ -1524,6 +1525,95 @@ void hix2_ds41_moe_accum_vec8(Hix2Ds41MoeAccumArgs a) {
         static_cast<uint32_t>(hix2_f2h_bits(acc[4])) | (static_cast<uint32_t>(hix2_f2h_bits(acc[5])) << 16),
         static_cast<uint32_t>(hix2_f2h_bits(acc[6])) | (static_cast<uint32_t>(hix2_f2h_bits(acc[7])) << 16));
     *reinterpret_cast<G_PTR(uint4)>(reinterpret_cast<G_PTR(uint16_t)>(a.out_va) + static_cast<uint64_t>(m) * a.hidden + d0) = out4;
+}
+
+// Fused FITQ2 routed w2 output unrotation (in-register Wave32 FWHT + sign bits) and
+// weighted MoE accumulation (+ optional shared expert) into delta_va.
+// Eliminates the routed_out_va write+read round-trip and inter-kernel barrier between
+// hix2_fitq_unrot_out and hix2_ds41_moe_accum_vec8. Exact f16 round-trip after FWHT
+// preserves bit-for-bit parity with the unfused path.
+// Block: 256 threads (8 Wave32s = 8 x 128 cols = 1024 cols/CTA).
+// Grid: (m_tokens, (hidden + 1023) / 1024, 1).
+extern "C" __global__ __launch_bounds__(256)
+void hix2_ds41_moe_unrot_accum(Hix2Ds41MoeUnrotAccumArgs a) {
+    const uint32_t m = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t b128 = blockIdx.y * 8u + wave;
+    const uint32_t col = b128 * 128u + lane * 4u;
+    if (m >= a.m_tokens || a.top_k > 16u || (a.hidden & 127u) != 0u ||
+        a.descs_va == 0ull || a.eids_va == 0ull ||
+        ((a.routed_va | a.shared_va | a.out_va) & 7ull) != 0ull) return;
+
+    __shared__ float s_w[16];
+    __shared__ uint32_t s_rot[16];
+    __shared__ uint64_t s_osig[16];
+
+    if (tid < a.top_k) {
+        G_CPTR(float) weights = reinterpret_cast<G_CPTR(float)>(a.weights_va) + static_cast<uint64_t>(m) * a.top_k;
+        G_CPTR(int32_t) eids = reinterpret_cast<G_CPTR(int32_t)>(a.eids_va) + static_cast<uint64_t>(m) * a.top_k;
+        const float w = weights[tid];
+        const int32_t eid = hix2_kir::kir_resolve_local_eid(eids[tid], a.expert_mod);
+        if (w == 0.0f || eid < 0) {
+            s_w[tid] = 0.0f;
+            s_rot[tid] = 0u;
+            s_osig[tid] = 0ull;
+        } else {
+            G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(a.descs_va) + static_cast<uint32_t>(eid);
+            s_w[tid] = w;
+            s_rot[tid] = desc->rot_out;
+            s_osig[tid] = desc->out_signs_va;
+        }
+    }
+    __syncthreads();
+
+    if (b128 * 128u >= a.hidden) return;
+    G_CPTR(uint16_t) routed_m = reinterpret_cast<G_CPTR(uint16_t)>(a.routed_va) +
+        static_cast<uint64_t>(m) * a.top_k * a.hidden + col;
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t s = 0u; s < a.top_k; ++s) {
+        const float w = s_w[s];
+        if (w == 0.0f) continue;
+        const uint2 h4 = *reinterpret_cast<G_CPTR(uint2)>(routed_m + static_cast<uint64_t>(s) * a.hidden);
+        float v[4];
+        hix2_unpack_h2_word(h4.x, v[0], v[1]);
+        hix2_unpack_h2_word(h4.y, v[2], v[3]);
+        const uint32_t rot = s_rot[s];
+        if (rot > 1u) {
+            hix2_fwht_block_wave32_regs(v, lane, rot);
+            const uint64_t osig_va = s_osig[s];
+            if (osig_va != 0ull) {
+                const uint32_t sw = reinterpret_cast<G_CPTR(uint32_t)>(osig_va)[col >> 5];
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    v[i] = hix2_apply_sign_word(v[i], sw, col + i);
+                }
+            }
+            // Match unfused hix2_fitq_unrot_out (f16 store) -> hix2_ds41_moe_accum_vec8 (f16 load).
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                v[i] = hix2_h_bits2f(hix2_f2h_bits(v[i]));
+            }
+        }
+        #pragma unroll
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            acc[i] = fmaf(w, v[i], acc[i]);
+        }
+    }
+    if (a.has_shared != 0u && a.shared_va != 0ull) {
+        const uint2 sh4 = *reinterpret_cast<G_CPTR(uint2)>(
+            reinterpret_cast<G_CPTR(uint16_t)>(a.shared_va) + static_cast<uint64_t>(m) * a.hidden + col);
+        float s0, s1, s2, s3;
+        hix2_unpack_h2_word(sh4.x, s0, s1);
+        hix2_unpack_h2_word(sh4.y, s2, s3);
+        acc[0] += s0; acc[1] += s1; acc[2] += s2; acc[3] += s3;
+    }
+    const uint2 out2 = make_uint2(
+        hix2_pack_h2_bits(acc[0], acc[1]),
+        hix2_pack_h2_bits(acc[2], acc[3]));
+    *reinterpret_cast<G_PTR(uint2)>(reinterpret_cast<G_PTR(uint16_t)>(a.out_va) + static_cast<uint64_t>(m) * a.hidden + col) = out2;
 }
 
 // Fused MoE output accumulation -> hierarchical mode=3 P2P Level-1 staging.
