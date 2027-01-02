@@ -408,6 +408,56 @@ __device__ __forceinline__ void v7_load_tile_words_var(
     }
 }
 
+template <uint32_t NB>
+__device__ __forceinline__ void v7_load_cid10_batch(
+    G_CPTR(uint32_t) codes_base,
+    const hix2_kir::KirRawBufferView& view,
+    bool is_soa,
+    uint32_t use_slc,
+    uint32_t n_words,
+    uint32_t kt_base,
+    uint32_t rt,
+    uint32_t n_rt,
+    uint32_t lane,
+    uint32_t (&w_lo)[NB],
+    uint32_t (&w_hi)[NB]) {
+    // cid=10 has n_words >= 34 (> 32), so w_lo loads are unconditional across all 32 lanes
+    // and only lanes 0..1 need w_hi (words 32..33). Hoisting is_soa and lane < 2 lets all NB
+    // loads issue back-to-back without per-tile exec-mask branches.
+    const size_t step = static_cast<size_t>(n_rt) * n_words;
+    if (!is_soa) {
+        const size_t base0 = (static_cast<size_t>(kt_base) * n_rt + rt) * n_words;
+        #pragma unroll
+        for (uint32_t j = 0u; j < NB; ++j) {
+            w_lo[j] = hix2_kir::kir_load_u32_nt_view(codes_base + base0 + j * step + lane, view, use_slc);
+        }
+        if (lane < 2u) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < NB; ++j) {
+                w_hi[j] = hix2_kir::kir_load_u32_nt_view(codes_base + base0 + j * step + 32u + lane, view, use_slc);
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t j = 0u; j < NB; ++j) w_hi[j] = 0u;
+        }
+    } else {
+        const size_t base0 = static_cast<size_t>(kt_base) * n_words;
+        #pragma unroll
+        for (uint32_t j = 0u; j < NB; ++j) {
+            w_lo[j] = hix2_kir::kir_load_u32_nt_view(codes_base + (base0 + lane) * n_rt + rt + j * step, view, use_slc);
+        }
+        if (lane < 2u) {
+            #pragma unroll
+            for (uint32_t j = 0u; j < NB; ++j) {
+                w_hi[j] = hix2_kir::kir_load_u32_nt_view(codes_base + (base0 + 32u + lane) * n_rt + rt + j * step, view, use_slc);
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t j = 0u; j < NB; ++j) w_hi[j] = 0u;
+        }
+    }
+}
+
 __device__ __forceinline__ void v7_load_plain8_pair(
     G_CPTR(uint32_t) codes_base,
     const hix2_kir::KirRawBufferView& view,
@@ -4993,7 +5043,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
 
     const bool fast_p3 = (cid == 17u || cid == 18u || cid == 38u) && (n_words <= 32u);
     const bool fast_tri = (cid == 2u || cid == 5u || cid == 6u || cid == 9u) && (n_words <= 32u);
-    const bool fast_tri10 = (cid == 10u);
+    const bool fast_tri10 = (cid == 10u) && (n_words >= 34u);
 
     const uint32_t active_m_wave = hix2_readfirst_u32((ty < ci_count) ? 1u : 0u);
     const uint32_t active_m_wave1 = Bm64 ? hix2_readfirst_u32(((ty + 32u) < ci_count) ? 1u : 0u) : 0u;
@@ -5080,9 +5130,13 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                         #pragma unroll
                         for (uint32_t kb = 0u; kb < 4u; kb += 2u) {
                             uint32_t w_lo[2], w_hi[2];
-                            #pragma unroll
-                            for (uint32_t j = 0u; j < 2u; ++j) {
-                                v7_load_tile_words_var(codes, view, is_soa, use_slc, n_words, kt0 + kb + j, b_rt, n_rt, lane, w_lo[j], w_hi[j]);
+                            if constexpr (P3TriOnly) {
+                                v7_load_cid10_batch<2u>(codes, view, is_soa, use_slc, n_words, kt0 + kb, b_rt, n_rt, lane, w_lo, w_hi);
+                            } else {
+                                #pragma unroll
+                                for (uint32_t j = 0u; j < 2u; ++j) {
+                                    v7_load_tile_words_var(codes, view, is_soa, use_slc, n_words, kt0 + kb + j, b_rt, n_rt, lane, w_lo[j], w_hi[j]);
+                                }
                             }
                             #pragma unroll
                             for (uint32_t j = 0u; j < 2u; ++j) {
@@ -5093,9 +5147,13 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                         }
                     } else {
                         uint32_t w_lo[4], w_hi[4];
-                        #pragma unroll
-                        for (uint32_t j = 0u; j < 4u; ++j) {
-                            v7_load_tile_words_var(codes, view, is_soa, use_slc, n_words, kt0 + j, b_rt, n_rt, lane, w_lo[j], w_hi[j]);
+                        if constexpr (P3TriOnly) {
+                            v7_load_cid10_batch<4u>(codes, view, is_soa, use_slc, n_words, kt0, b_rt, n_rt, lane, w_lo, w_hi);
+                        } else {
+                            #pragma unroll
+                            for (uint32_t j = 0u; j < 4u; ++j) {
+                                v7_load_tile_words_var(codes, view, is_soa, use_slc, n_words, kt0 + j, b_rt, n_rt, lane, w_lo[j], w_hi[j]);
+                            }
                         }
                         #pragma unroll
                         for (uint32_t j = 0u; j < 4u; ++j) {
@@ -5161,7 +5219,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
             if (active_m_wave != 0u) {
                 #pragma unroll 1
                 for (uint32_t k4 = 0u; k4 < 4u; ++k4) {
-                    const uint32_t kt = kt0 + k4;
+                    const uint32_t kt = P3TriOnly ? hix2_readfirst_u32(kt0 + k4) : (kt0 + k4);
                     const uint32_t kw0 = k4 << 2;
                     uint4 av[4];
                     #pragma unroll
@@ -5188,7 +5246,7 @@ __device__ __forceinline__ void v7_moe_sorted_sdot4_bm32_run(Hix2Qwen4Hi2V7MoeGe
                 if (active_m_wave1 != 0u) {
                     #pragma unroll 1
                     for (uint32_t k4 = 0u; k4 < 4u; ++k4) {
-                        const uint32_t kt = kt0 + k4;
+                        const uint32_t kt = P3TriOnly ? hix2_readfirst_u32(kt0 + k4) : (kt0 + k4);
                         const uint32_t kw0 = k4 << 2;
                         uint4 av[4];
                         #pragma unroll

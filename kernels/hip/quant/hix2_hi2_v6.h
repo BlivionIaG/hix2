@@ -1307,7 +1307,8 @@ __device__ __forceinline__ void hix2_v6_decode_cid10_pre_w(
     uint32_t ln, uint32_t w_lo, uint32_t w_hi, uint32_t& q0_out, uint32_t& q1_out) {
     uint32_t x0 = 0u, x1 = 0u;
     hix2_v6_extract_ksc9_pair(w_lo, ln, x0, x1);
-    const uint32_t f_raw = hix2_v6_shfl_w64(w_lo, w_hi, 18u + (ln >> 1));
+    const uint32_t f_src = (ln < 2u) ? w_hi : w_lo;
+    const uint32_t f_raw = hix2_v6_shfl_u32(f_src, (18u + (ln >> 1)) & 31u);
     const uint32_t h = ln & 1u;
     const uint32_t f_sh = f_raw >> (h * 4u);
     const uint32_t k0 = h ? kHix2V6U24K0[2] : kHix2V6U24K0[0];
