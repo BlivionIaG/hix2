@@ -314,8 +314,10 @@ void hix2_fitq2_##NAME##_gemv_a8_cta_sk4_grouped_m4(Hix2FitqGemvA8GroupedArgs ar
 
 namespace hix2_kir {
 inline constexpr int kFitq2Bm64Bn128MinBlocks = kTargetArch.has_wmma_i8 ? 1 : 2;
+inline constexpr int kFitq2I8Bm64Bn128MinBlocks = kTargetArch.has_wmma_i8 ? 1 : 3;
 } // namespace hix2_kir
 #define HIX2_FITQ2_BM64_BN128_LB __launch_bounds__(256, hix2_kir::kFitq2Bm64Bn128MinBlocks)
+#define HIX2_FITQ2_I8_BM64_BN128_LB __launch_bounds__(256, hix2_kir::kFitq2I8Bm64Bn128MinBlocks)
 
 #define HIX2_FITQ2_DEFINE_BM64_BN128_KERNELS(NAME, CODE_ID) \
 extern "C" __global__ HIX2_FITQ2_BM64_BN128_LB \
@@ -386,7 +388,7 @@ HIX2_FITQ2_DEFINE_DECODE_TO_I8_KERNEL(fq6, HIX2_FITQ_CODE_FQ6)
 HIX2_FITQ2_DEFINE_DECODE_TO_I8_KERNEL(v4_lo, hix2_kir::kFitq2V4LoId)
 HIX2_FITQ2_DEFINE_DECODE_TO_I8_KERNEL(v4_hi, hix2_kir::kFitq2V4HiId)
 
-extern "C" __global__ HIX2_FITQ2_BM64_BN128_LB
+extern "C" __global__ HIX2_FITQ2_I8_BM64_BN128_LB
 void hix2_fitq2_i8_gemm_a8_bm64_bn128(Hix2Fitq2I8GemmA8Args args) {
     hix2_kir::fitq2_i8_gemm_a8_bm64_bn128_impl<false>(args);
 }
@@ -457,6 +459,18 @@ void hix2_fitq2_v4_lo_gemv_a8_cta_sk4_grouped_m4_u4(Hix2FitqGemvA8GroupedArgs ar
 }
 HIX2_FITQ2_DEFINE_DENSE_M4_SK4_KERNEL(v4_lo, hix2_kir::kFitq2V4LoId)
 HIX2_FITQ2_DEFINE_BM64_BN128_KERNELS(v4_lo, hix2_kir::kFitq2V4LoId)
+extern "C" __global__ HIX2_FITQ2_BM64_BN128_LB
+void hix2_fitq2_v4_lo_gemm_a8_bm64_bn128_dense(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq2_v4_lo_gemm_a8_bm64_bn128_dense_impl<hix2_kir::kFitq2V4LoId>(args);
+}
+extern "C" __global__ HIX2_FITQ2_BM64_BN128_LB
+void hix2_fitq2_fq3_gemm_a8_bm64_bn128_dense(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq2_v4_lo_gemm_a8_bm64_bn128_dense_impl<hix2_kir::kFitq2V4LoId, HIX2_FITQ_CODE_FQ3>(args);
+}
+extern "C" __global__ HIX2_FITQ2_BM64_BN128_LB
+void hix2_fitq2_fq4_gemm_a8_bm64_bn128_dense(Hix2FitqGemmA8Args args) {
+    hix2_kir::fitq2_v4_lo_gemm_a8_bm64_bn128_dense_impl<hix2_kir::kFitq2V4LoId, HIX2_FITQ_CODE_FQ4>(args);
+}
 HIX2_FITQ2_DEFINE_CODE_KERNELS(v4_hi, hix2_kir::kFitq2V4HiId)
 HIX2_FITQ2_DEFINE_GROUPED_M4_KERNELS(v4_hi, hix2_kir::kFitq2V4HiId)
 HIX2_FITQ2_DEFINE_DENSE_M4_SK4_KERNEL(v4_hi, hix2_kir::kFitq2V4HiId)

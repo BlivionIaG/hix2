@@ -1884,7 +1884,7 @@ pub fn dispatchDenseMatPreQuanted(
             };
             switch (route) {
                 .gemm_bm16 => try device.submitKernelEx(q, fk.gemm_a8_bm16, .{ 1, (fd.r_total + 127) / 128, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm), null, opts),
-                .gemm_bm64_bn128 => try device.submitKernelEx(q, bn_fk.gemm_a8_bm64_bn128, .{ (m_tokens + 63) / 64, (fd.r_total + 127) / 128, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mm), null, opts),
+                .gemm_bm64_bn128 => try device.submitKernelEx(q, k.forCodeBm64Bn128Dense(fd.code) orelse bn_fk.gemm_a8_bm64_bn128, .{ (m_tokens + 63) / 64, (fd.r_total + 127) / 128, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mm), null, opts),
                 .gemm_bm64 => try device.submitKernelEx(q, fk.gemm_a8_bm64, .{ (m_tokens + 63) / 64, g_r, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mm), null, opts),
                 .gemm_bm32 => try device.submitKernelEx(q, fk.gemm_a8, .{ (m_tokens + 31) / 32, g_r, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&mm), null, opts),
                 else => unreachable,
