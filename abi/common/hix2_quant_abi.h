@@ -629,6 +629,7 @@ struct Hix2GgmlGemmA8Args {
 #define HIX2_FITQ_FLAG_OUT_ROT     (1u << 0)
 #define HIX2_FITQ_FLAG_V2          (1u << 1)
 #define HIX2_FITQ_FLAG_INPUT_MAJOR (1u << 2)
+#define HIX2_FITQ_FLAG_OUT_MASK    (1u << 3) /* out_signs_va holds [out_signs[words], out_mask[words]] */
 
 #define HIX2_FITQ_A8_BLOCK_SIZE    128u
 

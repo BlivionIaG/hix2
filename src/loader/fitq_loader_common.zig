@@ -79,6 +79,8 @@ pub const RecordMeta = struct {
     streams_or_u8: []const u8 = &.{},
     s_row_bytes: []const u8 = &.{},
     out_signs_bytes: []const u8 = &.{},
+    out_mask_bytes: []const u8 = &.{},
+    has_out_mask: bool = false,
     signs_bits_bytes: []const u8 = &.{},
     exact_dtype: ?fitq.ExactDType = null,
     exact_data: []const u8 = &.{},
@@ -174,9 +176,14 @@ pub fn findPartRef(refs: []const fitq2.PartRef, logical: []const u8) ?fitq2.Part
 }
 
 pub fn findFirstRecordName(idx: fitq2.Index, candidates: []const ?[]const u8) ![]const u8 {
+    var pm_buf: [512]u8 = undefined;
     for (candidates) |cand_opt| {
         const cand = cand_opt orelse continue;
         if (idx.find(cand)) |rec| return rec.name;
+        if (cand.len + ".pre_mask".len <= pm_buf.len) {
+            const pm = std.fmt.bufPrint(&pm_buf, "{s}.pre_mask", .{cand}) catch continue;
+            if (idx.find(pm)) |rec| return rec.name;
+        }
     }
     return error.MissingFitqTensor;
 }
@@ -352,6 +359,7 @@ pub const ResolvedMatrixPlan = struct {
     sign_in_name: ?[]const u8,
     s_row_bytes: []const u8,
     out_signs_bytes: []const u8,
+    out_mask_bytes: []const u8 = &.{},
     qdata_src_bytes: []const u8,
 
     pub fn rowRanges(self: *const ResolvedMatrixPlan) []const QuantBlobShard.RowRange {
@@ -374,7 +382,9 @@ pub const ResolvedMatrixPlan = struct {
     }
 
     pub fn outSignsLen(self: *const ResolvedMatrixPlan) usize {
-        return if (self.rot_out > 1) ((@as(usize, self.r_out) + 31) / 32) * 4 else 0;
+        const words: usize = ((@as(usize, self.r_out) + 31) / 32) * 4;
+        if ((self.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0) return words * 2;
+        return if (self.rot_out > 1) words else 0;
     }
 
     pub fn toPagerLayout(
@@ -520,6 +530,7 @@ pub const ResolvedMatrixPlan = struct {
         var flags: u32 = opts.flag_base;
         if (input_major and code_id != opts.plain8_code_id) flags |= abi.HIX2_FITQ_FLAG_INPUT_MAJOR;
         if (rot_out > 1) flags |= abi.HIX2_FITQ_FLAG_OUT_ROT;
+        if (meta.has_out_mask or meta.out_mask_bytes.len > 0) flags |= abi.HIX2_FITQ_FLAG_OUT_MASK;
 
         return .{
             .n_full = n_full,
@@ -543,6 +554,7 @@ pub const ResolvedMatrixPlan = struct {
             .sign_in_name = sign_in_name,
             .s_row_bytes = meta.s_row_bytes,
             .out_signs_bytes = if (needs_reencode) &.{} else meta.out_signs_bytes,
+            .out_mask_bytes = meta.out_mask_bytes,
             .qdata_src_bytes = meta.streams_or_u8,
         };
     }
@@ -602,12 +614,40 @@ pub const ResolvedMatrixPlan = struct {
     }
 
     pub fn copyOutSignsBytes(self: *const ResolvedMatrixPlan, allocator: std.mem.Allocator, out_signs_dst: []u8) !void {
-        if (self.rot_out <= 1 or out_signs_dst.len == 0) return;
-        const sliced = try sliceSignBitsBytes(allocator, self.out_signs_bytes, self.rowRanges());
-        defer allocator.free(sliced);
-        const bytes = std.mem.sliceAsBytes(sliced);
-        if (bytes.len != out_signs_dst.len) return error.InvalidFitqSigns;
-        @memcpy(out_signs_dst, bytes);
+        const has_mask = (self.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0;
+        if ((self.rot_out <= 1 and !has_mask) or out_signs_dst.len == 0) return;
+        const word_bytes: usize = ((@as(usize, self.r_out) + 31) / 32) * 4;
+        const expected_len: usize = if (has_mask) word_bytes * 2 else word_bytes;
+        if (out_signs_dst.len != expected_len) return error.InvalidFitqSigns;
+        if (self.rot_out > 1) {
+            const sliced = try sliceSignBitsBytes(allocator, self.out_signs_bytes, self.rowRanges());
+            defer allocator.free(sliced);
+            const bytes = std.mem.sliceAsBytes(sliced);
+            if (bytes.len != word_bytes) return error.InvalidFitqSigns;
+            @memcpy(out_signs_dst[0..word_bytes], bytes);
+        } else {
+            @memset(out_signs_dst[0..word_bytes], 0xFF);
+        }
+        if (has_mask) {
+            if (self.out_mask_bytes.len != self.n_full) return error.InvalidFitqSigns;
+            const mask_dst = out_signs_dst[word_bytes..expected_len];
+            @memset(mask_dst, 0);
+            var out_row: usize = 0;
+            for (self.rowRanges()) |rr| {
+                const start: usize = rr.row_start;
+                const count: usize = rr.row_count;
+                if (start + count > self.out_mask_bytes.len) return error.InvalidFitqSigns;
+                for (0..count) |i| {
+                    const b = self.out_mask_bytes[start + i];
+                    if (b > 1) return error.InvalidFitqSigns;
+                    if (b != 0) {
+                        mask_dst[out_row >> 3] |= @as(u8, 1) << @intCast(out_row & 7);
+                    }
+                    out_row += 1;
+                }
+            }
+            if (out_row != self.r_out) return error.InvalidFitqSigns;
+        }
     }
 
     pub fn copyQdataBytes(self: *const ResolvedMatrixPlan, qdata_dst: []u8) !void {
@@ -899,12 +939,24 @@ pub const Fitq2Source = struct {
     }
 
     pub fn hasRecord(self: *const Fitq2Source, name: []const u8) bool {
-        return self.head.index().find(name) != null;
+        if (self.head.index().find(name) != null) return true;
+        var pm_buf: [512]u8 = undefined;
+        if (name.len + ".pre_mask".len <= pm_buf.len) {
+            const pm = std.fmt.bufPrint(&pm_buf, "{s}.pre_mask", .{name}) catch return false;
+            return self.head.index().find(pm) != null;
+        }
+        return false;
     }
 
     pub fn lookupMeta(self: *const Fitq2Source, name: []const u8) !RecordMeta {
-        const rec = try self.head.index().lookup(name, null);
-        return self.metaFromRecord(rec);
+        const idx = self.head.index();
+        if (idx.find(name)) |rec| return self.metaFromRecord(rec);
+        var pm_buf: [512]u8 = undefined;
+        if (name.len + ".pre_mask".len <= pm_buf.len) {
+            const pm = try std.fmt.bufPrint(&pm_buf, "{s}.pre_mask", .{name});
+            if (idx.find(pm)) |rec| return self.metaFromRecord(rec);
+        }
+        return error.MissingRecord;
     }
 
     pub fn decodeToF32Alloc(self: *const Fitq2Source, allocator: std.mem.Allocator, name: []const u8) ![]f32 {
@@ -1062,6 +1114,20 @@ pub const Fitq2Source = struct {
             .is_expert_role = std.mem.eql(u8, rec.role, "experts"),
             .payload_bytes = headerRecordBytes(rec),
         };
+        if (std.mem.endsWith(u8, rec.name, ".pre_mask")) {
+            m.has_out_mask = true;
+            if (self.c_opt != null) {
+                var mbuf: [512]u8 = undefined;
+                const stem = rec.name[0 .. rec.name.len - ".pre_mask".len];
+                if (stem.len + ".output_mask".len <= mbuf.len) {
+                    if (std.fmt.bufPrint(&mbuf, "{s}.output_mask", .{stem})) |mname| {
+                        if (self.head.index().find(mname)) |mrec| {
+                            m.out_mask_bytes = mrec.parts.data;
+                        }
+                    } else |_| {}
+                }
+            }
+        }
         switch (rec.kind) {
             .@"packed" => {
                 m.code_id = fitq2.abiCodeFor(rec.code2);
@@ -1368,7 +1434,7 @@ pub fn uploadMatrixPlan(
     if (upload_ns) |un| un.* += @intCast(@max(@as(i128, 0), util.nowNs() - t0_e));
 
     const sign_in_va = try sign_cache.uploadSignIn(SourceT, allocator, device, arena, src, plan.sign_in_name, plan.k_lo, plan.k_out, plan.rot_in, upload_ns);
-    const out_signs_va: u64 = if (plan.rot_out > 1) blk_os: {
+    const out_signs_va: u64 = if (plan.rot_out > 1 or (plan.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0) blk_os: {
         const os_buf = try allocator.alloc(u8, plan.outSignsLen());
         defer allocator.free(os_buf);
         try plan.copyOutSignsBytes(allocator, os_buf);
@@ -1969,4 +2035,105 @@ test "Fitq2Kernels.selectQuantA8Blk128 and selectUnrotQuantA8Blk128" {
     try std.testing.expect(fk.selectUnrotQuantA8Blk128(8, 5120, 96, 128) == null);
     try std.testing.expect(fk.selectUnrotQuantA8Blk128(8, 5120, 256, 128) == null);
     try std.testing.expect(fk.selectUnrotQuantA8Blk128(8, 5120, 128, 256) == null);
+}
+
+test "ResolvedMatrixPlan packs output_mask after out_signs with TP row sharding" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    // 128 rows total: out_signs = 4 u32 words (16 bytes), alternating 0x55/0xAA.
+    const os_bytes = [_]u8{
+        0x55, 0xAA, 0x55, 0xAA,
+        0x33, 0xCC, 0x33, 0xCC,
+        0x0F, 0xF0, 0x0F, 0xF0,
+        0x00, 0xFF, 0x00, 0xFF,
+    };
+    var mask: [128]u8 = @splat(1);
+    mask[0] = 0;
+    mask[31] = 0;
+    mask[32] = 0;
+    mask[64] = 0;
+    mask[95] = 0;
+    mask[127] = 0;
+
+    // 1) rot_out=128, TP=1 full
+    const meta_rot: RecordMeta = .{
+        .name = "L0.w1.pre_mask",
+        .kind = .plain8,
+        .role = "linear",
+        .code_id = abi.HIX2_FITQ_CODE_V2_PLAIN8,
+        .rank = 2,
+        .shape = .{ 128, 128, 0, 0, 0, 0, 0, 0 },
+        .rot_in = 1,
+        .rot_out = 128,
+        .out_signs_bytes = &os_bytes,
+        .out_mask_bytes = &mask,
+        .has_out_mask = true,
+    };
+    const p_full = try ResolvedMatrixPlan.resolve(meta_rot, .full, v2_codec_opts);
+    try t.expect((p_full.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0);
+    try t.expectEqual(@as(usize, 32), p_full.outSignsLen());
+    const buf_full = try alloc.alloc(u8, p_full.outSignsLen());
+    defer alloc.free(buf_full);
+    try p_full.copyOutSignsBytes(alloc, buf_full);
+    try t.expectEqualSlices(u8, &os_bytes, buf_full[0..16]);
+    const mw = std.mem.bytesAsSlice(u32, buf_full[16..32]);
+    try t.expectEqual(@as(u32, 0x7FFFFFFE), mw[0]); // bits 0 and 31 cleared
+    try t.expectEqual(@as(u32, 0xFFFFFFFE), mw[1]); // bit 0 (row 32) cleared
+    try t.expectEqual(@as(u32, 0x7FFFFFFE), mw[2]); // bits 0 (64) and 31 (95) cleared
+    try t.expectEqual(@as(u32, 0x7FFFFFFF), mw[3]); // bit 31 (127) cleared
+
+    // 2) TP=4 row_shard rank=2 (rows 64..96): row_count=32 < rot_out=128 triggers reencode (rot_out -> 1, out_signs=0xFF)
+    // while still preserving the exact row-sharded output_mask!
+    const p_s2 = try ResolvedMatrixPlan.resolve(meta_rot, .{ .row_shard = .{ .row_lo = 64, .row_count = 32 } }, v2_codec_opts);
+    try t.expectEqual(@as(usize, 8), p_s2.outSignsLen());
+    var buf_s2: [8]u8 = undefined;
+    try p_s2.copyOutSignsBytes(alloc, &buf_s2);
+    try t.expectEqualSlices(u8, &[_]u8{ 0xFF, 0xFF, 0xFF, 0xFF }, buf_s2[0..4]);
+    try t.expectEqual(@as(u32, 0x7FFFFFFE), std.mem.readInt(u32, buf_s2[4..8], .little));
+
+    // 2b) Realistic TP=4 row_shard where row_count=128 >= rot_out=128 preserves both out_signs and output_mask!
+    var os512: [64]u8 = undefined;
+    for (0..64) |i| os512[i] = @truncate(0xA5 ^ (i * 17));
+    var mask512: [512]u8 = @splat(1);
+    mask512[256 + 0] = 0;
+    mask512[256 + 31] = 0;
+    mask512[256 + 127] = 0;
+    const meta512: RecordMeta = .{
+        .name = "L0.w1_512.pre_mask",
+        .kind = .plain8,
+        .role = "linear",
+        .code_id = abi.HIX2_FITQ_CODE_V2_PLAIN8,
+        .rank = 2,
+        .shape = .{ 512, 128, 0, 0, 0, 0, 0, 0 },
+        .rot_in = 1,
+        .rot_out = 128,
+        .out_signs_bytes = &os512,
+        .out_mask_bytes = &mask512,
+        .has_out_mask = true,
+    };
+    const p512_s2 = try ResolvedMatrixPlan.resolve(meta512, .{ .row_shard = .{ .row_lo = 256, .row_count = 128 } }, v2_codec_opts);
+    try t.expectEqual(@as(usize, 32), p512_s2.outSignsLen());
+    var buf512: [32]u8 = undefined;
+    try p512_s2.copyOutSignsBytes(alloc, &buf512);
+    try t.expectEqualSlices(u8, os512[32..48], buf512[0..16]);
+    const mw512 = std.mem.bytesAsSlice(u32, buf512[16..32]);
+    try t.expectEqual(@as(u32, 0x7FFFFFFE), mw512[0]);
+    try t.expectEqual(@as(u32, 0xFFFFFFFF), mw512[1]);
+    try t.expectEqual(@as(u32, 0xFFFFFFFF), mw512[2]);
+    try t.expectEqual(@as(u32, 0x7FFFFFFF), mw512[3]);
+
+    // 3) rot_out=1 with output_mask fills out_signs with +1 bits (0xFF)
+    var meta_norot = meta_rot;
+    meta_norot.rot_out = 1;
+    meta_norot.out_signs_bytes = &.{};
+    const p_norot = try ResolvedMatrixPlan.resolve(meta_norot, .{ .row_shard = .{ .row_lo = 96, .row_count = 32 } }, v2_codec_opts);
+    try t.expectEqual(@as(usize, 8), p_norot.outSignsLen());
+    var buf_nr: [8]u8 = undefined;
+    try p_norot.copyOutSignsBytes(alloc, &buf_nr);
+    try t.expectEqualSlices(u8, &[_]u8{ 0xFF, 0xFF, 0xFF, 0xFF }, buf_nr[0..4]);
+    try t.expectEqual(@as(u32, 0x7FFFFFFF), std.mem.readInt(u32, buf_nr[4..8], .little));
+
+    // 4) Non-{0,1} mask byte fails closed
+    mask[64] = 2;
+    try t.expectError(error.InvalidFitqSigns, p_s2.copyOutSignsBytes(alloc, &buf_s2));
 }

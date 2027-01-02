@@ -1293,10 +1293,14 @@ fn findM5ExpertRecName(
     if (idx.find(c1)) |rec| return rec.name;
     const c2 = c1[0 .. c1.len - ".weight".len];
     if (idx.find(c2)) |rec| return rec.name;
+    const c2pm = try std.fmt.bufPrint(buf2, "{s}.pre_mask", .{c2});
+    if (idx.find(c2pm)) |rec| return rec.name;
     const c3 = try std.fmt.bufPrint(buf2, "{s}.experts.{d}.{s}.weight", .{ lp_blk, e, which });
     if (idx.find(c3)) |rec| return rec.name;
     const c4 = c3[0 .. c3.len - ".weight".len];
     if (idx.find(c4)) |rec| return rec.name;
+    const c4pm = try std.fmt.bufPrint(buf, "{s}.pre_mask", .{c4});
+    if (idx.find(c4pm)) |rec| return rec.name;
     return error.MissingFitqTensor;
 }
 
@@ -1558,7 +1562,7 @@ fn loadFitq2Linear(
         return .{ .fitq2 = .{
             .desc = d,
             .desc_va = desc_va,
-            .has_out_rot = d.rot_out > 1,
+            .has_out_rot = d.rot_out > 1 or (d.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0,
         } };
     }
     if (k_sharded) {
@@ -1690,7 +1694,7 @@ fn loadFitq2Experts(
             if (w1_meta.rank != 2 or w1_meta.shape[0] != e_hid or w1_meta.shape[1] != latent_dim) return error.InvalidFitqShape;
             const w1_plan = try fitq_loader_common.ResolvedMatrixPlan.resolve(w1_meta, w1_shard, fitq_loader_common.v2_codec_opts);
             const sign_in_va = try w1_sign_guard.resolveUpload(allocator, device, arena, src, sign_cache, &w1_plan);
-            if (w1_plan.rot_out > 1) w1_has_out_rot = true;
+            if (w1_plan.rot_out > 1 or (w1_plan.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0) w1_has_out_rot = true;
             d1_arr[e] = .{
                 .qdata_va = 0,
                 .eff_scale_va = 0,
@@ -1837,7 +1841,7 @@ fn loadFitq2Experts(
         _ = try w1_sign_guard.checkOrRecord(src, &w1_plan);
         d1_arr[e] = try fitq_loader_common.buildSingleMatrixDesc(fitq_loader_common.Fitq2Source, allocator, device, arena, src, sign_cache, fitq_loader_common.v2_codec_opts, w1_meta, w1_shard, null);
         w1_code_mask |= @as(u32, 1) << @intCast(d1_arr[e].code);
-        if (d1_arr[e].rot_out > 1) w1_has_out_rot = true;
+        if (d1_arr[e].rot_out > 1 or (d1_arr[e].flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0) w1_has_out_rot = true;
 
         const w2_name = try findM5ExpertRecName(idx, &b1, &b2, nm, bm, e, "w2");
         const w2_meta = try src.lookupMeta(w2_name);
@@ -1846,7 +1850,7 @@ fn loadFitq2Experts(
         _ = try w2_sign_guard.checkOrRecord(src, &w2_plan);
         d2_arr[e] = try fitq_loader_common.buildSingleMatrixDesc(fitq_loader_common.Fitq2Source, allocator, device, arena, src, sign_cache, fitq_loader_common.v2_codec_opts, w2_meta, w2_shard, null);
         w2_code_mask |= @as(u32, 1) << @intCast(d2_arr[e].code);
-        if (d2_arr[e].rot_out > 1) w2_has_out_rot = true;
+        if (d2_arr[e].rot_out > 1 or (d2_arr[e].flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0) w2_has_out_rot = true;
     }
 
     const w1_descs_va = try uploadSlice(device, arena, std.mem.sliceAsBytes(d1_arr), 64);

@@ -2115,6 +2115,7 @@ pub const Runner = struct {
         } else {
             const is_bm16 = (m_tokens <= 16);
             const is_bm64 = (m_tokens > 32);
+            const has_out_mask = (fd.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0;
             const m5_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
             var did_twopass = false;
             if (rk.k.fitq2.has_metal_nax_twopass and m_tokens >= fitq2_twopass.METAL_NAX_MIN_M) {
@@ -2128,7 +2129,7 @@ pub const Runner = struct {
                         .out_stride = fd.r_total,
                         .code = fd.code,
                         .rot_out = fd.rot_out,
-                        .apply_unrot = fd.rot_out > 1,
+                        .apply_unrot = fd.rot_out > 1 and !has_out_mask,
                         .unit_bits = fd.pad[0],
                         .eff_scale_va = fd.eff_scale_va,
                         .out_signs_va = fd.out_signs_va,
@@ -2189,7 +2190,7 @@ pub const Runner = struct {
                         .out_stride = fd.r_total,
                         .code = fd.code,
                         .rot_out = fd.rot_out,
-                        .apply_unrot = fd.rot_out > 1,
+                        .apply_unrot = fd.rot_out > 1 and !has_out_mask,
                         .unit_bits = fd.pad[0],
                         .eff_scale_va = fd.eff_scale_va,
                         .out_signs_va = fd.out_signs_va,
@@ -2271,7 +2272,7 @@ pub const Runner = struct {
             if (!did_twopass) {
             const bn_fk = if (is_bm64) rk.k.fitq2.forCodeBm64Bn128(fd.code) else fk;
             const max_partial_elems: usize = rk.scratch.gemm_partial.size / @sizeOf(f32);
-            const plan = planFitq2DenseDispatchForArch(m_tokens, fd.r_total, fd.k_cols, fd.rot_out, bn_fk.has_bm64_bn128, rk.cu_count, max_partial_elems, is_rdna1);
+            const plan = planFitq2DenseDispatchForArch(m_tokens, fd.r_total, fd.k_cols, if (has_out_mask) 0 else fd.rot_out, bn_fk.has_bm64_bn128, rk.cu_count, max_partial_elems, is_rdna1);
             const sk = plan.split_k;
             const gx: u32 = (m_tokens + plan.bm - 1) / plan.bm;
             const gy: u32 = if (is_bm16 or plan.use_bn128) (fd.r_total + 127) / 128 else g_r;
@@ -2337,7 +2338,7 @@ pub const Runner = struct {
             }
             }
         }
-        if (fd.rot_out > 1 and !fused_unrot) {
+        if ((fd.rot_out > 1 or (fd.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0) and !fused_unrot) {
             const ua = abi.Hix2FitqUnrotOutArgs{
                 .y_va = out_va,
                 .out_signs_va = fd.out_signs_va,

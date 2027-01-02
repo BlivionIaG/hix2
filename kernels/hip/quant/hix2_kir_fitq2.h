@@ -1101,17 +1101,28 @@ __device__ __forceinline__ void fitq_unrot_out_impl(const Hix2FitqUnrotOutArgs& 
     if (row >= args.n_rows) return;
 
     uint32_t rot_out = args.rot_out;
+    uint32_t desc_flags = 0u;
     G_CPTR(uint32_t) osig = (args.out_signs_va != 0ull) ? reinterpret_cast<G_CPTR(uint32_t)>(args.out_signs_va) : nullptr;
-    if (args.descs_va != 0ull && args.eids_va != 0ull) {
-        const int32_t eid = fitq_resolve_local_eid(
-            reinterpret_cast<G_CPTR(int32_t)>(args.eids_va)[row],
-            args.expert_mod);
-        if (eid < 0) return;
-        G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(args.descs_va) + eid;
-        rot_out = desc->rot_out;
-        osig = (desc->out_signs_va != 0ull) ? reinterpret_cast<G_CPTR(uint32_t)>(desc->out_signs_va) : nullptr;
+    if (args.descs_va != 0ull) {
+        if (args.eids_va != 0ull) {
+            const int32_t eid = fitq_resolve_local_eid(
+                reinterpret_cast<G_CPTR(int32_t)>(args.eids_va)[row],
+                args.expert_mod);
+            if (eid < 0) return;
+            G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(args.descs_va) + eid;
+            rot_out = desc->rot_out;
+            desc_flags = desc->flags;
+            osig = (desc->out_signs_va != 0ull) ? reinterpret_cast<G_CPTR(uint32_t)>(desc->out_signs_va) : nullptr;
+        } else {
+            G_CPTR(Hix2FitqDesc) desc = reinterpret_cast<G_CPTR(Hix2FitqDesc)>(args.descs_va);
+            desc_flags = desc->flags;
+            if (osig == nullptr && desc->out_signs_va != 0ull) {
+                osig = reinterpret_cast<G_CPTR(uint32_t)>(desc->out_signs_va);
+            }
+        }
     }
-    if (rot_out <= 1u) return;
+    const bool has_out_mask = (desc_flags & HIX2_FITQ_FLAG_OUT_MASK) != 0u && osig != nullptr;
+    if (rot_out <= 1u && !has_out_mask) return;
 
     const uint32_t b128 = static_cast<uint32_t>(blockIdx.x) * 4u + wave;
     const uint32_t col = b128 * 128u + lane * 4u;
@@ -1120,8 +1131,29 @@ __device__ __forceinline__ void fitq_unrot_out_impl(const Hix2FitqUnrotOutArgs& 
     const uint32_t stride = (args.out_stride != 0u) ? args.out_stride : args.n_cols;
     const uint64_t row_off = static_cast<uint64_t>(row) * stride;
     const bool valid = (col + 3u < args.n_cols);
+    const uint32_t mask_word_off = (args.n_cols + 31u) >> 5;
+    if (rot_out <= 1u) {
+        if (valid) {
+            float a[4];
+            if (args.is_f32 != 0u) {
+                const float4 iv = *reinterpret_cast<G_CPTR(float4)>(reinterpret_cast<G_CPTR(float)>(args.y_va) + row_off + col);
+                a[0] = iv.x; a[1] = iv.y; a[2] = iv.z; a[3] = iv.w;
+            } else {
+                const uint2 iv = kir_load_h4_bits(reinterpret_cast<G_CPTR(uint16_t)>(args.y_va) + row_off + col);
+                hix2_unpack_h2_word(iv.x, a[0], a[1]);
+                hix2_unpack_h2_word(iv.y, a[2], a[3]);
+            }
+            const uint32_t mw = osig[mask_word_off + (col >> 5)];
+            #pragma unroll
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                if (((mw >> ((col + i) & 31u)) & 1u) == 0u) a[i] = 0.0f;
+            }
+            kir_store_unrot4(args.y_va, row_off + col, args.is_f32, a);
+        }
+        return;
+    }
     kir_unrot_out_128_tile<false, KirSignMode::SignWordPtr>(
-        args.y_va, args.y_va, nullptr, row_off + col, col, 0u, 0u, args.is_f32, lane, rot_out, osig, valid);
+        args.y_va, args.y_va, nullptr, row_off + col, col, 0u, 0u, args.is_f32, lane, rot_out, osig, valid, has_out_mask, mask_word_off);
 }
 
 __device__ __forceinline__ void fitq_moe_unrot_reduce_impl(const Hix2FitqMoeUnrotReduceArgs& args) {

@@ -108,7 +108,9 @@ __device__ __forceinline__ void kir_unrot_out_128_tile(
     uint32_t lane,
     uint32_t rot_out = 128u,
     G_CPTR(uint32_t) sign_words = nullptr,
-    bool valid = true) {
+    bool valid = true,
+    bool apply_out_mask = false,
+    uint32_t mask_word_off = 0u) {
     float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if constexpr (SignMode == KirSignMode::RademacherSeed) {
         if (is_f32 != 0u) {
@@ -161,6 +163,13 @@ __device__ __forceinline__ void kir_unrot_out_128_tile(
                 #pragma unroll
                 for (uint32_t i = 0u; i < 4u; ++i) {
                     a[i] = hix2_apply_sign_word(a[i], sw, row_off + tile_col + i);
+                }
+                if (apply_out_mask) {
+                    const uint32_t mw = sign_words[mask_word_off + ((row_off + tile_col) >> 5)];
+                    #pragma unroll
+                    for (uint32_t i = 0u; i < 4u; ++i) {
+                        if (((mw >> ((row_off + tile_col + i) & 31u)) & 1u) == 0u) a[i] = 0.0f;
+                    }
                 }
             }
             if constexpr (HasRowScale) {
