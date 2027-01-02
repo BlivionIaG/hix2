@@ -2106,6 +2106,84 @@ void hix2_p2p_ti8_unp_f16(Hix2P2pTi8PhaseArgs args) {
     }
 }
 
+// Lossless 3-kernel device_cached FP32 TP=4 all-reduce reusing Hix2P2pTi8PhaseArgs
+// (`sg` = float4 elements per rank shard, `chunk_elems == sg * 16`, `sc_off_b` unused).
+extern "C" __global__ __launch_bounds__(256)
+void hix2_p2p_f32_rs(Hix2P2pTi8PhaseArgs args) {
+    const uint32_t gid = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    const uint32_t stride = static_cast<uint32_t>(gridDim.x) * 256u;
+    const uint32_t sg = args.sg;
+    const uint32_t rot = static_cast<uint32_t>(blockIdx.x) % 3u;
+    G_CPTR(uint4) in_p = reinterpret_cast<G_CPTR(uint4)>(args.in_va);
+    for (uint32_t si = 0u; si < 3u; ++si) {
+        const uint32_t s = (si + rot >= 3u) ? (si + rot - 3u) : (si + rot);
+        const uint32_t owner = args.rank ^ (s + 1u);
+        G_CPTR(uint4) src = in_p + static_cast<uint64_t>(owner) * sg;
+        G_PTR(v4u32) dst = reinterpret_cast<G_PTR(v4u32)>(args.buf_va[s]);
+        for (uint32_t i = gid; i < sg; i += stride) {
+            const uint4 v = src[i];
+            __builtin_nontemporal_store(v4u32{v.x, v.y, v.z, v.w}, dst + i);
+        }
+    }
+    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_p2p_f32_ag(Hix2P2pTi8PhaseArgs args) {
+    const uint32_t gid = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    const uint32_t stride = static_cast<uint32_t>(gridDim.x) * 256u;
+    const uint32_t sg = args.sg;
+    const uint32_t rank = args.rank;
+    const uint32_t rot = static_cast<uint32_t>(blockIdx.x) % 3u;
+    G_CPTR(float4) my_in = reinterpret_cast<G_CPTR(float4)>(args.in_va) + static_cast<uint64_t>(rank) * sg;
+    G_PTR(float4) my_out = reinterpret_cast<G_PTR(float4)>(args.out_va) + static_cast<uint64_t>(rank) * sg;
+    G_CPTR(float4) b0 = reinterpret_cast<G_CPTR(float4)>(args.buf_va[0]);
+    G_CPTR(float4) b1 = reinterpret_cast<G_CPTR(float4)>(args.buf_va[1]);
+    G_CPTR(float4) b2 = reinterpret_cast<G_CPTR(float4)>(args.buf_va[2]);
+    // Order pointers by global rank 0,1,2,3 (buf_va[s] holds peer rank^(s+1)) so every rank
+    // accumulates in identical ascending order with zero per-element branching.
+    G_CPTR(float4) s0 = (rank == 0u) ? my_in : ((rank == 1u) ? b0 : ((rank == 2u) ? b1 : b2));
+    G_CPTR(float4) s1 = (rank == 1u) ? my_in : ((rank == 0u) ? b0 : ((rank == 3u) ? b1 : b2));
+    G_CPTR(float4) s2 = (rank == 2u) ? my_in : ((rank == 3u) ? b0 : ((rank == 0u) ? b1 : b2));
+    G_CPTR(float4) s3 = (rank == 3u) ? my_in : ((rank == 2u) ? b0 : ((rank == 1u) ? b1 : b2));
+    for (uint32_t i = gid; i < sg; i += stride) {
+        const float4 r0 = s0[i];
+        const float4 r1 = s1[i];
+        const float4 r2 = s2[i];
+        const float4 r3 = s3[i];
+        const float4 sum = {
+            ((r0.x + r1.x) + r2.x) + r3.x,
+            ((r0.y + r1.y) + r2.y) + r3.y,
+            ((r0.z + r1.z) + r2.z) + r3.z,
+            ((r0.w + r1.w) + r2.w) + r3.w,
+        };
+        my_out[i] = sum;
+        const v4u32 sv = {__float_as_uint(sum.x), __float_as_uint(sum.y), __float_as_uint(sum.z), __float_as_uint(sum.w)};
+        #pragma unroll
+        for (uint32_t si = 0u; si < 3u; ++si) {
+            const uint32_t s = (si + rot >= 3u) ? (si + rot - 3u) : (si + rot);
+            __builtin_nontemporal_store(sv, reinterpret_cast<G_PTR(v4u32)>(args.aux_va[s]) + i);
+        }
+    }
+    asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void hix2_p2p_f32_unp(Hix2P2pTi8PhaseArgs args) {
+    const uint32_t gid = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    const uint32_t stride = static_cast<uint32_t>(gridDim.x) * 256u;
+    const uint32_t sg = args.sg;
+    G_PTR(uint4) out_p = reinterpret_cast<G_PTR(uint4)>(args.out_va);
+    for (uint32_t s = 0u; s < 3u; ++s) {
+        const uint32_t owner = args.rank ^ (s + 1u);
+        G_CPTR(uint4) src = reinterpret_cast<G_CPTR(uint4)>(args.buf_va[s]);
+        G_PTR(uint4) dst = out_p + static_cast<uint64_t>(owner) * sg;
+        for (uint32_t i = gid; i < sg; i += stride) {
+            dst[i] = src[i];
+        }
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void hix2_p2p_allreduce_ti8_f16(Hix2P2pAllReduceArgs args);
 

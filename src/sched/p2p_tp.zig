@@ -330,6 +330,9 @@ pub const TpGroup = struct {
     ar_ti8_rs: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     ar_ti8_ag: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     ar_ti8_unp: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
+    ar_f32_rs: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
+    ar_f32_ag: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
+    ar_f32_unp: [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc = @splat(null),
     ar_f32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_pipe_f16: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
     ar_pipe_f32: [abi.HIX2_TP_MAX_WORLD]hal.KernelDesc,
@@ -375,7 +378,9 @@ pub const TpGroup = struct {
     handoff_seq: usize = 0,
     p2p_stage_kind: hal.MemKind = .device_cached,
     max_ar_blocks: u32 = 0,
+    three_k_blocks: u32 = 0,
     ti8_3k_ok: bool = false,
+    f32_3k_ok: bool = false,
     ti8_3k_stage_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined,
     ti8_3k_sig_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined,
     ti8_3k_p1_sigs: [abi.HIX2_TP_MAX_WORLD][TI8_3K_RING_LEN]hal.Signal = undefined,
@@ -499,12 +504,19 @@ pub const TpGroup = struct {
         var pcie_buses: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
         var pcie_switch_ids: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
         var max_ar_blocks: u32 = 0;
+        var three_k_blocks: u32 = 0;
         var all_use_ti8_3k = true;
         for (gpu_list, 0..) |gi, r| {
             self.gpu_indices[r] = gi;
             const info = device.gpuInfo(@intCast(r));
             const dev_max = pickMaxArBlocks(info);
             max_ar_blocks = if (r == 0) dev_max else @min(max_ar_blocks, dev_max);
+            const cu_cnt: u32 = if (info.simd_count > 0)
+                @max(@as(u32, 1), info.simd_count / @max(@as(u32, 1), info.simd_per_cu))
+            else
+                ABI_CTA_FLAG_MAX_BLOCKS;
+            const dev_3k = @min(cu_cnt, ABI_CTA_FLAG_MAX_BLOCKS);
+            three_k_blocks = if (r == 0) dev_3k else @min(three_k_blocks, dev_3k);
             all_use_ti8_3k = all_use_ti8_3k and shouldUseTi8ThreeKernel(info.gfx_target, p2p_cached_mode);
             pcie_buses[r] = (info.location_id >> 8) & 0xFF;
             if (info.drm_render_minor > 0) {
@@ -516,6 +528,7 @@ pub const TpGroup = struct {
         }
         if (max_ar_blocks == 0) max_ar_blocks = pickBlocks(std.math.maxInt(usize), w);
         self.max_ar_blocks = max_ar_blocks;
+        self.three_k_blocks = if (three_k_blocks > 0) three_k_blocks else max_ar_blocks;
         self.hier_group_size = deriveHierGroupSizeFromTopo(w, pcie_switch_ids[0..w], pcie_buses[0..w], self.numa_nodes[0..w]);
 
         self.has_asymmetric_shards = policy.resolveShardWeights(
@@ -557,6 +570,9 @@ pub const TpGroup = struct {
                 self.ar_ti8_rs[r] = device.getKernel(mod, "hix2_p2p_ti8_rs_f16") catch null;
                 self.ar_ti8_ag[r] = device.getKernel(mod, "hix2_p2p_ti8_ag_f16") catch null;
                 self.ar_ti8_unp[r] = device.getKernel(mod, "hix2_p2p_ti8_unp_f16") catch null;
+                self.ar_f32_rs[r] = device.getKernel(mod, "hix2_p2p_f32_rs") catch null;
+                self.ar_f32_ag[r] = device.getKernel(mod, "hix2_p2p_f32_ag") catch null;
+                self.ar_f32_unp[r] = device.getKernel(mod, "hix2_p2p_f32_unp") catch null;
             }
             self.ar_f32[r] = try device.getKernel(mod, "hix2_p2p_allreduce_f32");
             self.ar_pipe_f16[r] = try device.getKernel(mod, "hix2_p2p_allreduce_pipe_f16");
@@ -631,6 +647,14 @@ pub const TpGroup = struct {
                     }
                     if (sigs_ok) {
                         self.ti8_3k_ok = true;
+                        var f32_ready = true;
+                        for (0..w) |r| {
+                            if (self.ar_f32_rs[r] == null or self.ar_f32_ag[r] == null or self.ar_f32_unp[r] == null) {
+                                f32_ready = false;
+                                break;
+                            }
+                        }
+                        self.f32_3k_ok = f32_ready;
                     } else {
                         for (0..w) |r| {
                             device.freeMem(self.ti8_3k_sig_bufs[r]);
@@ -1206,6 +1230,148 @@ pub const TpGroup = struct {
     }
 
     /// Submits FP16/FP32/BF16 P2P/host-mailbox all-reduce on all `W` queues BEFORE waiting on any rank!
+    fn submitThreeKernelTp4(
+        self: *TpGroup,
+        in_vas: []const u64,
+        out_vas: []const u64,
+        byte_off: usize,
+        sg: u32,
+        sc_off_b: u64,
+        nb3k: u32,
+        k_rs: *const [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc,
+        k_ag: *const [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc,
+        k_unp: *const [abi.HIX2_TP_MAX_WORLD]?hal.KernelDesc,
+        ext_queues: ?[]const hal.QueueHandle,
+        ext_sigs: ?[]hal.Signal,
+        sync_host: bool,
+    ) !void {
+        const rs_slot = self.ti8_3k_seq % TI8_3K_RING_LEN;
+        self.ti8_3k_seq +%= 1;
+        const slot_stride: u64 = 4 * TI8_3K_SLOT_BYTES;
+        const bank_off1: u64 = @as(u64, rs_slot) * 2 * slot_stride;
+        const bank_off2: u64 = bank_off1 + slot_stride;
+        for (0..4) |r| {
+            const q = if (ext_queues) |qs| qs[r] else self.queues[r];
+            if (self.ti8_3k_armed[r][rs_slot]) {
+                if (!self.device.pollSignal(&self.ti8_3k_p3_sigs[r][rs_slot])) {
+                    try self.device.waitSignal(q, &self.ti8_3k_p3_sigs[r][rs_slot], 65_000_000_000);
+                }
+                self.ti8_3k_armed[r][rs_slot] = false;
+            }
+        }
+        // Phase 1: Reduce-scatter push into peer cached staging bank 1.
+        for (0..4) |r| {
+            const q = if (ext_queues) |qs| qs[r] else self.queues[r];
+            const args1 = abi.Hix2P2pTi8PhaseArgs{
+                .in_va = in_vas[r] + byte_off,
+                .out_va = out_vas[r] + byte_off,
+                .buf_va = .{
+                    self.ti8_3k_stage_bufs[r ^ 1].va + bank_off1 + @as(u64, r) * TI8_3K_SLOT_BYTES,
+                    self.ti8_3k_stage_bufs[r ^ 2].va + bank_off1 + @as(u64, r) * TI8_3K_SLOT_BYTES,
+                    self.ti8_3k_stage_bufs[r ^ 3].va + bank_off1 + @as(u64, r) * TI8_3K_SLOT_BYTES,
+                },
+                .aux_va = .{ 0, 0, 0 },
+                .rank = @intCast(r),
+                .sg = sg,
+                .sc_off_b = sc_off_b,
+            };
+            try self.device.submitKernelEx(q, k_rs[r].?, .{ nb3k, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args1), &self.ti8_3k_p1_sigs[r][rs_slot], .{
+                .barrier = true,
+                .acquire = .agent,
+                .release = .system,
+                .flush_doorbell = true,
+            });
+        }
+        // Phase 2: Hardware .system barrier (invalidates GL2) -> reduce, write my_out, push bank 2.
+        for (0..4) |r| {
+            const q = if (ext_queues) |qs| qs[r] else self.queues[r];
+            const deps1 = [_]hal.Signal{
+                self.ti8_3k_p1_sigs[r ^ 1][rs_slot],
+                self.ti8_3k_p1_sigs[r ^ 2][rs_slot],
+                self.ti8_3k_p1_sigs[r ^ 3][rs_slot],
+            };
+            try self.device.submitBarrierEx(q, &deps1, null, .{
+                .barrier = true,
+                .acquire = .none,
+                .release = .none,
+                .flush_doorbell = false,
+            });
+            const args2 = abi.Hix2P2pTi8PhaseArgs{
+                .in_va = in_vas[r] + byte_off,
+                .out_va = out_vas[r] + byte_off,
+                .buf_va = .{
+                    self.ti8_3k_stage_bufs[r].va + bank_off1 + @as(u64, r ^ 1) * TI8_3K_SLOT_BYTES,
+                    self.ti8_3k_stage_bufs[r].va + bank_off1 + @as(u64, r ^ 2) * TI8_3K_SLOT_BYTES,
+                    self.ti8_3k_stage_bufs[r].va + bank_off1 + @as(u64, r ^ 3) * TI8_3K_SLOT_BYTES,
+                },
+                .aux_va = .{
+                    self.ti8_3k_stage_bufs[r ^ 1].va + bank_off2 + @as(u64, r) * TI8_3K_SLOT_BYTES,
+                    self.ti8_3k_stage_bufs[r ^ 2].va + bank_off2 + @as(u64, r) * TI8_3K_SLOT_BYTES,
+                    self.ti8_3k_stage_bufs[r ^ 3].va + bank_off2 + @as(u64, r) * TI8_3K_SLOT_BYTES,
+                },
+                .rank = @intCast(r),
+                .sg = sg,
+                .sc_off_b = sc_off_b,
+            };
+            try self.device.submitKernelEx(q, k_ag[r].?, .{ nb3k, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args2), &self.ti8_3k_p2_sigs[r][rs_slot], .{
+                .barrier = true,
+                .acquire = .system,
+                .release = .system,
+                .flush_doorbell = true,
+            });
+        }
+        // Phase 3: Hardware .system barrier (invalidates GL2) -> copy/unpack peer shards from bank 2.
+        for (0..4) |r| {
+            const q = if (ext_queues) |qs| qs[r] else self.queues[r];
+            const deps2 = [_]hal.Signal{
+                self.ti8_3k_p2_sigs[r ^ 1][rs_slot],
+                self.ti8_3k_p2_sigs[r ^ 2][rs_slot],
+                self.ti8_3k_p2_sigs[r ^ 3][rs_slot],
+            };
+            try self.device.submitBarrierEx(q, &deps2, null, .{
+                .barrier = true,
+                .acquire = .none,
+                .release = .none,
+                .flush_doorbell = false,
+            });
+            const args3 = abi.Hix2P2pTi8PhaseArgs{
+                .in_va = in_vas[r] + byte_off,
+                .out_va = out_vas[r] + byte_off,
+                .buf_va = .{
+                    self.ti8_3k_stage_bufs[r].va + bank_off2 + @as(u64, r ^ 1) * TI8_3K_SLOT_BYTES,
+                    self.ti8_3k_stage_bufs[r].va + bank_off2 + @as(u64, r ^ 2) * TI8_3K_SLOT_BYTES,
+                    self.ti8_3k_stage_bufs[r].va + bank_off2 + @as(u64, r ^ 3) * TI8_3K_SLOT_BYTES,
+                },
+                .aux_va = .{ 0, 0, 0 },
+                .rank = @intCast(r),
+                .sg = sg,
+                .sc_off_b = sc_off_b,
+            };
+            try self.device.submitKernelEx(q, k_unp[r].?, .{ nb3k, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args3), &self.ti8_3k_p3_sigs[r][rs_slot], .{
+                .barrier = true,
+                .acquire = .system,
+                .release = .system,
+                .flush_doorbell = true,
+            });
+            self.ti8_3k_armed[r][rs_slot] = true;
+            if (ext_sigs) |ss| {
+                try self.device.submitBarrierEx(q, &.{self.ti8_3k_p3_sigs[r][rs_slot]}, &ss[r], .{
+                    .barrier = true,
+                    .acquire = .agent,
+                    .release = .system,
+                    .flush_doorbell = true,
+                });
+                if (sync_host) {
+                    try self.device.waitSignal(q, &ss[r], 65_000_000_000);
+                    self.ti8_3k_armed[r][rs_slot] = false;
+                }
+            } else if (sync_host) {
+                try self.device.waitSignal(q, &self.ti8_3k_p3_sigs[r][rs_slot], 65_000_000_000);
+                self.ti8_3k_armed[r][rs_slot] = false;
+            }
+        }
+    }
+
     fn submitAllReduceTyped(
         self: *TpGroup,
         in_vas: []const u64,
@@ -1225,7 +1391,11 @@ pub const TpGroup = struct {
         errdefer if (!released) self.releaseAllLinks(ext_queues, held_n) catch {};
         var off: usize = 0;
         while (off < n_elems) {
-            const chunk = @min(max_chunk_elems, n_elems - off);
+            const eff_max_elems: usize = if (self.f32_3k_ok and dtype == .f32 and (n_elems - off) * elem_bytes >= TI8_3K_MIN_BYTES)
+                @min(max_chunk_elems, TI8_3K_SLOT_BYTES)
+            else
+                max_chunk_elems;
+            const chunk = @min(eff_max_elems, n_elems - off);
             const nblocks = @min(pickBlocks(chunk * elem_bytes, self.world), self.max_ar_blocks);
             const plan = policy.selectAllReduceStrategy(
                 dtype,
@@ -1261,128 +1431,27 @@ pub const TpGroup = struct {
                     break :blk false;
                 };
                 if (!capturing and need_b <= TI8_3K_SLOT_BYTES) {
-                    const rs_slot = self.ti8_3k_seq % TI8_3K_RING_LEN;
-                    self.ti8_3k_seq +%= 1;
-                    const nb3k: u32 = 72;
-                    const slot_stride: u64 = 4 * TI8_3K_SLOT_BYTES;
-                    const bank_off1: u64 = @as(u64, rs_slot) * 2 * slot_stride;
-                    const bank_off2: u64 = bank_off1 + slot_stride;
+                    try self.submitThreeKernelTp4(in_vas, out_vas, off * elem_bytes, sg, sc_off_b, 72, &self.ar_ti8_rs, &self.ar_ti8_ag, &self.ar_ti8_unp, ext_queues, ext_sigs, sync_host);
+                    off += chunk;
+                    continue;
+                }
+            }
+
+            if (!use_hier and self.f32_3k_ok and dtype == .f32 and
+                chunk * elem_bytes >= TI8_3K_MIN_BYTES and (chunk & 15) == 0 and chunk <= TI8_3K_SLOT_BYTES)
+            {
+                const sg: u32 = @intCast(chunk >> 4);
+                const byte_off = off * elem_bytes;
+                const ok_3k = blk: {
                     for (0..4) |r| {
                         const q = if (ext_queues) |qs| qs[r] else self.queues[r];
-                        if (self.ti8_3k_armed[r][rs_slot]) {
-                            if (!self.device.pollSignal(&self.ti8_3k_p3_sigs[r][rs_slot])) {
-                                try self.device.waitSignal(q, &self.ti8_3k_p3_sigs[r][rs_slot], 65_000_000_000);
-                            }
-                            self.ti8_3k_armed[r][rs_slot] = false;
-                        }
+                        if (self.device.isCapturingQueue(q)) break :blk false;
+                        if ((((in_vas[r] + byte_off) | (out_vas[r] + byte_off)) & 15) != 0) break :blk false;
                     }
-                    // Phase 1: Reduce-scatter push into peer cached staging bank 1.
-                    for (0..4) |r| {
-                        const q = if (ext_queues) |qs| qs[r] else self.queues[r];
-                        const args1 = abi.Hix2P2pTi8PhaseArgs{
-                            .in_va = in_vas[r] + off * elem_bytes,
-                            .out_va = out_vas[r] + off * elem_bytes,
-                            .buf_va = .{
-                                self.ti8_3k_stage_bufs[r ^ 1].va + bank_off1 + @as(u64, r) * TI8_3K_SLOT_BYTES,
-                                self.ti8_3k_stage_bufs[r ^ 2].va + bank_off1 + @as(u64, r) * TI8_3K_SLOT_BYTES,
-                                self.ti8_3k_stage_bufs[r ^ 3].va + bank_off1 + @as(u64, r) * TI8_3K_SLOT_BYTES,
-                            },
-                            .aux_va = .{ 0, 0, 0 },
-                            .rank = @intCast(r),
-                            .sg = sg,
-                            .sc_off_b = sc_off_b,
-                        };
-                        try self.device.submitKernelEx(q, self.ar_ti8_rs[r].?, .{ nb3k, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args1), &self.ti8_3k_p1_sigs[r][rs_slot], .{
-                            .barrier = true,
-                            .acquire = .agent,
-                            .release = .system,
-                            .flush_doorbell = true,
-                        });
-                    }
-                    // Phase 2: Hardware .system barrier (invalidates GL2) -> reduce, write my_out, push bank 2.
-                    for (0..4) |r| {
-                        const q = if (ext_queues) |qs| qs[r] else self.queues[r];
-                        const deps1 = [_]hal.Signal{
-                            self.ti8_3k_p1_sigs[r ^ 1][rs_slot],
-                            self.ti8_3k_p1_sigs[r ^ 2][rs_slot],
-                            self.ti8_3k_p1_sigs[r ^ 3][rs_slot],
-                        };
-                        try self.device.submitBarrierEx(q, &deps1, null, .{
-                            .barrier = true,
-                            .acquire = .none,
-                            .release = .none,
-                            .flush_doorbell = false,
-                        });
-                        const args2 = abi.Hix2P2pTi8PhaseArgs{
-                            .in_va = in_vas[r] + off * elem_bytes,
-                            .out_va = out_vas[r] + off * elem_bytes,
-                            .buf_va = .{
-                                self.ti8_3k_stage_bufs[r].va + bank_off1 + @as(u64, r ^ 1) * TI8_3K_SLOT_BYTES,
-                                self.ti8_3k_stage_bufs[r].va + bank_off1 + @as(u64, r ^ 2) * TI8_3K_SLOT_BYTES,
-                                self.ti8_3k_stage_bufs[r].va + bank_off1 + @as(u64, r ^ 3) * TI8_3K_SLOT_BYTES,
-                            },
-                            .aux_va = .{
-                                self.ti8_3k_stage_bufs[r ^ 1].va + bank_off2 + @as(u64, r) * TI8_3K_SLOT_BYTES,
-                                self.ti8_3k_stage_bufs[r ^ 2].va + bank_off2 + @as(u64, r) * TI8_3K_SLOT_BYTES,
-                                self.ti8_3k_stage_bufs[r ^ 3].va + bank_off2 + @as(u64, r) * TI8_3K_SLOT_BYTES,
-                            },
-                            .rank = @intCast(r),
-                            .sg = sg,
-                            .sc_off_b = sc_off_b,
-                        };
-                        try self.device.submitKernelEx(q, self.ar_ti8_ag[r].?, .{ nb3k, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args2), &self.ti8_3k_p2_sigs[r][rs_slot], .{
-                            .barrier = true,
-                            .acquire = .system,
-                            .release = .system,
-                            .flush_doorbell = true,
-                        });
-                    }
-                    // Phase 3: Hardware .system barrier (invalidates GL2) -> unpack peer shards from bank 2.
-                    for (0..4) |r| {
-                        const q = if (ext_queues) |qs| qs[r] else self.queues[r];
-                        const deps2 = [_]hal.Signal{
-                            self.ti8_3k_p2_sigs[r ^ 1][rs_slot],
-                            self.ti8_3k_p2_sigs[r ^ 2][rs_slot],
-                            self.ti8_3k_p2_sigs[r ^ 3][rs_slot],
-                        };
-                        try self.device.submitBarrierEx(q, &deps2, null, .{
-                            .barrier = true,
-                            .acquire = .none,
-                            .release = .none,
-                            .flush_doorbell = false,
-                        });
-                        const args3 = abi.Hix2P2pTi8PhaseArgs{
-                            .in_va = in_vas[r] + off * elem_bytes,
-                            .out_va = out_vas[r] + off * elem_bytes,
-                            .buf_va = .{
-                                self.ti8_3k_stage_bufs[r].va + bank_off2 + @as(u64, r ^ 1) * TI8_3K_SLOT_BYTES,
-                                self.ti8_3k_stage_bufs[r].va + bank_off2 + @as(u64, r ^ 2) * TI8_3K_SLOT_BYTES,
-                                self.ti8_3k_stage_bufs[r].va + bank_off2 + @as(u64, r ^ 3) * TI8_3K_SLOT_BYTES,
-                            },
-                            .aux_va = .{ 0, 0, 0 },
-                            .rank = @intCast(r),
-                            .sg = sg,
-                            .sc_off_b = sc_off_b,
-                        };
-                        try self.device.submitKernelEx(q, self.ar_ti8_unp[r].?, .{ nb3k, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args3), &self.ti8_3k_p3_sigs[r][rs_slot], .{
-                            .barrier = true,
-                            .acquire = .system,
-                            .release = .system,
-                            .flush_doorbell = true,
-                        });
-                        self.ti8_3k_armed[r][rs_slot] = true;
-                        if (ext_sigs) |ss| {
-                            try self.device.submitBarrierEx(q, &.{self.ti8_3k_p3_sigs[r][rs_slot]}, &ss[r], .{
-                                .barrier = true,
-                                .acquire = .agent,
-                                .release = .system,
-                                .flush_doorbell = true,
-                            });
-                        } else if (sync_host) {
-                            try self.device.waitSignal(q, &self.ti8_3k_p3_sigs[r][rs_slot], 65_000_000_000);
-                            self.ti8_3k_armed[r][rs_slot] = false;
-                        }
-                    }
+                    break :blk true;
+                };
+                if (ok_3k) {
+                    try self.submitThreeKernelTp4(in_vas, out_vas, byte_off, sg, 0, self.three_k_blocks, &self.ar_f32_rs, &self.ar_f32_ag, &self.ar_f32_unp, ext_queues, ext_sigs, sync_host);
                     off += chunk;
                     continue;
                 }
