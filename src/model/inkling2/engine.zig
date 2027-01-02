@@ -3862,43 +3862,76 @@ pub const ContinuousBatchEngine = struct {
         self.spec_k_r = @max(@as(u32, 1), @min(@as(u32, 6), if (k1 > 0) k1 else 1));
 
         if (!finished_in_spec and commit_n < ver_n) {
-            try self.restoreSpecSnapsAndTruncate(si, pos_before, k_r);
-            try self.bindUniformSteer(@intCast(commit_n), self.slots[si].sampling.steer_alpha);
-            if (self.tp) |tp| {
-                try prefill.runPrefillSeqRange48VisitTpEx(
+            const can_zero_rollback = (self.tp != null) and
+                (ver_n <= 8) and
+                !PagerMod.isHi2Kv(self.kv_mode) and
+                blk: {
+                    const w: usize = @intCast(h.w);
+                    for (0..w) |r| {
+                        const kr = h.kernels[r];
+                        if (kr.copy_bytes_u32 == null or kr.batch_copy_u32 == null or kr.sconv_state_commit_f32 == null) {
+                            break :blk false;
+                        }
+                    }
+                    break :blk true;
+                };
+            if (can_zero_rollback) {
+                const w: usize = @intCast(h.w);
+                for (0..w) |r| {
+                    const m_r: *decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
+                    const q_r = if (r == 0) self.q else self.tp.?.queues[r];
+                    const copy_k = if (r == 0) self.p3_k.batch_copy_u32.? else self.tp.?.kernels[r].batch_copy_u32.?;
+                    try self.spec_snaps[r].?.restoreStatesAndRejectedSwaSlots(m_r, q_r, copy_k, si, pos_before, commit_n, ver_n);
+                    m_r.pager.truncateSequence(si, pos_before + commit_n);
+                }
+                try prefill.replayVerifyCommitStates(
                     h.m_ptrs[0..h.w],
                     h.p_ws_ptrs[0..h.w],
                     h.queues[0..h.w],
                     h.sigs[0..h.w],
                     h.kernels[0..h.w],
-                    &tp.group,
-                    self.kv_mode,
                     si,
-                    pos_before,
-                    ver_in[0..commit_n],
-                    false,
-                    null,
-                    null,
-                    0,
-                    null,
-                    null,
+                    commit_n,
                 );
-                try self.commitExecSignals(h);
             } else {
-                try prefill.runPrefillSeqRange48Visit(
-                    &self.m,
-                    &self.p_ws,
-                    self.q,
-                    &self.sig,
-                    self.p3_k,
-                    self.kv_mode,
-                    si,
-                    pos_before,
-                    ver_in[0..commit_n],
-                    false,
-                    null,
-                    null,
-                );
+                try self.restoreSpecSnapsAndTruncate(si, pos_before, k_r);
+                try self.bindUniformSteer(@intCast(commit_n), self.slots[si].sampling.steer_alpha);
+                if (self.tp) |tp| {
+                    try prefill.runPrefillSeqRange48VisitTpEx(
+                        h.m_ptrs[0..h.w],
+                        h.p_ws_ptrs[0..h.w],
+                        h.queues[0..h.w],
+                        h.sigs[0..h.w],
+                        h.kernels[0..h.w],
+                        &tp.group,
+                        self.kv_mode,
+                        si,
+                        pos_before,
+                        ver_in[0..commit_n],
+                        false,
+                        null,
+                        null,
+                        0,
+                        null,
+                        null,
+                    );
+                    try self.commitExecSignals(h);
+                } else {
+                    try prefill.runPrefillSeqRange48Visit(
+                        &self.m,
+                        &self.p_ws,
+                        self.q,
+                        &self.sig,
+                        self.p3_k,
+                        self.kv_mode,
+                        si,
+                        pos_before,
+                        ver_in[0..commit_n],
+                        false,
+                        null,
+                        null,
+                    );
+                }
             }
         }
 

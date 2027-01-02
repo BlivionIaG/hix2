@@ -551,6 +551,10 @@ pub const PrefillWorkspace = struct {
     verify_out_toks_s: ArenaMod.VramSlice,
     verify_logits_s: ArenaMod.VramSlice,
     verify_taps_s: ArenaMod.VramSlice,
+    ver_k_hist_s: ArenaMod.VramSlice,
+    ver_v_hist_s: ArenaMod.VramSlice,
+    ver_attn_hist_s: ArenaMod.VramSlice,
+    ver_mlp_hist_s: ArenaMod.VramSlice,
     active_experts_s: ArenaMod.VramSlice,
     expert_offsets_s: ArenaMod.VramSlice,
     expert_pairs_s: ArenaMod.VramSlice,
@@ -618,6 +622,7 @@ pub const PrefillWorkspace = struct {
             8 * (@sizeOf(f32) + @sizeOf(u32)) +
             8 * 64 * (@sizeOf(f32) + @sizeOf(u32)) +
             verify_taps_rows * NUM_TAPS * H * @sizeOf(u16) +
+            PagerMod.NUM_VISITS * 8 * (2 * kv_ch * @sizeOf(u16) + H * @sizeOf(u16) + H * @sizeOf(f32)) +
             32 * 1024 * 1024;
         var arena = try ArenaMod.VramArena.init(device, m.dev_idx, exact_bytes, kind);
         errdefer arena.deinit(device);
@@ -691,6 +696,10 @@ pub const PrefillWorkspace = struct {
             .verify_out_toks_s = try arena.alloc(8 * @sizeOf(u32), 64),
             .verify_logits_s = try arena.alloc(8 * v_size * @sizeOf(f32), 64),
             .verify_taps_s = try arena.alloc(verify_taps_rows * NUM_TAPS * H * @sizeOf(u16), 64),
+            .ver_k_hist_s = try arena.alloc(PagerMod.NUM_VISITS * 8 * kv_ch * @sizeOf(u16), 64),
+            .ver_v_hist_s = try arena.alloc(PagerMod.NUM_VISITS * 8 * kv_ch * @sizeOf(u16), 64),
+            .ver_attn_hist_s = try arena.alloc(PagerMod.NUM_VISITS * 8 * H * @sizeOf(u16), 64),
+            .ver_mlp_hist_s = try arena.alloc(PagerMod.NUM_VISITS * 8 * H * @sizeOf(f32), 64),
             .active_experts_s = try arena.alloc(emod * @sizeOf(u32), 64),
             .expert_offsets_s = try arena.alloc((emod + 1) * @sizeOf(u32), 64),
             .expert_pairs_s = try arena.alloc(pairs * @sizeOf(u32), 64),
@@ -2611,6 +2620,14 @@ fn submitFinalAttnResAndNorm(
     }
 }
 
+fn submitCopyU32Pipe(device: hal.DeviceHAL, q: hal.QueueHandle, copy_k: hal.KernelDesc, src_va: u64, dst_va: u64, count_u32: u32) !void {
+    if (count_u32 == 0) return;
+    const args = abi.Hix2CopyBytesU32Args{ .src_va = src_va, .dst_va = dst_va, .count_u32 = count_u32, .pad = 0 };
+    const n_vec = (count_u32 + 3) / 4;
+    const grid_x = @min(@max((n_vec + 255) / 256, 1), 64);
+    try device.submitKernelEx(q, copy_k, .{ grid_x, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, q_pipe);
+}
+
 fn runPrefillChunkMulti(
     models: []const *decode.MegaModel,
     workspaces: []const *PrefillWorkspace,
@@ -2647,6 +2664,15 @@ fn runPrefillChunkMulti(
     const m32_grid: u32 = (cur_m_u32 + 31) / 32;
     const use_f32_sconv = (tp_group != null) or
         (kernels[0].moe_weighted_sum_f32 != null and kernels[0].sconv_residual_f32 != null and kernels[0].sconv_state_commit_f32 != null);
+    const capture_ver_hist = verify_all_logits and cur_m <= 8 and use_f32_sconv and !PagerMod.isHi2Kv(kv_mode) and blk: {
+        for (0..w) |r| {
+            if (kernels[r].copy_bytes_u32 == null) break :blk false;
+        }
+        break :blk true;
+    };
+    const ver_kv_stride_b: u64 = @as(u64, 8) * kv_ch * @sizeOf(u16);
+    const ver_h16_stride_b: u64 = @as(u64, 8) * H * @sizeOf(u16);
+    const ver_h32_stride_b: u64 = @as(u64, 8) * H * @sizeOf(f32);
 
     errdefer for (models[0..w]) |mm| {
         mm.unpinAllLayers();
@@ -2806,6 +2832,12 @@ fn runPrefillChunkMulti(
 
         for (0..w) |r| {
             try submitVisitPreD1(models[r], workspaces[r], queues[r], cap_graphs[r], kernels[r], kv_mode, r, seq_idx, v, pos_u32, cur_m, capture_last, (r == 0) and want_last_taps, (r == 0) and verify_all_taps, &lst[r]);
+            if (capture_ver_hist) {
+                const ck = kernels[r].copy_bytes_u32.?;
+                const kv_u32: u32 = @intCast((cur_m * kv_ch * @sizeOf(u16)) / 4);
+                try submitCopyU32Pipe(models[r].device, queues[r], ck, workspaces[r].k_raw_s.va, workspaces[r].ver_k_hist_s.va + @as(u64, v) * ver_kv_stride_b, kv_u32);
+                try submitCopyU32Pipe(models[r].device, queues[r], ck, workspaces[r].v_raw_s.va, workspaces[r].ver_v_hist_s.va + @as(u64, v) * ver_kv_stride_b, kv_u32);
+            }
         }
         if (w > 1) {
             try tp_group.?.allReduceF16Async(o_out_vas[0..w], o_out_vas[0..w], cur_m * H, queues[0..w]);
@@ -2813,6 +2845,12 @@ fn runPrefillChunkMulti(
         for (0..w) |r| {
             if (workspaces[r].active_steer) |sb| {
                 try sb.submitVisitSite(queues[r], null, false, r, .attn_out_pre_residual, v, cur_m_u32, workspaces[r].o_out_s.va, .f16);
+            }
+        }
+        if (capture_ver_hist) {
+            const h16_u32: u32 = @intCast((cur_m * H * @sizeOf(u16)) / 4);
+            for (0..w) |r| {
+                try submitCopyU32Pipe(models[r].device, queues[r], kernels[r].copy_bytes_u32.?, workspaces[r].o_out_s.va, workspaces[r].ver_attn_hist_s.va + @as(u64, v) * ver_h16_stride_b, h16_u32);
             }
         }
         try PrefillWorkspace.emitProfPhase(prof_opt, models[0].device, queues[0], .attn);
@@ -2989,6 +3027,10 @@ fn runPrefillChunkMulti(
                     .m_tokens = cur_m_u32,
                     .hidden_size = H,
                 };
+                if (capture_ver_hist) {
+                    const h32_u32: u32 = @intCast((cur_m * H * @sizeOf(f32)) / 4);
+                    try submitCopyU32Pipe(m.device, queues[r], k.copy_bytes_u32.?, ws.post_attn_s.va, ws.ver_mlp_hist_s.va + @as(u64, v) * ver_h32_stride_b, h32_u32);
+                }
                 try m.device.submitKernelEx(queues[r], scom_k, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scom), if (sig_on_commit) &sigs[r] else null, if (sig_on_commit) q_sync else q_pipe);
             }
         } else {
@@ -3025,6 +3067,10 @@ fn runPrefillChunkMulti(
                     .m_tokens = cur_m_u32,
                     .hidden_size = H,
                 };
+                if (capture_ver_hist) {
+                    const h32_u32: u32 = @intCast((cur_m * H * @sizeOf(f32)) / 4);
+                    try submitCopyU32Pipe(m.device, queues[0], k.copy_bytes_u32.?, ws.post_attn_s.va, ws.ver_mlp_hist_s.va + @as(u64, v) * ver_h32_stride_b, h32_u32);
+                }
                 try m.device.submitKernelEx(queues[0], k.sconv_state_commit_f32.?, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scom), if (sig_on_commit) &sigs[0] else null, if (sig_on_commit) q_sync else q_pipe);
             } else {
                 const acc_args = abi.Hix2PrefillMoeAccumArgs{
@@ -4273,7 +4319,140 @@ pub const VramSeqSnapshot = struct {
         try self.ensureRestoredSlots(m, seq_idx, pr);
         return self.transferSeq(m, q, null, copy_k, seq_idx, false, pr);
     }
+
+    /// Restores ONLY the 4 pre-verify rolling conv states plus the rejected SWA token slots
+    /// `[pos_before + commit_n, pos_before + ver_n)` that wrapped over older valid ring entries,
+    /// preserving the accepted `[pos_before, pos_before + commit_n)` KV slots from verify.
+    pub fn restoreStatesAndRejectedSwaSlots(
+        self: *const VramSeqSnapshot,
+        m: *decode.MegaModel,
+        q: hal.QueueHandle,
+        batch_copy_k: hal.KernelDesc,
+        seq_idx: usize,
+        pos_before: usize,
+        commit_n: usize,
+        ver_n: usize,
+    ) !void {
+        const slot_bytes = self.blk_bytes / PagerMod.BLOCK_SIZE;
+        if ((slot_bytes & 3) != 0) return error.InvalidArgs;
+        const all_descs: [*]abi.Hix2BatchCopyDesc = @ptrCast(@alignCast(self.desc_buf.host_ptr.?));
+        const descs = all_descs + self.max_descs;
+        var n_descs: usize = 0;
+
+        for (0..PagerMod.NUM_VISITS) |v| {
+            const ve = PagerMod.VISIT_TABLE[v];
+            if (ve.is_sliding and ve.window > 0 and pos_before + ver_n > ve.window and self.swa_num_blocks > 0) {
+                const max_l = m.pager.maxLogicalBlocksForVisit(v);
+                var p = pos_before + commit_n;
+                while (p < pos_before + ver_n) : (p += 1) {
+                    const eff = p % ve.window;
+                    const lb = eff / PagerMod.BLOCK_SIZE;
+                    const off = eff % PagerMod.BLOCK_SIZE;
+                    if (lb >= self.swa_num_blocks) continue;
+                    const bit = @as(u64, 1) << @as(u6, @intCast(lb));
+                    if ((self.saved_swa_mask[v] & bit) == 0) continue;
+                    const phys = m.pager.kv.host_tables[v][seq_idx * max_l + lb];
+                    if (phys == PagerMod.TAP_NONE) continue;
+                    const slot_off = lb * self.blk_bytes + off * slot_bytes;
+                    descs[n_descs] = .{
+                        .src_va = self.buf.va + self.swa_off[v] + slot_off,
+                        .dst_va = m.pager.kv.kv_pool_slices[v].va + @as(u64, phys) * self.blk_bytes + off * slot_bytes,
+                        .count_u32 = @intCast(slot_bytes / 4),
+                        .pad = 0,
+                    };
+                    n_descs += 1;
+                }
+            }
+            const pairs = [_][2]u64{
+                .{ self.buf.va + self.k_off[v], m.pager.kStateVaForSeq(v, seq_idx) },
+                .{ self.buf.va + self.v_off[v], m.pager.vStateVaForSeq(v, seq_idx) },
+                .{ self.buf.va + self.attn_off[v], m.pager.attnStateVaForSeq(v, seq_idx) },
+                .{ self.buf.va + self.mlp_off[v], m.pager.mlpStateVaForSeq(v, seq_idx) },
+            };
+            const sizes = [_]usize{ self.k_bytes, self.k_bytes, self.h_bytes, self.h_bytes };
+            inline for (0..4) |pi| {
+                descs[n_descs] = .{
+                    .src_va = pairs[pi][0],
+                    .dst_va = pairs[pi][1],
+                    .count_u32 = @intCast(sizes[pi] / 4),
+                    .pad = 0,
+                };
+                n_descs += 1;
+            }
+        }
+        const args = abi.Hix2BatchCopyArgs{
+            .descs_va = self.desc_buf.va + @as(u64, self.max_descs) * @sizeOf(abi.Hix2BatchCopyDesc),
+            .num_descs = @intCast(n_descs),
+            .pad = 0,
+        };
+        try m.device.submitKernelEx(q, batch_copy_k, .{ @intCast(n_descs), 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&args), null, .{ .acquire = .system, .flush_doorbell = false });
+    }
 };
+
+/// Replays `kv_state_commit`, `sconv_state_commit_f16`, and `sconv_state_commit_f32` for
+/// the accepted `commit_n` tokens from the per-visit history captured during verify,
+/// avoiding a second full 48-visit target forward pass on rejected speculative drafts.
+pub fn replayVerifyCommitStates(
+    models: []const *decode.MegaModel,
+    workspaces: []const *PrefillWorkspace,
+    queues: []const hal.QueueHandle,
+    sigs: []hal.Signal,
+    kernels: []const Phase3Kernels,
+    seq_idx: usize,
+    commit_n: usize,
+) !void {
+    const w = models.len;
+    const H = cfg.hidden_size;
+    const D = cfg.head_dim;
+    const h_grid: u32 = (H + 255) / 256;
+    const cn_u32: u32 = @intCast(commit_n);
+    const kv_ch: usize = @as(usize, models[0].num_kv_heads) * D;
+    const nkv: u32 = models[0].num_kv_heads;
+    const ver_kv_stride_b: u64 = @as(u64, 8) * kv_ch * @sizeOf(u16);
+    const ver_h16_stride_b: u64 = @as(u64, 8) * H * @sizeOf(u16);
+    const ver_h32_stride_b: u64 = @as(u64, 8) * H * @sizeOf(f32);
+
+    for (0..w) |r| {
+        const m = models[r];
+        const ws = workspaces[r];
+        const k = kernels[r];
+        const scom_f32_k = k.sconv_state_commit_f32 orelse return error.KernelNotLoaded;
+        for (0..PagerMod.NUM_VISITS) |v| {
+            const vis = adjustedVisitDesc(m, v, seq_idx, kv_ch);
+            const kvc = abi.Hix2PrefillKvStateCommitArgs{
+                .k_raw_va = ws.ver_k_hist_s.va + @as(u64, v) * ver_kv_stride_b,
+                .v_raw_va = ws.ver_v_hist_s.va + @as(u64, v) * ver_kv_stride_b,
+                .k_state_va = vis.k_state_va,
+                .v_state_va = vis.v_state_va,
+                .m_tokens = cn_u32,
+                .num_kv_heads = nkv,
+                .head_dim = D,
+                .pad = 0,
+            };
+            try m.device.submitKernelEx(queues[r], k.kv_state_commit, .{ nkv, 1, 1 }, .{ D, 1, 1 }, 0, std.mem.asBytes(&kvc), null, q_pipe);
+
+            const attn_scom = SconvCommitArgs{
+                .src_va = ws.ver_attn_hist_s.va + @as(u64, v) * ver_h16_stride_b,
+                .state_f32_va = vis.attn_state_va,
+                .m_tokens = cn_u32,
+                .hidden_size = H,
+            };
+            try m.device.submitKernelEx(queues[r], k.sconv_state_commit_f16, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&attn_scom), null, q_par);
+
+            const mlp_scom = SconvCommitArgs{
+                .src_va = ws.ver_mlp_hist_s.va + @as(u64, v) * ver_h32_stride_b,
+                .state_f32_va = vis.mlp_state_va,
+                .m_tokens = cn_u32,
+                .hidden_size = H,
+            };
+            try m.device.submitKernelEx(queues[r], scom_f32_k, .{ h_grid, 1, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&mlp_scom), null, q_par);
+        }
+        try m.device.submitBarrier(queues[r], &.{}, &sigs[r]);
+    }
+    for (0..w) |r| {
+        try models[r].device.waitSignal(queues[r], &sigs[r], 60_000_000_000);
+    }
+}
 
 /// Prefills `tokens` starting at `start_pos` for an arbitrary `seq_idx` in `MegaModel`
 /// without resetting other sequences in the multi-seq pool.
