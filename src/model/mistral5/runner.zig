@@ -5263,6 +5263,7 @@ pub const Runner = struct {
             if (self.ranks[0].w.expert_pager != null) {
                 try self.unpinAndRebalancePagedExperts();
             }
+            ktrace_ok = true;
             return;
         }
 

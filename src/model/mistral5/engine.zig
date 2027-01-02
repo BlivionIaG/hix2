@@ -790,6 +790,7 @@ pub const Mistral5Engine = struct {
     total_radix_evictions: u64 = 0,
     total_vcn_decodes: u64 = 0,
     prof: ?*prof_mod.ProfSession = null,
+    owns_prof: bool = true,
     spotlight_k: ?SpotlightGqaKernels = null,
     spotlight_head: ?spotlight_head_mod.SpotlightHead = null,
 
@@ -958,9 +959,17 @@ pub const Mistral5Engine = struct {
         }
         if (info.mc.eos_token_id) |eid| eng.eos.set(&.{eid});
         const prof_mode = prof_mod.parseProfModeEnv();
-        if (prof_mode != .off) {
-            if (prof_mod.ProfSession.init(allocator, device, eng.rn.ranks[0].q, prof_mode)) |p| {
+        if (eng.rn.prof_session) |p| {
+            // Borrow the runner-owned session to avoid allocating a second 512+2,560
+            // signal pool on the same KFD device (which silently disables eng.prof).
+            if (prof_mode == .off or p.mode == prof_mode) {
                 eng.prof = p;
+                eng.owns_prof = false;
+            }
+        } else if (prof_mode != .off) {
+            if (prof_mod.ProfSession.initOnDevice(allocator, device, eng.rn.ranks[0].q, eng.rn.ranks[0].dev_idx, prof_mode)) |p| {
+                eng.prof = p;
+                eng.owns_prof = true;
             } else |_| {}
         }
         return eng;
@@ -1023,7 +1032,7 @@ pub const Mistral5Engine = struct {
             }
         }
         if (self.prof) |p| {
-            p.deinit(true);
+            if (self.owns_prof) p.deinit(true);
             self.prof = null;
         }
         if (self.spotlight_head) |*sh| sh.deinit();
