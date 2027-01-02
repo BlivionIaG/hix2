@@ -2012,8 +2012,8 @@ pub const Runner = struct {
             .blk_size = abi.HIX2_FITQ_A8_BLOCK_SIZE,
             ._pad = 0,
         };
-        const lds_bytes = if (self.device.gfxTarget(rk.dev_idx) == hal.METAL_GFX_TARGET) 0 else fitq_loader_common.quantDynLdsBytes(rot_in);
-        try self.submitKernelLds(rk, rk.k.fitq2.quant_a8_blk128, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, lds_bytes, &qa);
+        const ql = rk.k.fitq2.selectQuantA8Blk128(m_tokens, k_cols, rot_in);
+        try self.submitKernelLds(rk, ql.kd, ql.grid, ql.block, ql.lds, &qa);
     }
 
     fn quantizeInputFitq2(self: *Runner, rk: *RankState, x_va: u64, m_tokens: u32, k_cols: u32, rot_in: u32, sign_in_va: u64) !void {
@@ -2077,6 +2077,58 @@ pub const Runner = struct {
     /// already fuse `rot_out` unrotation, leaves `out_va` rotated and returns `true` so a
     /// downstream consumer can fuse unrotation with `unrot_quant_a8_blk128_rot128`.
     fn submitFitq2MatEx(self: *Runner, rk: *RankState, fm: types.FitqMat, out_va: u64, m_tokens: u32, out_f32: bool, skip_unrot: bool) !bool {
+        return self.submitFitq2MatOpts(rk, fm, out_va, m_tokens, out_f32, pipe_opts, skip_unrot);
+    }
+
+    fn submitFitq2Unrot(self: *Runner, rk: *RankState, fm: types.FitqMat, out_va: u64, m_tokens: u32, out_f32: bool, opts: hal.DispatchOpts) !void {
+        const fd = fm.desc;
+        if (fd.rot_out <= 1 and (fd.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) == 0) return;
+        const ua = abi.Hix2FitqUnrotOutArgs{
+            .y_va = out_va,
+            .out_signs_va = fd.out_signs_va,
+            .descs_va = fm.desc_va,
+            .eids_va = 0,
+            .n_rows = m_tokens,
+            .n_cols = fd.r_total,
+            .rot_out = fd.rot_out,
+            .out_stride = fd.r_total,
+            .expert_mod = 1,
+            .is_f32 = @intFromBool(out_f32),
+        };
+        try self.device.submitKernelEx(rk.q, rk.k.fitq2.unrot_out, .{ (fd.r_total + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&ua), null, opts);
+    }
+
+    /// Launches up to 4 independent FITQ2 decode projections (`m_tokens <= 4`) sharing one
+    /// `quant_a8_blk128` concurrently (`barrier = false`), then runs their `unrot_out`s
+    /// concurrently after a single barrier (no `gemm_partial` aliasing at `m_tokens <= 4`).
+    fn submitFitq2QuadShared(
+        self: *Runner,
+        rk: *RankState,
+        mats: [4]types.FitqMat,
+        outs: [4]u64,
+        m_tokens: u32,
+        x_va: u64,
+        already_quantized: bool,
+    ) !void {
+        if (!already_quantized) {
+            const m0 = mats[0];
+            try self.quantizeInputFitq2(rk, x_va, m_tokens, m0.desc.k_cols, m0.desc.rot_in, m0.desc.sign_in_va);
+        }
+        const q_par: hal.DispatchOpts = .{ .barrier = false, .flush_doorbell = false };
+        var need_unrot = [4]bool{ false, false, false, false };
+        inline for (0..4) |i| {
+            need_unrot[i] = try self.submitFitq2MatOpts(rk, mats[i], outs[i], m_tokens, false, if (i == 0) pipe_opts else q_par, true);
+        }
+        var first = true;
+        inline for (0..4) |i| {
+            if (need_unrot[i]) {
+                try self.submitFitq2Unrot(rk, mats[i], outs[i], m_tokens, false, if (first) pipe_opts else q_par);
+                first = false;
+            }
+        }
+    }
+
+    fn submitFitq2MatOpts(self: *Runner, rk: *RankState, fm: types.FitqMat, out_va: u64, m_tokens: u32, out_f32: bool, gemv_opts: hal.DispatchOpts, skip_unrot: bool) !bool {
         if (!rk.k.fitq2.loaded) return error.MissingKernelModule;
         const fd = fm.desc;
         const fk = rk.k.fitq2.forCode(fd.code);
@@ -2139,7 +2191,7 @@ pub const Runner = struct {
                 fk.gemv_a8;
             const dv_gx: u32 = if (use_v2_m4_sk8) (fd.r_total + 31) / 32 else g_r;
             const dv_gy: u32 = if (use_v2_multi) 1 else m_tokens;
-            try self.submitKernel(rk, dv_kern, .{ dv_gx, dv_gy, 1 }, .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 }, &dv);
+            try self.device.submitKernelEx(rk.q, dv_kern, .{ dv_gx, dv_gy, 1 }, .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 }, 0, std.mem.asBytes(&dv), null, gemv_opts);
         } else {
             const is_bm16 = (m_tokens <= 16);
             const is_bm64 = (m_tokens > 32);
@@ -2368,20 +2420,9 @@ pub const Runner = struct {
         }
         if ((fd.rot_out > 1 or (fd.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0) and !fused_unrot) {
             if (skip_unrot and (fd.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) == 0) return true;
-            const ua = abi.Hix2FitqUnrotOutArgs{
-                .y_va = out_va,
-                .out_signs_va = fd.out_signs_va,
-                .descs_va = fm.desc_va,
-                .eids_va = 0,
-                .n_rows = m_tokens,
-                .n_cols = fd.r_total,
-                .rot_out = fd.rot_out,
-                .out_stride = fd.r_total,
-                .expert_mod = 1,
-                .is_f32 = @intFromBool(out_f32),
-            };
-            try self.submitKernel(rk, rk.k.fitq2.unrot_out, .{ (fd.r_total + 511) / 512, m_tokens, 1 }, .{ 128, 1, 1 }, &ua);
+            try self.submitFitq2Unrot(rk, fm, out_va, m_tokens, out_f32, pipe_opts);
         }
+        return false;
         return false;
     }
 
@@ -2519,10 +2560,16 @@ pub const Runner = struct {
         const idx_nh = mc.dsa_n_heads;
 
         const quant_x_reuse = (rk.w.quant_mode == .hi2_v6);
-        try self.submitMat(rk, dsa.wq, x_in_va, rk.scratch.dsa_q.va, m_tokens, 0, x_prequantized and quant_x_reuse);
-        try self.submitMat(rk, dsa.wk, x_in_va, rk.scratch.dsa_k.va, m_tokens, 0, quant_x_reuse or canShareMatQuant(dsa.wq, dsa.wk));
-        try self.submitMat(rk, dsa.wv, x_in_va, rk.scratch.dsa_v.va, m_tokens, 0, quant_x_reuse or canShareMatQuant(dsa.wk, dsa.wv));
-        try self.submitMat(rk, dsa.idx_wk, x_in_va, rk.scratch.dsa_idx_k.va, m_tokens, 0, quant_x_reuse or canShareMatQuant(dsa.wv, dsa.idx_wk));
+        const can_dsa_quad = m_tokens <= 4 and dsa.wq == .fitq2 and dsa.wk == .fitq2 and dsa.wv == .fitq2 and dsa.idx_wk == .fitq2 and
+            canShareMatQuant(dsa.wq, dsa.wk) and canShareMatQuant(dsa.wk, dsa.wv) and canShareMatQuant(dsa.wv, dsa.idx_wk);
+        if (can_dsa_quad) {
+            try self.submitFitq2QuadShared(rk, .{ dsa.wq.fitq2, dsa.wk.fitq2, dsa.wv.fitq2, dsa.idx_wk.fitq2 }, .{ rk.scratch.dsa_q.va, rk.scratch.dsa_k.va, rk.scratch.dsa_v.va, rk.scratch.dsa_idx_k.va }, m_tokens, x_in_va, false);
+        } else {
+            try self.submitMat(rk, dsa.wq, x_in_va, rk.scratch.dsa_q.va, m_tokens, 0, x_prequantized and quant_x_reuse);
+            try self.submitMat(rk, dsa.wk, x_in_va, rk.scratch.dsa_k.va, m_tokens, 0, quant_x_reuse or canShareMatQuant(dsa.wq, dsa.wk));
+            try self.submitMat(rk, dsa.wv, x_in_va, rk.scratch.dsa_v.va, m_tokens, 0, quant_x_reuse or canShareMatQuant(dsa.wk, dsa.wv));
+            try self.submitMat(rk, dsa.idx_wk, x_in_va, rk.scratch.dsa_idx_k.va, m_tokens, 0, quant_x_reuse or canShareMatQuant(dsa.wv, dsa.idx_wk));
+        }
 
         const q_ln = abi.Hix2Mistral5LayerNormArgs{
             .x_va = x_in_va,
@@ -4369,11 +4416,17 @@ pub const Runner = struct {
                                 try self.submitKernel(rk, rk.k.wide_read_rmsnorm, .{ m_tokens, 1, 1 }, .{ 256, 1, 1 }, &wr);
                             }
 
-                            try self.submitMat(rk, g.wq, rk.scratch.x_in.va, rk.scratch.gdp_q.va, m_tokens, 0, fuse_gdp_wr);
-                            const q_reused = (rk.w.quant_mode == .hi2_v6);
-                            try self.submitMat(rk, g.wk, rk.scratch.x_in.va, rk.scratch.gdp_k.va, m_tokens, 0, q_reused or canShareMatQuant(g.wq, g.wk));
-                            try self.submitMat(rk, g.wv, rk.scratch.x_in.va, rk.scratch.gdp_v.va, m_tokens, 0, q_reused or canShareMatQuant(g.wk, g.wv));
-                            try self.submitMat(rk, g.wo_gate, rk.scratch.x_in.va, rk.scratch.gdp_z.va, m_tokens, 0, q_reused or canShareMatQuant(g.wv, g.wo_gate));
+                            const can_gdp_quad = m_tokens <= 4 and g.wq == .fitq2 and g.wk == .fitq2 and g.wv == .fitq2 and g.wo_gate == .fitq2 and
+                                canShareMatQuant(g.wq, g.wk) and canShareMatQuant(g.wk, g.wv) and canShareMatQuant(g.wv, g.wo_gate);
+                            if (can_gdp_quad) {
+                                try self.submitFitq2QuadShared(rk, .{ g.wq.fitq2, g.wk.fitq2, g.wv.fitq2, g.wo_gate.fitq2 }, .{ rk.scratch.gdp_q.va, rk.scratch.gdp_k.va, rk.scratch.gdp_v.va, rk.scratch.gdp_z.va }, m_tokens, rk.scratch.x_in.va, false);
+                            } else {
+                                try self.submitMat(rk, g.wq, rk.scratch.x_in.va, rk.scratch.gdp_q.va, m_tokens, 0, fuse_gdp_wr);
+                                const q_reused = (rk.w.quant_mode == .hi2_v6);
+                                try self.submitMat(rk, g.wk, rk.scratch.x_in.va, rk.scratch.gdp_k.va, m_tokens, 0, q_reused or canShareMatQuant(g.wq, g.wk));
+                                try self.submitMat(rk, g.wv, rk.scratch.x_in.va, rk.scratch.gdp_v.va, m_tokens, 0, q_reused or canShareMatQuant(g.wk, g.wv));
+                                try self.submitMat(rk, g.wo_gate, rk.scratch.x_in.va, rk.scratch.gdp_z.va, m_tokens, 0, q_reused or canShareMatQuant(g.wv, g.wo_gate));
+                            }
                             try self.submitF16Mat(rk, g.w_decay, rk.scratch.x_in.va, rk.scratch.gdp_a.va, m_tokens, false);
                             try self.submitF16Mat(rk, g.w_beta, rk.scratch.x_in.va, rk.scratch.gdp_b.va, m_tokens, false);
 
