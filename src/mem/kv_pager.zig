@@ -1740,3 +1740,374 @@ test "HI2-KV CPU oracle roundtrip, FWHT-32 orthogonality, and hi4_sa_sum Q8xK4 i
     for (0..32) |i| ref += (@as(f32, @floatFromInt(q[i])) * s_q) * ((@as(f32, @floatFromInt(k[i])) + 0.5) * s_k);
     try t.expectApproxEqAbs(ref, rkv_oracle.hi4Q8DotGroup32(q, s_q, k, s_k), 1e-5);
 }
+
+/// CPU bit-exact oracle for next-gen HI2-KV `g16 + linear u8rel` modes (`hi2-8b+`, `hi2-6b+`).
+/// Matches `kernels/hip/common/hix2_kir_rkv_u8rel.h` and `kernels/metal/common/hix2_metal_rkv_u8rel.h`.
+pub const rkv_u8rel_oracle = struct {
+    pub const Mode = enum(u32) {
+        hi2_8b_u8rel = abi.HIX2_KV_MODE_HI2_8B_U8REL,
+        hi2_6b_u8rel = abi.HIX2_KV_MODE_HI2_6B_U8REL,
+    };
+
+    pub const chunk6b_bytes: usize = 26;
+    pub const inv_sqrt16: f32 = 0.25;
+    pub const inv_255: f32 = 1.0 / 255.0;
+
+    pub fn recordBytes(mode: Mode, head_dim: usize) usize {
+        return switch (mode) {
+            .hi2_8b_u8rel => head_dim + (head_dim / 16) + 2,
+            .hi2_6b_u8rel => (head_dim / 32) * chunk6b_bytes + 2,
+        };
+    }
+
+    pub fn rowBytes(mode: Mode, head_dim: usize) usize {
+        return std.mem.alignForward(usize, recordBytes(mode, head_dim), 16);
+    }
+
+    pub fn mlaRowBytes(mode: Mode, head_dim: u32, rope_dim: u32) u32 {
+        const c_dim: usize = @intCast(head_dim - rope_dim);
+        return @intCast(rowBytes(mode, c_dim) + @as(usize, rope_dim) * 2);
+    }
+
+    fn fwht16Butterfly(in: [16]f32) [16]f32 {
+        var v = in;
+        var stride: usize = 1;
+        while (stride < 16) : (stride <<= 1) {
+            var next: [16]f32 = undefined;
+            for (0..16) |l| {
+                const p = v[l ^ stride];
+                next[l] = if ((l & stride) != 0) (p - v[l]) else (v[l] + p);
+            }
+            v = next;
+        }
+        for (0..16) |l| v[l] *= inv_sqrt16;
+        return v;
+    }
+
+    fn flipSign(v: f32, sw: u32, lane: u5) f32 {
+        const sbit: u32 = ((sw >> lane) & 1) << 31;
+        return @bitCast(@as(u32, @bitCast(v)) ^ sbit);
+    }
+
+    pub fn fwht16ChunkFwd(in: [32]f32, chunk_idx: u32) [32]f32 {
+        const sw = rkv_oracle.signWord(chunk_idx);
+        var lo: [16]f32 = undefined;
+        var hi: [16]f32 = undefined;
+        for (0..16) |i| {
+            lo[i] = flipSign(in[i], sw, @intCast(i));
+            hi[i] = flipSign(in[16 + i], sw, @intCast(16 + i));
+        }
+        lo = fwht16Butterfly(lo);
+        hi = fwht16Butterfly(hi);
+        var out: [32]f32 = undefined;
+        for (0..16) |i| {
+            out[i] = lo[i];
+            out[16 + i] = hi[i];
+        }
+        return out;
+    }
+
+    pub fn fwht16ChunkInv(in: [32]f32, chunk_idx: u32) [32]f32 {
+        const sw = rkv_oracle.signWord(chunk_idx);
+        var lo: [16]f32 = undefined;
+        var hi: [16]f32 = undefined;
+        for (0..16) |i| {
+            lo[i] = in[i];
+            hi[i] = in[16 + i];
+        }
+        lo = fwht16Butterfly(lo);
+        hi = fwht16Butterfly(hi);
+        var out: [32]f32 = undefined;
+        for (0..16) |i| {
+            out[i] = flipSign(lo[i], sw, @intCast(i));
+            out[16 + i] = flipSign(hi[i], sw, @intCast(16 + i));
+        }
+        return out;
+    }
+
+    /// Branchless unpack of 4 contiguous 6-bit signed codes [-32..31] into packed i8x4.
+    pub fn unpack6bToI8x4(pk: u16, h: u8) u32 {
+        const p: u32 = pk;
+        const hv: u32 = h;
+        const lo_b = (p & 0x000F) | ((p & 0x00F0) << 4) |
+            ((p & 0x0F00) << 8) | ((p & 0xF000) << 12);
+        const hi_b = ((hv & 0x03) << 4) | ((hv & 0x0C) << 10) |
+            ((hv & 0x30) << 16) | ((hv & 0xC0) << 22);
+        const u6_val = lo_b | hi_b;
+        return u6_val | ((u6_val & 0x20202020) * 6);
+    }
+
+    pub fn encodeHead(in: []const f32, head_dim: usize, mode: Mode, rot_width: u32, row: []u8) void {
+        std.debug.assert(head_dim > 0 and (head_dim % 32) == 0);
+        std.debug.assert(rot_width == 16 or rot_width == 32);
+        const n_chunks = head_dim / 32;
+        const is_8b = (mode == .hi2_8b_u8rel);
+        const div: f32 = if (is_8b) (1.0 / 127.0) else (1.0 / 31.5);
+        const smax: f32 = if (is_8b) (65504.0 / 127.0) else (65504.0 / 31.5);
+
+        // Pass 1: head-wide max g16 scale (1-pass analytic amax per g16).
+        var head_s_raw: f32 = 0.0;
+        for (0..n_chunks) |c| {
+            var x: [32]f32 = undefined;
+            @memcpy(&x, in[c * 32 ..][0..32]);
+            const y = if (rot_width == 16) fwht16ChunkFwd(x, @intCast(c)) else rkv_oracle.fwht32Fwd(x, @intCast(c));
+            for (0..2) |half| {
+                var am: f32 = 0.0;
+                for (0..16) |i| am = @max(am, @abs(y[half * 16 + i]));
+                const sf: f32 = if (is_8b)
+                    @min(@max(am * div, if (am > 0.0) @as(f32, 1.0e-8) else @as(f32, 0.0)), smax)
+                else
+                    @min(am * div, smax);
+                head_s_raw = @max(head_s_raw, sf);
+            }
+        }
+        const head_sh: u16 = @bitCast(@as(f16, @floatCast(head_s_raw)));
+        const head_s: f32 = @floatCast(@as(f16, @bitCast(head_sh)));
+        const inv_head: f32 = if (head_s > 0.0) (1.0 / head_s) else 0.0;
+
+        // Pass 2: quantize and pack every 32-element chunk.
+        for (0..n_chunks) |c| {
+            var x: [32]f32 = undefined;
+            @memcpy(&x, in[c * 32 ..][0..32]);
+            const y = if (rot_width == 16) fwht16ChunkFwd(x, @intCast(c)) else rkv_oracle.fwht32Fwd(x, @intCast(c));
+            var rel: [2]u8 = .{ 0, 0 };
+            var inv_g: [2]f32 = .{ 0.0, 0.0 };
+            for (0..2) |half| {
+                var am: f32 = 0.0;
+                for (0..16) |i| am = @max(am, @abs(y[half * 16 + i]));
+                if (head_s > 0.0 and am > 0.0) {
+                    const sf: f32 = if (is_8b)
+                        @min(@max(am * div, @as(f32, 1.0e-8)), smax)
+                    else
+                        @min(am * div, smax);
+                    const ri: i32 = @intFromFloat(@round(sf * inv_head * 255.0));
+                    rel[half] = @intCast(@min(255, @max(1, ri)));
+                    const s_eff = head_s * (@as(f32, @floatFromInt(rel[half])) * inv_255);
+                    inv_g[half] = if (s_eff > 0.0) (1.0 / s_eff) else 0.0;
+                }
+            }
+            if (is_8b) {
+                for (0..32) |l| {
+                    const ig = inv_g[l >> 4];
+                    const q: i32 = if (ig > 0.0) @min(127, @max(-127, @as(i32, @intFromFloat(@round(y[l] * ig))))) else 0;
+                    row[c * 32 + l] = @bitCast(@as(i8, @intCast(q)));
+                }
+                row[head_dim + c * 2] = rel[0];
+                row[head_dim + c * 2 + 1] = rel[1];
+            } else {
+                const cp = row[c * chunk6b_bytes ..][0..chunk6b_bytes];
+                var q_all: [32]u32 = undefined;
+                for (0..32) |l| {
+                    const ig = inv_g[l >> 4];
+                    const q: i32 = if (ig > 0.0) @intFromFloat(@min(@max(@floor(y[l] * ig), -32.0), 31.0)) else 0;
+                    q_all[l] = @bitCast(q);
+                }
+                for (0..16) |p| {
+                    cp[p] = @intCast((q_all[2 * p] & 15) | ((q_all[2 * p + 1] & 15) << 4));
+                }
+                for (0..8) |b| {
+                    const h0 = (q_all[4 * b + 0] >> 4) & 3;
+                    const h1 = (q_all[4 * b + 1] >> 4) & 3;
+                    const h2 = (q_all[4 * b + 2] >> 4) & 3;
+                    const h3 = (q_all[4 * b + 3] >> 4) & 3;
+                    cp[16 + b] = @intCast(h0 | (h1 << 2) | (h2 << 4) | (h3 << 6));
+                }
+                cp[24] = rel[0];
+                cp[25] = rel[1];
+            }
+        }
+        const tail_off = if (is_8b) (head_dim + (head_dim / 16)) else (n_chunks * chunk6b_bytes);
+        std.mem.writeInt(u16, row[tail_off..][0..2], head_sh, .little);
+    }
+
+    pub fn decodeHead(row: []const u8, head_dim: usize, mode: Mode, rot_width: u32, out: []f32) void {
+        const n_chunks = head_dim / 32;
+        const is_8b = (mode == .hi2_8b_u8rel);
+        const tail_off = if (is_8b) (head_dim + (head_dim / 16)) else (n_chunks * chunk6b_bytes);
+        const head_sh = std.mem.readInt(u16, row[tail_off..][0..2], .little);
+        const head_s: f32 = @floatCast(@as(f16, @bitCast(head_sh)));
+        for (0..n_chunks) |c| {
+            var yh: [32]f32 = undefined;
+            if (is_8b) {
+                for (0..32) |l| {
+                    const rel = row[head_dim + c * 2 + (l >> 4)];
+                    const s_eff = head_s * (@as(f32, @floatFromInt(rel)) * inv_255);
+                    const q: i8 = @bitCast(row[c * 32 + l]);
+                    yh[l] = @as(f32, @floatFromInt(q)) * s_eff;
+                }
+            } else {
+                const cp = row[c * chunk6b_bytes ..][0..chunk6b_bytes];
+                for (0..32) |l| {
+                    const rel = cp[24 + (l >> 4)];
+                    const s_eff = head_s * (@as(f32, @floatFromInt(rel)) * inv_255);
+                    const pk = cp[l >> 1];
+                    const lo: u32 = if ((l & 1) != 0) (pk >> 4) else (pk & 15);
+                    const hi: u32 = (@as(u32, cp[16 + (l >> 2)]) >> @intCast((l & 3) * 2)) & 3;
+                    const u = lo | (hi << 4);
+                    const q: i32 = if (u >= 32) (@as(i32, @intCast(u)) - 64) else @as(i32, @intCast(u));
+                    yh[l] = (@as(f32, @floatFromInt(q)) + 0.5) * s_eff;
+                }
+            }
+            const xh = if (rot_width == 16) fwht16ChunkInv(yh, @intCast(c)) else rkv_oracle.fwht32Inv(yh, @intCast(c));
+            @memcpy(out[c * 32 ..][0..32], &xh);
+        }
+    }
+
+    fn dot4I8(a: u32, b: u32) i32 {
+        var acc: i32 = 0;
+        for (0..4) |k| {
+            const ba: i8 = @bitCast(@as(u8, @truncate(a >> @intCast(k * 8))));
+            const bb: i8 = @bitCast(@as(u8, @truncate(b >> @intCast(k * 8))));
+            acc += @as(i32, ba) * @as(i32, bb);
+        }
+        return acc;
+    }
+
+    /// Direct sdot4 dot product over one 32-element chunk using packed u8rel storage.
+    pub fn q8DotChunk32(
+        row: []const u8,
+        chunk_idx: usize,
+        head_dim: usize,
+        mode: Mode,
+        q_i8: [32]i8,
+        s_q0: f32,
+        s_q1: f32,
+    ) f32 {
+        const n_chunks = head_dim / 32;
+        const is_8b = (mode == .hi2_8b_u8rel);
+        const tail_off = if (is_8b) (head_dim + (head_dim / 16)) else (n_chunks * chunk6b_bytes);
+        const head_s: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, row[tail_off..][0..2], .little))));
+        var acc0: i32 = 0;
+        var acc1: i32 = 0;
+        var sum_q0: i32 = 0;
+        var sum_q1: i32 = 0;
+        for (0..8) |t| {
+            const qw: u32 = @as(u32, @as(u8, @bitCast(q_i8[4 * t + 0]))) |
+                (@as(u32, @as(u8, @bitCast(q_i8[4 * t + 1]))) << 8) |
+                (@as(u32, @as(u8, @bitCast(q_i8[4 * t + 2]))) << 16) |
+                (@as(u32, @as(u8, @bitCast(q_i8[4 * t + 3]))) << 24);
+            const kw: u32 = if (is_8b)
+                std.mem.readInt(u32, row[chunk_idx * 32 + 4 * t ..][0..4], .little)
+            else blk: {
+                const cp = row[chunk_idx * chunk6b_bytes ..][0..chunk6b_bytes];
+                const pk = std.mem.readInt(u16, cp[2 * t ..][0..2], .little);
+                break :blk unpack6bToI8x4(pk, cp[16 + t]);
+            };
+            const d4 = dot4I8(qw, kw);
+            if (t < 4) {
+                acc0 += d4;
+                for (0..4) |k| sum_q0 += q_i8[4 * t + k];
+            } else {
+                acc1 += d4;
+                for (0..4) |k| sum_q1 += q_i8[4 * t + k];
+            }
+        }
+        const rel0: f32 = @floatFromInt(if (is_8b) row[head_dim + chunk_idx * 2] else row[chunk_idx * chunk6b_bytes + 24]);
+        const rel1: f32 = @floatFromInt(if (is_8b) row[head_dim + chunk_idx * 2 + 1] else row[chunk_idx * chunk6b_bytes + 25]);
+        const s0 = rel0 * inv_255;
+        const s1 = rel1 * inv_255;
+        if (is_8b) {
+            return head_s * (s0 * (@as(f32, @floatFromInt(acc0)) * s_q0) +
+                s1 * (@as(f32, @floatFromInt(acc1)) * s_q1));
+        }
+        const bias0 = 0.5 * s_q0 * @as(f32, @floatFromInt(sum_q0));
+        const bias1 = 0.5 * s_q1 * @as(f32, @floatFromInt(sum_q1));
+        return head_s * (s0 * @mulAdd(f32, @as(f32, @floatFromInt(acc0)), s_q0, bias0) +
+            s1 * @mulAdd(f32, @as(f32, @floatFromInt(acc1)), s_q1, bias1));
+    }
+};
+
+test "HI2-KV u8rel layout, FWHT-16, branchless 6b->i8x4 unpack, roundtrip, and direct sdot4 identity" {
+    const t = std.testing;
+    // Byte sizes & pad16 alignment (zero extra bytes on MLA 448+64 and D=128!)
+    try t.expectEqual(@as(usize, 138), rkv_u8rel_oracle.recordBytes(.hi2_8b_u8rel, 128));
+    try t.expectEqual(@as(usize, 144), rkv_u8rel_oracle.rowBytes(.hi2_8b_u8rel, 128));
+    try t.expectEqual(@as(usize, 106), rkv_u8rel_oracle.recordBytes(.hi2_6b_u8rel, 128));
+    try t.expectEqual(@as(usize, 112), rkv_u8rel_oracle.rowBytes(.hi2_6b_u8rel, 128));
+    try t.expectEqual(@as(usize, 274), rkv_u8rel_oracle.recordBytes(.hi2_8b_u8rel, 256));
+    try t.expectEqual(@as(usize, 288), rkv_u8rel_oracle.rowBytes(.hi2_8b_u8rel, 256));
+    try t.expectEqual(@as(usize, 210), rkv_u8rel_oracle.recordBytes(.hi2_6b_u8rel, 256));
+    try t.expectEqual(@as(usize, 224), rkv_u8rel_oracle.rowBytes(.hi2_6b_u8rel, 256));
+    try t.expectEqual(@as(u32, 608), rkv_u8rel_oracle.mlaRowBytes(.hi2_8b_u8rel, 512, 64));
+    try t.expectEqual(@as(u32, 496), rkv_u8rel_oracle.mlaRowBytes(.hi2_6b_u8rel, 512, 64));
+
+    // Exhaustive branchless 6b -> i8x4 unpack across all 4 lanes x 64 codes
+    for (0..4) |lane| {
+        var q_val: i32 = -32;
+        while (q_val <= 31) : (q_val += 1) {
+            const u: u32 = @as(u32, @bitCast(q_val)) & 0x3F;
+            const pk: u16 = @intCast((u & 0x0F) << @intCast(lane * 4));
+            const h: u8 = @intCast(((u >> 4) & 0x03) << @intCast(lane * 2));
+            const packed_w = rkv_u8rel_oracle.unpack6bToI8x4(pk, h);
+            for (0..4) |k| {
+                const got: i8 = @bitCast(@as(u8, @truncate(packed_w >> @intCast(k * 8))));
+                const exp: i8 = if (k == lane) @intCast(q_val) else 0;
+                try t.expectEqual(exp, got);
+            }
+        }
+    }
+
+    // FWHT-16 chunk orthogonality
+    var v32: [32]f32 = undefined;
+    for (0..32) |i| v32[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 15)) * 0.25;
+    v32[5] = 12.0;
+    v32[22] = -9.5;
+    const inv32 = rkv_u8rel_oracle.fwht16ChunkInv(rkv_u8rel_oracle.fwht16ChunkFwd(v32, 3), 3);
+    for (0..32) |i| try t.expectApproxEqAbs(v32[i], inv32[i], 1e-5);
+
+    // D=128 heavy-tailed head with one silent zero g16 group + strong inter-group variance
+    var head_in: [128]f32 = undefined;
+    for (0..128) |i| {
+        head_in[i] = 0.2 * @sin(@as(f32, @floatFromInt(i)) * 0.37);
+    }
+    head_in[3] = 24.0;
+    head_in[40] = -10.0;
+    // Silent zero group: channels 64..79
+    for (64..80) |i| head_in[i] = 0.0;
+
+    for ([_]u32{ 16, 32 }) |rw| {
+        for ([_]rkv_u8rel_oracle.Mode{ .hi2_8b_u8rel, .hi2_6b_u8rel }) |mode| {
+            var packed_buf: [160]u8 = @splat(0);
+            var dec_out: [128]f32 = undefined;
+            const rlen = rkv_u8rel_oracle.rowBytes(mode, 128);
+            rkv_u8rel_oracle.encodeHead(&head_in, 128, mode, rw, packed_buf[0..rlen]);
+            rkv_u8rel_oracle.decodeHead(packed_buf[0..rlen], 128, mode, rw, &dec_out);
+
+            var mse: f32 = 0.0;
+            var sig: f32 = 0.0;
+            for (0..128) |i| {
+                const d = head_in[i] - dec_out[i];
+                mse += d * d;
+                sig += head_in[i] * head_in[i];
+            }
+            const sqnr = 10.0 * @log10(sig / @max(mse, 1.0e-12));
+            if (mode == .hi2_8b_u8rel) {
+                try t.expect(sqnr > 42.0);
+            } else {
+                try t.expect(sqnr > 32.0);
+            }
+            if (rw == 16) {
+                // Silent group (chunk 2, half 0) stays exact zero with u8rel=0
+                for (64..80) |i| try t.expectEqual(@as(f32, 0.0), dec_out[i]);
+            }
+
+            // Direct sdot4 Q8 x K8/K6 identity on chunk 0 vs decoded rotated float reference
+            var q_i8: [32]i8 = undefined;
+            for (0..32) |i| q_i8[i] = @intCast(@as(i32, @intCast((i * 19 + 3) % 41)) - 20);
+            const s_q0: f32 = 0.0625;
+            const s_q1: f32 = 0.03125;
+            const got_dot = rkv_u8rel_oracle.q8DotChunk32(packed_buf[0..rlen], 0, 128, mode, q_i8, s_q0, s_q1);
+            var rot_dec: [128]f32 = undefined;
+            var x_c0: [32]f32 = undefined;
+            @memcpy(&x_c0, dec_out[0..32]);
+            const y_c0 = if (rw == 16) rkv_u8rel_oracle.fwht16ChunkFwd(x_c0, 0) else rkv_oracle.fwht32Fwd(x_c0, 0);
+            @memcpy(rot_dec[0..32], &y_c0);
+            var ref_dot: f32 = 0.0;
+            for (0..32) |i| {
+                const sq = if (i < 16) s_q0 else s_q1;
+                ref_dot += (@as(f32, @floatFromInt(q_i8[i])) * sq) * rot_dec[i];
+            }
+            try t.expectApproxEqAbs(ref_dot, got_dot, 1e-3);
+        }
+    }
+}

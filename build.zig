@@ -3907,6 +3907,11 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_rkv_encode_roundtrip_f32", .max_vgprs = "48", .max_sgprs = "64", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
     });
 
+    _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/rkv_u8rel_emit.hip", "rkv_u8rel_kir", isa_audit_step, &.{
+        .{ .name = "hix2_rkv_u8rel_encode_roundtrip_f32", .max_vgprs = "48", .max_sgprs = "64", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_rkv_u8rel_q8_dot_f32", .max_vgprs = "48", .max_sgprs = "64", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+    });
+
     // Bootstrap small-BAR GPU blit copy module (embedded in hix2 binary)
     return buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/common/blit_copy.hip", "blit_copy", isa_audit_step, &.{
         .{ .name = "hix2_blit_copy", .max_vgprs = "32" },
