@@ -15,7 +15,7 @@ const ebpf_monitor = @import("../sched/ebpf_monitor.zig");
 const nowNs = util.common.nowNs;
 const xs32 = util.common.xs32;
 
-const ALL_KINDS = [_]ggml.GgmlKind{ .iq4_nl, .iq4_xs, .q4_k, .q5_k, .q6_k, .q8_0 };
+const ALL_KINDS = ggml.ALL_KINDS;
 
 const KindKernels = struct {
     gemv_a8: hal.KernelDesc,
@@ -54,7 +54,7 @@ fn loadGgmlKernels(
     hsaco_dir: []const u8,
 ) !GgmlKernels {
     const mod = try device.loadHsacoFile(allocator, io, 0, hsaco_dir, "ggml_quant.hsaco");
-    const suffixes = [_][]const u8{ "iq4_nl", "iq4_xs", "q4_k", "q5_k", "q6_k", "q8_0" };
+    const suffixes = ggml.KERNEL_SUFFIXES;
     var res: GgmlKernels = .{
         .quant_a8 = try device.getKernel(mod, "hix2_ggml_quant_a8"),
         .splitk_reduce = try device.getKernel(mod, "hix2_ggml_splitk_reduce"),
@@ -196,7 +196,7 @@ const ActGpuBufs = struct {
     sum_dev: arena_mod.VramSlice,
     gpu_i8: []i8,
     gpu_sc: []f32,
-    gpu_sum: []f32,
+    gpu_sum: []u32,
 
     fn deinit(self: *const ActGpuBufs, allocator: std.mem.Allocator) void {
         allocator.free(self.gpu_i8);
@@ -241,7 +241,7 @@ fn runQuantA8(
     errdefer allocator.free(gpu_i8);
     const gpu_sc = try allocator.alloc(f32, @as(usize, m_tokens) * n_k32);
     errdefer allocator.free(gpu_sc);
-    const gpu_sum = try allocator.alloc(f32, @as(usize, m_tokens) * n_k32);
+    const gpu_sum = try allocator.alloc(u32, @as(usize, m_tokens) * n_k32);
     errdefer allocator.free(gpu_sum);
     try arena.copyOut(device, std.mem.sliceAsBytes(gpu_i8), i8_dev);
     try arena.copyOut(device, std.mem.sliceAsBytes(gpu_sc), sc_dev);
@@ -312,23 +312,31 @@ fn testQuantA8Case(
     defer allocator.free(ref_i8);
     const ref_sc = try allocator.alloc(f32, @as(usize, m_tokens) * n_k32);
     defer allocator.free(ref_sc);
-    const ref_sum = try allocator.alloc(f32, @as(usize, m_tokens) * n_k32);
+    const ref_sum = try allocator.alloc(u32, @as(usize, m_tokens) * n_k32);
     defer allocator.free(ref_sum);
     try ggml.quantizeActPer32Cpu(eff_f16, m_tokens, k_cols, ref_i8, ref_sc, ref_sum);
 
     var max_i8_diff: u32 = 0;
     for (act.gpu_i8, ref_i8) |g, r| max_i8_diff = @max(max_i8_diff, @abs(@as(i32, g) - @as(i32, r)));
     const sc_err = computeErrF32(act.gpu_sc, ref_sc);
-    const sum_err = computeErrF32(act.gpu_sum, ref_sum);
+    var max_sum_diff: u32 = 0;
+    for (act.gpu_sum, ref_sum) |g, r| {
+        const g_lo: i32 = @as(i16, @bitCast(@as(u16, @truncate(g))));
+        const g_hi: i32 = @as(i16, @bitCast(@as(u16, @truncate(g >> 16))));
+        const r_lo: i32 = @as(i16, @bitCast(@as(u16, @truncate(r))));
+        const r_hi: i32 = @as(i16, @bitCast(@as(u16, @truncate(r >> 16))));
+        max_sum_diff = @max(max_sum_diff, @abs(g_lo - r_lo));
+        max_sum_diff = @max(max_sum_diff, @abs(g_hi - r_hi));
+    }
 
-    if (max_i8_diff > 1 or sc_err.rel_l2 > 1e-4 or sum_err.rel_l2 > 2e-3) {
-        try out.print("[FAIL] ggml_quant_a8 M={d} K={d} swiglu={any}: i8_diff={d} sc_rel={e:.3} sum_rel={e:.3}\n", .{
-            m_tokens, k_cols, swiglu_plain, max_i8_diff, sc_err.rel_l2, sum_err.rel_l2,
+    if (max_i8_diff > 1 or sc_err.rel_l2 > 1e-4 or max_sum_diff > 16) {
+        try out.print("[FAIL] ggml_quant_a8 M={d} K={d} swiglu={any}: i8_diff={d} sc_rel={e:.3} sum_diff={d}\n", .{
+            m_tokens, k_cols, swiglu_plain, max_i8_diff, sc_err.rel_l2, max_sum_diff,
         });
         return error.VerificationFailed;
     }
-    try out.print("[PASS] ggml_quant_a8 (M={d}, K={d}, swiglu={any}): max_i8_diff={d} sc_rel={e:.3} sum_rel={e:.3}\n", .{
-        m_tokens, k_cols, swiglu_plain, max_i8_diff, sc_err.rel_l2, sum_err.rel_l2,
+    try out.print("[PASS] ggml_quant_a8 (M={d}, K={d}, swiglu={any}): max_i8_diff={d} sc_rel={e:.3} sum_diff={d}\n", .{
+        m_tokens, k_cols, swiglu_plain, max_i8_diff, sc_err.rel_l2, max_sum_diff,
     });
 }
 

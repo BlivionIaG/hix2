@@ -81,11 +81,13 @@ theorem ggmlPlaneIdx_rg_disjoint
 
 inductive GgmlKind where
   | iq4_nl | iq4_xs | q4_k | q5_k | q6_k | q8_0
+  | q2_k | q3_k | iq2_xxs | iq2_xs | iq2_s | iq3_xxs | iq3_s | iq1_s | iq1_m | mxfp4
   deriving DecidableEq, Repr
 
 def blkElems : GgmlKind → Nat
-  | .iq4_nl | .q8_0 => 32
-  | .iq4_xs | .q4_k | .q5_k | .q6_k => 256
+  | .iq4_nl | .q8_0 | .mxfp4 => 32
+  | .iq4_xs | .q4_k | .q5_k | .q6_k | .q2_k | .q3_k
+  | .iq2_xxs | .iq2_xs | .iq2_s | .iq3_xxs | .iq3_s | .iq1_s | .iq1_m => 256
 
 def rawBlockBytes : GgmlKind → Nat
   | .iq4_nl => 18
@@ -94,25 +96,41 @@ def rawBlockBytes : GgmlKind → Nat
   | .q5_k => 176
   | .q6_k => 210
   | .q8_0 => 34
+  | .q2_k => 84
+  | .q3_k => 110
+  | .iq2_xxs => 66
+  | .iq2_xs => 74
+  | .iq2_s => 82
+  | .iq3_xxs => 98
+  | .iq3_s => 110
+  | .iq1_s => 50
+  | .iq1_m => 56
+  | .mxfp4 => 17
 
 def qsWordsPerBlk : GgmlKind → Nat
-  | .iq4_nl => 4
-  | .q8_0 => 8
+  | .iq4_nl | .mxfp4 => 4
+  | .q8_0 | .iq1_s | .iq1_m => 8
+  | .q2_k | .q3_k | .iq2_xxs | .iq2_xs | .iq2_s | .iq3_xxs => 16
+  | .iq3_s => 24
   | .iq4_xs | .q4_k | .q5_k | .q6_k => 32
 
 def dWordBytes : GgmlKind → Nat
-  | .q4_k | .q5_k => 4
-  | .iq4_nl | .iq4_xs | .q6_k | .q8_0 => 2
+  | .q4_k | .q5_k | .q2_k => 4
+  | .iq4_nl | .iq4_xs | .q6_k | .q8_0 | .q3_k
+  | .iq2_xxs | .iq2_xs | .iq2_s | .iq3_xxs | .iq3_s | .iq1_s | .iq1_m | .mxfp4 => 2
 
 def scalesWordsPerBlk : GgmlKind → Nat
-  | .iq4_nl | .q8_0 => 0
-  | .iq4_xs => 2
-  | .q4_k | .q5_k | .q6_k => 4
+  | .iq4_nl | .q8_0 | .iq2_xxs | .iq3_xxs | .iq1_s | .mxfp4 => 0
+  | .iq3_s => 1
+  | .iq4_xs | .iq2_xs | .iq2_s | .iq1_m => 2
+  | .q4_k | .q5_k | .q6_k | .q2_k | .q3_k => 4
 
 def auxWordsPerBlk : GgmlKind → Nat
-  | .q5_k => 8
+  | .q5_k | .q3_k | .iq3_xxs => 8
   | .q6_k => 16
-  | .iq4_nl | .iq4_xs | .q4_k | .q8_0 => 0
+  | .iq2_s | .iq3_s => 2
+  | .iq1_s | .iq1_m => 4
+  | .iq4_nl | .iq4_xs | .q4_k | .q8_0 | .q2_k | .iq2_xxs | .iq2_xs | .mxfp4 => 0
 
 def kindSpecValid (k : GgmlKind) : Bool :=
   (blkElems k % 32 == 0) &&
@@ -123,7 +141,11 @@ def kindSpecValid (k : GgmlKind) : Bool :=
 
 theorem ggmlKind_all_valid :
     (kindSpecValid .iq4_nl && kindSpecValid .iq4_xs && kindSpecValid .q4_k &&
-     kindSpecValid .q5_k && kindSpecValid .q6_k && kindSpecValid .q8_0) = true := by
+     kindSpecValid .q5_k && kindSpecValid .q6_k && kindSpecValid .q8_0 &&
+     kindSpecValid .q2_k && kindSpecValid .q3_k && kindSpecValid .iq2_xxs &&
+     kindSpecValid .iq2_xs && kindSpecValid .iq2_s && kindSpecValid .iq3_xxs &&
+     kindSpecValid .iq3_s && kindSpecValid .iq1_s && kindSpecValid .iq1_m &&
+     kindSpecValid .mxfp4) = true := by
   decide
 
 /-! ## 2. GDN V-Head Un-Tiling Bijection (`pack_gguf.zig`) -/
@@ -251,6 +273,30 @@ private theorem shiftedDot_eq (zp : Int) (xs : List (Int × Int)) :
 theorem q6k_xsum_dot_eq (sc zp : Int) (xs : List (Int × Int)) :
     sc * shiftedDot zp xs = sc * (rawQDot xs - zp * sumX xs) := by
   rw [shiftedDot_eq]
+
+/-- Exact `Q2_K` split-16 `x_sum` identity across two 16-element halves. -/
+theorem q2k_split16_xsum_dot_eq
+    (dSc0 dMin0 dSc1 dMin1 : Int) (lo hi : List (Int × Int)) :
+    weightedQSum dSc0 dMin0 lo + weightedQSum dSc1 dMin1 hi =
+      (dSc0 * rawQDot lo + dSc1 * rawQDot hi) - (dMin0 * sumX lo + dMin1 * sumX hi) := by
+  rw [q4k_q5k_xsum_dot_eq dSc0 dMin0 lo, q4k_q5k_xsum_dot_eq dSc1 dMin1 hi]
+  omega
+
+/-- Exact `IQ1_S`/`IQ1_M` scaled-by-8 delta absorption identity (`8 * grid + deltaSign`). -/
+def iq1ScaledDot (deltaSign : Int) : List (Int × Int) → Int
+  | [] => 0
+  | (g, x) :: rest => (8 * g + deltaSign) * x + iq1ScaledDot deltaSign rest
+
+theorem iq1_scaled_delta_eq (deltaSign : Int) (xs : List (Int × Int)) :
+    iq1ScaledDot deltaSign xs = 8 * rawQDot xs + deltaSign * sumX xs := by
+  induction xs with
+  | nil => simp [iq1ScaledDot, rawQDot, sumX]
+  | cons p rest ih =>
+    rcases p with ⟨g, x⟩
+    simp only [iq1ScaledDot, rawQDot, sumX, ih]
+    rw [Int.add_mul, Int.mul_add, Int.mul_add]
+    have hmul : 8 * g * x = 8 * (g * x) := by rw [Int.mul_assoc]
+    omega
 
 /-! ## 4. `x_lds[32][12]` Staging & `cta_sk4` Split-K Coverage (`hix2_kir_ggml.h`) -/
 

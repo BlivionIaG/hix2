@@ -710,6 +710,7 @@ pub fn rankGgufFilename(name: []const u8) ?u8 {
     if (!std.mem.endsWith(u8, name, ".gguf")) return null;
     if (containsIgnoreCase(name, "mmproj")) return null;
     if (containsIgnoreCase(name, "Q4_K_M")) return 100;
+    if (containsIgnoreCase(name, "Q4_K_XL")) return 98;
     if (containsIgnoreCase(name, "Q4_K")) return 95;
     if (containsIgnoreCase(name, "Q8_0")) return 90;
     if (containsIgnoreCase(name, "Q5_K_M")) return 85;
@@ -717,7 +718,19 @@ pub fn rankGgufFilename(name: []const u8) ?u8 {
     if (containsIgnoreCase(name, "IQ4_XS")) return 75;
     if (containsIgnoreCase(name, "IQ4_NL")) return 70;
     if (containsIgnoreCase(name, "Q6_K")) return 65;
+    if (containsIgnoreCase(name, "MXFP4")) return 62;
+    if (containsIgnoreCase(name, "Q3_K_XL")) return 60;
+    if (containsIgnoreCase(name, "Q3_K")) return 58;
+    if (containsIgnoreCase(name, "IQ3_S")) return 56;
+    if (containsIgnoreCase(name, "IQ3_XXS")) return 54;
     if (containsIgnoreCase(name, "BF16") or containsIgnoreCase(name, "F16")) return 50;
+    if (containsIgnoreCase(name, "Q2_K_XL")) return 48;
+    if (containsIgnoreCase(name, "Q2_K")) return 45;
+    if (containsIgnoreCase(name, "IQ2_S")) return 42;
+    if (containsIgnoreCase(name, "IQ2_XS")) return 40;
+    if (containsIgnoreCase(name, "IQ2_XXS")) return 38;
+    if (containsIgnoreCase(name, "IQ1_M")) return 32;
+    if (containsIgnoreCase(name, "IQ1_S")) return 30;
     return 10;
 }
 

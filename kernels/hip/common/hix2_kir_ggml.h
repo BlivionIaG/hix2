@@ -6,6 +6,7 @@
 #include "../../../abi/common/hix2_quant_abi.h"
 #include "../quant/hix2_hi2_v5.h"
 #include "hix2_common.h"
+#include "hix2_kir_ggml_tables.h"
 #include "hix2_kir_quant.h"
 #include "hix2_kir_sched.h"
 #include "hix2_wmma.h"
@@ -26,21 +27,71 @@ __device__ __forceinline__ uint32_t ggml_sub_u32_32(uint32_t q6_packed_bytes) {
     return (q6_packed_bytes + 0x60606060u) ^ 0x80808080u;
 }
 
+__device__ __forceinline__ uint32_t ggml_q3_signed(uint32_t u2_bytes, uint32_t h1_bytes) {
+    // u2 in [0..3], h1 in {0,1} per byte -> signed int8 (u2 - (h1 ? 0 : 4)) in [-4..+3] with zero byte carry.
+    return ((u2_bytes | (h1_bytes << 2)) + 0x7C7C7C7Cu) ^ 0x80808080u;
+}
+
+__device__ __forceinline__ float ggml_e8m0_to_f32_half(uint32_t x) {
+    const uint32_t b = x & 0xFFu;
+    const uint32_t bits = (b < 2u) ? (0x00200000u << b) : ((b - 1u) << 23);
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ uint32_t ggml_iq2_parity_sign8(uint32_t s7) {
+    const uint32_t m = s7 & 0x7Fu;
+    return m | ((static_cast<uint32_t>(__popc(m)) & 1u) << 7);
+}
+
+// Applies 4 sign bits (bit b == 1 => negate byte b) to 4 strictly positive bytes in [1..127].
+// All IQ2/IQ3 grid entries are >= 1 and <= 62, so (g ^ 0xFF) + 1 <= 255 never carries across bytes.
+__device__ __forceinline__ uint32_t ggml_apply_sign4_pos(uint32_t g4, uint32_t s4) {
+    const uint32_t ones = __umul24(s4 & 0xFu, 0x204081u) & 0x01010101u;
+    const uint32_t mask = (ones << 8) - ones;
+    return (g4 ^ mask) + ones;
+}
+
+// Unpacks iq1s_grid_gpu[idx] (elems 0..3 in bits 0..1, elems 4..7 in bits 4..5 of each byte, {0,1,2}=>{-1,0,+1})
+// directly to signed int8x4 (8 * grid +/- 1) in [-9..+9].
+__device__ __forceinline__ void ggml_unpack_iq1_8(
+    uint32_t g_gpu,
+    uint32_t delta_neg,
+    uint32_t& q0,
+    uint32_t& q1) {
+    const uint32_t bias = (delta_neg != 0u) ? 0x77777777u : 0x79797979u;
+    const uint32_t u0 = g_gpu & 0x03030303u;
+    const uint32_t u1 = (g_gpu >> 4) & 0x03030303u;
+    q0 = ((u0 << 3) + bias) ^ 0x80808080u;
+    q1 = ((u1 << 3) + bias) ^ 0x80808080u;
+}
+
+__device__ __forceinline__ void ggml_unpack_xsum16(uint32_t packed, float& s_lo, float& s_hi) {
+    s_lo = static_cast<float>(static_cast<int16_t>(packed & 0xFFFFu));
+    s_hi = static_cast<float>(static_cast<int16_t>(packed >> 16));
+}
+
 template <uint32_t Kind>
 struct GgmlTrait {
     static constexpr uint32_t blk_k =
-        (Kind == HIX2_GGML_KIND_IQ4_NL || Kind == HIX2_GGML_KIND_Q8_0) ? 32u : 256u;
+        (Kind == HIX2_GGML_KIND_IQ4_NL || Kind == HIX2_GGML_KIND_Q8_0 || Kind == HIX2_GGML_KIND_MXFP4) ? 32u : 256u;
     static constexpr uint32_t sb_per_blk = blk_k >> 5;
     static constexpr uint32_t qs_words_per_blk =
-        (Kind == HIX2_GGML_KIND_IQ4_NL) ? 4u :
-        (Kind == HIX2_GGML_KIND_Q8_0)   ? 8u : 32u;
+        (Kind == HIX2_GGML_KIND_IQ4_NL || Kind == HIX2_GGML_KIND_MXFP4) ? 4u :
+        (Kind == HIX2_GGML_KIND_Q8_0 || Kind == HIX2_GGML_KIND_IQ1_S || Kind == HIX2_GGML_KIND_IQ1_M) ? 8u :
+        (Kind == HIX2_GGML_KIND_Q2_K || Kind == HIX2_GGML_KIND_Q3_K ||
+         Kind == HIX2_GGML_KIND_IQ2_XXS || Kind == HIX2_GGML_KIND_IQ2_XS ||
+         Kind == HIX2_GGML_KIND_IQ2_S || Kind == HIX2_GGML_KIND_IQ3_XXS) ? 16u :
+        (Kind == HIX2_GGML_KIND_IQ3_S) ? 24u : 32u;
     static constexpr bool has_dmin =
-        (Kind == HIX2_GGML_KIND_Q4_K || Kind == HIX2_GGML_KIND_Q5_K);
-    static constexpr bool split_sc_16 = (Kind == HIX2_GGML_KIND_Q6_K);
+        (Kind == HIX2_GGML_KIND_Q4_K || Kind == HIX2_GGML_KIND_Q5_K || Kind == HIX2_GGML_KIND_Q2_K);
+    static constexpr bool split_sc_16 =
+        (Kind == HIX2_GGML_KIND_Q6_K || Kind == HIX2_GGML_KIND_Q2_K || Kind == HIX2_GGML_KIND_Q3_K ||
+         Kind == HIX2_GGML_KIND_IQ2_XS || Kind == HIX2_GGML_KIND_IQ2_S || Kind == HIX2_GGML_KIND_IQ1_M);
+    static constexpr bool split_mn_16 = (Kind == HIX2_GGML_KIND_Q2_K);
 };
 
 // Loads 32-element sub-block ib (0 .. sb_per_blk-1) of super-block kb for row (rg, r64)
-// as two 16-element halves q_lo[0..3], q_hi[0..3] (packed int8x4), plus weights scales.
+// as two 16-element halves q_lo[0..3], q_hi[0..3] (packed int8x4), plus weight scales & mins.
 template <uint32_t Kind, bool UseSlc>
 __device__ __forceinline__ void ggml_load_sub32(
     G_CPTR(uint32_t) qs_p,
@@ -55,7 +106,8 @@ __device__ __forceinline__ void ggml_load_sub32(
     uint32_t (&q_hi)[4],
     float& w_sc0,
     float& w_sc1,
-    float& w_mn) {
+    float& w_mn0,
+    float& w_mn1) {
     constexpr uint32_t W = GgmlTrait<Kind>::qs_words_per_blk;
     const uint64_t blk_r64 = blk_idx * 64ull + r64;
 
@@ -68,7 +120,8 @@ __device__ __forceinline__ void ggml_load_sub32(
             w_sc0 = d;
         }
         w_sc1 = w_sc0;
-        w_mn = 0.0f;
+        w_mn0 = 0.0f;
+        w_mn1 = 0.0f;
         const uint64_t q_base = (blk_idx * W + static_cast<uint64_t>(ib) * 4u) * 64ull + r64;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -76,10 +129,23 @@ __device__ __forceinline__ void ggml_load_sub32(
             hix2_v5_unpack_i4_2(
                 w, HIX2_IQ4_CB0, HIX2_IQ4_CB1, HIX2_IQ4_CB2, HIX2_IQ4_CB3, q_lo[j], q_hi[j]);
         }
+    } else if constexpr (Kind == HIX2_GGML_KIND_MXFP4) {
+        w_sc0 = ggml_e8m0_to_f32_half(d16_p[blk_r64]);
+        w_sc1 = w_sc0;
+        w_mn0 = 0.0f;
+        w_mn1 = 0.0f;
+        const uint64_t q_base = blk_idx * 4ull * 64ull + r64;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t w = hix2_load_u32_slc<UseSlc>(qs_p + q_base + static_cast<uint64_t>(j) * 64ull);
+            hix2_v5_unpack_i4_2(
+                w, HIX2_MXFP4_CB0, HIX2_MXFP4_CB1, HIX2_MXFP4_CB2, HIX2_MXFP4_CB3, q_lo[j], q_hi[j]);
+        }
     } else if constexpr (Kind == HIX2_GGML_KIND_Q8_0) {
         w_sc0 = hix2_h_bits2f(d16_p[blk_r64]);
         w_sc1 = w_sc0;
-        w_mn = 0.0f;
+        w_mn0 = 0.0f;
+        w_mn1 = 0.0f;
         const uint64_t q_base = blk_idx * 8ull * 64ull + r64;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -93,7 +159,8 @@ __device__ __forceinline__ void ggml_load_sub32(
         const uint32_t mn_w = sc_p[(blk_idx * 4ull + 2ull + (ib >> 2)) * 64ull + r64];
         w_sc0 = d * ggml_u8_at(sc_w, ib & 3u);
         w_sc1 = w_sc0;
-        w_mn = dmin * ggml_u8_at(mn_w, ib & 3u);
+        w_mn0 = dmin * ggml_u8_at(mn_w, ib & 3u);
+        w_mn1 = w_mn0;
 
         const uint32_t chunk = ib >> 1;
         const bool hi_nib = (ib & 1u) != 0u;
@@ -104,20 +171,25 @@ __device__ __forceinline__ void ggml_load_sub32(
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const uint32_t w0 = hix2_load_u32_slc<UseSlc>(qs_p + q_base + static_cast<uint64_t>(j) * 64ull);
-            const uint32_t w1 = hix2_load_u32_slc<UseSlc>(qs_p + q_base + static_cast<uint64_t>(j + 4) * 64ull);
             uint32_t ql0 = (w0 >> nib_shift) & 0x0F0F0F0Fu;
-            uint32_t ql1 = (w1 >> nib_shift) & 0x0F0F0F0Fu;
             if constexpr (Kind == HIX2_GGML_KIND_Q5_K) {
                 const uint32_t h0 = aux_p[a_base + static_cast<uint64_t>(j) * 64ull];
-                const uint32_t h1 = aux_p[a_base + static_cast<uint64_t>(j + 4) * 64ull];
                 ql0 |= ((h0 >> ib) & 0x01010101u) << 4;
-                ql1 |= ((h1 >> ib) & 0x01010101u) << 4;
             }
             q_lo[j] = ql0;
+        }
+        if constexpr (Kind == HIX2_GGML_KIND_Q5_K) __builtin_amdgcn_sched_barrier(0);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t w1 = hix2_load_u32_slc<UseSlc>(qs_p + q_base + static_cast<uint64_t>(j + 4) * 64ull);
+            uint32_t ql1 = (w1 >> nib_shift) & 0x0F0F0F0Fu;
+            if constexpr (Kind == HIX2_GGML_KIND_Q5_K) {
+                const uint32_t h1 = aux_p[a_base + static_cast<uint64_t>(j + 4) * 64ull];
+                ql1 |= ((h1 >> ib) & 0x01010101u) << 4;
+            }
             q_hi[j] = ql1;
         }
-    } else {
-        // HIX2_GGML_KIND_Q6_K: 8 sub-blocks indexed by (hc=ib>>2, q_hi=(ib>>1)&1, p=ib&1)
+    } else if constexpr (Kind == HIX2_GGML_KIND_Q6_K) {
         const float d = hix2_h_bits2f(d16_p[blk_r64]);
         const uint32_t hc = ib >> 2;
         const uint32_t q_hi_nib = (ib >> 1) & 1u;
@@ -125,7 +197,8 @@ __device__ __forceinline__ void ggml_load_sub32(
         const uint32_t sc_word = sc_p[(blk_idx * 4ull + hc * 2u + q_hi_nib) * 64ull + r64];
         w_sc0 = d * ggml_i8_at(sc_word, p * 2u + 0u);
         w_sc1 = d * ggml_i8_at(sc_word, p * 2u + 1u);
-        w_mn = 0.0f;
+        w_mn0 = 0.0f;
+        w_mn1 = 0.0f;
 
         const uint32_t nib_shift = q_hi_nib ? 4u : 0u;
         const uint32_t hbit_idx = (ib & 3u) * 2u;
@@ -142,6 +215,232 @@ __device__ __forceinline__ void ggml_load_sub32(
             const uint32_t u1 = ((ql1 >> nib_shift) & 0x0F0F0F0Fu) | (((qh1 >> hbit_idx) & 0x03030303u) << 4);
             q_lo[j] = ggml_sub_u32_32(u0);
             q_hi[j] = ggml_sub_u32_32(u1);
+        }
+    } else if constexpr (Kind == HIX2_GGML_KIND_Q2_K) {
+        float d = 0.0f, dmin = 0.0f;
+        hix2_unpack_h2_word(d32_p[blk_r64], d, dmin);
+        const uint32_t sc_w = sc_p[(blk_idx * 4ull + (ib >> 1)) * 64ull + r64];
+        const uint32_t pair_sh = (ib & 1u) * 16u;
+        const uint32_t b0 = (sc_w >> pair_sh) & 0xFFu;
+        const uint32_t b1 = (sc_w >> (pair_sh + 8u)) & 0xFFu;
+        w_sc0 = d * static_cast<float>(b0 & 0xFu);
+        w_mn0 = dmin * static_cast<float>(b0 >> 4);
+        w_sc1 = d * static_cast<float>(b1 & 0xFu);
+        w_mn1 = dmin * static_cast<float>(b1 >> 4);
+
+        const uint32_t hc = ib >> 2;
+        const uint32_t shift = (ib & 3u) * 2u;
+        const uint64_t q_base = (blk_idx * 16ull + hc * 8ull) * 64ull + r64;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t w0 = hix2_load_u32_slc<UseSlc>(qs_p + q_base + static_cast<uint64_t>(j) * 64ull);
+            const uint32_t w1 = hix2_load_u32_slc<UseSlc>(qs_p + q_base + static_cast<uint64_t>(j + 4) * 64ull);
+            q_lo[j] = (w0 >> shift) & 0x03030303u;
+            q_hi[j] = (w1 >> shift) & 0x03030303u;
+        }
+    } else if constexpr (Kind == HIX2_GGML_KIND_Q3_K) {
+        const float d = hix2_h_bits2f(d16_p[blk_r64]);
+        const uint32_t sc_w = sc_p[(blk_idx * 4ull + (ib >> 1)) * 64ull + r64];
+        const uint32_t b_idx = (ib & 1u) * 2u;
+        w_sc0 = d * ggml_i8_at(sc_w, b_idx + 0u);
+        w_sc1 = d * ggml_i8_at(sc_w, b_idx + 1u);
+        w_mn0 = 0.0f;
+        w_mn1 = 0.0f;
+
+        const uint32_t hc = ib >> 2;
+        const uint32_t shift = (ib & 3u) * 2u;
+        const uint64_t q_base = (blk_idx * 16ull + hc * 8ull) * 64ull + r64;
+        const uint64_t a_base = blk_idx * 8ull * 64ull + r64;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t w0 = hix2_load_u32_slc<UseSlc>(qs_p + q_base + static_cast<uint64_t>(j) * 64ull);
+            const uint32_t h0 = aux_p[a_base + static_cast<uint64_t>(j) * 64ull];
+            q_lo[j] = ggml_q3_signed((w0 >> shift) & 0x03030303u, (h0 >> ib) & 0x01010101u);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t w1 = hix2_load_u32_slc<UseSlc>(qs_p + q_base + static_cast<uint64_t>(j + 4) * 64ull);
+            const uint32_t h1 = aux_p[a_base + static_cast<uint64_t>(j + 4) * 64ull];
+            q_hi[j] = ggml_q3_signed((w1 >> shift) & 0x03030303u, (h1 >> ib) & 0x01010101u);
+        }
+    } else if constexpr (Kind == HIX2_GGML_KIND_IQ2_XXS) {
+        const float d = hix2_h_bits2f(d16_p[blk_r64]);
+        const uint64_t q_base = (blk_idx * 16ull + static_cast<uint64_t>(ib) * 2u) * 64ull + r64;
+        const uint32_t aux0 = hix2_load_u32_slc<UseSlc>(qs_p + q_base);
+        const uint32_t aux1 = hix2_load_u32_slc<UseSlc>(qs_p + q_base + 64ull);
+        w_sc0 = d * (0.5f + static_cast<float>(aux1 >> 28)) * 0.25f;
+        w_sc1 = w_sc0;
+        w_mn0 = 0.0f;
+        w_mn1 = 0.0f;
+        #pragma unroll
+        for (uint32_t l = 0u; l < 4u; ++l) {
+            const uint64_t g = k_iq2xxs_grid[(aux0 >> (l * 8u)) & 0xFFu];
+            const uint32_t s8 = ggml_iq2_parity_sign8(aux1 >> (l * 7u));
+            const uint32_t r0 = ggml_apply_sign4_pos(static_cast<uint32_t>(g), s8);
+            const uint32_t r1 = ggml_apply_sign4_pos(static_cast<uint32_t>(g >> 32), s8 >> 4);
+            if (l < 2u) {
+                q_lo[l * 2u + 0u] = r0;
+                q_lo[l * 2u + 1u] = r1;
+            } else {
+                q_hi[(l - 2u) * 2u + 0u] = r0;
+                q_hi[(l - 2u) * 2u + 1u] = r1;
+            }
+        }
+    } else if constexpr (Kind == HIX2_GGML_KIND_IQ2_XS) {
+        const float d = hix2_h_bits2f(d16_p[blk_r64]);
+        const uint32_t sc_w = sc_p[(blk_idx * 2ull + (ib >> 2)) * 64ull + r64];
+        const uint32_t sc_b = (sc_w >> ((ib & 3u) * 8u)) & 0xFFu;
+        w_sc0 = d * (0.5f + static_cast<float>(sc_b & 0xFu)) * 0.25f;
+        w_sc1 = d * (0.5f + static_cast<float>(sc_b >> 4)) * 0.25f;
+        w_mn0 = 0.0f;
+        w_mn1 = 0.0f;
+        const uint64_t q_base = (blk_idx * 16ull + static_cast<uint64_t>(ib) * 2u) * 64ull + r64;
+        const uint32_t w0 = hix2_load_u32_slc<UseSlc>(qs_p + q_base);
+        const uint32_t w1 = hix2_load_u32_slc<UseSlc>(qs_p + q_base + 64ull);
+        #pragma unroll
+        for (uint32_t l = 0u; l < 4u; ++l) {
+            const uint32_t q16 = (((l < 2u) ? w0 : w1) >> ((l & 1u) * 16u)) & 0xFFFFu;
+            const uint64_t g = k_iq2xs_grid[q16 & 511u];
+            const uint32_t s8 = ggml_iq2_parity_sign8(q16 >> 9);
+            const uint32_t r0 = ggml_apply_sign4_pos(static_cast<uint32_t>(g), s8);
+            const uint32_t r1 = ggml_apply_sign4_pos(static_cast<uint32_t>(g >> 32), s8 >> 4);
+            if (l < 2u) {
+                q_lo[l * 2u + 0u] = r0;
+                q_lo[l * 2u + 1u] = r1;
+            } else {
+                q_hi[(l - 2u) * 2u + 0u] = r0;
+                q_hi[(l - 2u) * 2u + 1u] = r1;
+            }
+        }
+    } else if constexpr (Kind == HIX2_GGML_KIND_IQ2_S) {
+        const float d = hix2_h_bits2f(d16_p[blk_r64]);
+        const uint32_t sc_w = sc_p[(blk_idx * 2ull + (ib >> 2)) * 64ull + r64];
+        const uint32_t sc_b = (sc_w >> ((ib & 3u) * 8u)) & 0xFFu;
+        w_sc0 = d * (0.5f + static_cast<float>(sc_b & 0xFu)) * 0.25f;
+        w_sc1 = d * (0.5f + static_cast<float>(sc_b >> 4)) * 0.25f;
+        w_mn0 = 0.0f;
+        w_mn1 = 0.0f;
+        const uint64_t q_base = (blk_idx * 16ull + static_cast<uint64_t>(ib) * 2u) * 64ull + r64;
+        const uint32_t q_idx_w = hix2_load_u32_slc<UseSlc>(qs_p + q_base);
+        const uint32_t sgn_w = hix2_load_u32_slc<UseSlc>(qs_p + q_base + 64ull);
+        const uint32_t qh_w = aux_p[(blk_idx * 2ull + (ib >> 2)) * 64ull + r64];
+        const uint32_t qh_b = (qh_w >> ((ib & 3u) * 8u)) & 0xFFu;
+        #pragma unroll
+        for (uint32_t l = 0u; l < 4u; ++l) {
+            const uint32_t idx = ((q_idx_w >> (l * 8u)) & 0xFFu) | (((qh_b >> (l * 2u)) & 3u) << 8);
+            const uint32_t s8 = (sgn_w >> (l * 8u)) & 0xFFu;
+            const uint64_t g = k_iq2s_grid[idx];
+            const uint32_t r0 = ggml_apply_sign4_pos(static_cast<uint32_t>(g), s8);
+            const uint32_t r1 = ggml_apply_sign4_pos(static_cast<uint32_t>(g >> 32), s8 >> 4);
+            if (l < 2u) {
+                q_lo[l * 2u + 0u] = r0;
+                q_lo[l * 2u + 1u] = r1;
+            } else {
+                q_hi[(l - 2u) * 2u + 0u] = r0;
+                q_hi[(l - 2u) * 2u + 1u] = r1;
+            }
+        }
+    } else if constexpr (Kind == HIX2_GGML_KIND_IQ3_XXS) {
+        const float d = hix2_h_bits2f(d16_p[blk_r64]);
+        const uint32_t aux32 = aux_p[(blk_idx * 8ull + ib) * 64ull + r64];
+        w_sc0 = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
+        w_sc1 = w_sc0;
+        w_mn0 = 0.0f;
+        w_mn1 = 0.0f;
+        const uint64_t q_base = (blk_idx * 16ull + static_cast<uint64_t>(ib) * 2u) * 64ull + r64;
+        const uint32_t q0_w = hix2_load_u32_slc<UseSlc>(qs_p + q_base);
+        const uint32_t q1_w = hix2_load_u32_slc<UseSlc>(qs_p + q_base + 64ull);
+        #pragma unroll
+        for (uint32_t l = 0u; l < 4u; ++l) {
+            const uint32_t s8 = ggml_iq2_parity_sign8(aux32 >> (l * 7u));
+            const uint32_t qw = (l < 2u) ? q0_w : q1_w;
+            const uint32_t sh = (l & 1u) * 16u;
+            const uint32_t r0 = ggml_apply_sign4_pos(k_iq3xxs_grid[(qw >> sh) & 0xFFu], s8);
+            const uint32_t r1 = ggml_apply_sign4_pos(k_iq3xxs_grid[(qw >> (sh + 8u)) & 0xFFu], s8 >> 4);
+            if (l < 2u) {
+                q_lo[l * 2u + 0u] = r0;
+                q_lo[l * 2u + 1u] = r1;
+            } else {
+                q_hi[(l - 2u) * 2u + 0u] = r0;
+                q_hi[(l - 2u) * 2u + 1u] = r1;
+            }
+        }
+    } else if constexpr (Kind == HIX2_GGML_KIND_IQ3_S) {
+        const float d = hix2_h_bits2f(d16_p[blk_r64]);
+        const uint32_t sc_w = sc_p[blk_idx * 64ull + r64];
+        const uint32_t sc_n = (sc_w >> (ib * 4u)) & 0xFu;
+        w_sc0 = d * static_cast<float>(1u + 2u * sc_n);
+        w_sc1 = w_sc0;
+        w_mn0 = 0.0f;
+        w_mn1 = 0.0f;
+        const uint64_t q_base = (blk_idx * 24ull + static_cast<uint64_t>(ib) * 3u) * 64ull + r64;
+        const uint32_t q0_w = hix2_load_u32_slc<UseSlc>(qs_p + q_base);
+        const uint32_t q1_w = hix2_load_u32_slc<UseSlc>(qs_p + q_base + 64ull);
+        const uint32_t sgn_w = hix2_load_u32_slc<UseSlc>(qs_p + q_base + 128ull);
+        const uint32_t qh_w = aux_p[(blk_idx * 2ull + (ib >> 2)) * 64ull + r64];
+        const uint32_t qh_b = (qh_w >> ((ib & 3u) * 8u)) & 0xFFu;
+        #pragma unroll
+        for (uint32_t l = 0u; l < 4u; ++l) {
+            const uint32_t s8 = (sgn_w >> (l * 8u)) & 0xFFu;
+            const uint32_t qw = (l < 2u) ? q0_w : q1_w;
+            const uint32_t sh = (l & 1u) * 16u;
+            const uint32_t idx0 = ((qw >> sh) & 0xFFu) | (((qh_b >> (l * 2u)) & 1u) << 8);
+            const uint32_t idx1 = ((qw >> (sh + 8u)) & 0xFFu) | (((qh_b >> (l * 2u + 1u)) & 1u) << 8);
+            const uint32_t r0 = ggml_apply_sign4_pos(k_iq3s_grid[idx0], s8);
+            const uint32_t r1 = ggml_apply_sign4_pos(k_iq3s_grid[idx1], s8 >> 4);
+            if (l < 2u) {
+                q_lo[l * 2u + 0u] = r0;
+                q_lo[l * 2u + 1u] = r1;
+            } else {
+                q_hi[(l - 2u) * 2u + 0u] = r0;
+                q_hi[(l - 2u) * 2u + 1u] = r1;
+            }
+        }
+    } else if constexpr (Kind == HIX2_GGML_KIND_IQ1_S) {
+        const float d = hix2_h_bits2f(d16_p[blk_r64]);
+        const uint32_t qh_w = aux_p[(blk_idx * 4ull + (ib >> 1)) * 64ull + r64];
+        const uint32_t qh16 = (qh_w >> ((ib & 1u) * 16u)) & 0xFFFFu;
+        w_sc0 = d * static_cast<float>(2u * ((qh16 >> 12) & 7u) + 1u) * 0.125f;
+        w_sc1 = w_sc0;
+        w_mn0 = 0.0f;
+        w_mn1 = 0.0f;
+        const uint32_t delta_neg = (qh16 >> 15) & 1u;
+        const uint32_t qs_w = hix2_load_u32_slc<UseSlc>(qs_p + (blk_idx * 8ull + ib) * 64ull + r64);
+        #pragma unroll
+        for (uint32_t l = 0u; l < 4u; ++l) {
+            const uint32_t idx = ((qs_w >> (l * 8u)) & 0xFFu) | (((qh16 >> (l * 3u)) & 7u) << 8);
+            const uint32_t g_gpu = k_iq1s_grid_gpu[idx];
+            if (l < 2u) {
+                ggml_unpack_iq1_8(g_gpu, delta_neg, q_lo[l * 2u + 0u], q_lo[l * 2u + 1u]);
+            } else {
+                ggml_unpack_iq1_8(g_gpu, delta_neg, q_hi[(l - 2u) * 2u + 0u], q_hi[(l - 2u) * 2u + 1u]);
+            }
+        }
+    } else {
+        // HIX2_GGML_KIND_IQ1_M
+        const float d = hix2_h_bits2f(d16_p[blk_r64]);
+        const uint32_t sc_w = sc_p[(blk_idx * 2ull + (ib >> 2)) * 64ull + r64];
+        const uint32_t sc16 = (sc_w >> (((ib >> 1) & 1u) * 16u)) & 0xFFFFu;
+        const uint32_t sh_sc = (ib & 1u) * 6u;
+        w_sc0 = d * static_cast<float>(2u * ((sc16 >> (sh_sc + 0u)) & 7u) + 1u) * 0.125f;
+        w_sc1 = d * static_cast<float>(2u * ((sc16 >> (sh_sc + 3u)) & 7u) + 1u) * 0.125f;
+        w_mn0 = 0.0f;
+        w_mn1 = 0.0f;
+        const uint32_t qh_w = aux_p[(blk_idx * 4ull + (ib >> 1)) * 64ull + r64];
+        const uint32_t qh16 = (qh_w >> ((ib & 1u) * 16u)) & 0xFFFFu;
+        const uint32_t qs_w = hix2_load_u32_slc<UseSlc>(qs_p + (blk_idx * 8ull + ib) * 64ull + r64);
+        #pragma unroll
+        for (uint32_t l = 0u; l < 4u; ++l) {
+            const uint32_t qh_nib = (qh16 >> (l * 4u)) & 0xFu;
+            const uint32_t idx = ((qs_w >> (l * 8u)) & 0xFFu) | ((qh_nib & 7u) << 8);
+            const uint32_t delta_neg = (qh_nib >> 3) & 1u;
+            const uint32_t g_gpu = k_iq1s_grid_gpu[idx];
+            if (l < 2u) {
+                ggml_unpack_iq1_8(g_gpu, delta_neg, q_lo[l * 2u + 0u], q_lo[l * 2u + 1u]);
+            } else {
+                ggml_unpack_iq1_8(g_gpu, delta_neg, q_hi[(l - 2u) * 2u + 0u], q_hi[(l - 2u) * 2u + 1u]);
+            }
         }
     }
 }
@@ -166,13 +465,21 @@ __device__ __forceinline__ float ggml_accum_sub32(
     int32_t d_hi,
     float w_sc0,
     float w_sc1,
-    float w_mn,
+    float w_mn0,
+    float w_mn1,
     float x_sc,
-    float x_sum) {
-    if constexpr (GgmlTrait<Kind>::split_sc_16) {
+    uint32_t x_sum_packed) {
+    if constexpr (GgmlTrait<Kind>::split_mn_16) {
+        float s_lo = 0.0f, s_hi = 0.0f;
+        ggml_unpack_xsum16(x_sum_packed, s_lo, s_hi);
+        return acc + (static_cast<float>(d_lo) * w_sc0 + static_cast<float>(d_hi) * w_sc1 -
+                      w_mn0 * s_lo - w_mn1 * s_hi) * x_sc;
+    } else if constexpr (GgmlTrait<Kind>::split_sc_16) {
         return acc + (static_cast<float>(d_lo) * w_sc0 + static_cast<float>(d_hi) * w_sc1) * x_sc;
     } else if constexpr (GgmlTrait<Kind>::has_dmin) {
-        return acc + static_cast<float>(d_lo + d_hi) * (w_sc0 * x_sc) - w_mn * x_sum;
+        float s_lo = 0.0f, s_hi = 0.0f;
+        ggml_unpack_xsum16(x_sum_packed, s_lo, s_hi);
+        return acc + (static_cast<float>(d_lo + d_hi) * w_sc0 - w_mn0 * (s_lo + s_hi)) * x_sc;
     } else {
         return acc + static_cast<float>(d_lo + d_hi) * (w_sc0 * x_sc);
     }
@@ -233,16 +540,17 @@ __device__ __forceinline__ void ggml_quant_a8_impl(const Hix2GgmlQuantA8Args& ar
     reinterpret_cast<G_PTR(uint32_t)>(args.out_i8_va)[(static_cast<uint64_t>(row) * args.k_cols + col_base) >> 2] = q4;
 
     int32_t s4 = sdot4_i8(static_cast<int32_t>(q4), 0x01010101, 0);
-    s4 += hix2_shfl_xor_i32<4>(s4);
     s4 += hix2_shfl_xor_i32<2>(s4);
     s4 += hix2_shfl_xor_i32<1>(s4);
+    const int32_t s_other = hix2_shfl_xor_i32<4>(s4);
 
     if ((tid & 7u) == 0u) {
         const uint32_t n_k32 = args.k_cols >> 5;
         const uint64_t sb_idx = static_cast<uint64_t>(row) * n_k32 + (col_base >> 5);
         reinterpret_cast<G_PTR(float)>(args.out_sc_va)[sb_idx] = sc;
         if (args.out_sum_va != 0ull) {
-            reinterpret_cast<G_PTR(float)>(args.out_sum_va)[sb_idx] = static_cast<float>(s4) * sc;
+            const uint32_t packed_sum = (static_cast<uint32_t>(s4) & 0xFFFFu) | (static_cast<uint32_t>(s_other) << 16);
+            reinterpret_cast<G_PTR(uint32_t)>(args.out_sum_va)[sb_idx] = packed_sum;
         }
     }
 }
@@ -284,8 +592,8 @@ __device__ __forceinline__ void ggml_gemv_a8_single_body(
     const uint32_t n_k32 = k_cols >> 5;
     G_CPTR(uint32_t) xi_row = reinterpret_cast<G_CPTR(uint32_t)>(args.x_i8_va) + static_cast<uint64_t>(xrow) * (k_cols >> 2);
     G_CPTR(float) xsc_row = reinterpret_cast<G_CPTR(float)>(args.x_sc_va) + static_cast<uint64_t>(xrow) * n_k32;
-    G_CPTR(float) xsum_row = (GgmlTrait<Kind>::has_dmin && args.x_sum_va != 0ull)
-        ? (reinterpret_cast<G_CPTR(float)>(args.x_sum_va) + static_cast<uint64_t>(xrow) * n_k32)
+    G_CPTR(uint32_t) xsum_row = (GgmlTrait<Kind>::has_dmin && args.x_sum_va != 0ull)
+        ? (reinterpret_cast<G_CPTR(uint32_t)>(args.x_sum_va) + static_cast<uint64_t>(xrow) * n_k32)
         : nullptr;
 
     float acc = 0.0f;
@@ -337,25 +645,25 @@ __device__ __forceinline__ void ggml_gemv_a8_single_body(
                 const float w_sc0 = d * ggml_u8_at(sc_w, b0 & 3u);
                 const float w_mn0 = dmin * ggml_u8_at(mn_w, b0 & 3u);
                 acc = ggml_accum_sub32<Kind>(
-                    acc, d0_sum, 0, w_sc0, w_sc0, w_mn0, xsc_row[k32_0], (xsum_row != nullptr) ? xsum_row[k32_0] : 0.0f);
+                    acc, d0_sum, 0, w_sc0, w_sc0, w_mn0, w_mn0, xsc_row[k32_0], (xsum_row != nullptr) ? xsum_row[k32_0] : 0u);
                 const float w_sc1 = d * ggml_u8_at(sc_w, b1 & 3u);
                 const float w_mn1 = dmin * ggml_u8_at(mn_w, b1 & 3u);
                 acc = ggml_accum_sub32<Kind>(
-                    acc, d1_sum, 0, w_sc1, w_sc1, w_mn1, xsc_row[k32_1], (xsum_row != nullptr) ? xsum_row[k32_1] : 0.0f);
+                    acc, d1_sum, 0, w_sc1, w_sc1, w_mn1, w_mn1, xsc_row[k32_1], (xsum_row != nullptr) ? xsum_row[k32_1] : 0u);
             }
         } else {
             #pragma unroll 1
             for (uint32_t ib = 0u; ib < SB; ++ib) {
                 const uint32_t k32 = kb * SB + ib;
                 uint32_t q_lo[4], q_hi[4];
-                float w_sc0, w_sc1, w_mn;
-                ggml_load_sub32<Kind, UseSlc>(qs_p, d32_p, d16_p, sc_p, aux_p, blk_idx, r64, ib, q_lo, q_hi, w_sc0, w_sc1, w_mn);
+                float w_sc0, w_sc1, w_mn0, w_mn1;
+                ggml_load_sub32<Kind, UseSlc>(qs_p, d32_p, d16_p, sc_p, aux_p, blk_idx, r64, ib, q_lo, q_hi, w_sc0, w_sc1, w_mn0, w_mn1);
                 G_CPTR(uint32_t) xp = xi_row + static_cast<uint64_t>(k32) * 8u;
                 const int32_t d_lo = ggml_dot16(q_lo, xp);
                 const int32_t d_hi = ggml_dot16(q_hi, xp + 4u);
                 const float x_sc = xsc_row[k32];
-                const float x_sum = (xsum_row != nullptr) ? xsum_row[k32] : 0.0f;
-                acc = ggml_accum_sub32<Kind>(acc, d_lo, d_hi, w_sc0, w_sc1, w_mn, x_sc, x_sum);
+                const uint32_t x_sum = (xsum_row != nullptr) ? xsum_row[k32] : 0u;
+                acc = ggml_accum_sub32<Kind>(acc, d_lo, d_hi, w_sc0, w_sc1, w_mn0, w_mn1, x_sc, x_sum);
             }
         }
     }
@@ -443,8 +751,8 @@ __device__ __forceinline__ void ggml_gemv_a8_grouped_body(
     const uint32_t n_k32 = k_cols >> 5;
     G_CPTR(uint32_t) xi_base = reinterpret_cast<G_CPTR(uint32_t)>(args.x_i8_va);
     G_CPTR(float) xsc_base = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
-    G_CPTR(float) xsum_base = (GgmlTrait<Kind>::has_dmin && args.x_sum_va != 0ull)
-        ? reinterpret_cast<G_CPTR(float)>(args.x_sum_va)
+    G_CPTR(uint32_t) xsum_base = (GgmlTrait<Kind>::has_dmin && args.x_sum_va != 0ull)
+        ? reinterpret_cast<G_CPTR(uint32_t)>(args.x_sum_va)
         : nullptr;
 
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -456,8 +764,8 @@ __device__ __forceinline__ void ggml_gemv_a8_grouped_body(
         for (uint32_t ib = 0u; ib < SB; ++ib) {
             const uint32_t k32 = kb * SB + ib;
             uint32_t q_lo[4], q_hi[4];
-            float w_sc0, w_sc1, w_mn;
-            ggml_load_sub32<Kind, UseSlc>(qs_p, d32_p, d16_p, sc_p, aux_p, blk_idx, r64, ib, q_lo, q_hi, w_sc0, w_sc1, w_mn);
+            float w_sc0, w_sc1, w_mn0, w_mn1;
+            ggml_load_sub32<Kind, UseSlc>(qs_p, d32_p, d16_p, sc_p, aux_p, blk_idx, r64, ib, q_lo, q_hi, w_sc0, w_sc1, w_mn0, w_mn1);
             #pragma unroll
             for (uint32_t m = 0u; m < 8u; ++m) {
                 if (m < m_cnt) {
@@ -469,8 +777,8 @@ __device__ __forceinline__ void ggml_gemv_a8_grouped_body(
                     const int32_t d_hi = ggml_dot16(q_hi, xp + 4u);
                     const uint64_t xsb_off = static_cast<uint64_t>(xr) * n_k32 + k32;
                     const float x_sc = xsc_base[xsb_off];
-                    const float x_sum = (xsum_base != nullptr) ? xsum_base[xsb_off] : 0.0f;
-                    acc[m] = ggml_accum_sub32<Kind>(acc[m], d_lo, d_hi, w_sc0, w_sc1, w_mn, x_sc, x_sum);
+                    const uint32_t x_sum = (xsum_base != nullptr) ? xsum_base[xsb_off] : 0u;
+                    acc[m] = ggml_accum_sub32<Kind>(acc[m], d_lo, d_hi, w_sc0, w_sc1, w_mn0, w_mn1, x_sc, x_sum);
                 }
                 __builtin_amdgcn_sched_barrier(0);
             }
@@ -600,13 +908,15 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
     if constexpr (BM == 64u) {
         constexpr bool kSplitSc16 = GgmlTrait<Kind>::split_sc_16;
         constexpr bool kHasDmin = GgmlTrait<Kind>::has_dmin;
+        constexpr bool kSplitMn16 = GgmlTrait<Kind>::split_mn_16;
         __shared__ __attribute__((aligned(16))) uint32_t s_a[2][16][64];
         __shared__ __attribute__((aligned(16))) uint32_t lds_w[2][16][68];
         __shared__ float sh_w_sc0[2][2][64];
         __shared__ float sh_w_sc1[kSplitSc16 ? 2 : 1][kSplitSc16 ? 2 : 1][kSplitSc16 ? 64 : 1];
-        __shared__ float sh_w_mn[kHasDmin ? 2 : 1][kHasDmin ? 2 : 1][kHasDmin ? 64 : 1];
+        __shared__ float sh_w_mn0[kHasDmin ? 2 : 1][kHasDmin ? 2 : 1][kHasDmin ? 64 : 1];
+        __shared__ float sh_w_mn1[kSplitMn16 ? 2 : 1][kSplitMn16 ? 2 : 1][kSplitMn16 ? 64 : 1];
         __shared__ float sh_x_sc[2][2][64];
-        __shared__ float sh_x_sum[kHasDmin ? 2 : 1][kHasDmin ? 2 : 1][kHasDmin ? 64 : 1];
+        __shared__ uint32_t sh_x_sum[kHasDmin ? 2 : 1][kHasDmin ? 2 : 1][kHasDmin ? 64 : 1];
         __shared__ uint32_t src_row_lds[64];
 
         if (tid < 64u) {
@@ -636,8 +946,8 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
         G_CPTR(uint32_t) aux_p = reinterpret_cast<G_CPTR(uint32_t)>(desc->aux_va);
         G_CPTR(uint32_t) xi_base = reinterpret_cast<G_CPTR(uint32_t)>(args.x_i8_va);
         G_CPTR(float) xsc_base = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
-        G_CPTR(float) xsum_base = (kHasDmin && args.x_sum_va != 0ull)
-            ? reinterpret_cast<G_CPTR(float)>(args.x_sum_va)
+        G_CPTR(uint32_t) xsum_base = (kHasDmin && args.x_sum_va != 0ull)
+            ? reinterpret_cast<G_CPTR(uint32_t)>(args.x_sum_va)
             : nullptr;
 
         const uint32_t x_tm = tid >> 2;
@@ -672,25 +982,25 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
                     const uint64_t xsb = static_cast<uint64_t>(src_row_lds[tm]) * n_k32 + k32_0 + sub;
                     sh_x_sc[st][sub][tm] = xsc_base[xsb];
                     if constexpr (kHasDmin) {
-                        sh_x_sum[st][sub][tm] = (xsum_base != nullptr) ? xsum_base[xsb] : 0.0f;
+                        sh_x_sum[st][sub][tm] = (xsum_base != nullptr) ? xsum_base[xsb] : 0u;
                     }
                 } else {
                     sh_x_sc[st][sub][tm] = 0.0f;
                     if constexpr (kHasDmin) {
-                        sh_x_sum[st][sub][tm] = 0.0f;
+                        sh_x_sum[st][sub][tm] = 0u;
                     }
                 }
             }
 
             if (tid < 128u) {
                 uint32_t q_lo[4], q_hi[4];
-                float w_sc0 = 0.0f, w_sc1 = 0.0f, w_mn = 0.0f;
+                float w_sc0 = 0.0f, w_sc1 = 0.0f, w_mn0 = 0.0f, w_mn1 = 0.0f;
                 if (rg_valid && w_sub < n_sub) {
                     const uint32_t cur_step = step_base + w_sub;
                     const uint32_t kb = kb_begin + (cur_step / SB);
                     const uint32_t ib = cur_step % SB;
                     ggml_load_sub32<Kind, false>(
-                        qs_p, d32_p, d16_p, sc_p, aux_p, rg_blk_base + kb, w_r64, ib, q_lo, q_hi, w_sc0, w_sc1, w_mn);
+                        qs_p, d32_p, d16_p, sc_p, aux_p, rg_blk_base + kb, w_r64, ib, q_lo, q_hi, w_sc0, w_sc1, w_mn0, w_mn1);
                 } else {
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
@@ -705,7 +1015,8 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
                 }
                 sh_w_sc0[st][w_sub][w_r64] = w_sc0;
                 if constexpr (kSplitSc16) sh_w_sc1[st][w_sub][w_r64] = w_sc1;
-                if constexpr (kHasDmin) sh_w_mn[st][w_sub][w_r64] = w_mn;
+                if constexpr (kHasDmin) sh_w_mn0[st][w_sub][w_r64] = w_mn0;
+                if constexpr (kSplitMn16) sh_w_mn1[st][w_sub][w_r64] = w_mn1;
             }
         };
 
@@ -737,8 +1048,10 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
                 const float sc0_1 = sh_w_sc0[st][sub][c_col2 + 1u];
                 const float sc1_0 = kSplitSc16 ? sh_w_sc1[st][sub][c_col2] : sc0_0;
                 const float sc1_1 = kSplitSc16 ? sh_w_sc1[st][sub][c_col2 + 1u] : sc0_1;
-                const float mn_0 = kHasDmin ? sh_w_mn[st][sub][c_col2] : 0.0f;
-                const float mn_1 = kHasDmin ? sh_w_mn[st][sub][c_col2 + 1u] : 0.0f;
+                const float mn0_0 = kHasDmin ? sh_w_mn0[st][sub][c_col2] : 0.0f;
+                const float mn0_1 = kHasDmin ? sh_w_mn0[st][sub][c_col2 + 1u] : 0.0f;
+                const float mn1_0 = kSplitMn16 ? sh_w_mn1[st][sub][c_col2] : mn0_0;
+                const float mn1_1 = kSplitMn16 ? sh_w_mn1[st][sub][c_col2 + 1u] : mn0_1;
 
                 int32_t d_sub[8][2] = {
                     {0, 0}, {0, 0}, {0, 0}, {0, 0},
@@ -764,9 +1077,16 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
                     acc[mi][0] += static_cast<float>(d_sub[mi][0]) * (sc1_0 * xm);
                     acc[mi][1] += static_cast<float>(d_sub[mi][1]) * (sc1_1 * xm);
                     if constexpr (kHasDmin) {
-                        const float xsum = sh_x_sum[st][sub][m_base_wave + mi];
-                        acc[mi][0] -= mn_0 * xsum;
-                        acc[mi][1] -= mn_1 * xsum;
+                        float s_lo = 0.0f, s_hi = 0.0f;
+                        ggml_unpack_xsum16(sh_x_sum[st][sub][m_base_wave + mi], s_lo, s_hi);
+                        if constexpr (kSplitMn16) {
+                            acc[mi][0] -= (mn0_0 * s_lo + mn1_0 * s_hi) * xm;
+                            acc[mi][1] -= (mn0_1 * s_lo + mn1_1 * s_hi) * xm;
+                        } else {
+                            const float xsum = (s_lo + s_hi) * xm;
+                            acc[mi][0] -= mn0_0 * xsum;
+                            acc[mi][1] -= mn0_1 * xsum;
+                        }
                     }
                 }
             }
@@ -804,7 +1124,7 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
     constexpr uint32_t STAGES = 2u;
     __shared__ __attribute__((aligned(16))) uint32_t x_lds[STAGES][BM][20];
     __shared__ float x_sc_lds[STAGES][BM][2];
-    __shared__ float x_sum_lds[STAGES][BM][2];
+    __shared__ uint32_t x_sum_lds[STAGES][BM][2];
     __shared__ uint32_t out_pid_lds[BM];
     __shared__ uint32_t src_row_lds[BM];
 
@@ -836,8 +1156,8 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
     G_CPTR(uint32_t) aux_p = reinterpret_cast<G_CPTR(uint32_t)>(desc->aux_va);
     G_CPTR(uint32_t) xi_base = reinterpret_cast<G_CPTR(uint32_t)>(args.x_i8_va);
     G_CPTR(float) xsc_base = reinterpret_cast<G_CPTR(float)>(args.x_sc_va);
-    G_CPTR(float) xsum_base = (GgmlTrait<Kind>::has_dmin && args.x_sum_va != 0ull)
-        ? reinterpret_cast<G_CPTR(float)>(args.x_sum_va)
+    G_CPTR(uint32_t) xsum_base = (GgmlTrait<Kind>::has_dmin && args.x_sum_va != 0ull)
+        ? reinterpret_cast<G_CPTR(uint32_t)>(args.x_sum_va)
         : nullptr;
 
     const uint32_t wm = (BM == 16u) ? 0u : (wave >> 1);
@@ -893,10 +1213,10 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
             if (tm < count && sub < n_sub) {
                 const uint64_t xsb = static_cast<uint64_t>(src_row_lds[tm]) * n_k32 + k32_0 + sub;
                 x_sc_lds[st][tm][sub] = xsc_base[xsb];
-                x_sum_lds[st][tm][sub] = (xsum_base != nullptr) ? xsum_base[xsb] : 0.0f;
+                x_sum_lds[st][tm][sub] = (xsum_base != nullptr) ? xsum_base[xsb] : 0u;
             } else {
                 x_sc_lds[st][tm][sub] = 0.0f;
-                x_sum_lds[st][tm][sub] = 0.0f;
+                x_sum_lds[st][tm][sub] = 0u;
             }
         }
         (void)CTA_THREADS;
@@ -927,9 +1247,9 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
             const uint64_t blk_idx = rg_blk_base + kb;
 
             uint32_t q_lo[4], q_hi[4];
-            float w_sc0 = 0.0f, w_sc1 = 0.0f, w_mn = 0.0f;
+            float w_sc0 = 0.0f, w_sc1 = 0.0f, w_mn0 = 0.0f, w_mn1 = 0.0f;
             if (rg_valid) {
-                ggml_load_sub32<Kind, false>(qs_p, d32_p, d16_p, sc_p, aux_p, blk_idx, r64, ib, q_lo, q_hi, w_sc0, w_sc1, w_mn);
+                ggml_load_sub32<Kind, false>(qs_p, d32_p, d16_p, sc_p, aux_p, blk_idx, r64, ib, q_lo, q_hi, w_sc0, w_sc1, w_mn0, w_mn1);
             } else {
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
@@ -943,12 +1263,24 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
             const float w_sc0_p = hix2_shfl_xor_f32<16>(w_sc0);
             const float w_sc0_lo = (lane < 16u) ? w_sc0 : w_sc0_p;
             const float w_sc0_hi = (lane < 16u) ? w_sc0_p : w_sc0;
-            const float w_sc1_p = hix2_shfl_xor_f32<16>(w_sc1);
-            const float w_sc1_lo = (lane < 16u) ? w_sc1 : w_sc1_p;
-            const float w_sc1_hi = (lane < 16u) ? w_sc1_p : w_sc1;
-            const float w_mn_p = hix2_shfl_xor_f32<16>(w_mn);
-            const float w_mn_lo = (lane < 16u) ? w_mn : w_mn_p;
-            const float w_mn_hi = (lane < 16u) ? w_mn_p : w_mn;
+            float w_sc1_lo = 0.0f, w_sc1_hi = 0.0f;
+            if constexpr (GgmlTrait<Kind>::split_sc_16) {
+                const float w_sc1_p = hix2_shfl_xor_f32<16>(w_sc1);
+                w_sc1_lo = (lane < 16u) ? w_sc1 : w_sc1_p;
+                w_sc1_hi = (lane < 16u) ? w_sc1_p : w_sc1;
+            }
+            float w_mn0_lo = 0.0f, w_mn0_hi = 0.0f;
+            if constexpr (GgmlTrait<Kind>::has_dmin) {
+                const float w_mn0_p = hix2_shfl_xor_f32<16>(w_mn0);
+                w_mn0_lo = (lane < 16u) ? w_mn0 : w_mn0_p;
+                w_mn0_hi = (lane < 16u) ? w_mn0_p : w_mn0;
+            }
+            float w_mn1_lo = 0.0f, w_mn1_hi = 0.0f;
+            if constexpr (GgmlTrait<Kind>::split_mn_16) {
+                const float w_mn1_p = hix2_shfl_xor_f32<16>(w_mn1);
+                w_mn1_lo = (lane < 16u) ? w_mn1 : w_mn1_p;
+                w_mn1_hi = (lane < 16u) ? w_mn1_p : w_mn1;
+            }
 
             hix2_i32x4 b0_lo, b0_hi, b1_lo, b1_hi;
             hix2_wmma_split32_i8(q_lo, lane, b0_lo, b0_hi);
@@ -971,8 +1303,17 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
                 for (int i = 0; i < 8; ++i) {
                     const uint32_t m_loc = static_cast<uint32_t>(hix2_wmma_row(static_cast<int>(lane), i));
                     const float xm = x_sc_lds[st][m_wave_off + m_loc][sub];
-                    f_lo[i] += (static_cast<float>(c0_lo[i]) * w_sc0_lo + static_cast<float>(c1_lo[i]) * w_sc1_lo) * xm;
-                    f_hi[i] += (static_cast<float>(c0_hi[i]) * w_sc0_hi + static_cast<float>(c1_hi[i]) * w_sc1_hi) * xm;
+                    if constexpr (GgmlTrait<Kind>::split_mn_16) {
+                        float s_lo = 0.0f, s_hi = 0.0f;
+                        ggml_unpack_xsum16(x_sum_lds[st][m_wave_off + m_loc][sub], s_lo, s_hi);
+                        f_lo[i] += (static_cast<float>(c0_lo[i]) * w_sc0_lo + static_cast<float>(c1_lo[i]) * w_sc1_lo -
+                                    w_mn0_lo * s_lo - w_mn1_lo * s_hi) * xm;
+                        f_hi[i] += (static_cast<float>(c0_hi[i]) * w_sc0_hi + static_cast<float>(c1_hi[i]) * w_sc1_hi -
+                                    w_mn0_hi * s_lo - w_mn1_hi * s_hi) * xm;
+                    } else {
+                        f_lo[i] += (static_cast<float>(c0_lo[i]) * w_sc0_lo + static_cast<float>(c1_lo[i]) * w_sc1_lo) * xm;
+                        f_hi[i] += (static_cast<float>(c0_hi[i]) * w_sc0_hi + static_cast<float>(c1_hi[i]) * w_sc1_hi) * xm;
+                    }
                 }
             } else {
                 hix2_i32x8 c_lo = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -988,9 +1329,11 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
                     f_lo[i] += static_cast<float>(c_lo[i]) * (w_sc0_lo * xm);
                     f_hi[i] += static_cast<float>(c_hi[i]) * (w_sc0_hi * xm);
                     if constexpr (GgmlTrait<Kind>::has_dmin) {
-                        const float xsum = x_sum_lds[st][m_wave_off + m_loc][sub];
-                        f_lo[i] -= w_mn_lo * xsum;
-                        f_hi[i] -= w_mn_hi * xsum;
+                        float s_lo = 0.0f, s_hi = 0.0f;
+                        ggml_unpack_xsum16(x_sum_lds[st][m_wave_off + m_loc][sub], s_lo, s_hi);
+                        const float xsum = (s_lo + s_hi) * xm;
+                        f_lo[i] -= w_mn0_lo * xsum;
+                        f_hi[i] -= w_mn0_hi * xsum;
                     }
                 }
             }
@@ -1003,7 +1346,7 @@ __device__ __forceinline__ void ggml_gemm_a8_impl(const Hix2GgmlGemmA8Args& args
                 const int32_t d_hi = ggml_dot16_u4(q_hi, xv1);
                 const uint32_t m_loc = m_wave_off + static_cast<uint32_t>(tm);
                 acc[tm] = ggml_accum_sub32<Kind>(
-                    acc[tm], d_lo, d_hi, w_sc0, w_sc1, w_mn, x_sc_lds[st][m_loc][sub], x_sum_lds[st][m_loc][sub]);
+                    acc[tm], d_lo, d_hi, w_sc0, w_sc1, w_mn0, w_mn1, x_sc_lds[st][m_loc][sub], x_sum_lds[st][m_loc][sub]);
                 if ((tm & 1) == 1) __builtin_amdgcn_sched_barrier(0);
             }
             #endif

@@ -704,7 +704,7 @@ pub const GgmlKernels = struct {
     loaded: bool = false,
     quant_a8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     splitk_reduce: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
-    by_kind: [6]GgmlKindKernels = std.mem.zeroes([6]GgmlKindKernels),
+    by_kind: [ggml_quant.NUM_KINDS]GgmlKindKernels = std.mem.zeroes([ggml_quant.NUM_KINDS]GgmlKindKernels),
 
     pub fn forKind(self: *const GgmlKernels, kind: ggml_quant.GgmlKind) GgmlKindKernels {
         return self.by_kind[@backingInt(kind)];
@@ -1109,7 +1109,7 @@ fn loadQwen4KernelsRocm(
             .splitk_reduce = try device.getKernel(ggml_mod, "hix2_ggml_splitk_reduce"),
             .by_kind = undefined,
         };
-        inline for (.{ "iq4_nl", "iq4_xs", "q4_k", "q5_k", "q6_k", "q8_0" }, 0..) |sfx, ki| {
+        inline for (ggml_quant.KERNEL_SUFFIXES, 0..) |sfx, ki| {
             gk.by_kind[ki] = .{
                 .gemv_a8 = try device.getKernel(ggml_mod, "hix2_ggml_" ++ sfx ++ "_gemv_a8"),
                 .gemv_a8_cta_sk4 = try device.getKernel(ggml_mod, "hix2_ggml_" ++ sfx ++ "_gemv_a8_cta_sk4"),

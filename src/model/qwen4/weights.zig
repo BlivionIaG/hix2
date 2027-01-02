@@ -2517,15 +2517,7 @@ pub const Qwen4Weights = struct {
     }
 
     fn ggmlKindFromU32(v: u32) !ggml_quant.GgmlKind {
-        return switch (v) {
-            abi.HIX2_GGML_KIND_IQ4_NL => .iq4_nl,
-            abi.HIX2_GGML_KIND_IQ4_XS => .iq4_xs,
-            abi.HIX2_GGML_KIND_Q4_K => .q4_k,
-            abi.HIX2_GGML_KIND_Q5_K => .q5_k,
-            abi.HIX2_GGML_KIND_Q6_K => .q6_k,
-            abi.HIX2_GGML_KIND_Q8_0 => .q8_0,
-            else => error.UnsupportedGgmlType,
-        };
+        return ggml_quant.GgmlKind.fromU32(v);
     }
 
     fn sliceGgmlBlob(allocator: std.mem.Allocator, raw: []const u8, shard: QuantBlobShard) ![]u8 {
@@ -2578,28 +2570,57 @@ pub const Qwen4Weights = struct {
 
             switch (shard) {
                 .k_shard => |s| {
-                    if (s.k_slice == 0 or (s.k_lo % bk) != 0 or (s.k_slice % bk) != 0) return error.UnalignedKCols;
-                    if (s.k_lo + s.k_slice > sd.k_cols) return error.SliceOutOfBounds;
-                    const kb_off: usize = @intCast(s.k_lo / bk);
-                    const n_kb_out: usize = @intCast(s.k_slice / bk);
-                    const qs_out = try copyGgmlKShardPlane(allocator, src_qs, rg_src, n_kb, kb_off, n_kb_out, qs_per_kb);
-                    errdefer if (qs_out.len > 0) allocator.free(qs_out);
-                    const d_out = try copyGgmlKShardPlane(allocator, src_d, rg_src, n_kb, kb_off, n_kb_out, d_per_kb);
-                    errdefer if (d_out.len > 0) allocator.free(d_out);
-                    const sc_out = try copyGgmlKShardPlane(allocator, src_sc, rg_src, n_kb, kb_off, n_kb_out, sc_per_kb);
-                    errdefer if (sc_out.len > 0) allocator.free(sc_out);
-                    const aux_out = try copyGgmlKShardPlane(allocator, src_aux, rg_src, n_kb, kb_off, n_kb_out, aux_per_kb);
-                    out_slices[oi] = .{
-                        .qs_bytes = qs_out,
-                        .d_bytes = d_out,
-                        .scales_bytes = sc_out,
-                        .aux_bytes = aux_out,
-                        .r_logical = sd.r_total,
-                        .r_total = sd.r_total,
-                        .k_cols = s.k_slice,
-                        .kind = kind,
-                        .flags = sd.flags,
-                    };
+                    if (s.k_slice == 0 or s.k_lo + s.k_slice > sd.k_cols) return error.SliceOutOfBounds;
+                    if ((s.k_lo % bk) == 0 and (s.k_slice % bk) == 0) {
+                        const kb_off: usize = @intCast(s.k_lo / bk);
+                        const n_kb_out: usize = @intCast(s.k_slice / bk);
+                        const qs_out = try copyGgmlKShardPlane(allocator, src_qs, rg_src, n_kb, kb_off, n_kb_out, qs_per_kb);
+                        errdefer if (qs_out.len > 0) allocator.free(qs_out);
+                        const d_out = try copyGgmlKShardPlane(allocator, src_d, rg_src, n_kb, kb_off, n_kb_out, d_per_kb);
+                        errdefer if (d_out.len > 0) allocator.free(d_out);
+                        const sc_out = try copyGgmlKShardPlane(allocator, src_sc, rg_src, n_kb, kb_off, n_kb_out, sc_per_kb);
+                        errdefer if (sc_out.len > 0) allocator.free(sc_out);
+                        const aux_out = try copyGgmlKShardPlane(allocator, src_aux, rg_src, n_kb, kb_off, n_kb_out, aux_per_kb);
+                        out_slices[oi] = .{
+                            .qs_bytes = qs_out,
+                            .d_bytes = d_out,
+                            .scales_bytes = sc_out,
+                            .aux_bytes = aux_out,
+                            .r_logical = sd.r_total,
+                            .r_total = sd.r_total,
+                            .k_cols = s.k_slice,
+                            .kind = kind,
+                            .flags = sd.flags,
+                        };
+                    } else if ((s.k_lo % 32) == 0 and (s.k_slice % 32) == 0) {
+                        // Sub-superblock TP K-shard (e.g. sh_inter=512 at TP=4 => k_slice=128 < 256):
+                        // dequant superblock slice to F32, slice [k_lo..k_lo+k_slice), re-pack as Q8_0 (blk=32).
+                        const tmp_rep = ggml_quant.RepackedGgmlSlice{
+                            .qs_bytes = @constCast(src_qs),
+                            .d_bytes = @constCast(src_d),
+                            .scales_bytes = @constCast(src_sc),
+                            .aux_bytes = @constCast(src_aux),
+                            .r_logical = sd.r_total,
+                            .r_total = sd.r_total,
+                            .k_cols = sd.k_cols,
+                            .kind = kind,
+                            .flags = sd.flags,
+                        };
+                        const f32_full = try allocator.alloc(f32, @as(usize, sd.r_total) * sd.k_cols);
+                        defer allocator.free(f32_full);
+                        try ggml_quant.dequantRepackedToF32(&tmp_rep, f32_full);
+                        const q8_row_bytes = try ggml_quant.GgmlKind.q8_0.rowRawBytes(s.k_slice);
+                        const q8_raw = try allocator.alloc(u8, @as(usize, sd.r_total) * q8_row_bytes);
+                        defer allocator.free(q8_raw);
+                        for (0..sd.r_total) |r| {
+                            const row_slice = f32_full[r * sd.k_cols + s.k_lo ..][0..s.k_slice];
+                            try ggml_quant.quantizeRowQ80(row_slice, q8_raw[r * q8_row_bytes ..][0..q8_row_bytes]);
+                        }
+                        out_slices[oi] = try ggml_quant.repack(allocator, .q8_0, q8_raw, sd.r_total, s.k_slice);
+                        out_slices[oi].flags = sd.flags;
+                    } else {
+                        return error.UnalignedKCols;
+                    }
                 },
                 .full, .row_shard, .row_ranges, .split_half_row_shard, .expert_shard => {
                     var rg_buf: [8]GgmlRgRange = undefined;
@@ -3173,6 +3194,7 @@ pub const Qwen4Weights = struct {
         ent: *const hix2pack.Hix2PackEntry,
         n_exp: usize,
         is_w13: bool,
+        shard_off: u32,
         shard_len: u32,
         tp_world: u32,
         out_sizes: []u64,
@@ -3198,16 +3220,22 @@ pub const Qwen4Weights = struct {
                 2 * @as(u64, std.mem.alignForward(u32, shard_len, ggml_quant.ROW_GROUP))
             else
                 r_total;
+            const k_off: u64 = if (tp_world > 1 and !is_w13) shard_off else 0;
             const k_out: u64 = if (tp_world > 1 and !is_w13) shard_len else k_cols;
-            const bk: u64 = kind.blkElems();
+            const raw_bk: u64 = kind.blkElems();
+            const eff_kind: ggml_quant.GgmlKind = if (tp_world > 1 and !is_w13 and ((k_off % raw_bk) != 0 or (k_out % raw_bk) != 0) and (k_off % 32) == 0 and (k_out % 32) == 0)
+                .q8_0
+            else
+                kind;
+            const bk: u64 = eff_kind.blkElems();
             if (r_out == 0 or (r_out % ggml_quant.ROW_GROUP) != 0 or k_out == 0 or (k_out % bk) != 0) return false;
             const rg_cnt = r_out / ggml_quant.ROW_GROUP;
             const n_kb = k_out / bk;
             const blks = rg_cnt * n_kb;
-            const qs_len = blks * kind.qsWordsPerBlk() * 64 * 4;
-            const d_len = blks * 64 * kind.dWordBytes();
-            const sc_len = blks * kind.scalesWordsPerBlk() * 64 * 4;
-            const aux_len = blks * kind.auxWordsPerBlk() * 64 * 4;
+            const qs_len = blks * eff_kind.qsWordsPerBlk() * 64 * 4;
+            const d_len = blks * 64 * eff_kind.dWordBytes();
+            const sc_len = blks * eff_kind.scalesWordsPerBlk() * 64 * 4;
+            const aux_len = blks * eff_kind.auxWordsPerBlk() * 64 * 4;
             out_sizes[e] = std.mem.alignForward(u64, qs_len, 64) +
                 std.mem.alignForward(u64, d_len, 64) +
                 std.mem.alignForward(u64, sc_len, 64) +
@@ -3647,7 +3675,7 @@ pub const Qwen4Weights = struct {
             const half_rows: u32 = if (mc_opt) |mc| mc.intermediate_size else 0;
 
             const ok13 = if (is_ggml)
-                try measureGgmlEntryExpertSlabs(allocator, sref, mm_opt, e13, n_exp, true, moe_sh.len, tp_world, m13_sizes)
+                try measureGgmlEntryExpertSlabs(allocator, sref, mm_opt, e13, n_exp, true, moe_sh.off, moe_sh.len, tp_world, m13_sizes)
             else if (is_v6)
                 try measureV6EntryExpertSlabs(allocator, sref, mm_opt, e13, n_exp, true, half_rows, moe_sh.off, moe_sh.len, tp_world, m13_sizes)
             else
@@ -3655,7 +3683,7 @@ pub const Qwen4Weights = struct {
             if (!ok13) return null;
 
             const ok2 = if (is_ggml)
-                try measureGgmlEntryExpertSlabs(allocator, sref, mm_opt, e2, n_exp, false, moe_sh.len, tp_world, m2_sizes)
+                try measureGgmlEntryExpertSlabs(allocator, sref, mm_opt, e2, n_exp, false, moe_sh.off, moe_sh.len, tp_world, m2_sizes)
             else if (is_v6)
                 try measureV6EntryExpertSlabs(allocator, sref, mm_opt, e2, n_exp, false, half_rows, moe_sh.off, moe_sh.len, tp_world, m2_sizes)
             else
@@ -6846,4 +6874,69 @@ test "computePreflightWeightVramBytes covers heaviest EP rank when v7 expert siz
     // Offloaded estimate remains on its non-EP path.
     const off_est = try computePreflightWeightVramBytes(&entries, &mc, true, 2, false, false, null);
     try t.expect(off_est < big_sz);
+}
+
+test "sliceGgmlBlob supports superblock-aligned and sub-superblock TP K-sharding on IQ2_XXS" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const rows: u32 = 64;
+    const k_cols: u32 = 512;
+    const row_bytes = try ggml_quant.GgmlKind.iq2_xxs.rowRawBytes(k_cols);
+    const raw = try alloc.alloc(u8, rows * row_bytes);
+    defer alloc.free(raw);
+    const src_f32 = try alloc.alloc(f32, rows * k_cols);
+    defer alloc.free(src_f32);
+    for (0..rows) |r| {
+        for (0..k_cols) |c| {
+            src_f32[r * k_cols + c] = @sin(@as(f32, @floatFromInt(r * 13 + c * 7)) * 0.17) * 0.5;
+        }
+        try ggml_quant.quantizeRow(.iq2_xxs, src_f32[r * k_cols ..][0..k_cols], raw[r * row_bytes ..][0..row_bytes]);
+    }
+    var rep = try ggml_quant.repack(alloc, .iq2_xxs, raw, rows, k_cols);
+    defer rep.deinit(alloc);
+    const ref_f32 = try alloc.alloc(f32, rows * k_cols);
+    defer alloc.free(ref_f32);
+    try ggml_quant.dequantRepackedToF32(&rep, ref_f32);
+    const blob = try ggml_quant.buildGgmlBlob(alloc, &.{rep});
+    defer alloc.free(blob);
+
+    // Superblock-aligned K-shard (256..512): stays IQ2_XXS, 0-ULP exact.
+    const aligned_blob = try Qwen4Weights.sliceGgmlBlob(alloc, blob, .{ .k_shard = .{ .k_lo = 256, .k_slice = 256 } });
+    defer alloc.free(aligned_blob);
+    var ad: [1]abi.Hix2GgmlDesc = undefined;
+    _ = try ggml_quant.fillGgmlDescsFromBlob(aligned_blob, 0, &ad);
+    try t.expectEqual(@intFromEnum(ggml_quant.GgmlKind.iq2_xxs), ad[0].kind);
+    try t.expectEqual(@as(u32, 256), ad[0].k_cols);
+
+    // Sub-superblock K-shard (128..256): falls back cleanly to Q8_0 (blk=32) with tight parity.
+    const sub_blob = try Qwen4Weights.sliceGgmlBlob(alloc, blob, .{ .k_shard = .{ .k_lo = 128, .k_slice = 128 } });
+    defer alloc.free(sub_blob);
+    var sd: [1]abi.Hix2GgmlDesc = undefined;
+    _ = try ggml_quant.fillGgmlDescsFromBlob(sub_blob, 0, &sd);
+    try t.expectEqual(@intFromEnum(ggml_quant.GgmlKind.q8_0), sd[0].kind);
+    try t.expectEqual(@as(u32, 128), sd[0].k_cols);
+
+    const k_sub: usize = 128;
+    const sub_rep = ggml_quant.RepackedGgmlSlice{
+        .qs_bytes = @constCast(sub_blob[@intCast(sd[0].qs_va)..][0 .. (k_sub / 32) * 8 * 64 * 4]),
+        .d_bytes = @constCast(sub_blob[@intCast(sd[0].d_va)..][0 .. (k_sub / 32) * 64 * 2]),
+        .scales_bytes = &.{},
+        .aux_bytes = &.{},
+        .r_logical = rows,
+        .r_total = rows,
+        .k_cols = k_sub,
+        .kind = .q8_0,
+        .flags = sd[0].flags,
+    };
+    const got_f32 = try alloc.alloc(f32, rows * k_sub);
+    defer alloc.free(got_f32);
+    try ggml_quant.dequantRepackedToF32(&sub_rep, got_f32);
+    var max_err: f32 = 0.0;
+    for (0..rows) |r| {
+        for (0..k_sub) |c| {
+            const err = @abs(got_f32[r * k_sub + c] - ref_f32[r * k_cols + 128 + c]);
+            if (err > max_err) max_err = err;
+        }
+    }
+    try t.expect(max_err < 0.02);
 }

@@ -2881,7 +2881,25 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_moe_prefill_a8_bm16", .max_vgprs = "128", .require_insns = if (is_rdna3) &.{ WMMA_IU8, "v_perm_b32" } else &.{ DOT4_I8, "v_perm_b32" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
     });
 
-    var ggml_audit_specs: [2 + 6 * 10]KernelAuditSpec = undefined;
+    const ggml_kinds = [_]struct { name: []const u8, needs_perm: bool }{
+        .{ .name = "iq4_nl", .needs_perm = true },
+        .{ .name = "iq4_xs", .needs_perm = true },
+        .{ .name = "q4_k", .needs_perm = false },
+        .{ .name = "q5_k", .needs_perm = false },
+        .{ .name = "q6_k", .needs_perm = false },
+        .{ .name = "q8_0", .needs_perm = false },
+        .{ .name = "q2_k", .needs_perm = false },
+        .{ .name = "q3_k", .needs_perm = false },
+        .{ .name = "iq2_xxs", .needs_perm = false },
+        .{ .name = "iq2_xs", .needs_perm = false },
+        .{ .name = "iq2_s", .needs_perm = false },
+        .{ .name = "iq3_xxs", .needs_perm = false },
+        .{ .name = "iq3_s", .needs_perm = false },
+        .{ .name = "iq1_s", .needs_perm = false },
+        .{ .name = "iq1_m", .needs_perm = false },
+        .{ .name = "mxfp4", .needs_perm = true },
+    };
+    var ggml_audit_specs: [2 + ggml_kinds.len * 10]KernelAuditSpec = undefined;
     ggml_audit_specs[0] = .{
         .name = "hix2_ggml_quant_a8",
         .max_vgprs = "48",
@@ -2892,14 +2910,6 @@ fn buildAllHipModulesForArch(
         .name = "hix2_ggml_splitk_reduce",
         .max_vgprs = "48",
         .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_" },
-    };
-    const ggml_kinds = [_]struct { name: []const u8, needs_perm: bool }{
-        .{ .name = "iq4_nl", .needs_perm = true },
-        .{ .name = "iq4_xs", .needs_perm = true },
-        .{ .name = "q4_k", .needs_perm = false },
-        .{ .name = "q5_k", .needs_perm = false },
-        .{ .name = "q6_k", .needs_perm = false },
-        .{ .name = "q8_0", .needs_perm = false },
     };
     inline for (ggml_kinds, 0..) |k, ki| {
         const base = 2 + ki * 10;
@@ -2912,61 +2922,61 @@ fn buildAllHipModulesForArch(
         else
             (if (is_rdna3) &.{WMMA_IU8} else &.{DOT4_I8});
         ggml_audit_specs[base + 0] = .{
-            .name = comptime std.fmt.comptimePrint("hix2_ggml_{s}_gemv_a8", .{k.name}),
+            .name = "hix2_ggml_" ++ k.name ++ "_gemv_a8",
             .max_vgprs = "64",
             .require_insns = req_dot,
             .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_" },
         };
         ggml_audit_specs[base + 1] = .{
-            .name = comptime std.fmt.comptimePrint("hix2_ggml_{s}_gemv_a8_cta_sk4", .{k.name}),
+            .name = "hix2_ggml_" ++ k.name ++ "_gemv_a8_cta_sk4",
             .max_vgprs = if (is_rdna3) "80" else "64",
             .require_insns = req_dot,
             .forbid_insns = &.{"flat_load_|flat_store_"},
         };
         ggml_audit_specs[base + 2] = .{
-            .name = comptime std.fmt.comptimePrint("hix2_ggml_{s}_gemv_a8_grouped", .{k.name}),
+            .name = "hix2_ggml_" ++ k.name ++ "_gemv_a8_grouped",
             .max_vgprs = if (is_rdna3) "80" else "64",
             .require_insns = req_dot,
             .forbid_insns = &.{ "ds_write|ds_read", "flat_load_|flat_store_" },
         };
         ggml_audit_specs[base + 3] = .{
-            .name = comptime std.fmt.comptimePrint("hix2_ggml_{s}_gemv_a8_cta_sk4_grouped", .{k.name}),
+            .name = "hix2_ggml_" ++ k.name ++ "_gemv_a8_cta_sk4_grouped",
             .max_vgprs = "96",
             .require_insns = req_dot,
             .forbid_insns = &.{"flat_load_|flat_store_"},
         };
         ggml_audit_specs[base + 4] = .{
-            .name = comptime std.fmt.comptimePrint("hix2_ggml_{s}_gemm_a8", .{k.name}),
+            .name = "hix2_ggml_" ++ k.name ++ "_gemm_a8",
             .max_vgprs = if (is_rdna3) "128" else "112",
             .require_insns = req_gemm,
             .forbid_insns = &.{"flat_load_|flat_store_"},
         };
         ggml_audit_specs[base + 5] = .{
-            .name = comptime std.fmt.comptimePrint("hix2_ggml_{s}_gemm_a8_splitk", .{k.name}),
+            .name = "hix2_ggml_" ++ k.name ++ "_gemm_a8_splitk",
             .max_vgprs = if (is_rdna3) "128" else "112",
             .require_insns = req_gemm,
             .forbid_insns = &.{"flat_load_|flat_store_"},
         };
         ggml_audit_specs[base + 6] = .{
-            .name = comptime std.fmt.comptimePrint("hix2_ggml_{s}_gemm_a8_bm16", .{k.name}),
+            .name = "hix2_ggml_" ++ k.name ++ "_gemm_a8_bm16",
             .max_vgprs = if (is_rdna3) "128" else "112",
             .require_insns = req_gemm,
             .forbid_insns = &.{"flat_load_|flat_store_"},
         };
         ggml_audit_specs[base + 7] = .{
-            .name = comptime std.fmt.comptimePrint("hix2_ggml_{s}_gemm_a8_bm16_splitk", .{k.name}),
+            .name = "hix2_ggml_" ++ k.name ++ "_gemm_a8_bm16_splitk",
             .max_vgprs = if (is_rdna3) "128" else "112",
             .require_insns = req_gemm,
             .forbid_insns = &.{"flat_load_|flat_store_"},
         };
         ggml_audit_specs[base + 8] = .{
-            .name = comptime std.fmt.comptimePrint("hix2_ggml_{s}_gemm_a8_bm64", .{k.name}),
+            .name = "hix2_ggml_" ++ k.name ++ "_gemm_a8_bm64",
             .max_vgprs = if (is_rdna3) "128" else "112",
             .require_insns = req_gemm,
             .forbid_insns = &.{"flat_load_|flat_store_"},
         };
         ggml_audit_specs[base + 9] = .{
-            .name = comptime std.fmt.comptimePrint("hix2_ggml_{s}_gemm_a8_bm64_splitk", .{k.name}),
+            .name = "hix2_ggml_" ++ k.name ++ "_gemm_a8_bm64_splitk",
             .max_vgprs = if (is_rdna3) "128" else "112",
             .require_insns = req_gemm,
             .forbid_insns = &.{"flat_load_|flat_store_"},
