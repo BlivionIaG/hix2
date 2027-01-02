@@ -17,12 +17,21 @@ pub const KvCacheMode = enum(u32) {
     hi4_kv = abi.HIX2_KV_MODE_HI4_KV,
     fp8_e4m3 = abi.HIX2_KV_MODE_FP8_E4M3,
     fp8_e5m2 = abi.HIX2_KV_MODE_FP8_E5M2,
+    hi2_8b_u8rel = abi.HIX2_KV_MODE_HI2_8B_U8REL,
+    hi2_6b_u8rel = abi.HIX2_KV_MODE_HI2_6B_U8REL,
 };
 
 pub fn isHi2Kv(mode: KvCacheMode) bool {
     return switch (mode) {
         .hi2_8b, .hi2_6b, .hi2_5b, .hi2_4b, .hi4_kv => true,
-        .fp16, .int8_per32, .fp8_e4m3, .fp8_e5m2 => false,
+        .fp16, .int8_per32, .fp8_e4m3, .fp8_e5m2, .hi2_8b_u8rel, .hi2_6b_u8rel => false,
+    };
+}
+
+pub fn isHi2U8RelKv(mode: KvCacheMode) bool {
+    return switch (mode) {
+        .hi2_8b_u8rel, .hi2_6b_u8rel => true,
+        else => false,
     };
 }
 
@@ -47,6 +56,8 @@ pub fn headRecordBytesK(mode: KvCacheMode, head_dim: usize) usize {
         .hi2_4b, .hi4_kv => (head_dim / 2) + 2 * g,
         .fp8_e4m3 => head_dim + 16,
         .fp8_e5m2 => head_dim,
+        .hi2_8b_u8rel => rkv_u8rel_oracle.recordBytes(.hi2_8b_u8rel, head_dim),
+        .hi2_6b_u8rel => rkv_u8rel_oracle.recordBytes(.hi2_6b_u8rel, head_dim),
     };
 }
 
@@ -60,6 +71,8 @@ pub fn headRecordBytesV(mode: KvCacheMode, head_dim: usize) usize {
         .hi2_5b, .hi2_4b, .hi4_kv => (head_dim / 2) + 2 * g, // V uses 4-bit for hi2_5b asym GQA
         .fp8_e4m3 => head_dim + 16,
         .fp8_e5m2 => head_dim,
+        .hi2_8b_u8rel => rkv_u8rel_oracle.recordBytes(.hi2_8b_u8rel, head_dim),
+        .hi2_6b_u8rel => rkv_u8rel_oracle.recordBytes(.hi2_6b_u8rel, head_dim),
     };
 }
 
@@ -72,12 +85,14 @@ pub fn mlaLatentRecordBytes(mode: KvCacheMode, c_kv_dim: usize) usize {
     };
 }
 
-/// 16B-aligned row stride for DeepSeek-V4.1 MLA compressed rows under HI2-KV / FP8:
-/// - HI2-KV: `[rotated c_kv (head_dim - rope_dim)] [pad to 16B] [exact FP16 k_pe (rope_dim * 2)]`.
-/// - FP8:    `[fp8_e4m3 (512 B) + 16 B hdr w/ fp16 row scale = 528 B]` or `[fp8_e5m2 (512 B)]`.
+/// 16B-aligned row stride for DeepSeek-V4.1 MLA compressed rows under HI2-KV / u8rel / FP8:
+/// - HI2-KV / u8rel: `[rotated c_kv (head_dim - rope_dim)] [pad to 16B] [exact FP16 k_pe (rope_dim * 2)]`.
+/// - FP8:            `[fp8_e4m3 (512 B) + 16 B hdr w/ fp16 row scale = 528 B]` or `[fp8_e5m2 (512 B)]`.
 pub fn mlaRkvRowBytes(mode: KvCacheMode, head_dim: u32, rope_dim: u32) u32 {
     if (mode == .fp8_e4m3) return head_dim + 16;
     if (mode == .fp8_e5m2) return head_dim;
+    if (mode == .hi2_8b_u8rel) return rkv_u8rel_oracle.mlaRowBytes(.hi2_8b_u8rel, head_dim, rope_dim);
+    if (mode == .hi2_6b_u8rel) return rkv_u8rel_oracle.mlaRowBytes(.hi2_6b_u8rel, head_dim, rope_dim);
     if (!isHi2Kv(mode)) {
         return if (mode == .int8_per32) head_dim + 4 * (head_dim / 32) else head_dim * 2;
     }
@@ -1653,6 +1668,18 @@ test "HI2-KV record sizing, asymmetric K6/V4 bytesPerBlock, and S4+W32 side-slot
     try t.expectEqual(@as(u32, 384), mlaRkvRowBytes(.hi2_4b, 512, 64));
     try t.expectEqual(@as(u32, 528), mlaRkvRowBytes(.fp8_e4m3, 512, 64));
     try t.expectEqual(@as(u32, 512), mlaRkvRowBytes(.fp8_e5m2, 512, 64));
+    try t.expectEqual(@as(u32, 608), mlaRkvRowBytes(.hi2_8b_u8rel, 512, 64));
+    try t.expectEqual(@as(u32, 496), mlaRkvRowBytes(.hi2_6b_u8rel, 512, 64));
+    try t.expectEqual(@as(usize, 138), headRecordBytesK(.hi2_8b_u8rel, 128));
+    try t.expectEqual(@as(usize, 106), headRecordBytesK(.hi2_6b_u8rel, 128));
+    try t.expectEqual(@as(usize, 138), headRecordBytesV(.hi2_8b_u8rel, 128));
+    try t.expectEqual(@as(usize, 106), headRecordBytesV(.hi2_6b_u8rel, 128));
+    try t.expectEqual(@as(usize, 478), mlaLatentRecordBytes(.hi2_8b_u8rel, 448));
+    try t.expectEqual(@as(usize, 366), mlaLatentRecordBytes(.hi2_6b_u8rel, 448));
+    try t.expect(isHi2U8RelKv(.hi2_8b_u8rel) and isHi2U8RelKv(.hi2_6b_u8rel));
+    try t.expect(!isHi2U8RelKv(.hi2_8b) and !isHi2U8RelKv(.hi2_6b) and !isHi2U8RelKv(.fp16));
+    try t.expect(!isHi2Kv(.hi2_8b_u8rel) and !isHi2Kv(.hi2_6b_u8rel));
+    try t.expect(!isFp8Kv(.hi2_8b_u8rel) and !isFp8Kv(.hi2_6b_u8rel));
     try t.expect(isFp8Kv(.fp8_e4m3) and isFp8Kv(.fp8_e5m2));
     try t.expect(!isHi2Kv(.fp8_e4m3) and !isHi2Kv(.fp8_e5m2));
     for ([_]KvCacheMode{ .hi2_8b, .hi2_6b, .hi2_5b, .hi2_4b, .fp8_e4m3, .fp8_e5m2 }) |m| {
@@ -1716,7 +1743,33 @@ pub const rkv_u8rel_oracle = struct {
 
     pub const chunk6b_bytes: usize = 26;
     pub const inv_sqrt16: f32 = 0.25;
-    pub const inv_255: f32 = 1.0 / 255.0;
+
+    /// Strictly monotonic relative IEEE-754 uE4M4 in [0, 1.0]:
+    ///   0x00 -> 0.0, 0x01 -> 2^-15 * (1 + 1/16) = 3.24e-5, 0xF0 -> 1.0.
+    /// Ceiling rounding guarantees s_eff >= sf (zero peak clipping across ~90 dB intra-row range).
+    pub fn ue4m4EncodeCeil(sf: f32, inv_head: f32) u8 {
+        if (!(sf > 0.0) or !(inv_head > 0.0)) return 0;
+        const rel: f32 = sf * inv_head;
+        const bits: u32 = @bitCast(rel);
+        const be: i32 = @intCast((bits >> 23) & 0xFF);
+        const mant: u32 = bits & 0x7FFFFF;
+        if (be < 112) return 1;
+        if (be >= 127) return 0xF0;
+        var e4: i32 = be - 112;
+        var m4: u32 = (mant + 0x7FFFF) >> 19;
+        if (m4 >= 16) {
+            e4 += 1;
+            m4 = 0;
+        }
+        const u: u32 = (@as(u32, @intCast(e4)) << 4) | m4;
+        return @intCast(@min(@as(u32, 0xF0), @max(@as(u32, 1), u)));
+    }
+
+    pub fn ue4m4Decode(u: u8) f32 {
+        if (u == 0) return 0.0;
+        const ux: u32 = u;
+        return @bitCast(((112 + (ux >> 4)) << 23) | ((ux & 15) << 19));
+    }
 
     pub fn recordBytes(mode: Mode, head_dim: usize) usize {
         return switch (mode) {
@@ -1845,9 +1898,8 @@ pub const rkv_u8rel_oracle = struct {
                         @min(@max(am * div, @as(f32, 1.0e-8)), smax)
                     else
                         @min(am * div, smax);
-                    const ri: i32 = @intFromFloat(@round(sf * inv_head * 255.0));
-                    rel[half] = @intCast(@min(255, @max(1, ri)));
-                    const s_eff = head_s * (@as(f32, @floatFromInt(rel[half])) * inv_255);
+                    rel[half] = ue4m4EncodeCeil(sf, inv_head);
+                    const s_eff = head_s * ue4m4Decode(rel[half]);
                     inv_g[half] = if (s_eff > 0.0) (1.0 / s_eff) else 0.0;
                 }
             }
@@ -1896,7 +1948,7 @@ pub const rkv_u8rel_oracle = struct {
             if (is_8b) {
                 for (0..32) |l| {
                     const rel = row[head_dim + c * 2 + (l >> 4)];
-                    const s_eff = head_s * (@as(f32, @floatFromInt(rel)) * inv_255);
+                    const s_eff = head_s * ue4m4Decode(rel);
                     const q: i8 = @bitCast(row[c * 32 + l]);
                     yh[l] = @as(f32, @floatFromInt(q)) * s_eff;
                 }
@@ -1904,7 +1956,7 @@ pub const rkv_u8rel_oracle = struct {
                 const cp = row[c * chunk6b_bytes ..][0..chunk6b_bytes];
                 for (0..32) |l| {
                     const rel = cp[24 + (l >> 4)];
-                    const s_eff = head_s * (@as(f32, @floatFromInt(rel)) * inv_255);
+                    const s_eff = head_s * ue4m4Decode(rel);
                     const pk = cp[l >> 1];
                     const lo: u32 = if ((l & 1) != 0) (pk >> 4) else (pk & 15);
                     const hi: u32 = (@as(u32, cp[16 + (l >> 2)]) >> @intCast((l & 3) * 2)) & 3;
@@ -1967,10 +2019,10 @@ pub const rkv_u8rel_oracle = struct {
                 for (0..4) |k| sum_q1 += q_i8[4 * t + k];
             }
         }
-        const rel0: f32 = @floatFromInt(if (is_8b) row[head_dim + chunk_idx * 2] else row[chunk_idx * chunk6b_bytes + 24]);
-        const rel1: f32 = @floatFromInt(if (is_8b) row[head_dim + chunk_idx * 2 + 1] else row[chunk_idx * chunk6b_bytes + 25]);
-        const s0 = rel0 * inv_255;
-        const s1 = rel1 * inv_255;
+        const rel0: u8 = if (is_8b) row[head_dim + chunk_idx * 2] else row[chunk_idx * chunk6b_bytes + 24];
+        const rel1: u8 = if (is_8b) row[head_dim + chunk_idx * 2 + 1] else row[chunk_idx * chunk6b_bytes + 25];
+        const s0 = ue4m4Decode(rel0);
+        const s1 = ue4m4Decode(rel1);
         if (is_8b) {
             return head_s * (s0 * (@as(f32, @floatFromInt(acc0)) * s_q0) +
                 s1 * (@as(f32, @floatFromInt(acc1)) * s_q1));
@@ -2073,6 +2125,75 @@ test "HI2-KV u8rel layout, FWHT-16, branchless 6b->i8x4 unpack, roundtrip, and d
                 ref_dot += (@as(f32, @floatFromInt(q_i8[i])) * sq) * rot_dec[i];
             }
             try t.expectApproxEqAbs(ref_dot, got_dot, 1e-3);
+        }
+    }
+}
+
+test "HI2-KV uE4M4-ceil monotonicity, boundary values, and 5000x outlier preservation (c_kv=448)" {
+    const t = std.testing;
+    // Exact boundary and strict monotonicity across [0x00..0xF0]
+    try t.expectEqual(@as(f32, 0.0), rkv_u8rel_oracle.ue4m4Decode(0x00));
+    try t.expectEqual(@as(f32, 1.0), rkv_u8rel_oracle.ue4m4Decode(0xF0));
+    try t.expectEqual(@as(u8, 0), rkv_u8rel_oracle.ue4m4EncodeCeil(0.0, 1.0));
+    try t.expectEqual(@as(u8, 0xF0), rkv_u8rel_oracle.ue4m4EncodeCeil(1.0, 1.0));
+    var prev: f32 = -1.0;
+    for (0..0xF1) |ui| {
+        const v = rkv_u8rel_oracle.ue4m4Decode(@intCast(ui));
+        try t.expect(v > prev);
+        prev = v;
+        if (ui >= 1) {
+            try t.expectEqual(@as(u8, @intCast(ui)), rkv_u8rel_oracle.ue4m4EncodeCeil(v, 1.0));
+        }
+    }
+
+    // Verify 0 clamped u8==1 groups and strong non-outlier SQNR across uniform / 80x / 500x / 5000x / multi-scale
+    const cases = [_]struct { scale_out: f32, multi: bool }{
+        .{ .scale_out = 1.0, .multi = false },
+        .{ .scale_out = 80.0, .multi = false },
+        .{ .scale_out = 500.0, .multi = false },
+        .{ .scale_out = 5000.0, .multi = false },
+        .{ .scale_out = 300.0, .multi = true },
+    };
+    for (cases) |cs| {
+        var row_in: [448]f32 = undefined;
+        for (0..448) |d| {
+            row_in[d] = 0.3 * @sin(@as(f32, @floatFromInt(d)) * 0.73 + 0.2);
+        }
+        row_in[17] = 0.3 * cs.scale_out;
+        if (cs.multi) {
+            row_in[100] = 20.0;
+            for (256..448) |d| row_in[d] = 0.03 * @cos(@as(f32, @floatFromInt(d)) * 0.41);
+        }
+        for ([_]rkv_u8rel_oracle.Mode{ .hi2_8b_u8rel, .hi2_6b_u8rel }) |mode| {
+            var packed_buf: [480]u8 = @splat(0);
+            var dec_out: [448]f32 = undefined;
+            const rlen = rkv_u8rel_oracle.rowBytes(mode, 448);
+            rkv_u8rel_oracle.encodeHead(&row_in, 448, mode, 32, packed_buf[0..rlen]);
+            rkv_u8rel_oracle.decodeHead(packed_buf[0..rlen], 448, mode, 32, &dec_out);
+
+            // Assert 0 non-zero g16 groups collapse to u8==1
+            for (0..14) |c| {
+                for (0..2) |half| {
+                    const rel_b = if (mode == .hi2_8b_u8rel)
+                        packed_buf[448 + c * 2 + half]
+                    else
+                        packed_buf[c * rkv_u8rel_oracle.chunk6b_bytes + 24 + half];
+                    try t.expect(rel_b > 1);
+                }
+            }
+            var mse_no: f32 = 0.0;
+            var sig_no: f32 = 0.0;
+            for (32..448) |d| {
+                const err = row_in[d] - dec_out[d];
+                mse_no += err * err;
+                sig_no += row_in[d] * row_in[d];
+            }
+            const sqnr_no = 10.0 * @log10(sig_no / @max(mse_no, 1.0e-12));
+            if (mode == .hi2_8b_u8rel) {
+                try t.expect(sqnr_no > 44.0);
+            } else {
+                try t.expect(sqnr_no > 32.0);
+            }
         }
     }
 }

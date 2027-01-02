@@ -792,7 +792,8 @@ pub const Native = struct {
         const selected = now();
         try dev.launch(self.qs[3], self.hk[3].select, 7, 512, self.ha[3], null);
         const ordered_kv = kv_mode == @backingInt(kv_pager.KvCacheMode.fp16) or
-            kv_mode == @backingInt(kv_pager.KvCacheMode.hi2_8b);
+            kv_mode == @backingInt(kv_pager.KvCacheMode.hi2_8b) or
+            kv_mode == @backingInt(kv_pager.KvCacheMode.hi2_8b_u8rel);
         const scored = d7.scoreDraft(ordered_kv, self.kernels.pick_scored != null, floor);
         try self.kernels.submit(dev, self.qs[3], self.args, scored, &self.sigs[3]);
         try dev.waitSignal(self.qs[3], &self.sigs[3], 3_000_000_000);

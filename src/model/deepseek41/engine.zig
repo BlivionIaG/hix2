@@ -1706,7 +1706,7 @@ pub const DeepSeek41Engine = struct {
         const eff_kv_ring: u32 = if (backend_kind != .metal and backend_kind != .cpu) cfg.kv_resident_tokens else 0;
         const eff_kv_rkv: bool = (eff_kv_ring == 0) and (backend_kind != .cpu) and
             ds41_runner.isMlaRkvSupported(cfg.kv_mode, w_ranks[0].mc.head_dim, w_ranks[0].mc.qk_rope_head_dim) and
-            (backend_kind != .metal or (w_ranks[0].mc.head_dim == 512 and w_ranks[0].mc.qk_rope_head_dim == 64));
+            (backend_kind != .metal or (!kv_pager.isHi2U8RelKv(cfg.kv_mode) and w_ranks[0].mc.head_dim == 512 and w_ranks[0].mc.qk_rope_head_dim == 64));
         const eff_kv_i8: bool = (eff_kv_ring == 0) and (!eff_kv_rkv) and (backend_kind != .metal and backend_kind != .cpu) and switch (util.env.getDsv41KvI8Mode()) {
             .on => true,
             .off => false,
@@ -2000,7 +2000,7 @@ pub const DeepSeek41Engine = struct {
         if (cfg.dspine2_model_spec) |draft_dir| {
             if (backend_kind != .kfd_aql or tp_world != 4 or
                 mc.num_hidden_layers != 40 or mc.hidden_size != 5120 or mc.vocab_size != 129280 or
-                (rcfg.kv_mode != .fp16 and rcfg.kv_mode != .hi2_8b) or rcfg.kv_resident_tokens != 0 or
+                (rcfg.kv_mode != .fp16 and rcfg.kv_mode != .hi2_8b and rcfg.kv_mode != .hi2_8b_u8rel) or rcfg.kv_resident_tokens != 0 or
                 mtp_rt_opt != null or w_ranks[0].quant_mode != .fitq2 or w_ranks[0].mtp != null)
             {
                 return error.InvalidD7;

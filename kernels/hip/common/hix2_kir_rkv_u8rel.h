@@ -17,8 +17,29 @@
 namespace hix2_kir {
 
 inline constexpr float kRkvInvSqrt16 = 0.25f;
-inline constexpr float kRkvU8RelInv255 = 1.0f / 255.0f;
 inline constexpr uint32_t kRkv6bU8RelChunkBytes = 26u;
+
+// Strictly monotonic relative IEEE-754 uE4M4 in [0, 1.0]:
+//   0x00 -> 0.0f, 0x01 -> 2^-15 * (1 + 1/16) = 3.24e-5, 0xF0 -> 1.0f.
+// Ceiling rounding guarantees s_eff >= sf (zero peak clipping across ~90 dB intra-row range).
+__device__ __forceinline__ uint32_t rkv_ue4m4_encode_ceil(float sf, float inv_head) {
+    if (!(sf > 0.0f) || !(inv_head > 0.0f)) return 0u;
+    const float rel = sf * inv_head;
+    const uint32_t bits = __float_as_uint(rel);
+    const int be = static_cast<int>((bits >> 23) & 0xFFu);
+    const uint32_t mant = bits & 0x7FFFFFu;
+    if (be < 112) return 1u;
+    if (be >= 127) return 0xF0u;
+    int e4 = be - 112;
+    uint32_t m4 = (mant + 0x7FFFFu) >> 19;
+    if (m4 >= 16u) { e4 += 1; m4 = 0u; }
+    const uint32_t u = static_cast<uint32_t>((e4 << 4) | m4);
+    return (u < 1u) ? 1u : ((u > 0xF0u) ? 0xF0u : u);
+}
+
+__device__ __forceinline__ float rkv_ue4m4_decode(uint32_t u) {
+    return (u == 0u) ? 0.0f : __uint_as_float(((112u + (u >> 4)) << 23) | ((u & 15u) << 19));
+}
 
 __device__ __forceinline__ float rkv_halfwave_max_f32(float v) {
     v = fmaxf(v, shfl_xor_f32<1>(v));
@@ -101,8 +122,8 @@ __device__ __forceinline__ float rkv_u8rel_6b_q8_dot_chunk32(
         const uint32_t k_w = rkv_u8rel_6b_unpack_i8x4(lo_u16[t], hi_u8[t]);
         acc1 = kir_dot4_i8(q_i8x4[t], k_w, acc1);
     }
-    const float s0 = static_cast<float>(chunk_ptr[24u]) * kRkvU8RelInv255;
-    const float s1 = static_cast<float>(chunk_ptr[25u]) * kRkvU8RelInv255;
+    const float s0 = rkv_ue4m4_decode(static_cast<uint32_t>(chunk_ptr[24u]));
+    const float s1 = rkv_ue4m4_decode(static_cast<uint32_t>(chunk_ptr[25u]));
     const float d0 = fmaf(static_cast<float>(acc0), s_q, bias_q0);
     const float d1 = fmaf(static_cast<float>(acc1), s_q, bias_q1);
     return head_s * fmaf(s0, d0, s1 * d1);
@@ -123,8 +144,8 @@ __device__ __forceinline__ float rkv_u8rel_8b_q8_dot_chunk32(
         acc1 = kir_dot4_i8(q_i8x4[t], k_u32[t], acc1);
     }
     G_CPTR(uint8_t) rel_ptr = row_ptr + head_dim + chunk_idx * 2u;
-    const float s0 = static_cast<float>(rel_ptr[0]) * kRkvU8RelInv255;
-    const float s1 = static_cast<float>(rel_ptr[1]) * kRkvU8RelInv255;
+    const float s0 = rkv_ue4m4_decode(static_cast<uint32_t>(rel_ptr[0]));
+    const float s1 = rkv_ue4m4_decode(static_cast<uint32_t>(rel_ptr[1]));
     return (head_s * s_q) * fmaf(s0, static_cast<float>(acc0), s1 * static_cast<float>(acc1));
 }
 
@@ -182,9 +203,8 @@ __device__ __forceinline__ void rkv_u8rel_encode_head(
             const float sf = (Bits == 8u)
                 ? fminf(fmaxf(am_g * kDiv, 1.0e-8f), kSmax)
                 : fminf(am_g * kDiv, kSmax);
-            const int ri = static_cast<int>(rintf(sf * inv_head * 255.0f));
-            u8rel = static_cast<uint32_t>(min(255, max(1, ri)));
-            const float s_eff = head_s * (static_cast<float>(u8rel) * kRkvU8RelInv255);
+            u8rel = rkv_ue4m4_encode_ceil(sf, inv_head);
+            const float s_eff = head_s * rkv_ue4m4_decode(u8rel);
             inv_g = (s_eff > 0.0f) ? (1.0f / s_eff) : 0.0f;
         }
         if constexpr (Bits == 8u) {
@@ -228,13 +248,13 @@ __device__ __forceinline__ float rkv_u8rel_decode_chunk32(
     const uint32_t half = lane >> 4;
     if constexpr (Bits == 8u) {
         const uint32_t u8rel = static_cast<uint32_t>(row_ptr[head_dim + chunk_idx * 2u + half]);
-        const float s_eff = head_s * (static_cast<float>(u8rel) * kRkvU8RelInv255);
+        const float s_eff = head_s * rkv_ue4m4_decode(u8rel);
         const int q = static_cast<int>(static_cast<int8_t>(row_ptr[chunk_idx * 32u + lane]));
         return static_cast<float>(q) * s_eff;
     } else {
         G_CPTR(uint8_t) cp = row_ptr + chunk_idx * kRkv6bU8RelChunkBytes;
         const uint32_t u8rel = static_cast<uint32_t>(cp[24u + half]);
-        const float s_eff = head_s * (static_cast<float>(u8rel) * kRkvU8RelInv255);
+        const float s_eff = head_s * rkv_ue4m4_decode(u8rel);
         const uint32_t pk = static_cast<uint32_t>(cp[lane >> 1]);
         const uint32_t lo = ((lane & 1u) != 0u) ? (pk >> 4) : (pk & 15u);
         const uint32_t hi = (static_cast<uint32_t>(cp[16u + (lane >> 2)]) >> ((lane & 3u) * 2u)) & 3u;
@@ -244,7 +264,7 @@ __device__ __forceinline__ float rkv_u8rel_decode_chunk32(
     }
 }
 
-// Standalone round-trip body (r16 g16 u8rel): 1 Wave32 per head, grid = ceil(n_heads / 4), block = 128.
+// Standalone round-trip body (r32 g16 uE4M4-ceil): 1 Wave32 per head, grid = ceil(n_heads / 4), block = 128.
 __device__ __forceinline__ void rkv_u8rel_encode_roundtrip_body(const Hix2RkvRoundtripArgs& a) {
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t head = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -256,18 +276,18 @@ __device__ __forceinline__ void rkv_u8rel_encode_roundtrip_body(const Hix2RkvRou
     G_PTR(float) out_row = reinterpret_cast<G_PTR(float)>(a.out_va) + static_cast<uint64_t>(head) * a.head_dim;
     const uint32_t n_chunks = a.head_dim >> 5;
     if (a.kv_mode == HIX2_KV_MODE_HI2_8B_U8REL) {
-        rkv_u8rel_encode_head<8u, 16u>(in_row, a.head_dim, lane, row_ptr);
+        rkv_u8rel_encode_head<8u, 32u>(in_row, a.head_dim, lane, row_ptr);
         __threadfence_block();
         for (uint32_t c = 0; c < n_chunks; ++c) {
-            const float yh = rkv_u8rel_decode_chunk32<8u, 16u>(row_ptr, c, a.head_dim, lane);
-            out_row[c * 32u + lane] = rkv_u8rel_rot_inv<8u, 16u>(yh, lane, c);
+            const float yh = rkv_u8rel_decode_chunk32<8u, 32u>(row_ptr, c, a.head_dim, lane);
+            out_row[c * 32u + lane] = rkv_u8rel_rot_inv<8u, 32u>(yh, lane, c);
         }
     } else {
-        rkv_u8rel_encode_head<6u, 16u>(in_row, a.head_dim, lane, row_ptr);
+        rkv_u8rel_encode_head<6u, 32u>(in_row, a.head_dim, lane, row_ptr);
         __threadfence_block();
         for (uint32_t c = 0; c < n_chunks; ++c) {
-            const float yh = rkv_u8rel_decode_chunk32<6u, 16u>(row_ptr, c, a.head_dim, lane);
-            out_row[c * 32u + lane] = rkv_u8rel_rot_inv<6u, 16u>(yh, lane, c);
+            const float yh = rkv_u8rel_decode_chunk32<6u, 32u>(row_ptr, c, a.head_dim, lane);
+            out_row[c * 32u + lane] = rkv_u8rel_rot_inv<6u, 32u>(yh, lane, c);
         }
     }
 }
@@ -302,12 +322,12 @@ __device__ __forceinline__ void rkv_u8rel_q8_dot_body(const Hix2RkvU8RelDotArgs&
         int32_t sum_q = 0;
         if (bits == 8u) {
             k_w = reinterpret_cast<G_CPTR(uint32_t)>(row_ptr + c * 32u)[t];
-            rel_s = static_cast<float>(row_ptr[a.head_dim + g16]) * kRkvU8RelInv255;
+            rel_s = rkv_ue4m4_decode(static_cast<uint32_t>(row_ptr[a.head_dim + g16]));
         } else {
             G_CPTR(uint8_t) cp = row_ptr + c * kRkv6bU8RelChunkBytes;
             const uint16_t pk = reinterpret_cast<G_CPTR(uint16_t)>(cp)[t];
             k_w = rkv_u8rel_6b_unpack_i8x4(pk, cp[16u + t]);
-            rel_s = static_cast<float>(cp[24u + (t >> 2)]) * kRkvU8RelInv255;
+            rel_s = rkv_ue4m4_decode(static_cast<uint32_t>(cp[24u + (t >> 2)]));
             sum_q = static_cast<int32_t>(static_cast<int8_t>(q_w & 0xFFu)) +
                     static_cast<int32_t>(static_cast<int8_t>((q_w >> 8) & 0xFFu)) +
                     static_cast<int32_t>(static_cast<int8_t>((q_w >> 16) & 0xFFu)) +

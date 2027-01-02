@@ -74,7 +74,7 @@ __device__ __forceinline__ constexpr int hix2_dpp_ctrl_xor() {
 template <int Mask>
 __device__ __forceinline__ uint32_t hix2_shfl_xor_u32(uint32_t v) {
     if constexpr (Mask == 16) {
-        return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xFEDCBA98u, false, false);
+        return static_cast<uint32_t>(hix2_kir::shfl_xor16_i32_permlane(static_cast<int>(v)));
     } else if constexpr (Mask == 1 || Mask == 2 || Mask == 4 || Mask == 8) {
         return static_cast<uint32_t>(__builtin_amdgcn_update_dpp(
             static_cast<int>(v), static_cast<int>(v), hix2_dpp_ctrl_xor<Mask>(), 0xF, 0xF, false));
@@ -104,11 +104,7 @@ __device__ __forceinline__ float hix2_dpp_add_step(float v) {
             float,
             __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), hix2_dpp_ctrl_xor<Mask>(), 0xF, 0xF, false));
     } else if constexpr (Mask == 16) {
-        return v + __builtin_bit_cast(
-            float,
-            __builtin_amdgcn_permlanex16(
-                __builtin_bit_cast(uint32_t, v), __builtin_bit_cast(uint32_t, v),
-                0x76543210u, 0xFEDCBA98u, false, false));
+        return v + hix2_kir::shfl_xor16_f32_permlane(v);
     } else {
         return v + hix2_shfl_xor_f32<Mask>(v);
     }
