@@ -8277,12 +8277,14 @@ test "ExpertPager TrailingPrefillWindow promotes tail experts without altering r
     for (0..30) |_| {
         pager.beginTrailingPrefillChunk(2048);
         pager.recordTrailingPrefillExperts(0, &early, null, 1);
-        prof.recordSlice(0, &early, .prefill, 1);
+        prof.recordSliceMapped(.prefill, 0, &early, null, 1);
+        prof.recordPhaseTokens(.prefill, 2048);
     }
     for (0..2) |_| {
         pager.beginTrailingPrefillChunk(2048);
         pager.recordTrailingPrefillExperts(0, &tail, null, 1);
-        prof.recordSlice(0, &tail, .prefill, 1);
+        prof.recordSliceMapped(.prefill, 0, &tail, null, 1);
+        prof.recordPhaseTokens(.prefill, 2048);
     }
     const raw_0_before = prof.prefill_counts[0];
     const raw_5_before = prof.prefill_counts[5];
@@ -8290,7 +8292,7 @@ test "ExpertPager TrailingPrefillWindow promotes tail experts without altering r
     try pager.promoteTrailingPrefillOrder(&prof, .{ .prefill = 1, .decode = 4, .draft = 1 });
     try t.expectEqual(raw_0_before, prof.prefill_counts[0]);
     try t.expectEqual(raw_5_before, prof.prefill_counts[5]);
-    try t.expectEqual(@as(u32, 5), prof.order()[0]);
+    try t.expectEqual(@as(u32, 5), prof.order()[0][0]);
 
     pager.resetTrailingPrefillWindow();
     try t.expectEqual(@as(u64, 0), pager.trailing_window.?.total_tokens_seen);
