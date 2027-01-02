@@ -1474,6 +1474,8 @@ pub const Fitq2CodeKernels = struct {
     gemv_a8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_cta_sk4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_cta_sk4_u4: ?hal.KernelDesc = null,
+    gemv_a8_cta_sk4_unrot128_u4: ?hal.KernelDesc = null,
+    gemv_a8_sk_unrot128_u4: ?hal.KernelDesc = null,
     gemv_a8_m4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_m8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_m4_cta_sk4: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
@@ -1777,6 +1779,72 @@ pub const Fitq2Kernels = struct {
         return null;
     }
 
+    /// Resolves `cta_sk4_unrot128_u4` (512t, zero-atomic, zero-scratch fused unrot128) for `code_id`.
+    pub fn forCodeSk4Unrot128U4(self: *const Fitq2Kernels, code_id: u32) ?hal.KernelDesc {
+        if (self.forCode(code_id).gemv_a8_cta_sk4_unrot128_u4) |k| return k;
+        if (self.has_v4_split and code_id >= abi.HIX2_FITQ_CODE_FQ2 and code_id <= abi.HIX2_FITQ_CODE_FQ4) {
+            return self.v4_lo.gemv_a8_cta_sk4_unrot128_u4;
+        }
+        return null;
+    }
+
+    /// Resolves `sk_unrot128_u4` (256t, deterministic SplitK last-CTA fused unrot128) for `code_id`.
+    pub fn forCodeSkUnrot128U4(self: *const Fitq2Kernels, code_id: u32) ?hal.KernelDesc {
+        if (self.forCode(code_id).gemv_a8_sk_unrot128_u4) |k| return k;
+        if (self.has_v4_split and code_id >= abi.HIX2_FITQ_CODE_FQ2 and code_id <= abi.HIX2_FITQ_CODE_FQ4) {
+            return self.v4_lo.gemv_a8_sk_unrot128_u4;
+        }
+        return null;
+    }
+
+    pub const SkUnrot128Plan = struct {
+        kern: hal.KernelDesc,
+        grid_x: u32,
+        split_k: u32, // 1 => 512t zero-atomic cta_sk4_unrot128_u4, >1 => 256t sk_unrot128_u4
+        block_x: u32,
+    };
+
+    /// Selects fused `unrot128` `u4` decode kernel for `m_tokens == 1`, `FQ2..FQ6`,
+    /// `rot_out == 128`, `r_total % 128 == 0`, no `OUT_MASK`, and `(out_stride & 3) == 0`.
+    /// Derives `split_k` dynamically from `cu_count` (RDNA WGPs = max(1, cu_count / 2))
+    /// and `k_blk` so small/medium N saturates all WGPs without extra barriers or launches.
+    pub fn selectUnrot128U4(
+        self: *const Fitq2Kernels,
+        is_metal: bool,
+        m_tokens: u32,
+        code_id: u32,
+        r_total: u32,
+        k_cols: u32,
+        rot_out: u32,
+        flags: u32,
+        out_stride: u32,
+        cu_count: u32,
+        max_split_k: u32,
+        has_sk_bufs: bool,
+    ) ?SkUnrot128Plan {
+        if (is_metal or m_tokens != 1 or rot_out != 128 or r_total < 128 or (r_total & 127) != 0) return null;
+        if ((flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0 or (out_stride & 3) != 0) return null;
+        if (code_id < abi.HIX2_FITQ_CODE_FQ2 or code_id > abi.HIX2_FITQ_CODE_FQ6) return null;
+        const g128: u32 = r_total >> 7;
+        const g64: u32 = (r_total + 63) / 64;
+        if (g64 > @max(@as(u32, 1), cu_count) * 6) return null;
+        const num_wgps: u32 = @max(@as(u32, 1), cu_count / 2);
+        if (g128 >= num_wgps) {
+            const k = self.forCodeSk4Unrot128U4(code_id) orelse return null;
+            return .{ .kern = k, .grid_x = g128, .split_k = 1, .block_x = 512 };
+        }
+        if (!has_sk_bufs or max_split_k < 2) return null;
+        const k_blk: u32 = (k_cols + 127) / 128;
+        // Target >= 1.5x WGPs across (g128 * split_k) with >= 2 kb blocks per wave (CtaSk=2).
+        const need_sk: u32 = (num_wgps * 2 + g128 - 1) / g128;
+        const max_kb_sk: u32 = k_blk / 4;
+        const raw_sk: u32 = @min(max_split_k, @min(max_kb_sk, need_sk));
+        // Clamp to power-of-two in {2, 4, 8} for clean even division.
+        const sk: u32 = if (raw_sk >= 8) 8 else if (raw_sk >= 4) 4 else if (raw_sk >= 2) 2 else return null;
+        const k = self.forCodeSkUnrot128U4(code_id) orelse return null;
+        return .{ .kern = k, .grid_x = g128, .split_k = sk, .block_x = 256 };
+    }
+
     /// Resolves `cta_sk4_grouped_m4_u4` for `code_id`: prefers a per-code kernel,
     /// falling back to the shared `v4_lo` suite for `FQ2..FQ4` (including single-code groups).
     pub fn forCodeGroupedM4U4(self: *const Fitq2Kernels, code_id: u32) ?hal.KernelDesc {
@@ -1820,6 +1888,8 @@ pub const Fitq2Kernels = struct {
             .gemv_a8 = try device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8"),
             .gemv_a8_cta_sk4 = try device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4"),
             .gemv_a8_cta_sk4_u4 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4_u4") catch null,
+            .gemv_a8_cta_sk4_unrot128_u4 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4_unrot128_u4") catch null,
+            .gemv_a8_sk_unrot128_u4 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_sk_unrot128_u4") catch null,
             .gemv_a8_m4 = try device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_m4"),
             .gemv_a8_m8 = try device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_m8"),
             .gemv_a8_cta_sk4_m4 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_cta_sk4_m4") catch null,
@@ -2153,6 +2223,30 @@ test "FITQ2 u4 and plain8 r8_sk8 selectors handle v4_lo fallback and eligibility
     try std.testing.expectEqual(@as(u64, 0xC02), fk.selectGroupedKernelU4(true, abi.HIX2_FITQ_CODE_FQ3, true, 4).symbol_ptr);
     try std.testing.expectEqual(@as(u64, 0xC03), fk.selectGroupedKernelU4(false, abi.HIX2_FITQ_CODE_FQ3, true, 5).symbol_ptr);
     try std.testing.expectEqual(@as(u64, 0xC01), fk.selectGroupedKernelU4(false, abi.HIX2_FITQ_CODE_FQ3, false, 4).symbol_ptr);
+
+    // selectUnrot128U4: zero-atomic 512t when g128 >= num_wgps; SplitK 256t when g128 < num_wgps
+    fk.v4_lo.gemv_a8_cta_sk4_unrot128_u4 = mkDesc(0xE01);
+    fk.v4_lo.gemv_a8_sk_unrot128_u4 = mkDesc(0xE02);
+    fk.by_code[abi.HIX2_FITQ_CODE_FQ6 - abi.HIX2_FITQ_CODE_V2_BASE].gemv_a8_cta_sk4_unrot128_u4 = mkDesc(0xE06);
+    fk.by_code[abi.HIX2_FITQ_CODE_FQ6 - abi.HIX2_FITQ_CODE_V2_BASE].gemv_a8_sk_unrot128_u4 = mkDesc(0xE16);
+    const p_hi = fk.selectUnrot128U4(false, 1, abi.HIX2_FITQ_CODE_FQ6, 6144, 4096, 128, 0, 6144, 72, 8, true).?;
+    try std.testing.expectEqual(@as(u64, 0xE06), p_hi.kern.symbol_ptr);
+    try std.testing.expectEqual(@as(u32, 1), p_hi.split_k);
+    try std.testing.expectEqual(@as(u32, 512), p_hi.block_x);
+    const p_lo = fk.selectUnrot128U4(false, 1, abi.HIX2_FITQ_CODE_FQ3, 1024, 4096, 128, 0, 1024, 72, 8, true).?;
+    try std.testing.expectEqual(@as(u64, 0xE02), p_lo.kern.symbol_ptr);
+    try std.testing.expectEqual(@as(u32, 8), p_lo.split_k);
+    try std.testing.expectEqual(@as(u32, 256), p_lo.block_x);
+    const p_mid = fk.selectUnrot128U4(false, 1, abi.HIX2_FITQ_CODE_FQ6, 3072, 4096, 128, 0, 3072, 72, 8, true).?;
+    try std.testing.expectEqual(@as(u64, 0xE16), p_mid.kern.symbol_ptr);
+    try std.testing.expectEqual(@as(u32, 2), p_mid.split_k);
+    // Rejections: metal, m>1, rot_out!=128, unaligned r_total, OUT_MASK, no sk bufs when g128<num_wgps
+    try std.testing.expect(fk.selectUnrot128U4(true, 1, abi.HIX2_FITQ_CODE_FQ6, 6144, 4096, 128, 0, 6144, 72, 8, true) == null);
+    try std.testing.expect(fk.selectUnrot128U4(false, 2, abi.HIX2_FITQ_CODE_FQ6, 6144, 4096, 128, 0, 6144, 72, 8, true) == null);
+    try std.testing.expect(fk.selectUnrot128U4(false, 1, abi.HIX2_FITQ_CODE_FQ6, 6144, 4096, 64, 0, 6144, 72, 8, true) == null);
+    try std.testing.expect(fk.selectUnrot128U4(false, 1, abi.HIX2_FITQ_CODE_FQ6, 6080, 4096, 128, 0, 6080, 72, 8, true) == null);
+    try std.testing.expect(fk.selectUnrot128U4(false, 1, abi.HIX2_FITQ_CODE_FQ6, 6144, 4096, 128, abi.HIX2_FITQ_FLAG_OUT_MASK, 6144, 72, 8, true) == null);
+    try std.testing.expect(fk.selectUnrot128U4(false, 1, abi.HIX2_FITQ_CODE_FQ6, 1024, 4096, 128, 0, 1024, 72, 8, false) == null);
 }
 
 test "Fitq2Kernels.selectQuantA8Blk128 and selectUnrotQuantA8Blk128" {

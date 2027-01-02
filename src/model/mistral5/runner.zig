@@ -129,6 +129,7 @@ pub const Scratch = struct {
     mtp_h_scratch: arena_mod.VramSlice,
     mtp_concat: arena_mod.VramSlice,
     gemm_partial: arena_mod.VramSlice,
+    sk_unrot_counters: arena_mod.VramSlice,
 
     pub fn init(arena: *Arena, mc: *const model_config.ModelConfig, max_m: u32, max_seq_len: u32, tp_world: u32, cu_count: u32) !Scratch {
         const idx_batch: u32 = dsaIdxBatchForCuCount(cu_count, max_m);
@@ -176,6 +177,8 @@ pub const Scratch = struct {
         const mtp_h_scratch = try arena.alloc(@as(usize, max_m + 1) * H * 2, 256);
         const mtp_concat = try arena.alloc(@as(usize, max_m + 1) * 2 * H * 2, 256);
         const gemm_partial = try arena.alloc(types.GEMM_PARTIAL_BYTES, 256);
+        // 4 concurrent quad-shared slots x 128 row-groups (up to r_total = 16384) x 4B self-resetting counters.
+        const sk_unrot_counters = try arena.alloc(4 * 128 * 4, 256);
 
         // Mutually exclusive phase scratch (GDP vs DSA vs MoE) aliased on phase_mark
         const phase_mark = arena.mark();
@@ -298,6 +301,7 @@ pub const Scratch = struct {
             .mtp_h_scratch = mtp_h_scratch,
             .mtp_concat = mtp_concat,
             .gemm_partial = gemm_partial,
+            .sk_unrot_counters = sk_unrot_counters,
         };
     }
 };
@@ -1075,6 +1079,7 @@ pub const Runner = struct {
             errdefer w.deinit(allocator);
             const cu_count = dense_gemm.cuCountForDevice(device, dev_i);
             const sc = try Scratch.init(&as, &mc, max_m, max_seq_len, tp_world, cu_count);
+            try as.zeroSlice(allocator, device, sc.sk_unrot_counters);
 
             const n_dsa_all: usize = @as(usize, w.n_dsa) + @as(usize, if (w.mtp != null) 1 else 0);
             const pool_k = try allocator.alloc(u64, n_dsa_all);
@@ -2103,7 +2108,7 @@ pub const Runner = struct {
         if (!x_prequantized) {
             try self.quantizeInputFitq2(rk, x_va, m_tokens, w1.desc.k_cols, w1.desc.rot_in, w1.desc.sign_in_va);
         }
-        const left_rot = try self.submitFitq2MatOpts(rk, w1, h_va, m_tokens, false, if (x_prequantized) w1_opts else pipe_opts, true);
+        const left_rot = try self.submitFitq2MatOpts(rk, w1, h_va, m_tokens, false, if (x_prequantized) w1_opts else pipe_opts, true, false, 0);
         const k_cols = w2.desc.k_cols;
         const k_blk = (k_cols + 127) / 128;
         const has_mask = (w1.desc.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0;
@@ -2191,7 +2196,7 @@ pub const Runner = struct {
     /// already fuse `rot_out` unrotation, leaves `out_va` rotated and returns `true` so a
     /// downstream consumer can fuse unrotation with `unrot_quant_a8_blk128_rot128`.
     fn submitFitq2MatEx(self: *Runner, rk: *RankState, fm: types.FitqMat, out_va: u64, m_tokens: u32, out_f32: bool, skip_unrot: bool) !bool {
-        return self.submitFitq2MatOpts(rk, fm, out_va, m_tokens, out_f32, pipe_opts, skip_unrot);
+        return self.submitFitq2MatOpts(rk, fm, out_va, m_tokens, out_f32, pipe_opts, skip_unrot, !skip_unrot, 0);
     }
 
     fn submitFitq2Unrot(self: *Runner, rk: *RankState, fm: types.FitqMat, out_va: u64, m_tokens: u32, out_f32: bool, opts: hal.DispatchOpts) !void {
@@ -2231,7 +2236,7 @@ pub const Runner = struct {
         const q_par: hal.DispatchOpts = .{ .barrier = false, .flush_doorbell = false };
         var need_unrot = [4]bool{ false, false, false, false };
         inline for (0..4) |i| {
-            need_unrot[i] = try self.submitFitq2MatOpts(rk, mats[i], outs[i], m_tokens, false, if (i == 0) pipe_opts else q_par, true);
+            need_unrot[i] = try self.submitFitq2MatOpts(rk, mats[i], outs[i], m_tokens, false, if (i == 0) pipe_opts else q_par, true, true, @intCast(i));
         }
         var first = true;
         inline for (0..4) |i| {
@@ -2242,7 +2247,7 @@ pub const Runner = struct {
         }
     }
 
-    fn submitFitq2MatOpts(self: *Runner, rk: *RankState, fm: types.FitqMat, out_va: u64, m_tokens: u32, out_f32: bool, gemv_opts: hal.DispatchOpts, skip_unrot: bool) !bool {
+    fn submitFitq2MatOpts(self: *Runner, rk: *RankState, fm: types.FitqMat, out_va: u64, m_tokens: u32, out_f32: bool, gemv_opts: hal.DispatchOpts, skip_unrot: bool, allow_fused_unrot: bool, sk_slot: u32) !bool {
         if (!rk.k.fitq2.loaded) return error.MissingKernelModule;
         const fd = fm.desc;
         const fk = rk.k.fitq2.forCode(fd.code);
@@ -2316,45 +2321,79 @@ pub const Runner = struct {
                 .out_f32 = @intFromBool(out_f32),
                 .use_slc = use_slc,
             };
-            const use_plain8_r8_sk8 = !is_metal and !use_v2_multi and m_tokens == 1 and
-                fd.code == abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and
-                (fd.k_cols & 15) == 0 and (fd.r_total & 15) == 0 and
-                fk.gemv_a8_r8_sk8 != null;
-            const sk4_u4_kern: ?hal.KernelDesc = if (!is_metal and !use_v2_multi and use_sk4 and m_tokens == 1 and
-                fd.code >= abi.HIX2_FITQ_CODE_FQ2 and fd.code <= abi.HIX2_FITQ_CODE_FQ6 and
-                g_r <= @max(@as(u32, 1), rk.cu_count) * 6)
-                rk.k.fitq2.forCodeSk4U4(fd.code)
+            const sk_unrot_plan: ?fitq_loader_common.Fitq2Kernels.SkUnrot128Plan = if (allow_fused_unrot and !use_v2_multi and use_sk4 and m_tokens == 1)
+                rk.k.fitq2.selectUnrot128U4(
+                    is_metal,
+                    m_tokens,
+                    fd.code,
+                    fd.r_total,
+                    fd.k_cols,
+                    fd.rot_out,
+                    fd.flags,
+                    fd.r_total,
+                    rk.cu_count,
+                    8,
+                    (fd.r_total >> 7) <= 128 and sk_slot < 4 and rk.scratch.gemm_partial.size >= 4 * 128 * 8 * 128 * 4,
+                )
             else
                 null;
-            const dv_kern = if (plain8_r8_sk8_multi_kern) |pmk|
-                pmk
-            else if (m4_sk8_u4_kern) |m4k|
-                m4k
-            else if (m8_sk8_u4_kern) |m8k|
-                m8k
-            else if (use_v2_m4_sk8)
-                sk8_fk.gemv_a8_m4_cta_sk8
-            else if (use_v2_m4_sk4)
-                multi_fk.gemv_a8_m4_cta_sk4
-            else if (use_v2_multi)
-                (if (m_tokens <= 4) fk.gemv_a8_m4 else fk.gemv_a8_m8)
-            else if (use_plain8_r8_sk8)
-                fk.gemv_a8_r8_sk8.?
-            else if (sk4_u4_kern) |uk|
-                uk
-            else if (use_sk4)
-                fk.gemv_a8_cta_sk4
-            else
-                fk.gemv_a8;
-            const dv_gx: u32 = if (use_plain8_r8_multi or use_plain8_r8_sk8)
-                (fd.r_total + 7) / 8
-            else if (use_multi_sk8_u4 or use_v2_m4_sk8)
-                (fd.r_total + 31) / 32
-            else
-                g_r;
-            const dv_gy: u32 = if (use_v2_multi) 1 else m_tokens;
-            const dv_nt: u32 = if (use_sk4 or use_plain8_r8_sk8) 256 else 64;
-            try self.device.submitKernelEx(rk.q, dv_kern, .{ dv_gx, dv_gy, 1 }, .{ dv_nt, 1, 1 }, 0, std.mem.asBytes(&dv), null, gemv_opts);
+            if (sk_unrot_plan) |up| {
+                if (up.split_k == 1) {
+                    try self.device.submitKernelEx(rk.q, up.kern, .{ up.grid_x, 1, 1 }, .{ up.block_x, 1, 1 }, 0, std.mem.asBytes(&dv), null, gemv_opts);
+                } else {
+                    const slot_part_bytes: u64 = 128 * 8 * 128 * 4;
+                    const slot_cnt_bytes: u64 = 128 * 4;
+                    const su = abi.Hix2FitqGemvA8SkUnrotArgs{
+                        .base = dv,
+                        .partials_va = rk.scratch.gemm_partial.va + @as(u64, sk_slot) * slot_part_bytes,
+                        .counters_va = rk.scratch.sk_unrot_counters.va + @as(u64, sk_slot) * slot_cnt_bytes,
+                        .split_k = up.split_k,
+                        ._pad = 0,
+                    };
+                    try self.device.submitKernelEx(rk.q, up.kern, .{ up.grid_x, up.split_k, 1 }, .{ up.block_x, 1, 1 }, 0, std.mem.asBytes(&su), null, gemv_opts);
+                }
+                fused_unrot = true;
+            } else {
+                const use_plain8_r8_sk8 = !is_metal and !use_v2_multi and m_tokens == 1 and
+                    fd.code == abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and
+                    (fd.k_cols & 15) == 0 and (fd.r_total & 15) == 0 and
+                    fk.gemv_a8_r8_sk8 != null;
+                const sk4_u4_kern: ?hal.KernelDesc = if (!is_metal and !use_v2_multi and use_sk4 and m_tokens == 1 and
+                    fd.code >= abi.HIX2_FITQ_CODE_FQ2 and fd.code <= abi.HIX2_FITQ_CODE_FQ6 and
+                    g_r <= @max(@as(u32, 1), rk.cu_count) * 6)
+                    rk.k.fitq2.forCodeSk4U4(fd.code)
+                else
+                    null;
+                const dv_kern = if (plain8_r8_sk8_multi_kern) |pmk|
+                    pmk
+                else if (m4_sk8_u4_kern) |m4k|
+                    m4k
+                else if (m8_sk8_u4_kern) |m8k|
+                    m8k
+                else if (use_v2_m4_sk8)
+                    sk8_fk.gemv_a8_m4_cta_sk8
+                else if (use_v2_m4_sk4)
+                    multi_fk.gemv_a8_m4_cta_sk4
+                else if (use_v2_multi)
+                    (if (m_tokens <= 4) fk.gemv_a8_m4 else fk.gemv_a8_m8)
+                else if (use_plain8_r8_sk8)
+                    fk.gemv_a8_r8_sk8.?
+                else if (sk4_u4_kern) |uk|
+                    uk
+                else if (use_sk4)
+                    fk.gemv_a8_cta_sk4
+                else
+                    fk.gemv_a8;
+                const dv_gx: u32 = if (use_plain8_r8_multi or use_plain8_r8_sk8)
+                    (fd.r_total + 7) / 8
+                else if (use_multi_sk8_u4 or use_v2_m4_sk8)
+                    (fd.r_total + 31) / 32
+                else
+                    g_r;
+                const dv_gy: u32 = if (use_v2_multi) 1 else m_tokens;
+                const dv_nt: u32 = if (use_sk4 or use_plain8_r8_sk8) 256 else 64;
+                try self.device.submitKernelEx(rk.q, dv_kern, .{ dv_gx, dv_gy, 1 }, .{ dv_nt, 1, 1 }, 0, std.mem.asBytes(&dv), null, gemv_opts);
+            }
         } else {
             const is_bm16 = (m_tokens <= 16);
             const is_bm64 = (m_tokens > 32);

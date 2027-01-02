@@ -423,6 +423,32 @@ HIX2_FITQ2_DEFINE_HI_SK4_U4(fq4p5, HIX2_FITQ_CODE_FQ4P5)
 HIX2_FITQ2_DEFINE_HI_SK4_U4(fq5, HIX2_FITQ_CODE_FQ5)
 HIX2_FITQ2_DEFINE_HI_SK4_U4(fq5p5, HIX2_FITQ_CODE_FQ5P5)
 HIX2_FITQ2_DEFINE_HI_SK4_U4(fq6, HIX2_FITQ_CODE_FQ6)
+extern "C" __global__ __launch_bounds__(512, 1)
+void hix2_fitq2_v4_lo_gemv_a8_cta_sk4_unrot128_u4(Hix2FitqGemvA8Args args) {
+    hix2_kir::fitq2_v4_lo_gemv_a8_cta_sk4_unrot128_u4_impl(args);
+}
+#define HIX2_FITQ2_DEFINE_HI_SK4_UNROT128_U4(NAME, CODE_ID) \
+extern "C" __global__ __launch_bounds__(512, 1) \
+void hix2_fitq2_##NAME##_gemv_a8_cta_sk4_unrot128_u4(Hix2FitqGemvA8Args args) { \
+    hix2_kir::fitq2_hi_gemv_a8_cta_sk4_unrot128_u4_impl<CODE_ID>(args); \
+}
+HIX2_FITQ2_DEFINE_HI_SK4_UNROT128_U4(fq4p5, HIX2_FITQ_CODE_FQ4P5)
+HIX2_FITQ2_DEFINE_HI_SK4_UNROT128_U4(fq5, HIX2_FITQ_CODE_FQ5)
+HIX2_FITQ2_DEFINE_HI_SK4_UNROT128_U4(fq5p5, HIX2_FITQ_CODE_FQ5P5)
+HIX2_FITQ2_DEFINE_HI_SK4_UNROT128_U4(fq6, HIX2_FITQ_CODE_FQ6)
+extern "C" __global__ __launch_bounds__(256, 2)
+void hix2_fitq2_v4_lo_gemv_a8_sk_unrot128_u4(Hix2FitqGemvA8SkUnrotArgs args) {
+    hix2_kir::fitq2_v4_lo_gemv_a8_sk_unrot128_u4_impl(args);
+}
+#define HIX2_FITQ2_DEFINE_HI_SK_UNROT128_U4(NAME, CODE_ID) \
+extern "C" __global__ __launch_bounds__(256, 2) \
+void hix2_fitq2_##NAME##_gemv_a8_sk_unrot128_u4(Hix2FitqGemvA8SkUnrotArgs args) { \
+    hix2_kir::fitq2_hi_gemv_a8_sk_unrot128_u4_impl<CODE_ID>(args); \
+}
+HIX2_FITQ2_DEFINE_HI_SK_UNROT128_U4(fq4p5, HIX2_FITQ_CODE_FQ4P5)
+HIX2_FITQ2_DEFINE_HI_SK_UNROT128_U4(fq5, HIX2_FITQ_CODE_FQ5)
+HIX2_FITQ2_DEFINE_HI_SK_UNROT128_U4(fq5p5, HIX2_FITQ_CODE_FQ5P5)
+HIX2_FITQ2_DEFINE_HI_SK_UNROT128_U4(fq6, HIX2_FITQ_CODE_FQ6)
 extern "C" __global__ __launch_bounds__(256, 2)
 void hix2_fitq2_v4_lo_gemv_a8_m4_cta_sk8_u4(Hix2FitqGemvA8Args args) {
     hix2_kir::fitq2_v4_lo_multi_u4_impl<4u, 8u, 4u>(args);
