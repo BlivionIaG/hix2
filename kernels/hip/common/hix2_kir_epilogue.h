@@ -278,7 +278,7 @@ struct KirStreamPolicy {
         if constexpr (kUseDlc) {
             return kir_load_u32_dlc(p);
         } else if constexpr (kUseSlc) {
-            return kir_load_u32_slc(p);
+            return kir_load_stream_async<uint32_t>(p);
         } else {
             return *p;
         }
@@ -289,7 +289,7 @@ struct KirStreamPolicy {
             G_CPTR(uint32_t) q = reinterpret_cast<G_CPTR(uint32_t)>(p);
             return kir_u32x2{kir_load_u32_dlc(q), kir_load_u32_dlc(q + 1)};
         } else if constexpr (kUseSlc) {
-            return kir_load_u32x2_slc(p);
+            return kir_load_stream_async<kir_u32x2>(p);
         } else {
             return *p;
         }
@@ -299,7 +299,7 @@ struct KirStreamPolicy {
         if constexpr (kUseDlc) {
             return kir_load_u4_dlc(p);
         } else if constexpr (kUseSlc) {
-            return kir_load_u32x4_slc(p);
+            return kir_load_stream_async<kir_u32x4>(p);
         } else {
             return *p;
         }

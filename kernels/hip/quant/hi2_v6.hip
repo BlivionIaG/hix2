@@ -4534,7 +4534,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
                     });
                 } else if (use_slc_b) {
                     run_cid9([&](int64_t off) __attribute__((always_inline)) {
-                        return hix2_kir::kir_load_u32_slc(wp + off);
+                        return hix2_kir::kir_load_stream_async_rt<uint32_t>(wp + off, 1u);
                     });
                 } else {
                     run_cid9([&](int64_t off) __attribute__((always_inline)) { return wp[off]; });
@@ -4542,7 +4542,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
             } else {
                 if (use_slc_b) {
                     run_cid9([&](int64_t off) __attribute__((always_inline)) {
-                        return hix2_kir::kir_load_u32_slc(wp + off);
+                        return hix2_kir::kir_load_stream_async_rt<uint32_t>(wp + off, 1u);
                     });
                 } else {
                     run_cid9([&](int64_t off) __attribute__((always_inline)) { return wp[off]; });
@@ -4586,7 +4586,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
                     });
                 } else if (use_slc_b) {
                     load_plain8_16([&](size_t off) __attribute__((always_inline)) {
-                        return hix2_kir::kir_load_u32_slc(wp + off);
+                        return hix2_kir::kir_load_stream_async_rt<uint32_t>(wp + off, 1u);
                     });
                 } else {
                     load_plain8_16([&](size_t off) __attribute__((always_inline)) { return wp[off]; });
@@ -4594,7 +4594,7 @@ __device__ __forceinline__ void v6_gemv_a8_multi_dot_soa_fast(
             } else {
                 if (use_slc_b) {
                     load_plain8_16([&](size_t off) __attribute__((always_inline)) {
-                        return hix2_kir::kir_load_u32_slc(wp + off);
+                        return hix2_kir::kir_load_stream_async_rt<uint32_t>(wp + off, 1u);
                     });
                 } else {
                     load_plain8_16([&](size_t off) __attribute__((always_inline)) { return wp[off]; });

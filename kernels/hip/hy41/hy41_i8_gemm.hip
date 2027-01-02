@@ -153,7 +153,7 @@ void hix2_hy41_quant_w_bf16_row(Hix2Hy41DenseArgs a) {
         const uint32_t kv8 = K >> 3;
         G_CPTR(hix2_kir::kir_u32x4) wr = reinterpret_cast<G_CPTR(hix2_kir::kir_u32x4)>(a.w_va) + static_cast<uint64_t>(r) * kv8;
         for (uint32_t i = tid; i < kv8; i += 256u) {
-            const hix2_kir::kir_u32x4 q = hix2_kir::kir_load_u32x4_slc(wr + i);
+            const hix2_kir::kir_u32x4 q = hix2_kir::kir_load_stream_async<hix2_kir::kir_u32x4>(wr + i);
             #pragma unroll
             for (uint32_t j = 0u; j < 4u; ++j) {
                 amax = fmaxf(amax, fmaxf(

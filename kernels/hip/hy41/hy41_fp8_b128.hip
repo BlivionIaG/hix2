@@ -57,7 +57,7 @@ __device__ __forceinline__ float hy41_fp8_b128_row_dot_wave(
 
         float tile_acc = 0.0f;
         if (k_off + 4u <= k_end) {
-            const uint32_t packed = hix2_kir::kir_load_u32_slc(w_u32 + (k_off >> 2));
+            const uint32_t packed = hix2_kir::kir_load_stream_async<uint32_t>(w_u32 + (k_off >> 2));
             uint32_t w_h2_01 = 0u, w_h2_23 = 0u;
             hix2_kir::e4m3x4_to_raw_h2(packed, w_h2_01, w_h2_23);
 
@@ -175,7 +175,7 @@ void hix2_hy41_fp8_b128_gemm(Hix2Hy41Fp8B128Args a) {
             const float blk_scale = hix2_bf16_bits2f(sc_row[kb]) * kE4m3RawScale;
             const uint32_t k_off = k_base + (lane << 2);
             if (k_off + 4u <= k_end) {
-                const uint32_t packed = hix2_kir::kir_load_u32_slc(w_row + (k_off >> 2));
+                const uint32_t packed = hix2_kir::kir_load_stream_async<uint32_t>(w_row + (k_off >> 2));
                 uint32_t w01 = 0u, w23 = 0u;
                 hix2_kir::e4m3x4_to_raw_h2(packed, w01, w23);
                 const uint32_t p0 = lane << 1;
@@ -284,7 +284,7 @@ void hix2_hy41_fp8_b128_gemm_bm64n64(Hix2Hy41Fp8B128Args a) {
                 hix2_kir::kir_u32x4 wp = { 0u, 0u, 0u, 0u };
                 uint4 q0 = make_uint4(0u, 0u, 0u, 0u), q1 = make_uint4(0u, 0u, 0u, 0u);
                 if (gn_ld < a.n_out) {
-                    wp = hix2_kir::kir_load_u32x4_slc(
+                    wp = hix2_kir::kir_load_stream_async<hix2_kir::kir_u32x4>(
                         w_v4 + static_cast<uint64_t>(gn_ld) * k_vec16 + (k_base >> 4) + kq_ld);
                 }
                 if (gm_ld < a.m_tokens) {
