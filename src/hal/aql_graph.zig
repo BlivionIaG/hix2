@@ -43,6 +43,7 @@ pub const PatchContext = struct {
     ple_base_va: u64 = 0,
     ple_stride_bytes: u64 = 0,
     base_bank: u32 = 0,
+    banks_per_seq: ?[]const u32 = null,
     glp_alphas_va: u64 = 0,
     glp_masks_va: u64 = 0,
     spec_anchor_tok_per_seq: ?[]const u32 = null,
@@ -182,6 +183,7 @@ pub const BankVaPatch = struct {
     kernarg_off: u32,
     count: u8,
     num_banks: u8,
+    seq_idx: u8 = 0,
     vas: [8]u64,
 };
 
@@ -679,12 +681,24 @@ pub const AqlGraph = struct {
         num_banks: u8,
         vas: [8]u64,
     ) hal.Error!void {
+        return self.recordBankVaPatchSeq(field_byte_offset, count, num_banks, 0, vas);
+    }
+
+    pub fn recordBankVaPatchSeq(
+        self: *AqlGraph,
+        field_byte_offset: usize,
+        count: u8,
+        num_banks: u8,
+        seq_idx: u8,
+        vas: [8]u64,
+    ) hal.Error!void {
         const off = @as(usize, self.last_ka_off) + field_byte_offset;
         if (off + @as(usize, count) * 8 > self.kernarg_cap) return error.OutOfMemory;
         self.bank_va_patches.append(self.allocator, .{
             .kernarg_off = @intCast(off),
             .count = count,
             .num_banks = num_banks,
+            .seq_idx = seq_idx,
             .vas = vas,
         }) catch return error.OutOfMemory;
     }
@@ -1518,8 +1532,12 @@ pub fn applyPatchesToSliceWithContext(
         if (bp.num_banks == 0) continue;
         const nb: usize = bp.num_banks;
         const cnt: usize = bp.count;
+        const base_b: usize = if (ctx.banks_per_seq) |bps|
+            (if (bp.seq_idx < bps.len) bps[bp.seq_idx] else ctx.base_bank)
+        else
+            ctx.base_bank;
         for (0..cnt) |ti| {
-            const bi = (@as(usize, ctx.base_bank) + ti) % nb;
+            const bi = (base_b + ti) % nb;
             std.mem.writeInt(u64, hp[bp.kernarg_off + ti * 8 ..][0..8], bp.vas[bi], .little);
         }
     }

@@ -366,7 +366,7 @@ fn computeSeqAndBankKey(
 
 const MAX_CACHED_GRAPHS_MAIN: usize = 64;
 const MAX_CACHED_GRAPHS_SPLIT: usize = 2048;
-const MAX_CACHED_GRAPHS_MTP: usize = 32;
+const MAX_CACHED_GRAPHS_MTP: usize = 256;
 const KA_BYTES_MAIN: usize = 512 * 1024;
 const KA_BYTES_SPLIT: usize = 64 * 1024;
 const KA_BYTES_MTP_SINGLE: usize = 32 * 1024;
@@ -1181,6 +1181,7 @@ pub const Runner = struct {
         ka_bytes: usize,
         capture_sink: *aql_graph.GraphCaptureSink,
         steer_ctxs: ?[]const glp_runtime.GlpStepCtx,
+        banks_per_seq: ?[]const u32,
         replayed: *bool,
     ) !?*GraphEntry {
         const w = self.ranks.len;
@@ -1190,10 +1191,11 @@ pub const Runner = struct {
                 ge.last_used = self.graph_clock;
                 try capture_sink.validateBeforeReplay(&ge.graphs[0]);
                 for (0..w) |ri| {
-                    if (steer_ctxs) |ctxs| {
+                    if (steer_ctxs != null or banks_per_seq != null) {
                         ge.graphs[ri].applyPatchContext(.{
-                            .glp_alphas_va = ctxs[ri].alphas_va,
-                            .glp_masks_va = ctxs[ri].masks_va,
+                            .banks_per_seq = banks_per_seq,
+                            .glp_alphas_va = if (steer_ctxs) |ctxs| ctxs[ri].alphas_va else 0,
+                            .glp_masks_va = if (steer_ctxs) |ctxs| ctxs[ri].masks_va else 0,
                         });
                     }
                     try self.device.replayGraph(self.ranks[ri].q, &ge.graphs[ri], null);
@@ -4602,6 +4604,8 @@ pub const Runner = struct {
         const eff_capture_sink: ?*aql_graph.GraphCaptureSink = if (kvo1_tier0_on or is_pp_partial or ktrace_on) null else capture_sink;
         const use_split_graph = (eff_capture_sink != null and is_decode and seqs.len >= 1 and self.ranks[0].w.expert_pager != null);
         const opt_steer: ?[]const glp_runtime.GlpStepCtx = if (steer_active) steer_ctxs[0..w] else null;
+        var active_banks_buf: [8]u32 = @splat(0);
+        for (seqs, 0..) |sl, si| active_banks_buf[si] = sl.active_bank;
         var base_gkey: ?GraphKey = null;
         var seg_replayed: bool = false;
         var kvo1_shadow_replayed: bool = false;
@@ -4613,12 +4617,15 @@ pub const Runner = struct {
             const sparse_flag: u8 = if (max_pos > mc0.dsa_topk) 1 else 0;
             const idx_bucket: u32 = if (sparse_flag != 0) @min(self.max_seq_len, std.mem.alignForward(u32, max_pos, 4096)) else 0;
             const sbk = computeSeqAndBankKey(seqs, toks_per_seq, mc0.dsa_topk, self.max_seq_len);
+            const n_banks_gk: u32 = @max(@as(u32, 1), @min(seqs[0].ranks[0].n_gdp_banks, @as(u32, @intCast(types.MAX_GDP_BANKS))));
+            const can_patch_banks = is_decode and self.m5_gdp_split and (seqs.len >= 1) and (seqs.len <= 8) and
+                ((!use_banked_gdp) or (m_tokens <= MAX_DECODE_M and max_seq_m <= n_banks_gk));
             base_gkey = GraphKey{
                 .seq_key = sbk.seq_key,
                 .n_seqs = @intCast(seqs.len),
                 .m_tokens = m_tokens,
                 .sparse_idx = sparse_flag,
-                .bank_key = sbk.bank_key,
+                .bank_key = if (can_patch_banks) 0 else sbk.bank_key,
                 .banked_gdp = if (use_banked_gdp) 1 else 0,
                 .num_splits = if (self.m5_dsa_4head) MAX_DSA_SPLITS else 16,
                 .idx_bucket = idx_bucket,
@@ -4633,6 +4640,7 @@ pub const Runner = struct {
                 if (use_split_graph) KA_BYTES_SPLIT else KA_BYTES_MAIN,
                 eff_capture_sink.?,
                 opt_steer,
+                if (can_patch_banks) active_banks_buf[0..seqs.len] else null,
                 &seg_replayed,
             );
             kvo1_shadow_replayed = seg_replayed;
@@ -4874,6 +4882,41 @@ pub const Runner = struct {
                                     }
                                     const max_ch: u32 = @max(q_ch, @max(k_ch, v_ch));
                                     try self.submitKernel(rk, rk.k.gdp_conv4_silu_batch, .{ (max_ch + 255) / 256, 3, @intCast(seqs.len) }, .{ 256, 1, 1 }, &cb);
+                                    if (active_graph_ent) |ent| {
+                                        const nb_u8: u8 = @intCast(n_banks);
+                                        for (seqs, 0..) |sl, si| {
+                                            const st = &sl.ranks[rk.rank];
+                                            const si_u8: u8 = @intCast(si);
+                                            const bank_sets = [_]struct { off: usize, arr: *const [types.MAX_GDP_BANKS]u64 }{
+                                                .{ .off = @offsetOf(abi.Hix2Mistral5GdpConvBatchArgs, "q_state_vas") + si * 8, .arr = &st.gdp_conv_q_banks[gi] },
+                                                .{ .off = @offsetOf(abi.Hix2Mistral5GdpConvBatchArgs, "k_state_vas") + si * 8, .arr = &st.gdp_conv_k_banks[gi] },
+                                                .{ .off = @offsetOf(abi.Hix2Mistral5GdpConvBatchArgs, "v_state_vas") + si * 8, .arr = &st.gdp_conv_v_banks[gi] },
+                                            };
+                                            inline for (bank_sets) |bs| {
+                                                var vas: [8]u64 = @splat(0);
+                                                for (0..n_banks) |b_i| vas[b_i] = bs.arr[b_i];
+                                                try ent.graphs[rk.rank].recordBankVaPatchSeq(bs.off, 1, nb_u8, si_u8, vas);
+                                            }
+                                            if (use_banked_gdp) {
+                                                const bank_rot_sets = [_]struct { rot: usize, off: usize, arr: *const [types.MAX_GDP_BANKS]u64 }{
+                                                    .{ .rot = 1, .off = @offsetOf(abi.Hix2Mistral5GdpConvBatchArgs, "q_state1_vas") + si * 8, .arr = &st.gdp_conv_q_banks[gi] },
+                                                    .{ .rot = 1, .off = @offsetOf(abi.Hix2Mistral5GdpConvBatchArgs, "k_state1_vas") + si * 8, .arr = &st.gdp_conv_k_banks[gi] },
+                                                    .{ .rot = 1, .off = @offsetOf(abi.Hix2Mistral5GdpConvBatchArgs, "v_state1_vas") + si * 8, .arr = &st.gdp_conv_v_banks[gi] },
+                                                    .{ .rot = 2, .off = @offsetOf(abi.Hix2Mistral5GdpConvBatchArgs, "q_state2_vas") + si * 8, .arr = &st.gdp_conv_q_banks[gi] },
+                                                    .{ .rot = 2, .off = @offsetOf(abi.Hix2Mistral5GdpConvBatchArgs, "k_state2_vas") + si * 8, .arr = &st.gdp_conv_k_banks[gi] },
+                                                    .{ .rot = 2, .off = @offsetOf(abi.Hix2Mistral5GdpConvBatchArgs, "v_state2_vas") + si * 8, .arr = &st.gdp_conv_v_banks[gi] },
+                                                    .{ .rot = 3, .off = @offsetOf(abi.Hix2Mistral5GdpConvBatchArgs, "q_state3_vas") + si * 8, .arr = &st.gdp_conv_q_banks[gi] },
+                                                    .{ .rot = 3, .off = @offsetOf(abi.Hix2Mistral5GdpConvBatchArgs, "k_state3_vas") + si * 8, .arr = &st.gdp_conv_k_banks[gi] },
+                                                    .{ .rot = 3, .off = @offsetOf(abi.Hix2Mistral5GdpConvBatchArgs, "v_state3_vas") + si * 8, .arr = &st.gdp_conv_v_banks[gi] },
+                                                };
+                                                inline for (bank_rot_sets) |br| {
+                                                    var vas: [8]u64 = @splat(0);
+                                                    for (0..n_banks) |b_i| vas[b_i] = br.arr[(b_i + br.rot) % n_banks];
+                                                    try ent.graphs[rk.rank].recordBankVaPatchSeq(br.off, 1, nb_u8, si_u8, vas);
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
 
                                 const y_raw_va = rk.scratch.gdp_work.va;
@@ -4915,6 +4958,24 @@ pub const Runner = struct {
                                     tok_off += sm;
                                 }
                                 try self.submitKernel(rk, rk.k.gdp_step_split, .{ g.n_heads_local, 16, @intCast(seqs.len) }, .{ 128, 1, 1 }, &sb);
+                                if (active_graph_ent) |ent| {
+                                    const nb_u8: u8 = @intCast(n_banks);
+                                    var p_off: usize = 0;
+                                    for (seqs, toks_per_seq, 0..) |sl, ts, si| {
+                                        const st = &sl.ranks[rk.rank];
+                                        const sm_u8: u8 = @intCast(ts.len);
+                                        const si_u8: u8 = @intCast(si);
+                                        var vas: [8]u64 = @splat(0);
+                                        for (0..n_banks) |b_i| vas[b_i] = st.gdp_state_banks[gi][b_i];
+                                        try ent.graphs[rk.rank].recordBankVaPatchSeq(@offsetOf(abi.Hix2Mistral5GdpStepSplitArgs, "state_src_vas") + si * 8, 1, nb_u8, si_u8, vas);
+                                        if (!use_banked_gdp) {
+                                            try ent.graphs[rk.rank].recordBankVaPatchSeq(@offsetOf(abi.Hix2Mistral5GdpStepSplitArgs, "state_dst_vas") + si * 2 * 8, 1, nb_u8, si_u8, vas);
+                                        } else {
+                                            try ent.graphs[rk.rank].recordBankVaPatchSeq(@offsetOf(abi.Hix2Mistral5GdpStepSplitArgs, "state_dst_vas") + p_off * 8, sm_u8, nb_u8, si_u8, vas);
+                                        }
+                                        p_off += ts.len;
+                                    }
+                                }
                                 const gng_a = abi.Hix2Mistral5GdpNormGateArgs{
                                     .y_raw_va = y_raw_va,
                                     .z_va = rk.scratch.gdp_z.va,
@@ -5490,7 +5551,7 @@ pub const Runner = struct {
                         if (paged_ok) {
                             var seg_gkey = base_gkey.?;
                             seg_gkey.seg_idx = @intCast(2 * blk0.moe_idx + 1);
-                            active_graph_ent = try self.prepareGraphOrReplay(seg_gkey, KA_BYTES_SPLIT, capture_sink.?, opt_steer, &seg_replayed);
+                            active_graph_ent = try self.prepareGraphOrReplay(seg_gkey, KA_BYTES_SPLIT, capture_sink.?, opt_steer, if (seg_gkey.bank_key == 0) active_banks_buf[0..seqs.len] else null, &seg_replayed);
                             if (!seg_replayed) {
                                 try self.submitShortcutMoePost(bi, blk0.moe_idx, false, m_tokens, sh_out_vas[0..w], rt_out_vas[0..w], true);
                             }
@@ -5897,7 +5958,7 @@ pub const Runner = struct {
                 .accept_mask = 0,
             };
             var graph_replayed = false;
-            active_graph_ent = try self.prepareGraphOrReplay(gkey, KA_BYTES_MTP_SINGLE, capture_sink.?, null, &graph_replayed);
+            active_graph_ent = try self.prepareGraphOrReplay(gkey, KA_BYTES_MTP_SINGLE, capture_sink.?, null, null, &graph_replayed);
             if (graph_replayed) {
                 if (!want_draft) {
                     try self.syncAll();
@@ -6136,7 +6197,7 @@ pub const Runner = struct {
                 .accept_mask = 0,
             };
             var graph_replayed = false;
-            active_graph_ent = try self.prepareGraphOrReplay(gkey, KA_BYTES_MTP_SINGLE, capture_sink.?, null, &graph_replayed);
+            active_graph_ent = try self.prepareGraphOrReplay(gkey, KA_BYTES_MTP_SINGLE, capture_sink.?, null, null, &graph_replayed);
             if (graph_replayed) {
                 if (!want_draft) {
                     try self.syncAll();
@@ -6418,7 +6479,7 @@ pub const Runner = struct {
                 .accept_mask = accept_mask,
             };
             var graph_replayed = false;
-            active_graph_ent = try self.prepareGraphOrReplay(gkey, KA_BYTES_MTP_MULTI, capture_sink.?, null, &graph_replayed);
+            active_graph_ent = try self.prepareGraphOrReplay(gkey, KA_BYTES_MTP_MULTI, capture_sink.?, null, null, &graph_replayed);
             if (graph_replayed) {
                 if (!want_draft) {
                     try self.syncAll();
