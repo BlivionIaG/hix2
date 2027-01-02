@@ -148,6 +148,8 @@ test "D7 expert ranges have a unique owner and fit the kernel flag" {
 pub const Draft = struct {
     ids: [MAX_DRAFT_TOKENS]u32,
     len: usize,
+    probabilities: [MAX_DRAFT_TOKENS - 1]u32 = @splat(65535),
+    has_probs: bool = false,
 };
 
 /// Preserve fixed drafting for old modules, non-ordered verification and
@@ -170,12 +172,22 @@ pub const Packet = extern struct {
     probabilities: [MAX_DRAFT_TOKENS - 1]u32,
 
     pub fn draft(self: *const Packet, scored: bool, floor: u8) Draft {
-        return .{ .ids = self.ids, .len = if (scored) confidentPrefix(self.probabilities, floor) else MAX_DRAFT_TOKENS };
+        return .{
+            .ids = self.ids,
+            .len = if (scored) confidentPrefix(self.probabilities, floor) else MAX_DRAFT_TOKENS,
+            .probabilities = if (scored) self.probabilities else @splat(65535),
+            .has_probs = scored,
+        };
     }
 
     pub fn draftWithCostCap(self: *const Packet, scored: bool, floor: u8, cost_cap: usize) Draft {
         const base = self.draft(scored, floor);
-        return .{ .ids = base.ids, .len = capDraftLen(base.len, cost_cap) };
+        return .{
+            .ids = base.ids,
+            .len = capDraftLen(base.len, cost_cap),
+            .probabilities = base.probabilities,
+            .has_probs = base.has_probs,
+        };
     }
 };
 
