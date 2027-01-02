@@ -6,6 +6,8 @@ const util = @import("util");
 const hal = @import("hal.zig");
 const cpu_isa = @import("../cpu/isa.zig");
 const cpu_pool = @import("../cpu/pool.zig");
+const cold_expert_v7 = @import("../cpu/cold_expert_v7.zig");
+const ggml_quant = @import("../loader/ggml_quant.zig");
 
 pub const CPU_GFX_TARGET: u32 = 0xFFFF_FFFF;
 
@@ -96,6 +98,23 @@ pub const CpuKernelId = enum(u64) {
     qwen4_vit_qkv_rope_f16,
     qwen4_vit_attn_f16,
     qwen4_embed_inject_f16,
+    // Unified GGML (all 16 formats via Hix2GgmlDesc.kind)
+    ggml_quant_a8,
+    ggml_splitk_reduce,
+    ggml_gemv_a8,
+    ggml_gemv_a8_grouped,
+    ggml_gemm_a8,
+    ggml_gemm_a8_splitk,
+    // Unified HI2 v7 (all 20 codecs via cold_expert_v7)
+    hi2_v7_fwht_quant_i8,
+    hi2_v7_strip_outliers,
+    hi2_v7_matmul,
+    hi2_v7_apply_epilogue,
+    // Unified FITQ 2.0 (fq0p5..fq6 + plain8 via cold_expert_v7)
+    fitq2_quant_a8_blk128,
+    fitq2_unrot_out,
+    fitq2_gemv_a8,
+    fitq2_gemm_a8,
 };
 
 const kernel_map = std.StaticStringMap(CpuKernelId).initComptime(.{
@@ -426,8 +445,49 @@ pub const CpuHal = struct {
         return .{ .dev_idx = dev, .idx = 0 };
     }
 
+    fn resolveDynamicKernel(symbol: []const u8) ?CpuKernelId {
+        // GGML 16-format family (`hix2_ggml_*`)
+        if (std.mem.eql(u8, symbol, "hix2_ggml_quant_a8")) return .ggml_quant_a8;
+        if (std.mem.eql(u8, symbol, "hix2_ggml_splitk_reduce")) return .ggml_splitk_reduce;
+        if (std.mem.startsWith(u8, symbol, "hix2_ggml_")) {
+            if (std.mem.endsWith(u8, symbol, "_gemv_a8_grouped") or
+                std.mem.endsWith(u8, symbol, "_gemv_a8_cta_sk4_grouped"))
+            {
+                return .ggml_gemv_a8_grouped;
+            }
+            if (std.mem.endsWith(u8, symbol, "_gemv_a8") or
+                std.mem.endsWith(u8, symbol, "_gemv_a8_cta_sk4"))
+            {
+                return .ggml_gemv_a8;
+            }
+            if (std.mem.endsWith(u8, symbol, "_splitk")) return .ggml_gemm_a8_splitk;
+            if (std.mem.indexOf(u8, symbol, "_gemm_a8") != null) return .ggml_gemm_a8;
+        }
+        // HI2 v7 family (`hix2_hi2_v7_*` / `hix2_v7_*`)
+        if (std.mem.eql(u8, symbol, "hix2_hi2_v7_fwht_quant_i8") or
+            std.mem.eql(u8, symbol, "hix2_v6_fwht_quant_i8"))
+        {
+            return .hi2_v7_fwht_quant_i8;
+        }
+        if (std.mem.eql(u8, symbol, "hix2_hi2_v7_strip_outliers")) return .hi2_v7_strip_outliers;
+        if (std.mem.eql(u8, symbol, "hix2_hi2_v7_apply_epilogue")) return .hi2_v7_apply_epilogue;
+        if (std.mem.startsWith(u8, symbol, "hix2_hi2_v7_gemv_") or
+            std.mem.startsWith(u8, symbol, "hix2_hi2_v7_gemm_"))
+        {
+            return .hi2_v7_matmul;
+        }
+        // FITQ 2.0 family (`hix2_fitq_*` / `hix2_fitq2_*`)
+        if (std.mem.eql(u8, symbol, "hix2_fitq_quant_a8_blk128")) return .fitq2_quant_a8_blk128;
+        if (std.mem.eql(u8, symbol, "hix2_fitq_unrot_out")) return .fitq2_unrot_out;
+        if (std.mem.startsWith(u8, symbol, "hix2_fitq2_")) {
+            if (std.mem.indexOf(u8, symbol, "_gemv_a8") != null) return .fitq2_gemv_a8;
+            if (std.mem.indexOf(u8, symbol, "_gemm_a8") != null) return .fitq2_gemm_a8;
+        }
+        return null;
+    }
+
     fn getKernel(_: *anyopaque, mod: hal.ModuleHandle, symbol: [:0]const u8) hal.Error!hal.KernelDesc {
-        const id = kernel_map.get(symbol) orelse return error.KernelNotFound;
+        const id = kernel_map.get(symbol) orelse resolveDynamicKernel(symbol) orelse return error.KernelNotFound;
         return .{
             .module_idx = mod.idx,
             .symbol_ptr = @backingInt(id),
@@ -931,6 +991,718 @@ pub const CpuHal = struct {
                 const a = try readArgs(abi.Hix2Qwen4EmbedInjectArgs, ka);
                 self.opQwen4EmbedInject(a);
             },
+            .ggml_quant_a8 => {
+                const a = try readArgs(abi.Hix2GgmlQuantA8Args, ka);
+                try self.opGgmlQuantA8(a);
+            },
+            .ggml_splitk_reduce => {
+                const a = try readArgs(abi.Hix2V5SplitKReduceArgs, ka);
+                self.opGgmlSplitkReduce(a);
+            },
+            .ggml_gemv_a8 => {
+                const a = try readArgs(abi.Hix2GgmlGemvA8Args, ka);
+                try self.opGgmlGemvA8(a);
+            },
+            .ggml_gemv_a8_grouped => {
+                const a = try readArgs(abi.Hix2GgmlGemvA8GroupedArgs, ka);
+                try self.opGgmlGemvA8Grouped(a);
+            },
+            .ggml_gemm_a8 => {
+                const a = try readArgs(abi.Hix2GgmlGemmA8Args, ka);
+                try self.opGgmlGemmA8(a, false);
+            },
+            .ggml_gemm_a8_splitk => {
+                const a = try readArgs(abi.Hix2GgmlGemmA8Args, ka);
+                try self.opGgmlGemmA8(a, true);
+            },
+            .hi2_v7_fwht_quant_i8 => {
+                const a = try readArgs(abi.Hix2FwhtQuantI8Args, ka);
+                try self.opHi2V7FwhtQuantI8(a);
+            },
+            .hi2_v7_strip_outliers => {
+                const a = try readArgs(abi.Hix2Hi2V7StripOutliersArgs, ka);
+                self.opHi2V7StripOutliers(a);
+            },
+            .hi2_v7_matmul => {
+                const a = try readArgs(abi.Hix2Hi2V7MatmulArgs, ka);
+                try self.opHi2V7Matmul(a);
+            },
+            .hi2_v7_apply_epilogue => {
+                const a = try readArgs(abi.Hix2Hi2V7EpilogueArgs, ka);
+                self.opHi2V7ApplyEpilogue(a);
+            },
+            .fitq2_quant_a8_blk128 => {
+                const a = try readArgs(abi.Hix2FitqQuantA8Blk128Args, ka);
+                try self.opFitq2QuantA8Blk128(a);
+            },
+            .fitq2_unrot_out => {
+                const a = try readArgs(abi.Hix2FitqUnrotOutArgs, ka);
+                try self.opFitq2UnrotOut(a);
+            },
+            .fitq2_gemv_a8 => {
+                const a = try readArgs(abi.Hix2FitqGemvA8Args, ka);
+                try self.opFitq2GemvA8(a);
+            },
+            .fitq2_gemm_a8 => {
+                const a = try readArgs(abi.Hix2FitqGemmA8Args, ka);
+                try self.opFitq2GemmA8(a);
+            },
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Unified GGML (16 formats), HI2 v7 (20 codecs), and FITQ 2.0 CPU kernels
+    // -----------------------------------------------------------------------
+
+    fn ggmlSliceFromDesc(d: *const abi.Hix2GgmlDesc) hal.Error!ggml_quant.RepackedGgmlSlice {
+        const kind = ggml_quant.GgmlKind.fromU32(d.kind) catch return error.Unsupported;
+        const bk: usize = kind.blkElems();
+        if (d.r_total == 0 or (d.r_total % ggml_quant.ROW_GROUP) != 0 or d.k_cols == 0 or (d.k_cols % bk) != 0) {
+            return error.InvalidElf;
+        }
+        const n_rg: usize = @intCast(d.r_total / ggml_quant.ROW_GROUP);
+        const n_kb: usize = @intCast(d.k_cols / bk);
+        const blks = n_rg * n_kb;
+        const qs_len = blks * kind.qsWordsPerBlk() * 64 * 4;
+        const d_len = blks * 64 * kind.dWordBytes();
+        const sc_len = blks * kind.scalesWordsPerBlk() * 64 * 4;
+        const aux_len = blks * kind.auxWordsPerBlk() * 64 * 4;
+        return .{
+            .qs_bytes = if (qs_len > 0) ptrFromVa([*]u8, d.qs_va)[0..qs_len] else &.{},
+            .d_bytes = if (d_len > 0) ptrFromVa([*]u8, d.d_va)[0..d_len] else &.{},
+            .scales_bytes = if (sc_len > 0 and d.scales_va != 0) ptrFromVa([*]u8, d.scales_va)[0..sc_len] else &.{},
+            .aux_bytes = if (aux_len > 0 and d.aux_va != 0) ptrFromVa([*]u8, d.aux_va)[0..aux_len] else &.{},
+            .r_logical = d.r_total,
+            .r_total = d.r_total,
+            .k_cols = d.k_cols,
+            .kind = kind,
+            .flags = d.flags,
+        };
+    }
+
+    fn storeQuantRow(out_va: u64, row_off: usize, src: []const f32, out_f32: bool) void {
+        if (out_f32) {
+            const dst = ptrFromVa([*]f32, out_va) + row_off;
+            @memcpy(dst[0..src.len], src);
+        } else {
+            const dst = ptrFromVa([*]u16, out_va) + row_off;
+            for (src, 0..) |v, i| dst[i] = f32ToF16Bits(v);
+        }
+    }
+
+    fn opGgmlQuantA8(self: *CpuHal, a: abi.Hix2GgmlQuantA8Args) hal.Error!void {
+        if (a.n_rows == 0 or a.k_cols == 0) return;
+        const n_rows: usize = a.n_rows;
+        const k_cols: usize = a.k_cols;
+        const n_k32 = k_cols / 32;
+        const x_stride: usize = if (a.x_stride != 0) a.x_stride else if (a.swiglu_mode != 0) 2 * k_cols else k_cols;
+        const x_src = ptrFromVa([*]const u16, a.x_va);
+        const out_i8 = ptrFromVa([*]i8, a.out_i8_va)[0 .. n_rows * k_cols];
+        const out_sc = ptrFromVa([*]f32, a.out_sc_va)[0 .. n_rows * n_k32];
+        const out_sum = ptrFromVa([*]u32, a.out_sum_va)[0 .. n_rows * n_k32];
+        var swiglu_row: ?[]u16 = null;
+        defer if (swiglu_row) |b| self.allocator.free(b);
+        if (a.swiglu_mode != 0) {
+            swiglu_row = self.allocator.alloc(u16, k_cols) catch return error.OutOfMemory;
+        }
+        for (0..n_rows) |r| {
+            const row_in: []const u16 = if (swiglu_row) |sb| blk: {
+                const raw = x_src + r * x_stride;
+                for (0..k_cols) |c| {
+                    const g = f16ToF32(raw[c]);
+                    const u = f16ToF32(raw[k_cols + c]);
+                    sb[c] = f32ToF16Bits((g / (1.0 + @exp(-g))) * u);
+                }
+                break :blk sb;
+            } else x_src[r * x_stride ..][0..k_cols];
+            ggml_quant.quantizeActPer32Cpu(
+                row_in,
+                1,
+                a.k_cols,
+                out_i8[r * k_cols ..][0..k_cols],
+                out_sc[r * n_k32 ..][0..n_k32],
+                out_sum[r * n_k32 ..][0..n_k32],
+            ) catch return error.Unsupported;
+        }
+    }
+
+    fn opGgmlSplitkReduce(_: *CpuHal, a: abi.Hix2V5SplitKReduceArgs) void {
+        if (a.m_tokens == 0 or a.r_total == 0 or a.split_k == 0) return;
+        const m_tokens: usize = a.m_tokens;
+        const r_total: usize = a.r_total;
+        const out_stride: usize = if (a.out_stride != 0) a.out_stride else r_total;
+        const plane: usize = m_tokens * out_stride;
+        const partials = ptrFromVa([*]const f32, a.partial_va);
+        for (0..m_tokens) |m| {
+            for (0..r_total) |r| {
+                var sum: f32 = 0.0;
+                for (0..a.split_k) |sk| {
+                    sum += partials[sk * plane + m * out_stride + r];
+                }
+                if (a.out_f32 != 0) {
+                    ptrFromVa([*]f32, a.out_va)[m * out_stride + r] = sum;
+                } else {
+                    ptrFromVa([*]u16, a.out_va)[m * out_stride + r] = f32ToF16Bits(sum);
+                }
+            }
+        }
+    }
+
+    fn runGgmlSingleRow(
+        self: *CpuHal,
+        desc: *const abi.Hix2GgmlDesc,
+        x_i8_row: []const i8,
+        x_sc_row: []const f32,
+        x_sum_row: []const u32,
+        out_va: u64,
+        out_row_off: usize,
+        out_f32: bool,
+    ) hal.Error!void {
+        const rep = try ggmlSliceFromDesc(desc);
+        const r_tot: usize = desc.r_total;
+        const tmp = self.allocator.alloc(f32, r_tot) catch return error.OutOfMemory;
+        defer self.allocator.free(tmp);
+        ggml_quant.refGemmA8F64(&rep, x_i8_row, x_sc_row, x_sum_row, 1, tmp) catch return error.Unsupported;
+        storeQuantRow(out_va, out_row_off, tmp, out_f32);
+    }
+
+    fn opGgmlGemvA8(self: *CpuHal, a: abi.Hix2GgmlGemvA8Args) hal.Error!void {
+        if (a.m_tokens == 0) return;
+        const descs = ptrFromVa([*]const abi.Hix2GgmlDesc, a.desc_va);
+        const d0 = &descs[0];
+        const k_cols: usize = d0.k_cols;
+        const n_k32 = k_cols / 32;
+        const out_stride: usize = if (a.out_stride != 0) a.out_stride else d0.r_total;
+        const x_src_div: usize = @max(@as(usize, a.x_src_div), 1);
+        const x_i8 = ptrFromVa([*]const i8, a.x_i8_va);
+        const x_sc = ptrFromVa([*]const f32, a.x_sc_va);
+        const x_sum = optPtrFromVa([*]const u32, a.x_sum_va);
+        const rids = optPtrFromVa([*]const i32, a.router_ids_va);
+        const zero_sum = self.allocator.alloc(u32, n_k32) catch return error.OutOfMemory;
+        defer self.allocator.free(zero_sum);
+        @memset(zero_sum, 0);
+
+        for (0..a.m_tokens) |m| {
+            const eid: usize = if (rids) |rp| blk: {
+                const raw_id = rp[m];
+                if (raw_id < 0) continue;
+                const u: usize = @intCast(raw_id);
+                break :blk if (a.expert_mod > 0) (u % a.expert_mod) else u;
+            } else 0;
+            const xm = m / x_src_div;
+            const sum_row = if (x_sum) |sp| sp[xm * n_k32 ..][0..n_k32] else zero_sum;
+            try self.runGgmlSingleRow(
+                &descs[eid],
+                x_i8[xm * k_cols ..][0..k_cols],
+                x_sc[xm * n_k32 ..][0..n_k32],
+                sum_row,
+                a.out_va,
+                m * out_stride,
+                a.out_f32 != 0,
+            );
+        }
+    }
+
+    fn opGgmlGemvA8Grouped(self: *CpuHal, a: abi.Hix2GgmlGemvA8GroupedArgs) hal.Error!void {
+        const n_uniq: usize = if (a.num_uniq_va != 0) ptrFromVa(*const u32, a.num_uniq_va).* else 0;
+        if (n_uniq == 0) return;
+        const descs = ptrFromVa([*]const abi.Hix2GgmlDesc, a.desc_va);
+        const groups = ptrFromVa([*]const abi.Hix2MoeUniqueGroup, a.groups_va)[0..n_uniq];
+        const x_i8 = ptrFromVa([*]const i8, a.x_i8_va);
+        const x_sc = ptrFromVa([*]const f32, a.x_sc_va);
+        const x_sum = optPtrFromVa([*]const u32, a.x_sum_va);
+        const k_cols: usize = descs[0].k_cols;
+        const n_k32 = k_cols / 32;
+        const out_stride: usize = if (a.out_stride != 0) a.out_stride else descs[0].r_total;
+        const zero_sum = self.allocator.alloc(u32, n_k32) catch return error.OutOfMemory;
+        defer self.allocator.free(zero_sum);
+        @memset(zero_sum, 0);
+
+        for (groups) |g| {
+            const desc = &descs[g.eid];
+            const cnt: usize = @min(@as(usize, g.count), 8);
+            for (0..cnt) |j| {
+                const pid: usize = g.out_pid[j];
+                const xm: usize = if (a.x_is_pid != 0) pid else g.xrow[j];
+                const sum_row = if (x_sum) |sp| sp[xm * n_k32 ..][0..n_k32] else zero_sum;
+                try self.runGgmlSingleRow(
+                    desc,
+                    x_i8[xm * k_cols ..][0..k_cols],
+                    x_sc[xm * n_k32 ..][0..n_k32],
+                    sum_row,
+                    a.out_va,
+                    pid * out_stride,
+                    a.out_f32 != 0,
+                );
+            }
+        }
+    }
+
+    fn opGgmlGemmA8(self: *CpuHal, a: abi.Hix2GgmlGemmA8Args, is_splitk: bool) hal.Error!void {
+        if (a.pairs == 0) return;
+        const descs = ptrFromVa([*]const abi.Hix2GgmlDesc, a.descs_va);
+        const d0 = &descs[0];
+        const k_cols: usize = d0.k_cols;
+        const n_k32 = k_cols / 32;
+        const out_stride: usize = if (a.out_stride != 0) a.out_stride else d0.r_total;
+        const x_src_div: usize = @max(@as(usize, a.x_src_div), 1);
+        const x_i8 = ptrFromVa([*]const i8, a.x_i8_va);
+        const x_sc = ptrFromVa([*]const f32, a.x_sc_va);
+        const x_sum = optPtrFromVa([*]const u32, a.x_sum_va);
+        const eff_f32 = is_splitk or (a.out_f32 != 0);
+        const split_k: usize = if (is_splitk and a.split_k > 1) a.split_k else 1;
+        const zero_sum = self.allocator.alloc(u32, n_k32) catch return error.OutOfMemory;
+        defer self.allocator.free(zero_sum);
+        @memset(zero_sum, 0);
+
+        // Zero upper split-K planes so splitk_reduce sums cleanly.
+        if (split_k > 1) {
+            const plane = @as(usize, a.pairs) * out_stride;
+            const out_p = ptrFromVa([*]f32, a.out_va);
+            @memset(out_p[plane .. split_k * plane], 0.0);
+        }
+
+        if (a.cta_info_va != 0 and a.num_ctas_va != 0 and a.sorted_ids_va != 0) {
+            const n_ctas: usize = ptrFromVa(*const u32, a.num_ctas_va).*;
+            const ctas = ptrFromVa([*]const abi.Hix2MoeCtaInfo, a.cta_info_va)[0..n_ctas];
+            const sids = ptrFromVa([*]const u32, a.sorted_ids_va);
+            for (ctas) |c| {
+                if (c.eid < 0 or c.count <= 0) continue;
+                const raw_eid: usize = @intCast(c.eid);
+                const eid: usize = if (a.expert_mod > 0) (raw_eid % a.expert_mod) else raw_eid;
+                const desc = &descs[eid];
+                const c_start: usize = @intCast(c.start);
+                const c_cnt: usize = @intCast(c.count);
+                for (0..c_cnt) |j| {
+                    const pid: usize = sids[c_start + j];
+                    const xm = pid / x_src_div;
+                    const sum_row = if (x_sum) |sp| sp[xm * n_k32 ..][0..n_k32] else zero_sum;
+                    try self.runGgmlSingleRow(
+                        desc,
+                        x_i8[xm * k_cols ..][0..k_cols],
+                        x_sc[xm * n_k32 ..][0..n_k32],
+                        sum_row,
+                        a.out_va,
+                        pid * out_stride,
+                        eff_f32,
+                    );
+                }
+            }
+        } else {
+            for (0..a.pairs) |m| {
+                const xm = m / x_src_div;
+                const sum_row = if (x_sum) |sp| sp[xm * n_k32 ..][0..n_k32] else zero_sum;
+                try self.runGgmlSingleRow(
+                    d0,
+                    x_i8[xm * k_cols ..][0..k_cols],
+                    x_sc[xm * n_k32 ..][0..n_k32],
+                    sum_row,
+                    a.out_va,
+                    m * out_stride,
+                    eff_f32,
+                );
+            }
+        }
+    }
+
+    fn opHi2V7FwhtQuantI8(self: *CpuHal, a: abi.Hix2FwhtQuantI8Args) hal.Error!void {
+        if (a.n_rows == 0 or a.k_cols == 0) return;
+        const k_cols: usize = a.k_cols;
+        const rot_in: u16 = if (a.rot_in > 0) @intCast(a.rot_in) else 128;
+        const x_src = ptrFromVa([*]const u16, a.x_va);
+        const out_i8 = ptrFromVa([*]i8, a.out_i8_va);
+        const out_sc = ptrFromVa([*]f32, a.out_sc_va);
+        const tmp = self.allocator.alloc(f32, k_cols) catch return error.OutOfMemory;
+        defer self.allocator.free(tmp);
+        for (0..a.n_rows) |m| {
+            out_sc[m] = cold_expert_v7.quantizeV7TokenF16ToI8(
+                self.vt,
+                x_src + m * k_cols,
+                tmp,
+                a.seed,
+                a.col_off,
+                rot_in,
+                out_i8 + m * k_cols,
+            );
+        }
+    }
+
+    fn opHi2V7StripOutliers(_: *CpuHal, a: abi.Hix2Hi2V7StripOutliersArgs) void {
+        if (a.m_tokens == 0) return;
+        const desc = ptrFromVa(*const abi.Hix2Hi2V7Desc, a.desc_va);
+        const k_cols: usize = desc.k_cols;
+        const stride: usize = if (a.x_raw_stride != 0) a.x_raw_stride else k_cols;
+        const is_f32 = (a.flags & abi.HIX2_HI2V7_X_RAW_F32_BIT) != 0;
+        const idx_ptr = optPtrFromVa([*]const u16, desc.out_idx_va);
+        for (0..a.m_tokens) |m| {
+            if (is_f32) {
+                const src = ptrFromVa([*]const f32, a.x_raw_va) + m * stride;
+                const dst = ptrFromVa([*]f32, a.x_clean_va) + m * stride;
+                if (a.x_clean_va != a.x_raw_va) @memcpy(dst[0..k_cols], src[0..k_cols]);
+                if (idx_ptr) |ip| {
+                    for (0..desc.k_out) |j| {
+                        const c: usize = ip[j];
+                        if (a.out_vals_va != 0) ptrFromVa([*]f32, a.out_vals_va)[m * desc.k_out + j] = src[c];
+                        dst[c] = 0.0;
+                    }
+                }
+            } else {
+                const src = ptrFromVa([*]const u16, a.x_raw_va) + m * stride;
+                const dst = ptrFromVa([*]u16, a.x_clean_va) + m * stride;
+                if (a.x_clean_va != a.x_raw_va) @memcpy(dst[0..k_cols], src[0..k_cols]);
+                if (idx_ptr) |ip| {
+                    for (0..desc.k_out) |j| {
+                        const c: usize = ip[j];
+                        if (a.out_vals_va != 0) ptrFromVa([*]u16, a.out_vals_va)[m * desc.k_out + j] = src[c];
+                        dst[c] = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    fn opHi2V7Matmul(self: *CpuHal, a: abi.Hix2Hi2V7MatmulArgs) hal.Error!void {
+        if (a.m_tokens == 0) return;
+        const d = ptrFromVa(*const abi.Hix2Hi2V7Desc, a.desc_va);
+        const m_tokens: usize = a.m_tokens;
+        const rows: usize = d.r_total;
+        const cols: usize = d.k_cols;
+        const out_stride: usize = if (a.out_stride != 0) a.out_stride else rows;
+        const out_f32 = (a.flags & abi.HIX2_HI2V7_OUT_F32_BIT) != 0;
+
+        var lut: [16]i8 = undefined;
+        for (0..4) |wi| {
+            const w = d.w4nl_lut_words[wi];
+            lut[wi * 4 + 0] = @bitCast(@as(u8, @truncate(w)));
+            lut[wi * 4 + 1] = @bitCast(@as(u8, @truncate(w >> 8)));
+            lut[wi * 4 + 2] = @bitCast(@as(u8, @truncate(w >> 16)));
+            lut[wi * 4 + 3] = @bitCast(@as(u8, @truncate(w >> 24)));
+        }
+        const v7_desc = cold_expert_v7.V7MatmulDesc{
+            .cid = d.uniform_cid,
+            .is_soa = (d.flags & cold_expert_v7.FLAG_SOA) != 0,
+            .codes = ptrFromVa([*]const u32, d.codes_va),
+            .row_scale = ptrFromVa([*]const f32, d.row_scale_va),
+            .qad_scale_mult = optPtrFromVa([*]const f32, d.qad_scale_mult_va),
+            .blk_k = d.blk_k,
+            .exp_u4 = optPtrFromVa([*]const u8, d.exp_u4_va),
+            .draft_scale = optPtrFromVa([*]const u16, d.draft_scale_va),
+            .draft_zp = optPtrFromVa([*]const u16, d.draft_zp_va),
+            .outlier_k_out = d.k_out,
+            .outlier_idx = optPtrFromVa([*]const u16, d.out_idx_va),
+            .outlier_w = optPtrFromVa([*]const i8, d.out_w_va),
+            .outlier_scale = optPtrFromVa([*]const u16, d.out_scale_va),
+            .w4nl_lut = lut,
+            .defer_row_scale = (d.rot_out > 1 and (d.flags & cold_expert_v7.FLAG_OUTER_SVH) != 0),
+            .rows = rows,
+            .cols = cols,
+        };
+
+        var x_raw_f32_buf: ?[]f32 = null;
+        defer if (x_raw_f32_buf) |b| self.allocator.free(b);
+        const x_raw_ptr: ?[*]const f32 = if (a.x_raw_va != 0 and d.k_out > 0) blk: {
+            if ((a.flags & abi.HIX2_HI2V7_X_RAW_F32_BIT) != 0) {
+                break :blk ptrFromVa([*]const f32, a.x_raw_va);
+            }
+            const buf = self.allocator.alloc(f32, m_tokens * cols) catch return error.OutOfMemory;
+            x_raw_f32_buf = buf;
+            const x_stride: usize = if (a.x_raw_stride != 0) a.x_raw_stride else cols;
+            const src16 = ptrFromVa([*]const u16, a.x_raw_va);
+            for (0..m_tokens) |m| {
+                for (0..cols) |c| buf[m * cols + c] = f16ToF32(src16[m * x_stride + c]);
+            }
+            break :blk buf.ptr;
+        } else null;
+
+        const x_i8_stride: usize = if (a.x_stride != 0) a.x_stride else cols;
+        var x_i8_contig_buf: ?[]i8 = null;
+        defer if (x_i8_contig_buf) |b| self.allocator.free(b);
+        const x_i8_ptr: [*]const i8 = if (x_i8_stride == cols or m_tokens <= 1)
+            ptrFromVa([*]const i8, a.x_i8_va)
+        else blk: {
+            const buf = self.allocator.alloc(i8, m_tokens * cols) catch return error.OutOfMemory;
+            x_i8_contig_buf = buf;
+            const src_i8 = ptrFromVa([*]const i8, a.x_i8_va);
+            for (0..m_tokens) |m| {
+                @memcpy(buf[m * cols ..][0..cols], src_i8[m * x_i8_stride ..][0..cols]);
+            }
+            break :blk buf.ptr;
+        };
+
+        const out_tmp = self.allocator.alloc(f32, m_tokens * rows) catch return error.OutOfMemory;
+        defer self.allocator.free(out_tmp);
+        cold_expert_v7.matmulHi2V7Dispatch(
+            self.isa,
+            v7_desc,
+            x_i8_ptr,
+            ptrFromVa([*]const f32, a.x_sc_va),
+            x_raw_ptr,
+            m_tokens,
+            0,
+            rows,
+            out_tmp.ptr,
+        ) catch return error.Unsupported;
+
+        for (0..m_tokens) |m| {
+            storeQuantRow(a.out_va, m * out_stride, out_tmp[m * rows ..][0..rows], out_f32);
+        }
+    }
+
+    fn opHi2V7ApplyEpilogue(self: *CpuHal, a: abi.Hix2Hi2V7EpilogueArgs) void {
+        if (a.m_tokens == 0) return;
+        const d = ptrFromVa(*const abi.Hix2Hi2V7Desc, a.desc_va);
+        if (d.rot_out != 128) return;
+        const rows: usize = d.r_total;
+        const out_stride: usize = if (a.out_stride != 0) a.out_stride else rows;
+        const is_f32 = (a.flags & abi.HIX2_HI2V7_OUT_F32_BIT) != 0;
+        const outer_svh = (d.flags & cold_expert_v7.FLAG_OUTER_SVH) != 0;
+        const rs = ptrFromVa([*]const f32, d.row_scale_va);
+        const qad = optPtrFromVa([*]const f32, d.qad_scale_mult_va);
+        var buf: [128]f32 align(64) = undefined;
+        for (0..a.m_tokens) |m| {
+            var base: usize = 0;
+            while (base + 128 <= rows) : (base += 128) {
+                for (0..128) |j| {
+                    buf[j] = if (is_f32)
+                        ptrFromVa([*]const f32, a.inout_va)[m * out_stride + base + j]
+                    else
+                        f16ToF32(ptrFromVa([*]const u16, a.inout_va)[m * out_stride + base + j]);
+                }
+                self.vt.fwht128_f32(&buf, 1.0);
+                for (0..128) |j| {
+                    const r = base + j;
+                    var v = xorSign(buf[j], pwSbit(d.row_seed, @intCast(r)));
+                    if (outer_svh) {
+                        v *= rs[r];
+                        if (qad) |qp| v *= qp[r];
+                    }
+                    if (is_f32) {
+                        ptrFromVa([*]f32, a.inout_va)[m * out_stride + r] = v;
+                    } else {
+                        ptrFromVa([*]u16, a.inout_va)[m * out_stride + r] = f32ToF16Bits(v);
+                    }
+                }
+            }
+        }
+    }
+
+    fn fitq2CodeFromAbi(code: u32) hal.Error!cold_expert_v7.Fitq2Code {
+        if (code == abi.HIX2_FITQ_CODE_V2_PLAIN8) return .plain8;
+        if (code >= abi.HIX2_FITQ_CODE_V2_BASE and code < abi.HIX2_FITQ_CODE_V2_PLAIN8) {
+            return @enumFromInt(@as(u8, @intCast(code - abi.HIX2_FITQ_CODE_V2_BASE)));
+        }
+        return error.Unsupported;
+    }
+
+    fn opFitq2QuantA8Blk128(self: *CpuHal, a: abi.Hix2FitqQuantA8Blk128Args) hal.Error!void {
+        if (a.n_rows == 0 or a.k_cols == 0) return;
+        const k_cols: usize = a.k_cols;
+        const x_stride: usize = if (a.x_stride != 0) a.x_stride else k_cols;
+        const n_blk = k_cols / cold_expert_v7.FITQ2_A8_BLOCK_SIZE;
+        const src_f32 = self.allocator.alloc(f32, k_cols) catch return error.OutOfMemory;
+        defer self.allocator.free(src_f32);
+        const tmp_f32 = self.allocator.alloc(f32, k_cols) catch return error.OutOfMemory;
+        defer self.allocator.free(tmp_f32);
+        const x_src = ptrFromVa([*]const u16, a.x_va);
+        const out_i8 = ptrFromVa([*]i8, a.out_i8_va);
+        const out_sc = ptrFromVa([*]f32, a.out_sc_va);
+        const out_sum = ptrFromVa([*]i32, a.out_sum_va);
+        const sign_in = optPtrFromVa([*]const u32, a.sign_in_va);
+        const rot_in: u16 = if (a.rot_in > 0) @intCast(a.rot_in) else 1;
+        for (0..a.n_rows) |m| {
+            for (0..k_cols) |c| src_f32[c] = f16ToF32(x_src[m * x_stride + c]);
+            cold_expert_v7.quantizeA8Blk128(
+                self.vt,
+                src_f32,
+                sign_in,
+                rot_in,
+                out_i8[m * k_cols ..][0..k_cols],
+                out_sc[m * n_blk ..][0..n_blk],
+                out_sum[m * n_blk ..][0..n_blk],
+                tmp_f32,
+            );
+        }
+    }
+
+    fn opFitq2UnrotOut(self: *CpuHal, a: abi.Hix2FitqUnrotOutArgs) hal.Error!void {
+        if (a.n_rows == 0 or a.n_cols == 0) return;
+        const n_cols: usize = a.n_cols;
+        const out_stride: usize = if (a.out_stride != 0) a.out_stride else n_cols;
+        const per_row_desc = (a.descs_va != 0 and a.eids_va != 0);
+        if (!per_row_desc and a.rot_out <= 1) return;
+        const descs = optPtrFromVa([*]const abi.Hix2FitqDesc, a.descs_va);
+        const eids = optPtrFromVa([*]const i32, a.eids_va);
+        const dense_signs = optPtrFromVa([*]const u32, a.out_signs_va);
+        var buf: ?[]f32 = null;
+        defer if (buf) |b| self.allocator.free(b);
+        for (0..a.n_rows) |m| {
+            var rot_out: usize = a.rot_out;
+            var signs = dense_signs;
+            if (per_row_desc) {
+                const raw_id = eids.?[m];
+                if (raw_id < 0) continue;
+                const u: usize = @intCast(raw_id);
+                const eid: usize = if (a.expert_mod > 0) (u % a.expert_mod) else u;
+                const d = &descs.?[eid];
+                rot_out = d.rot_out;
+                signs = optPtrFromVa([*]const u32, d.out_signs_va);
+            }
+            if (rot_out <= 1) continue;
+            if (buf == null or buf.?.len < rot_out) {
+                if (buf) |old| self.allocator.free(old);
+                buf = self.allocator.alloc(f32, rot_out) catch return error.OutOfMemory;
+            }
+            const work = buf.?[0..rot_out];
+            const inv_sqrt = 1.0 / @sqrt(@as(f32, @floatFromInt(rot_out)));
+            var base: usize = 0;
+            while (base + rot_out <= n_cols) : (base += rot_out) {
+                for (0..rot_out) |j| {
+                    work[j] = if (a.is_f32 != 0)
+                        ptrFromVa([*]const f32, a.y_va)[m * out_stride + base + j]
+                    else
+                        f16ToF32(ptrFromVa([*]const u16, a.y_va)[m * out_stride + base + j]);
+                }
+                if (rot_out == 128) {
+                    self.vt.fwht128_f32(work.ptr, 1.0);
+                } else {
+                    var step: usize = 1;
+                    while (step < rot_out) : (step <<= 1) {
+                        var i: usize = 0;
+                        while (i < rot_out) : (i += step << 1) {
+                            for (0..step) |j| {
+                                const u = work[i + j];
+                                const v = work[i + j + step];
+                                work[i + j] = u + v;
+                                work[i + j + step] = u - v;
+                            }
+                        }
+                    }
+                    for (work) |*v| v.* *= inv_sqrt;
+                }
+                for (0..rot_out) |j| {
+                    const col = base + j;
+                    var v = work[j];
+                    if (signs) |sp| {
+                        if (((sp[col >> 5] >> @as(u5, @intCast(col & 31))) & 1) != 0) v = -v;
+                    }
+                    if (a.is_f32 != 0) {
+                        ptrFromVa([*]f32, a.y_va)[m * out_stride + col] = v;
+                    } else {
+                        ptrFromVa([*]u16, a.y_va)[m * out_stride + col] = f32ToF16Bits(v);
+                    }
+                }
+            }
+        }
+    }
+
+    fn runFitq2SingleRow(
+        self: *CpuHal,
+        d: *const abi.Hix2FitqDesc,
+        x_i8_row: [*]const i8,
+        x_sc_row: [*]const f32,
+        x_sum_row: [*]const i32,
+        out_va: u64,
+        out_row_off: usize,
+        out_f32: bool,
+    ) hal.Error!void {
+        const code = try fitq2CodeFromAbi(d.code);
+        const rows: usize = d.r_total;
+        const cols: usize = d.k_cols;
+        const fd = cold_expert_v7.Fitq2MatmulDesc{
+            .code = code,
+            .qdata = ptrFromVa([*]const u8, d.qdata_va),
+            .s_row = ptrFromVa([*]const f32, d.eff_scale_va),
+            .sign_in_words = optPtrFromVa([*]const u32, d.sign_in_va),
+            .out_sign_words = optPtrFromVa([*]const u32, d.out_signs_va),
+            .rot_in = @intCast(d.rot_in),
+            .rot_out = @intCast(d.rot_out),
+            .rows = rows,
+            .cols = cols,
+        };
+        const tmp = self.allocator.alloc(f32, rows) catch return error.OutOfMemory;
+        defer self.allocator.free(tmp);
+        cold_expert_v7.matmulFitq2Dispatch(self.isa, fd, x_i8_row, x_sc_row, x_sum_row, 1, 0, rows, tmp.ptr);
+        storeQuantRow(out_va, out_row_off, tmp, out_f32);
+    }
+
+    fn opFitq2GemvA8(self: *CpuHal, a: abi.Hix2FitqGemvA8Args) hal.Error!void {
+        if (a.m_tokens == 0) return;
+        const descs = ptrFromVa([*]const abi.Hix2FitqDesc, a.desc_va);
+        const k_cols: usize = descs[0].k_cols;
+        const n_blk = k_cols / cold_expert_v7.FITQ2_A8_BLOCK_SIZE;
+        const out_stride: usize = if (a.out_stride != 0) a.out_stride else descs[0].r_total;
+        const x_src_div: usize = @max(@as(usize, a.x_src_div), 1);
+        const x_i8 = ptrFromVa([*]const i8, a.x_i8_va);
+        const x_sc = ptrFromVa([*]const f32, a.x_sc_va);
+        const x_sum = ptrFromVa([*]const i32, a.x_sum_va);
+        const rids = optPtrFromVa([*]const i32, a.router_ids_va);
+        for (0..a.m_tokens) |m| {
+            const eid: usize = if (rids) |rp| blk: {
+                const raw_id = rp[m];
+                if (raw_id < 0) continue;
+                const u: usize = @intCast(raw_id);
+                break :blk if (a.expert_mod > 0) (u % a.expert_mod) else u;
+            } else 0;
+            const xm = m / x_src_div;
+            try self.runFitq2SingleRow(
+                &descs[eid],
+                x_i8 + xm * k_cols,
+                x_sc + xm * n_blk,
+                x_sum + xm * n_blk,
+                a.out_va,
+                m * out_stride,
+                a.out_f32 != 0,
+            );
+        }
+    }
+
+    fn opFitq2GemmA8(self: *CpuHal, a: abi.Hix2FitqGemmA8Args) hal.Error!void {
+        if (a.pairs == 0) return;
+        const descs = ptrFromVa([*]const abi.Hix2FitqDesc, a.descs_va);
+        const k_cols: usize = descs[0].k_cols;
+        const n_blk = k_cols / cold_expert_v7.FITQ2_A8_BLOCK_SIZE;
+        const out_stride: usize = if (a.out_stride != 0) a.out_stride else descs[0].r_total;
+        const x_src_div: usize = @max(@as(usize, a.x_src_div), 1);
+        const x_i8 = ptrFromVa([*]const i8, a.x_i8_va);
+        const x_sc = ptrFromVa([*]const f32, a.x_sc_va);
+        const x_sum = ptrFromVa([*]const i32, a.x_sum_va);
+        if (a.cta_info_va != 0 and a.num_ctas_va != 0 and a.sorted_ids_va != 0) {
+            const n_ctas: usize = ptrFromVa(*const u32, a.num_ctas_va).*;
+            const ctas = ptrFromVa([*]const abi.Hix2MoeCtaInfo, a.cta_info_va)[0..n_ctas];
+            const sids = ptrFromVa([*]const u32, a.sorted_ids_va);
+            for (ctas) |c| {
+                if (c.eid < 0 or c.count <= 0) continue;
+                const raw_eid: usize = @intCast(c.eid);
+                const eid: usize = if (a.expert_mod > 0) (raw_eid % a.expert_mod) else raw_eid;
+                const c_start: usize = @intCast(c.start);
+                const c_cnt: usize = @intCast(c.count);
+                for (0..c_cnt) |j| {
+                    const pid: usize = sids[c_start + j];
+                    const xm = pid / x_src_div;
+                    try self.runFitq2SingleRow(
+                        &descs[eid],
+                        x_i8 + xm * k_cols,
+                        x_sc + xm * n_blk,
+                        x_sum + xm * n_blk,
+                        a.out_va,
+                        pid * out_stride,
+                        a.out_f32 != 0,
+                    );
+                }
+            }
+        } else {
+            for (0..a.pairs) |m| {
+                const xm = m / x_src_div;
+                try self.runFitq2SingleRow(
+                    &descs[0],
+                    x_i8 + xm * k_cols,
+                    x_sc + xm * n_blk,
+                    x_sum + xm * n_blk,
+                    a.out_va,
+                    m * out_stride,
+                    a.out_f32 != 0,
+                );
+            }
         }
     }
 

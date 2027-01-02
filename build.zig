@@ -4351,6 +4351,8 @@ pub fn build(b: *std.Build) void {
         main_tests.root_module.linkFramework("IOSurface", .{});
     }
 
+    var cpu_avx2_obj_opt: ?*std.Build.Step.Compile = null;
+    var cpu_avx512_obj_opt: ?*std.Build.Step.Compile = null;
     const cpu_isa_audit_step = b.step("cpu-isa-audit", "Verify x86_64 AVX2/AVX-512 SIMD object and binary ISA separation");
     if (target.result.cpu.arch == .x86_64) {
         const cpu_avx2_target = b.resolveTargetQuery(.{
@@ -4400,6 +4402,8 @@ pub fn build(b: *std.Build) void {
             }),
         });
         cpu_avx512_obj.use_llvm = true;
+        cpu_avx2_obj_opt = cpu_avx2_obj;
+        cpu_avx512_obj_opt = cpu_avx512_obj;
         exe.root_module.addObject(cpu_avx2_obj);
         exe.root_module.addObject(cpu_avx512_obj);
         main_tests.root_module.addObject(cpu_avx2_obj);
@@ -4641,6 +4645,36 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const gguf_model_adapter_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/loader/gguf_model_adapter.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "abi", .module = abi_mod },
+                .{ .name = "codebooks", .module = codebooks_mod },
+                .{ .name = "util", .module = util_mod },
+            },
+        }),
+    });
+    const unified_mat_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/unified_mat_unit_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "abi", .module = abi_mod },
+                .{ .name = "build_options", .module = build_options_mod },
+                .{ .name = "codebooks", .module = codebooks_mod },
+                .{ .name = "util", .module = util_mod },
+            },
+        }),
+    });
+    unified_mat_tests.use_llvm = true;
+    if (cpu_avx2_obj_opt) |obj| unified_mat_tests.root_module.addObject(obj);
+    if (cpu_avx512_obj_opt) |obj| unified_mat_tests.root_module.addObject(obj);
     const iq4_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/loader/iq4.zig"),
@@ -5056,6 +5090,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(vocab_head_tests).step);
     test_step.dependOn(&b.addRunArtifact(gguf_tests).step);
     test_step.dependOn(&b.addRunArtifact(ggml_quant_tests).step);
+    test_step.dependOn(&b.addRunArtifact(gguf_model_adapter_tests).step);
+    test_step.dependOn(&b.addRunArtifact(unified_mat_tests).step);
     test_step.dependOn(&b.addRunArtifact(iq4_tests).step);
     test_step.dependOn(&b.addRunArtifact(fitq_tests).step);
     test_step.dependOn(&b.addRunArtifact(fitq2_tests).step);
