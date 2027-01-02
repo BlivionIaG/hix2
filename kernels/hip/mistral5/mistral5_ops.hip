@@ -1191,6 +1191,7 @@ void hix2_mistral5_gdp_wy_step_c16_f32(Hix2Mistral5GdpWyArgs args) {
         G_CPTR(float) d_end = reinterpret_cast<G_CPTR(float)>(wy_c + 12352ull);
 
         // Stage A: independent state projections across all tokens in chunk (no serial e0/e1/e2 chain!)
+        #pragma unroll 1
         for (uint32_t t = 0u; t < clen; ++t) {
             const uint32_t tt = c0 + t;
             G_CPTR(f32x4) qkp = qk_base + static_cast<uint64_t>(tt) * 128u;
@@ -1226,6 +1227,7 @@ void hix2_mistral5_gdp_wy_step_c16_f32(Hix2Mistral5GdpWyArgs args) {
         // Stage B: e = T @ rhs (column-major coalesced, zero shuffles)
         float e_lo = 0.0f;
         float e_hi = 0.0f;
+        #pragma unroll 1
         for (uint32_t col = 0u; col < R; ++col) {
             const float rv = s_rhs[col];
             G_CPTR(float) tcol = t_cm + static_cast<uint64_t>(col) * 48u;
@@ -1242,6 +1244,7 @@ void hix2_mistral5_gdp_wy_step_c16_f32(Hix2Mistral5GdpWyArgs args) {
         if (lane < clen) {
             float yt = s_pq[lane];
             const uint32_t col_lim = lane * 3u + 3u;
+            #pragma unroll 1
             for (uint32_t col = 0u; col < col_lim; ++col) {
                 yt = fmaf(qk_t[col * 16u + lane], s_e[col], yt);
             }
@@ -1251,6 +1254,7 @@ void hix2_mistral5_gdp_wy_step_c16_f32(Hix2Mistral5GdpWyArgs args) {
         // Stage D: state update S = P[clen-1] * S + sum_{t,a} (D_end[t] * e[3t+a]) * k_{t,a}
         const float p_last = p_arr[clen - 1u];
         s = f32x4{s[0] * p_last, s[1] * p_last, s[2] * p_last, s[3] * p_last};
+        #pragma unroll 1
         for (uint32_t t = 0u; t < clen; ++t) {
             const float de = d_end[t];
             const float w0 = de * s_e[t * 3u + 0u];
