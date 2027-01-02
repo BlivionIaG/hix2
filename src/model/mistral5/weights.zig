@@ -15,6 +15,7 @@ const fitq2 = @import("../../loader/fitq2.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const cfgm = @import("config.zig");
 const types = @import("types.zig");
+pub const hi2_v7_m5 = @import("hi2_v7_loader.zig");
 const tp_policy = @import("../../sched/tp_policy.zig");
 const pp_plan = @import("../../sched/pp_plan.zig");
 
@@ -381,7 +382,7 @@ fn loadExperts(
     var nb: [256]u8 = undefined;
 
     switch (quant_mode) {
-        .fitq2 => return error.UnsupportedQuantMethod,
+        .fitq2, .hi2_v7 => return error.UnsupportedQuantMethod,
         .hi2_v6 => {
             const w1_name = try std.fmt.bufPrint(&nb, "{s}.experts.w1.hi2v6blob", .{prefix});
             const w1_full = try loadEntryAllocReq(allocator, pack, w1_name);
@@ -743,6 +744,10 @@ pub fn readPackVramInfoEx(allocator: std.mem.Allocator, io: std.Io, pack_path: [
 }
 
 pub fn readPackVramInfoExStage(allocator: std.mem.Allocator, io: std.Io, pack_path: []const u8, tp_world: u32, stage_opt: ?pp_plan.StageSlice) !PackVramInfo {
+    if (hi2_v7_m5.isHi2V7Dir(io, pack_path)) {
+        if (stage_opt != null) return error.Unsupported;
+        return hi2_v7_m5.readHi2V7VramInfo(allocator, io, pack_path, tp_world);
+    }
     if (fitq_loader_common.isFitq2Path(io, pack_path)) {
         if (stage_opt != null) return error.Unsupported;
         return readFitq2VramInfo(allocator, io, pack_path, tp_world);
@@ -2263,7 +2268,7 @@ pub fn loadWeightsFromFitq2ExMtp(
     switch (head_mat) {
         .fitq2 => |fm| out_fitq2 = fm,
         .f16 => |f16m| out_local = f16m,
-        .hi2v6 => unreachable,
+        .hi2v6, .hi2v7 => unreachable,
     }
 
     var n_moe_cfg: usize = 0;
@@ -3727,4 +3732,8 @@ test "sliceFusedConv1d partitions [q, k, v] across TP=1 and TP=4 with bounds che
 
     try t.expectError(error.ShapeMismatch, sliceFusedConv1d(vals[0 .. vals.len - 1], n_h, dqk, dv, nhh, conv_k, 0, n_h));
     try t.expectError(error.ShapeMismatch, sliceFusedConv1d(&vals, n_h, dqk, dv, nhh, conv_k, 3, 2));
+}
+
+test {
+    _ = hi2_v7_m5;
 }
