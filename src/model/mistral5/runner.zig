@@ -3329,6 +3329,13 @@ pub const Runner = struct {
         return layer_idx * tp_world + rank_idx;
     }
 
+    /// True when a `!want_logits` forward step launched overlapped `shared_out` ARs
+    /// and must `syncAll()` before returning so the next chunk cannot reset
+    /// `ar_done_sigs` before `rk.q` consumes the previous chunk's wait barrier.
+    pub fn needsPostForwardArSync(want_logits: bool, ar_sh_done_mask: u8) bool {
+        return !want_logits and ar_sh_done_mask != 0;
+    }
+
     fn waitSharedOutArDone(self: *Runner) !void {
         self.ar_sh_in_flight = false;
         if (self.ar_sh_done_mask == 0 or self.ar_sig_stride == 0) return;
@@ -4522,7 +4529,7 @@ pub const Runner = struct {
 
         var active_graph_ent: ?*GraphEntry = null;
         errdefer if (active_graph_ent != null) self.abortActiveGraphCapture();
-        errdefer if (self.ar_sh_in_flight) self.waitSharedOutArDone() catch {};
+        errdefer if (self.ar_sh_done_mask != 0) self.waitSharedOutArDone() catch {};
         const steer_active = (self.steer != null);
         var steer_ctxs: [types.MAX_TP_WORLD]glp_runtime.GlpStepCtx = @splat(.{});
         if (self.steer) |*st| {
@@ -5482,16 +5489,21 @@ pub const Runner = struct {
             try self.finishAndReplayGraph(ent, eff_capture_sink.?, opt_steer);
             active_graph_ent = null;
         }
+        var did_sync_all = false;
         // Final PP stage must verify incoming activation handoff did not time out/abort
         // before any caller reads logits or samples a token from stale buffers.
         if (is_pp_partial and !pp_stage.has_embed) {
             try self.syncAll();
+            did_sync_all = true;
             for (0..w) |r| {
                 try self.pp_in[r].?.checkWaitTimeout(pp_seq_cur);
             }
         }
         if (!use_split_graph and !want_logits and self.ranks[0].w.expert_pager != null) {
-            try self.syncAll();
+            if (!did_sync_all) {
+                try self.syncAll();
+                did_sync_all = true;
+            }
             try self.unpinAndRebalancePagedExperts();
         }
         if (kvo1_tier0_on) {
@@ -5511,7 +5523,10 @@ pub const Runner = struct {
                     row_cursor += @intCast(ts.len);
                 }
             } else {
-                try self.syncAll();
+                if (!did_sync_all) {
+                    try self.syncAll();
+                    did_sync_all = true;
+                }
             }
             for (seqs, toks_per_seq, 0..) |sl, ts, si| {
                 const sm: u32 = @intCast(ts.len);
@@ -5528,6 +5543,14 @@ pub const Runner = struct {
             }
         } else if (self.ranks[0].kv_o1 != null and self.ranks[0].kv_o1.?.opts.mode == .shadow_observe) {
             try self.finishKvO1ShadowStep(seqs, toks_per_seq, want_logits, kvo1_shadow_replayed);
+        }
+        // Guarantee `rk.q` retires every overlapped `ar_done_sigs` wait before a
+        // `!want_logits` caller (e.g. Spotlight multi-chunk prefill) launches the next chunk.
+        if (needsPostForwardArSync(want_logits, self.ar_sh_done_mask)) {
+            if (!did_sync_all) {
+                try self.syncAll();
+            }
+            self.ar_sh_done_mask = 0;
         }
         ktrace_ok = true;
     }
@@ -7202,4 +7225,8 @@ test "Mistral5 shouldPrefetchNextLayer enables single-seq decode and MTP verify 
     try std.testing.expectEqual(@as(usize, 3), Runner.arSignalIndex(0, 3, 4));
     try std.testing.expectEqual(@as(usize, 4), Runner.arSignalIndex(1, 0, 4));
     try std.testing.expect(Runner.arSignalIndex(0, 3, 4) != Runner.arSignalIndex(1, 0, 4));
+    try std.testing.expect(Runner.needsPostForwardArSync(false, 0b1111));
+    try std.testing.expect(Runner.needsPostForwardArSync(false, 0b0001));
+    try std.testing.expect(!Runner.needsPostForwardArSync(false, 0));
+    try std.testing.expect(!Runner.needsPostForwardArSync(true, 0b1111));
 }
