@@ -1722,6 +1722,7 @@ pub const TpGroup = struct {
             const rk = ranks[r];
             if (kerns[r] == null) return false;
             if (((rk.y0_va | rk.streams_va | rk.out_f16_va) & 15) != 0) return false;
+            if ((rk.norm_w_va & 7) != 0) return false;
             if (!is_dual and rk.streams_va == 0) return false;
             if (rk.out_i8_va == 0 or rk.out_sc_va == 0 or rk.out_sum_va == 0) return false;
             _ = norm_dim;
