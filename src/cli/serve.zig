@@ -3259,13 +3259,14 @@ fn runDeepSeek41ServeImpl(opts: DeepSeek41ServeOpts, out: anytype) !void {
     var dsv41_chunk: u32 = explicit_chunk orelse default_chunk;
     const dsv41_kv_ring: u32 = if (c.topo.backend != .metal) c.kv_resident_tokens else 0;
     const req_kv_mode: kv_conv_pager.KvCacheMode = opts.kv_cache_mode_opt orelse .fp16;
-    const dsv41_kv_rkv: bool = (dsv41_kv_ring == 0) and (c.topo.backend != .metal) and ds41_runner.isMlaRkvMode(req_kv_mode);
+    const dsv41_kv_rkv: bool = (dsv41_kv_ring == 0) and ds41_runner.isMlaRkvMode(req_kv_mode) and
+        (c.topo.backend != .metal or (c.active_model_cfg.head_dim == 512 and c.active_model_cfg.qk_rope_head_dim == 64));
     if (dsv41_kv_rkv and !ds41_runner.isMlaRkvSupported(req_kv_mode, c.active_model_cfg.head_dim, c.active_model_cfg.qk_rope_head_dim)) {
         try out.print("Error: --kv-cache '{s}' requires (head_dim - rope_dim) % 64 == 0, rope_dim % 32 == 0, head_dim <= 512\n", .{@tagName(req_kv_mode)});
         return error.InvalidArgs;
     }
     if (ds41_runner.isMlaRkvMode(req_kv_mode) and !dsv41_kv_rkv) {
-        try out.print("Error: --kv-cache '{s}' is not supported with Metal or --kv-resident ring streaming\n", .{@tagName(req_kv_mode)});
+        try out.print("Error: --kv-cache '{s}' is not supported with --kv-resident ring streaming (or non-512/64 geometry on Metal)\n", .{@tagName(req_kv_mode)});
         return error.InvalidArgs;
     }
     // Measured on gfx1030 (131K compressed rows, cold IC): FP16 split-K MLA is 1.54x-1.92x faster than i8_g32

@@ -4046,6 +4046,74 @@ kernel void hix2_ds41_kv_quant_rkv(
     }
 }
 
+// Vectorized 1-row/TG encoder for hi2-8b MLA (head_dim=512, rope_dim=64, c_dim=448, 608 B/row).
+// 4 SIMD32/TG (16 groups = 512 dims), 4 elems/lane uint2 coalesced load, 3-shuffle FWHT-32 b4,
+// coalesced uint32_t store, 0 B TG, 0 barriers. Bit-identical to hix2_ds41_kv_quant_rkv.
+// Grid: (n_rows, 1, 1), Block: (128, 1, 1).
+kernel void hix2_ds41_kv_quant_rkv_8b(
+    constant Hix2Ds41KvQuantRkvArgs& a [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint32_t kHeadDim = 512u;
+    constexpr uint32_t kRopeDim = 64u;
+    constexpr uint32_t kCDim = 448u;
+    constexpr uint32_t kCGrp = 14u;
+    constexpr uint32_t kPeOff = 480u;
+    constexpr uint32_t kRowBytes = 608u;
+
+    const uint32_t row = bg.x;
+    if (row >= a.n_rows || a.head_dim != kHeadDim || a.rope_dim != kRopeDim) return;
+    if (a.kv_mode != hix2_metal::kRkvModeHi2_8b || (a.row_bytes != 0u && a.row_bytes != kRowBytes)) return;
+
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g_in_w = lane >> 3;
+    const uint32_t t = lane & 7u;
+    const uint32_t g = wave * 4u + g_in_w;
+    const uint32_t elem = g * 32u + t * 4u;
+
+    const uint32_t src_stride = (a.src_stride > 0u) ? a.src_stride : kHeadDim;
+    const uint2 v = *reinterpret_cast<device const uint2*>(
+        reinterpret_cast<device const uint16_t*>(a.src_f16_va) + uint64_t(row) * src_stride + elem);
+
+    const uint32_t logical_row = a.row_start + row;
+    if (a.sink_f16_va != 0ull && logical_row < hix2_ds41_rkv::kMaxSinkRows) {
+        *reinterpret_cast<device uint2*>(
+            reinterpret_cast<device uint16_t*>(a.sink_f16_va) + uint64_t(logical_row) * kHeadDim + elem) = v;
+    }
+
+    device uint8_t* dst_rec = reinterpret_cast<device uint8_t*>(a.dst_rkv_va) + uint64_t(row) * kRowBytes;
+    if (g >= kCGrp) {
+        const uint32_t pe_idx = (g - kCGrp) * 32u + t * 4u;
+        device uint16_t* pe_dst = reinterpret_cast<device uint16_t*>(dst_rec + kPeOff) + pe_idx;
+        pe_dst[0] = uint16_t(v.x & 0xFFFFu);
+        pe_dst[1] = uint16_t(v.x >> 16);
+        pe_dst[2] = uint16_t(v.y & 0xFFFFu);
+        pe_dst[3] = uint16_t(v.y >> 16);
+    }
+    // Keep all SIMD shuffles wave-uniform (lanes with g>=14 in wave 3 must participate).
+    float x0, x1, x2, x3;
+    hix2_unpack_h2_word(v.x, x0, x1);
+    hix2_unpack_h2_word(v.y, x2, x3);
+    hix2_metal::rkv_fwht32_fwd_b4(x0, x1, x2, x3, g, lane);
+    float am = metal::max(metal::max(metal::abs(x0), metal::abs(x1)),
+                          metal::max(metal::abs(x2), metal::abs(x3)));
+    am = metal::max(am, metal::simd_shuffle_xor(am, ushort(1u)));
+    am = metal::max(am, metal::simd_shuffle_xor(am, ushort(2u)));
+    am = metal::max(am, metal::simd_shuffle_xor(am, ushort(4u)));
+    if (g < kCGrp) {
+        const float sf = metal::min(metal::max(am * (1.0f / 127.0f), 1.0e-8f), 65504.0f / 127.0f);
+        const half sh = half(sf);
+        const float s = float(sh);
+        const float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
+        *reinterpret_cast<device uint32_t*>(dst_rec + elem) =
+            hix2_metal::rkv_gqa_pack_i8x4_from_f(x0, x1, x2, x3, inv);
+        if (t == 0u) {
+            reinterpret_cast<device uint16_t*>(dst_rec + kCDim)[g] = as_type<uint16_t>(sh);
+        }
+    }
+}
+
 #define DEFINE_DS41_RKV_MLA(NAME, BITS, FAST448)                                              \
 kernel void hix2_ds41_sparse_mla_rkv_##NAME(                                                  \
     constant Hix2Ds41SparseMlaRkvArgs& a [[buffer(0)]],                                       \

@@ -3,6 +3,7 @@
 // Bit-identical mirror of kernels/hip/common/hix2_kir_rkv.h for Apple Silicon SIMD32 / Metal 3.2 & 4.0.
 
 #include "hix2_metal_common.h"
+#include "common/hix2_rkv_abi.h"
 
 namespace hix2_metal {
 
@@ -257,6 +258,30 @@ static inline float rkv_hi4_q8_dot_group32(
         acc = hix2_dot_i8x4_s16(q_i8x4[i], k_i8x4[i], acc);
     }
     return metal::fma(float(acc) * s_q + bias_q, s_k, 0.0f);
+}
+
+// Standalone round-trip body: grid = ceil((n_heads * (head_dim/32)) / waves_per_tg), any SIMD32-multiple TG size.
+static inline void rkv_encode_roundtrip_body(constant Hix2RkvRoundtripArgs& a, uint gid) {
+    const uint32_t lane = gid & 31u;
+    const uint32_t wave = gid >> 5;
+    if (a.head_dim == 0u || (a.head_dim & 63u) != 0u) return;
+    const uint32_t groups_per_head = a.head_dim >> 5;
+    const uint32_t total_groups = a.n_heads * groups_per_head;
+    if (wave >= total_groups) return;
+    if (rkv_mode_bits(a.kv_mode) == 0u) return;
+
+    const uint32_t head = wave / groups_per_head;
+    const uint32_t g = wave - head * groups_per_head;
+    const uint32_t rec_bytes = rkv_record_bytes(a.kv_mode, a.head_dim);
+    const uint64_t elem_off = uint64_t(head) * a.head_dim + uint64_t(g) * 32u + lane;
+    device uint8_t* row_ptr = reinterpret_cast<device uint8_t*>(a.packed_va) + uint64_t(head) * rec_bytes;
+
+    const float x = reinterpret_cast<device const float*>(a.in_va)[elem_off];
+    const float y = rkv_fwht32_fwd(x, lane, g);
+    rkv_encode_group32(y, lane, g, a.head_dim, a.kv_mode, row_ptr);
+    simdgroup_barrier(mem_flags::mem_device);
+    const float y_hat = rkv_decode_group32(lane, g, a.head_dim, a.kv_mode, row_ptr);
+    reinterpret_cast<device float*>(a.out_va)[elem_off] = rkv_fwht32_inv(y_hat, lane, g);
 }
 
 } // namespace hix2_metal
