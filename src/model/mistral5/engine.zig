@@ -549,8 +549,8 @@ pub const MtpSlotTracker = struct {
             return @min(hard_cap, @as(u32, @backingInt(mode)));
         }
         const k: u32 = switch (batch_size) {
-            1 => if (alpha_ema >= 0.65) 3 else if (alpha_ema >= 0.25) 2 else 1,
-            2 => if (alpha_ema >= 0.75) 3 else if (alpha_ema >= 0.40) 2 else 1,
+            1 => if (alpha_ema >= 0.90) 8 else if (alpha_ema >= 0.85) 6 else if (alpha_ema >= 0.78) 5 else if (alpha_ema >= 0.72) 4 else if (alpha_ema >= 0.65) 3 else if (alpha_ema >= 0.25) 2 else 1,
+            2 => if (alpha_ema >= 0.88) 5 else if (alpha_ema >= 0.80) 4 else if (alpha_ema >= 0.75) 3 else if (alpha_ema >= 0.40) 2 else 1,
             3 => if (alpha_ema >= 0.65) 2 else 1,
             4 => if (alpha_ema >= 0.45) 1 else 0,
             else => if (alpha_ema >= 0.88) 1 else 0,
@@ -3672,6 +3672,18 @@ test "mistral5 MtpSlotTracker renewal estimator and concurrency-adaptive K selec
     try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 4, 3, 16, 0.80, 1024, 128));
     try std.testing.expectEqual(@as(u32, 0), MtpSlotTracker.selectK(.auto, 5, 3, 16, 0.80, 1024, 128));
     try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 5, 3, 16, 0.90, 1024, 128));
+
+    // Opt-in extended depth (max_k_cap=8): scales auto K=4..8 smoothly when alpha_ema warrants it.
+    try std.testing.expectEqual(@as(u32, 3), MtpSlotTracker.selectK(.auto, 1, 8, 16, 0.68, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 4), MtpSlotTracker.selectK(.auto, 1, 8, 16, 0.74, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 5), MtpSlotTracker.selectK(.auto, 1, 8, 16, 0.80, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 6), MtpSlotTracker.selectK(.auto, 1, 8, 16, 0.86, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 8), MtpSlotTracker.selectK(.auto, 1, 8, 16, 0.92, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 4), MtpSlotTracker.selectK(.auto, 2, 8, 16, 0.82, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 5), MtpSlotTracker.selectK(.auto, 2, 8, 16, 0.90, 1024, 128));
+    // Respects max_m=16 hard cap even when max_k_cap=8 and alpha_ema is very high.
+    try std.testing.expectEqual(@as(u32, 2), MtpSlotTracker.selectK(.auto, 3, 8, 16, 0.95, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 4, 8, 16, 0.95, 1024, 128));
 
     // Typical acceptance (0.50..0.60): K=2 at c=1,2; K=1 at c=3,4; adaptive skip at c=4 (<0.45) and c>=5.
     try std.testing.expectEqual(@as(u32, 2), MtpSlotTracker.selectK(.auto, 1, 3, 16, 0.55, 1024, 128));

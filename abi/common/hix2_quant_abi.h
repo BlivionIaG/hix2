@@ -773,6 +773,14 @@ struct Hix2FitqGemvA8Args {
     uint32_t use_slc;
 };
 
+struct Hix2FitqGemvA8SkUnrotArgs {
+    struct Hix2FitqGemvA8Args base;
+    uint64_t partials_va;   /* float[r_total / 128, split_k, 128] */
+    uint64_t counters_va;   /* uint32_t[r_total / 128], zero-init, self-resetting */
+    uint32_t split_k;
+    uint32_t _pad;
+};
+
 struct Hix2FitqGemvA8GroupedArgs {
     uint64_t x_i8_va;
     uint64_t x_sc_va;
@@ -1149,6 +1157,7 @@ static_assert(sizeof(struct Hix2FitqClampedSwigluQuantA8Args) == 80, "Hix2FitqCl
 static_assert(sizeof(struct Hix2FitqUnrotOutArgs) == 56, "Hix2FitqUnrotOutArgs size");
 static_assert(sizeof(struct Hix2FitqMoeUnrotReduceArgs) == 88, "Hix2FitqMoeUnrotReduceArgs size");
 static_assert(sizeof(struct Hix2FitqGemvA8Args) == 72, "Hix2FitqGemvA8Args size");
+static_assert(sizeof(struct Hix2FitqGemvA8SkUnrotArgs) == 96, "Hix2FitqGemvA8SkUnrotArgs size");
 static_assert(sizeof(struct Hix2FitqGemvA8GroupedArgs) == 72, "Hix2FitqGemvA8GroupedArgs size");
 static_assert(sizeof(struct Hix2FitqGemmA8Args) == 88, "Hix2FitqGemmA8Args size");
 static_assert(sizeof(struct Hix2FitqSplitKReduceUnrotArgs) == 56, "Hix2FitqSplitKReduceUnrotArgs size");
