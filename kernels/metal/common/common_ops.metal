@@ -263,7 +263,7 @@ kernel void hix2_dense_gemv_f16_m8_r2(
 
 // Small-N FP16 GEMV (one 512-thread TG per output row, m_tokens tiled by 8).
 // Mirrors `hix2_dense_gemv_f16_smalln` in `kernels/hip/common/common_ops.hip`.
-// Grid: (n_rows, ceil(m_tokens / 8), 1), Threadgroup: (512, 1, 1).
+// Grid: (n_rows, ceil(m_tokens / 8), 1), Threadgroup: (256, 1, 1).
 kernel void hix2_dense_gemv_f16_smalln(
     constant Hix2DenseGemvArgs& args [[buffer(0)]],
     uint3 bg [[threadgroup_position_in_grid]],
@@ -274,7 +274,7 @@ kernel void hix2_dense_gemv_f16_smalln(
     const uint32_t rem_m = metal::min(args.m_tokens - m_base, 8u);
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-    threadgroup float s_red[16][8];
+    threadgroup float s_red[8][8];
 
     device const uint16_t* x_base = reinterpret_cast<device const uint16_t*>(args.x_va) + uint64_t(m_base) * args.k_cols;
     device const uint16_t* w_row = reinterpret_cast<device const uint16_t*>(args.w_va) + uint64_t(row) * args.k_cols;
@@ -286,14 +286,14 @@ kernel void hix2_dense_gemv_f16_smalln(
         const uint32_t n_v4 = args.k_cols >> 3;
         device const uint4* x4 = reinterpret_cast<device const uint4*>(x_base);
         device const uint4* w4 = reinterpret_cast<device const uint4*>(w_row);
-        for (uint32_t p = tid; p < n_v4; p += 512u) {
+        for (uint32_t p = tid; p < n_v4; p += 256u) {
             const uint4 wv = w4[p];
             for (uint32_t m = 0u; m < rem_m; ++m) {
                 acc[m] = hix2_dot_u4_f16(x4[uint64_t(m) * n_v4 + p], wv, acc[m]);
             }
         }
     } else {
-        for (uint32_t p = tid; p < args.k_cols; p += 512u) {
+        for (uint32_t p = tid; p < args.k_cols; p += 256u) {
             const float wv = hix2_h_bits2f(w_row[p]);
             for (uint32_t m = 0u; m < rem_m; ++m) {
                 acc[m] += hix2_h_bits2f(x_base[uint64_t(m) * args.k_cols + p]) * wv;
@@ -307,7 +307,7 @@ kernel void hix2_dense_gemv_f16_smalln(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (wave == 0u) {
         for (uint32_t m = 0u; m < rem_m; ++m) {
-            const float v = (lane < 16u) ? s_red[lane][m] : 0.0f;
+            const float v = (lane < 8u) ? s_red[lane][m] : 0.0f;
             const float tot = simd_sum(v);
             if (lane == 0u) {
                 const uint64_t idx = uint64_t(m_base + m) * args.n_rows + row;
