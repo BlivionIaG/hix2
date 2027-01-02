@@ -2210,10 +2210,31 @@ pub const Runner = struct {
         const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
         const is_metal = (self.device.gfxTarget(rk.dev_idx) == hal.METAL_GFX_TARGET);
         const is_rdna1 = !is_metal and spec.family == .rdna1;
-        const use_v2_m4_sk8 = is_rdna1 and m_tokens >= 2 and m_tokens <= 4 and
+        const m4_sk8_u4_kern: ?hal.KernelDesc = if (!is_metal and m_tokens >= 2 and m_tokens <= 4 and
+            fd.code >= abi.HIX2_FITQ_CODE_FQ2 and fd.code <= abi.HIX2_FITQ_CODE_FQ6 and
+            fd.k_cols >= 512 and (fd.r_total % 32) == 0 and
+            g_r <= @max(@as(u32, 1), rk.cu_count) * (if (fd.code >= abi.HIX2_FITQ_CODE_FQ4P5) @as(u32, 8) else @as(u32, 4)))
+            rk.k.fitq2.forCodeM4Sk8U4(fd.code)
+        else
+            null;
+        const m8_sk8_u4_kern: ?hal.KernelDesc = if (!is_metal and m_tokens >= 5 and m_tokens <= 8 and
+            fd.code >= abi.HIX2_FITQ_CODE_FQ2 and fd.code <= abi.HIX2_FITQ_CODE_FQ6 and
+            fd.k_cols >= 512 and (fd.r_total % 32) == 0 and fd.r_total <= 32768)
+            rk.k.fitq2.forCodeM8Sk8U4(fd.code)
+        else
+            null;
+        const plain8_r8_sk8_multi_kern: ?hal.KernelDesc = if (!is_metal and m_tokens >= 2 and m_tokens <= 8 and
+            fd.code == abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and
+            (fd.k_cols & 15) == 0 and (fd.r_total & 15) == 0)
+            (if (m_tokens <= 4) fk.gemv_a8_r8_sk8_m4 else fk.gemv_a8_r8_sk8_m8)
+        else
+            null;
+        const use_multi_sk8_u4 = (m4_sk8_u4_kern != null) or (m8_sk8_u4_kern != null);
+        const use_plain8_r8_multi = (plain8_r8_sk8_multi_kern != null);
+        const use_v2_m4_sk8 = !use_multi_sk8_u4 and !use_plain8_r8_multi and is_rdna1 and m_tokens >= 2 and m_tokens <= 4 and
             sk8_fk.has_m4_sk8 and fd.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and
             (fd.r_total % 32) == 0 and g_r >= 8 and g_r <= 128 and (g_r >= 16 or m_tokens >= 3);
-        const use_v2_bm16_small_m = if (use_v2_m4_sk8)
+        const use_v2_bm16_small_m = if (use_multi_sk8_u4 or use_plain8_r8_multi or use_v2_m4_sk8)
             false
         else if (is_rdna1)
             m_tokens >= 2 and m_tokens <= 4 and
@@ -2222,16 +2243,16 @@ pub const Runner = struct {
         else
             !is_metal and (m_tokens == 3 or m_tokens == 4) and
                 fd.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and g_r >= 32 and g_r < 64;
-        const use_v2_m4_sk4 = !is_metal and !use_v2_m4_sk8 and !use_v2_bm16_small_m and m_tokens >= 2 and m_tokens <= 4 and
+        const use_v2_m4_sk4 = !is_metal and !use_multi_sk8_u4 and !use_plain8_r8_multi and !use_v2_m4_sk8 and !use_v2_bm16_small_m and m_tokens >= 2 and m_tokens <= 4 and
             multi_fk.has_m4_sk4 and fd.k_cols >= 512 and g_r >= 64;
-        const use_v2_multi = use_v2_m4_sk8 or use_v2_m4_sk4 or
+        const use_v2_multi = use_multi_sk8_u4 or use_plain8_r8_multi or use_v2_m4_sk8 or use_v2_m4_sk4 or
             (m_tokens > 1 and m_tokens <= 8 and fk.has_m4_m8 and (g_r >= rk.cu_count * 4));
         var fused_unrot = false;
         if ((!use_v2_bm16_small_m and m_tokens <= 4) or use_v2_multi) {
-            const use_sk4 = if (use_v2_multi) (use_v2_m4_sk8 or use_v2_m4_sk4) else (fd.r_total <= 32768 and (fd.r_total % 64) == 0);
+            const use_sk4 = if (use_v2_multi) (use_multi_sk8_u4 or use_plain8_r8_multi or use_v2_m4_sk8 or use_v2_m4_sk4) else (fd.r_total <= 32768 and (fd.r_total % 64) == 0);
             const bpw_x16 = fitq_loader_common.fitqBpwX16(true, fd.code);
             const eff_tile_bm: u32 = if (use_v2_multi and m_tokens > 4) 8 else 4;
-            const use_slc: u32 = if (use_v2_m4_sk8 or use_v2_m4_sk4 or spec.l3_infinity_cache_mb == 0)
+            const use_slc: u32 = if (use_multi_sk8_u4 or use_plain8_r8_multi or use_v2_m4_sk8 or use_v2_m4_sk4 or spec.l3_infinity_cache_mb == 0)
                 0
             else if (arch_spec.useSlcForMatrix(spec, m_tokens, eff_tile_bm, fd.r_total, fd.k_cols, bpw_x16, m_tokens > 1))
                 1
@@ -2261,7 +2282,13 @@ pub const Runner = struct {
                 rk.k.fitq2.forCodeSk4U4(fd.code)
             else
                 null;
-            const dv_kern = if (use_v2_m4_sk8)
+            const dv_kern = if (plain8_r8_sk8_multi_kern) |pmk|
+                pmk
+            else if (m4_sk8_u4_kern) |m4k|
+                m4k
+            else if (m8_sk8_u4_kern) |m8k|
+                m8k
+            else if (use_v2_m4_sk8)
                 sk8_fk.gemv_a8_m4_cta_sk8
             else if (use_v2_m4_sk4)
                 multi_fk.gemv_a8_m4_cta_sk4
@@ -2275,10 +2302,10 @@ pub const Runner = struct {
                 fk.gemv_a8_cta_sk4
             else
                 fk.gemv_a8;
-            const dv_gx: u32 = if (use_v2_m4_sk8)
-                (fd.r_total + 31) / 32
-            else if (use_plain8_r8_sk8)
+            const dv_gx: u32 = if (use_plain8_r8_multi or use_plain8_r8_sk8)
                 (fd.r_total + 7) / 8
+            else if (use_multi_sk8_u4 or use_v2_m4_sk8)
+                (fd.r_total + 31) / 32
             else
                 g_r;
             const dv_gy: u32 = if (use_v2_multi) 1 else m_tokens;

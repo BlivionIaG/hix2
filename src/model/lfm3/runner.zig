@@ -1870,11 +1870,32 @@ pub const Runner = struct {
         const sk8_fk = self.k.fitq2.forCodeM4Sk8(fd.code);
         const bn_fk = self.k.fitq2.forCodeBm64Bn128(fd.code);
         const is_rdna1 = !is_metal and arch.family == .rdna1;
-        const use_m4_sk8 = is_rdna1 and m_tokens >= 2 and m_tokens <= 4 and
+        const m4_sk8_u4_kern: ?hal.KernelDesc = if (!is_metal and m_tokens >= 2 and m_tokens <= 4 and
+            fd.code >= abi.HIX2_FITQ_CODE_FQ2 and fd.code <= abi.HIX2_FITQ_CODE_FQ6 and
+            fd.k_cols >= 512 and (fd.r_total % 32) == 0 and
+            g_r <= @max(@as(u32, 1), cu_count) * (if (fd.code >= abi.HIX2_FITQ_CODE_FQ4P5) @as(u32, 8) else @as(u32, 4)))
+            self.k.fitq2.forCodeM4Sk8U4(fd.code)
+        else
+            null;
+        const m8_sk8_u4_kern: ?hal.KernelDesc = if (!is_metal and m_tokens >= 5 and m_tokens <= 8 and
+            fd.code >= abi.HIX2_FITQ_CODE_FQ2 and fd.code <= abi.HIX2_FITQ_CODE_FQ6 and
+            fd.k_cols >= 512 and (fd.r_total % 32) == 0 and fd.r_total <= 32768)
+            self.k.fitq2.forCodeM8Sk8U4(fd.code)
+        else
+            null;
+        const plain8_r8_sk8_multi_kern: ?hal.KernelDesc = if (!is_metal and m_tokens >= 2 and m_tokens <= 8 and
+            fd.code == abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and
+            (fd.k_cols & 15) == 0 and (fd.r_total & 15) == 0)
+            (if (m_tokens <= 4) fk.gemv_a8_r8_sk8_m4 else fk.gemv_a8_r8_sk8_m8)
+        else
+            null;
+        const use_multi_sk8_u4 = (m4_sk8_u4_kern != null) or (m8_sk8_u4_kern != null);
+        const use_plain8_r8_multi = (plain8_r8_sk8_multi_kern != null);
+        const use_m4_sk8 = !use_multi_sk8_u4 and !use_plain8_r8_multi and is_rdna1 and m_tokens >= 2 and m_tokens <= 4 and
             sk8_fk.has_m4_sk8 and fd.code != abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and
             (fd.r_total % 32) == 0 and g_r >= 8 and g_r <= 128 and (g_r >= 16 or m_tokens >= 3) and
             !(fd.code == abi.HIX2_FITQ_CODE_FQ3P5 and g_r == 32 and m_tokens == 4);
-        const route: Fitq2DispatchRoute = if (use_m4_sk8)
+        const route: Fitq2DispatchRoute = if (use_multi_sk8_u4 or use_plain8_r8_multi or use_m4_sk8)
             .gemv_m4_sk8
         else
             selectFitq2DispatchRouteForArch(fm, m_tokens, cu_count, fk.has_m4_m8, multi_fk.has_m4_sk4, bn_fk.has_bm64_bn128, is_metal, is_rdna1);
@@ -1886,7 +1907,7 @@ pub const Runner = struct {
                 const use_sk4 = (route == .gemv_sk4 or route == .gemv_m4_sk4 or route == .gemv_m4_sk8);
                 const bpw_x16 = fitqBpwX16(true, fd.code);
                 const eff_tile_bm: u32 = if (route == .gemv_m8) 8 else 4;
-                const use_slc: u32 = if (route == .gemv_m4_sk8 or route == .gemv_m4_sk4 or is_metal or arch.l3_infinity_cache_mb == 0)
+                const use_slc: u32 = if (use_multi_sk8_u4 or use_plain8_r8_multi or route == .gemv_m4_sk8 or route == .gemv_m4_sk4 or is_metal or arch.l3_infinity_cache_mb == 0)
                     0
                 else if (arch_spec.useSlcForMatrix(arch, m_tokens, eff_tile_bm, fd.r_total, fd.k_cols, bpw_x16, m_tokens > 1))
                     1
@@ -1916,7 +1937,13 @@ pub const Runner = struct {
                     self.k.fitq2.forCodeSk4U4(fd.code)
                 else
                     null;
-                const dv_kern = if (use_plain8_r8_sk8) fk.gemv_a8_r8_sk8.? else switch (route) {
+                const dv_kern = if (plain8_r8_sk8_multi_kern) |pmk|
+                    pmk
+                else if (m4_sk8_u4_kern) |m4k|
+                    m4k
+                else if (m8_sk8_u4_kern) |m8k|
+                    m8k
+                else if (use_plain8_r8_sk8) fk.gemv_a8_r8_sk8.? else switch (route) {
                     .gemv_m4_sk8 => sk8_fk.gemv_a8_m4_cta_sk8,
                     .gemv_m4_sk4 => multi_fk.gemv_a8_m4_cta_sk4,
                     .gemv_m4 => fk.gemv_a8_m4,
@@ -1925,10 +1952,10 @@ pub const Runner = struct {
                     .gemv => fk.gemv_a8,
                     else => unreachable,
                 };
-                const dv_gx: u32 = if (route == .gemv_m4_sk8)
-                    (fd.r_total + 31) / 32
-                else if (use_plain8_r8_sk8)
+                const dv_gx: u32 = if (use_plain8_r8_multi or use_plain8_r8_sk8)
                     (fd.r_total + 7) / 8
+                else if (route == .gemv_m4_sk8)
+                    (fd.r_total + 31) / 32
                 else
                     g_r;
                 const dv_gy: u32 = if (use_v2_multi) 1 else m_tokens;

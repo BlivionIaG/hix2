@@ -2988,7 +2988,7 @@ fn buildAllHipModulesForArch(
     };
     const fitq2_fixed_audits = 11;
     const fitq_codecs = [_][]const u8{ "t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6", "plain8" };
-    var fitq2_audit_specs: [fitq2_fixed_audits + fitq2_codecs.len * 12 + 6 + fitq2_bn128_codecs.len * 2 + fitq2_decode_i8_codecs.len + 2 + 5 + fitq_codecs.len * 10 + 15]KernelAuditSpec = undefined;
+    var fitq2_audit_specs: [fitq2_fixed_audits + fitq2_codecs.len * 12 + 6 + fitq2_bn128_codecs.len * 2 + fitq2_decode_i8_codecs.len + 2 + 5 + fitq_codecs.len * 10 + 27]KernelAuditSpec = undefined;
     fitq2_audit_specs[0] = .{
         .name = "hix2_fitq2_quant_a8_blk128",
         .max_vgprs = "64",
@@ -3327,7 +3327,7 @@ fn buildAllHipModulesForArch(
         "hix2_fitq2_fq6_gemv_a8_m4_cta_sk8",
     };
     inline for (sk8_names, 0..) |sk8_name, sk8_i| {
-        fitq2_audit_specs[fitq2_audit_specs.len - 15 + sk8_i] = .{
+        fitq2_audit_specs[fitq2_audit_specs.len - 27 + sk8_i] = .{
             .name = sk8_name,
             .max_vgprs = "64",
             .max_sgprs = "80",
@@ -3335,14 +3335,14 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
         };
     }
-    fitq2_audit_specs[fitq2_audit_specs.len - 11] = .{
+    fitq2_audit_specs[fitq2_audit_specs.len - 23] = .{
         .name = "hix2_fitq2_v2_plain8_gemv_a8_r8_sk8",
         .max_vgprs = "32",
         .max_sgprs = "48",
         .require_insns = &.{DOT4_I8},
         .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
     };
-    fitq2_audit_specs[fitq2_audit_specs.len - 10] = .{
+    fitq2_audit_specs[fitq2_audit_specs.len - 22] = .{
         .name = "hix2_fitq2_v4_lo_gemv_a8_cta_sk4_u4",
         .max_vgprs = "168",
         .max_sgprs = "92",
@@ -3356,7 +3356,7 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_fitq2_fq6_gemv_a8_cta_sk4_u4", .max_vgprs = "128" },
     };
     inline for (hi_u4_specs, 0..) |hs, hi_i| {
-        fitq2_audit_specs[fitq2_audit_specs.len - 9 + hi_i] = .{
+        fitq2_audit_specs[fitq2_audit_specs.len - 21 + hi_i] = .{
             .name = hs.name,
             .max_vgprs = hs.max_vgprs,
             .max_sgprs = "64",
@@ -3364,13 +3364,36 @@ fn buildAllHipModulesForArch(
             .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
         };
     }
-    fitq2_audit_specs[fitq2_audit_specs.len - 5] = .{
+    fitq2_audit_specs[fitq2_audit_specs.len - 17] = .{
         .name = "hix2_fitq2_v4_lo_gemv_a8_cta_sk4_grouped_m4_u4",
         .max_vgprs = "80",
         .max_sgprs = "108",
         .require_insns = if (is_rdna3) &.{ DOT4_I8, "global_load_.*slc" } else &.{DOT4_I8},
         .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
     };
+    const multi_sk8_u4_specs = [_]struct { name: []const u8, max_vgprs: []const u8, max_sgprs: []const u8 }{
+        .{ .name = "hix2_fitq2_v4_lo_gemv_a8_m4_cta_sk8_u4", .max_vgprs = "128", .max_sgprs = "92" },
+        .{ .name = "hix2_fitq2_v4_lo_gemv_a8_m8_cta_sk8_u4", .max_vgprs = "160", .max_sgprs = "104" },
+        .{ .name = "hix2_fitq2_fq4p5_gemv_a8_m4_cta_sk8_u4", .max_vgprs = "72", .max_sgprs = "72" },
+        .{ .name = "hix2_fitq2_fq4p5_gemv_a8_m8_cta_sk8_u4", .max_vgprs = "88", .max_sgprs = "80" },
+        .{ .name = "hix2_fitq2_fq5_gemv_a8_m4_cta_sk8_u4", .max_vgprs = "72", .max_sgprs = "72" },
+        .{ .name = "hix2_fitq2_fq5_gemv_a8_m8_cta_sk8_u4", .max_vgprs = "88", .max_sgprs = "80" },
+        .{ .name = "hix2_fitq2_fq5p5_gemv_a8_m4_cta_sk8_u4", .max_vgprs = "72", .max_sgprs = "72" },
+        .{ .name = "hix2_fitq2_fq5p5_gemv_a8_m8_cta_sk8_u4", .max_vgprs = "88", .max_sgprs = "80" },
+        .{ .name = "hix2_fitq2_fq6_gemv_a8_m4_cta_sk8_u4", .max_vgprs = "72", .max_sgprs = "72" },
+        .{ .name = "hix2_fitq2_fq6_gemv_a8_m8_cta_sk8_u4", .max_vgprs = "88", .max_sgprs = "80" },
+        .{ .name = "hix2_fitq2_v2_plain8_gemv_a8_r8_sk8_m4", .max_vgprs = "64", .max_sgprs = "56" },
+        .{ .name = "hix2_fitq2_v2_plain8_gemv_a8_r8_sk8_m8", .max_vgprs = "80", .max_sgprs = "56" },
+    };
+    inline for (multi_sk8_u4_specs, 0..) |ms, mi| {
+        fitq2_audit_specs[fitq2_audit_specs.len - 16 + mi] = .{
+            .name = ms.name,
+            .max_vgprs = ms.max_vgprs,
+            .max_sgprs = ms.max_sgprs,
+            .require_insns = if (is_rdna3) &.{ DOT4_I8, "global_load_.*slc" } else &.{DOT4_I8},
+            .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" },
+        };
+    }
     fitq2_audit_specs[fitq2_audit_specs.len - 4] = .{
         .name = "hix2_fitq2_v4_lo_gemm_a8_bm32_bn64",
         .max_vgprs = "64",
