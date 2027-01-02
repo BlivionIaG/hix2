@@ -3857,7 +3857,7 @@ pub const ContinuousBatchEngine = struct {
         self.total_spec_steps += 1;
         self.total_spec_proposed += k_r;
         self.total_spec_accepted += accepted;
-        self.dspark_sched.observe(@intCast(accepted), k_r);
+        self.dspark_sched.observeRenewal(@intCast(accepted), k_r);
         const k1 = self.dspark_sched.selectK(1);
         self.spec_k_r = @max(@as(u32, 1), @min(@as(u32, 6), if (k1 > 0) k1 else 1));
 
