@@ -7,8 +7,8 @@ Serves text, vision, video, audio, speech, context-pruning, and decision models 
 
 - **No ROCm runtime:** Talks directly to Linux `/dev/kfd` and ships as a `17 MB` static binary or `28.9 MB` distroless image.
 - **Fast native execution:** Ahead-of-time Wave32 `HIX2-KIR` kernels, persistent decode megakernels, zero-eager AQL graphs, P2P `TP=1, 2, 4, 8`, unified `PP=N` / `TP×PP` (`PpCoordinator`), and Metal 4 / NAX (`M4 Pro`, `M5 Ultra`).
-- **Quantization:** **`FITQ 2.0`** + **`HI2 v7`** (`HI2BLOB7`, preserving vision + MTP/speculator weights) as primary formats; `FITQ 1.x` compat folded into unified `fitq2` KIR, canonical **`HI4`**, `HI2 v4.1/v5/v6`, `TrellisMX`, `GGUF`, and `EXLR8 v5` (isolated kernels/loader/tests only).
-- **Speculation:** Unified `SpeculatorDriver` across `MTP`, `DFlash-2`, `DFly2.1`, `DSpark`, and `SoloSpec` + `LiteTree`.
+- **Quantization:** **`FITQ 2.0`** + **`HI2 v7.0`** (`HI2BLOB7`, preserving vision + MTP/speculator weights) as primary formats; `FITQ 1.x` compat folded into unified `fitq2` KIR, canonical **`HI4`**, `TrellisMX`, `GGUF`, legacy `HI2 v4.1/v5/v6` loading, and `EXLR8 v5` (isolated kernels/loader/tests only).
+- **Speculation:** Unified `SpeculatorDriver` across `MTP`, `DFlash-2`, `DFly2.1`, `DSpark`, `DSpine2`, and `SoloSpec` + `LiteTree`.
 - **Caching, steering & hardware media:** RadixTree prefix caching, rotated **`HI2-KV`** (`--kv-cache hi2-8b|hi2-6b|hi2-5b|hi2-4b|hi4-kv` across `DeepSeek-V4.1`, `Qwen4`, `Mistral-5`, `Inkling-2`, `Muse-Glimmer-1.5`, and `LFM3-Omni-2B`), clean-room `O(1)` `KirKvO1` KV-cache, NVMe/RAM MoE offload, unified `GLP v1–v5` + native Activation-Space Programming (ASP), AMD VCN 3.0/4.0, and Apple Silicon `VideoToolbox` / `ImageIO` / `IOSurface` zero-copy vision.
 - **Tokenizer, CPU SIMD & tooling:** Native `tiktoken.model` BPE discovery (fail-closed `MissingTokenizer`), `--backend cpu` (`AVX-512` / `AVX2` / `NEON`), `hix2 init-config <omp|freehand|pi|opencode>`, `hix2 tune-experts`, `hix2 quality`, opt-in `--profile` / `/debug/profile`, and zero-overhead eBPF KFD watchdog.
 - **v0.7.0 modules:** `ACE-Music-V1-Flash` runs through `hix2 music` and `/v1/audio/generations` as a CPU reference pipeline with placeholder embedding and PCM synthesis; `minimax_h3` video generation with `hw_encode` runs through `hix2 video` as a CPU reference path; `XGrammar-2` mask engine (`response_format` and constrained `tool_choice` return HTTP 501 until wired), `LeanAttention` Stream-K, `nvme_pager` direct storage, and `EXLR8 v5` remain test/library paths.
@@ -24,23 +24,32 @@ Component layout, execution flow, caches, speculators, and media pipelines are d
 
 | Model | Quant | GPU | Notes |
 |---|---|---|---|
-| **DeepSeek-V4.1** | `HI2 v6.x`, `TrellisMX`, native `MXFP4` / `MXFP8` | RDNA2/3 (`TP=1, 2, 4, 8`), Metal (`M5 Ultra`) | Text, NVMe Engrams, `DSpark`, Wave32 MLA Spotlight; CPU `pack`/tests |
+| **DeepSeek-V4.1** | `FITQ 2.0`, `HI2 v6.x`, `TrellisMX`, native `MXFP4` / `MXFP8` | RDNA2/3 (`TP=1, 2, 4, 8`), Metal (`M5 Ultra`) | Text, NVMe Engrams, `DSpine2`, `DSpark`, Wave32 MLA Spotlight; CPU `pack`/tests |
 | **Hy4.1-Flash-INT4** | `INT4` g128 + `FP8` E4M3 (`compressed-tensors`) | RDNA2 (`TP=1, 2, 4, 8`; `TP=4`/`EP=4` primary) | Text, disk-Engram (`0 GiB` VRAM), `DFly2.1` |
-| **Mistral-5-Nano** (`95B-A7B`) | `HI2 v6.2`, `FITQ 2.0`, `MXFP4` | RDNA2/3 (`TP=1, 2, 4`, `PP=N`) | Text, Image (Pixtral), `MTP`, `KirKvO1`, Spotlight |
-| **Muse-Glimmer-1.5** (`30B`) | `HI2 v7.0`, `FITQ 2.0` (`FITQ 1.x` compat) | RDNA2/3 (1 GPU, `PP=N`) | Text, `DFlash-2`, `SoloSpec`, `KirKvO1`, Spotlight |
-| **Qwen4** | `HI2 v7/v6/v5`, `FITQ 2.0` (`FITQ 1.x` compat), `GGUF IQ4` | RDNA1/2/3 (`TP=1, 2, 4`, `PP=N`), Metal (`M5 Ultra`) | Text, Image, MJPEG; `MTP` / `DFlash-2` / `SoloSpec` + `LiteTree`, Spotlight *(Metal: text only, no spec/Spotlight)* |
-| **Inkling-2-Mini** | `HI2 v4.1` | RDNA1/2/3 (`TP=1, 2, 4`, `PP=N`) | Text, Image, MJPEG, `DSpark`, Spotlight |
-| **LFM3-Omni / LFM3-2B** | `FP16`, `HI2 v7.0`, canonical `HI4` | RDNA1/2/3, Metal (1 GPU) | Text, Image, Video, Audio, Speech; `256K` SWA, `SoloSpec`, Spotlight; CPU `serve`/test |
+| **Mistral-5-Nano** (`95B-A7B`) | `FITQ 2.0`, `HI2 v6.2`, `MXFP4` | RDNA2/3 (`TP=1, 2, 4`, `PP=N`), Metal (`M5 Ultra`) | Text, Image (Pixtral), `MTP`, `KirKvO1`, Spotlight |
+| **Muse-Glimmer-1.5** (`30B`) | `HI2 v7.0`, `FITQ 2.0` (`FITQ 1.x` compat) | RDNA1/2/3 (`TP=1..N`, `PP=N`, `TP×PP`), Metal (`M5 Ultra`) | Text, `DFlash-2`, `SoloSpec`, `KirKvO1`, Spotlight |
+| **Qwen4** | `HI2 v7.0`, `FITQ 2.0` (`FITQ 1.x` compat), `GGUF IQ4` (legacy `HI2 v5/v6`) | RDNA1/2/3 (`TP=1, 2, 4`, `PP=N`, `--pd-local`), Metal (`M5 Ultra`) | Text, Image, MJPEG; `MTP` / `DFlash-2` / `SoloSpec` + `LiteTree`, Spotlight *(Metal: text + MTP + `HI2-KV`, no vision/Spotlight)* |
+| **Inkling-2-Mini** | `HI2 v7.0`, `FITQ 2.0`, legacy `HI2 v4.1` | RDNA1/2/3 (`TP=1, 2, 4`, `PP=N`), Metal (`M5 Ultra`) | Text, Image, MJPEG, `DSpark`, Spotlight |
+| **LFM3-Omni / LFM3-2B** | `FP16`, `HI2 v7.0`, `FITQ 2.0`, canonical `HI4` | RDNA1/2/3 (incl. `gfx1036` APU), Metal (1 GPU) | Text, Image, Video, Audio, Speech; `256K` SWA, `SoloSpec`, Spotlight; CPU `serve`/test |
 | **LiquidAI `d1-Omni-2B` / `d1-2B`** | `FP16` | RDNA1/2/3, Metal (1 GPU) | Text, Image, Video, Audio (`d1-Omni-2B`); `/v1/decisions`; CPU `serve`/test |
 | **`ctxprune-small`** (ModernBERT) | Unquantized | CPU SIMD (auto) | Text; `/v1/spotlight`; CPU `serve`/test |
 
-- **RDNA2 (`gfx1030`–`gfx1036`, qualified):** Radeon PRO V620 (`TP=1, 2, 4, 8`, L3 RAST, VCN 3.0).
+- **RDNA2 (`gfx1030`–`gfx1036`, qualified):** Radeon PRO V620 (`TP=1, 2, 4, 8`, L3 RAST, VCN 3.0) and unified-GTT RDNA APUs (`gfx1036`).
 - **RDNA3 (`gfx1100`–`gfx1103`, qualified):** RX 7900 XTX (WMMA prefill/ViT, L3 RAST, VCN 4.0).
-- **RDNA1 (`gfx1011`, experimental):** `4×` / `2×` V520/BC-160 — `Qwen4` (`TP=4`/`TP=2` `262K`), `Inkling-2-Mini` (`TP=4`/`TP=2` `262K`), `LFM3`, `d1`, plus `GGUF`/`FITQ` MoE offload.
-- **Apple Silicon & CPU:** Metal 4 / NAX (`M4 Pro`, `M5 Ultra`) with `VideoToolbox` / `ImageIO` / `IOSurface` vision; `--backend cpu` SIMD (`AVX-512` / `AVX2` / `NEON`) on Linux and macOS.
-- **Formats & runtime modules:** `FITQ 2.0` + `HI2 v7` are the primary quant formats (`FITQ 1.x` compat lives inside unified `hix2_kir_fitq2.h`; dead `HI2 v4` CPU helpers are removed while `HI2BLOB1` stays for `Inkling-2-Mini`). `EXLR8 v5` ships isolated HIP/Metal kernels, loader, and CPU oracle tests (`src/loader/exlr8.zig`, `kernels/{hip,metal}/quant/exlr8_*`) with no model runner wiring yet. All 6 chat families support native tool calling & reasoning round-trips with unified JSON tool-call recovery.
+- **RDNA1 (`gfx1011`, experimental):** `4×` / `2×` V520/BC-160 — `Qwen4` (`TP=4`/`TP=2`/`--pd-local` `262K`), `Inkling-2-Mini` (`TP=4`/`TP=2` `262K`), `Muse-Glimmer-1.5` (`TP=4`/`PP=N`), `LFM3`, `d1`, plus `GGUF`/`FITQ` MoE offload.
+- **Apple Silicon & CPU:** Metal 4 / NAX (`M4 Pro`, `M5 Ultra`) with `HI2-KV` parity and `VideoToolbox` / `ImageIO` / `IOSurface` vision; `--backend cpu` SIMD (`AVX-512` / `AVX2` / `NEON`) on Linux and macOS.
+- **Formats & runtime modules:** `FITQ 2.0` + `HI2 v7.0` (`HI2BLOB7`) are the primary quant formats (`FITQ 1.x` compat lives inside unified `hix2_kir_fitq2.h`; legacy `HI2 v4.1/v5/v6` checkpoints remain loadable where supported). `EXLR8 v5` ships isolated HIP/Metal kernels, loader, and CPU oracle tests (`src/loader/exlr8.zig`, `kernels/{hip,metal}/quant/exlr8_*`) with no model runner wiring yet. All 6 chat families support native tool calling & reasoning round-trips with unified JSON tool-call recovery.
 
 ## Quick Start
+
+### Homebrew (`v0.6.16`)
+
+```bash
+brew tap BlivionIaG/hix2
+brew install hix2
+```
+
+Installs prebuilt `v0.6.16` binaries for Linux `x86_64` AMD RDNA1/2/3 (zero ROCm runtime) and Apple Silicon macOS `arm64` Metal 4 (`--hsaco-dir` / `metallib` injected automatically).
 
 ### Container
 
@@ -51,7 +60,7 @@ docker run --rm -p 8000:8000 --user "$(id -u):$(id -g)" \
   --ulimit memlock=-1:-1 --security-opt seccomp=unconfined \
   -v "$HOME/.cache/huggingface:/cache/huggingface" \
   ghcr.io/blivioniag/hix2:latest \
-  serve BlivionIaG/Inkling-2-Mini-HI2-3.5bpw --prune-safetensors --gpus 0,1 --kv-cache int8
+  serve BlivionIaG/Inkling-2-Mini-HI2-v7-3.75bpw --gpus 0,1 --tp 2 --host 0.0.0.0 --port 8000
 ```
 
 `:latest` ships kernels for `gfx1011,gfx1030,gfx1100` (Linux `x86_64`, `RLIMIT_MEMLOCK=unlimited`).
@@ -67,18 +76,18 @@ zig build test-hal                               # or test-{mem,sched,spec,kir,p
 
 ### Serve & Query
 
-Auto-sizing defaults to `--gpu-memory-utilization 0.94` (override for tighter or wider VRAM budgets).
+Auto-sizing defaults to `--gpu-memory-utilization 0.94` (override for tighter or wider VRAM budgets). Lossless `--kv-cache fp16` is the default (`--kv-cache hi2-8b` / `int8` are opt-in).
 
 ```bash
-# Mistral-5-Nano (TP=4, 262K, int8 KV, vision + MTP)
-./zig-out/bin/hix2 serve BlivionIaG/Mistral-5-Nano-95B-A7B-HI2-v6.2-3.9bpw --gpus 0,1,2,3 --kv-cache int8 --max-seq-len 262144
+# Mistral-5-Nano (TP=4, 262K, lossless fp16 KV, MTP)
+./zig-out/bin/hix2 serve /path/to/Mistral-5-Nano-FITQ2-3.15bpw --gpus 0,1,2,3 --max-seq-len 262144
 
-# DeepSeek-V4.1 on Apple Silicon Metal (NVMe Engrams + DSpark MTP) or 8x V620 (body-only)
-./zig-out/bin/hix2 serve /path/to/DeepSeek-V4.1-Flash-1214-HI2-2.8-M5U-qad --max-seq-len 262144 --speculator auto
-./zig-out/bin/hix2 serve /path/to/DeepSeek-V4.1-HI2-2.8bpw --allow-no-engram --gpus 0,1,2,3,4,5,6,7 --max-seq-len 262144
+# DeepSeek-V4.1 (FITQ 2.0 TP=4 offload with near-lossless hi2-8b KV, or Apple Silicon Metal)
+./zig-out/bin/hix2 serve Morrowmake/DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw --gpus 0,1,2,3 --kv-cache hi2-8b --max-seq-len 262144
+./zig-out/bin/hix2 serve BlivionIaG/DeepSeek-V4.1-Flash-1214-HI2-2.8bpw --max-seq-len 262144 --speculator auto
 
-# Qwen4 (also accepts .gguf and .fitq files directly)
-./zig-out/bin/hix2 serve /path/to/Qwen4-35B-A3B-hi2-v6-4bpw --gpus 0 --kv-cache int8
+# Qwen4 (HI2 v7.0, FITQ 2.0, or .gguf directly)
+./zig-out/bin/hix2 serve BlivionIaG/Qwen4-35B-A3B-HI2-v7-3.75bpw --gpus 0 --max-seq-len 262144
 
 # Spotlight (/v1/spotlight, auto CPU SIMD) and Decision (/v1/decisions)
 ./zig-out/bin/hix2 serve darioooooo0o/ctxprune-small --cpu-threads 8 --port 8000
@@ -88,32 +97,33 @@ Auto-sizing defaults to `--gpu-memory-utilization 0.94` (override for tighter or
 ```bash
 # Match "model" to the active id returned by GET /v1/models
 curl -s http://localhost:8000/v1/chat/completions -H "Content-Type: application/json" \
-  -d '{"model":"Qwen4-35B-A3B-hi2-v6-4bpw","max_tokens":64,"messages":[{"role":"user","content":"Hello hix2"}]}'
+  -d '{"model":"Qwen4-35B-A3B-HI2-v7-3.75bpw","max_tokens":64,"messages":[{"role":"user","content":"Hello hix2"}]}'
 ```
 
 Subcommands: `serve`, `router` (see `hix2 router --help` for `--worker` flags), `pack`, `test`, `bench`, `quality`, `tune-experts`, `init-config`. See [docs/MANUAL.md](docs/MANUAL.md) and [docs/HARNESSES.md](docs/HARNESSES.md) for all flags, harness setup, and endpoints.
 
 ## Headline Performance
 
-AMD runs are verified with `0B` register scratch, `0 ms` KFD evictions, and no ROCm libraries loaded.
+All AMD runs below are verified with `0B` register scratch, `0 ms` KFD evictions (`kfd_evicted_ms_delta=0`), needle verification passing through the highest tested context tier, and zero ROCm libraries loaded. Radeon PRO V620 (`gfx1030`) runs are measured within a fixed `175 W` power cap.
 
-| Model | Hardware | Decode | Cold Prefill |
+| Model & Quant | Hardware | Decode (`c=1` `math / code`, `c=4`) | Cold Prefill (`64K–262K`) |
 |---|---|---:|---:|
-| **DeepSeek-V4.1** (`2.8bpw`, `262K`) | M5 Ultra (Metal, DSpark) | `42.9 / 36.9 tok/s` | `1,504 / 1,361 / 1,225 / 1,144 tok/s` (`64K–256K`) |
-| **DeepSeek-V4.1** (`HI2 2.8bpw`, `262K` ctx, `#315`, partial, `max_seqs=1`) | `8×` V620 (`TP=8`, NVMe Engrams, DSpark) | `81.2 / 69.1 tok/s` | `2,163 / 2,124 / 2,109 / 2,095 tok/s` (`64K–238K`) |
-| **DeepSeek-V4.1** (`TrellisMX 2.35bpw`, `262K` ctx, `#316`, partial) | `8×` V620 (`TP=8`, NVMe Engrams, DSpark) | `46.6 / 46.5 tok/s` | `1,060 / 1,048 / 1,047 / 1,047 tok/s` (`64K–238K`) |
-| **Mistral-5-Nano** (`3.9bpw`, `262K` ctx, `#300`, partial) | `4×` V620 (`TP=4`, MTP) | `109.1 / 92.7 tok/s` | `5,072 / 3,484 tok/s` (`64K / 256K`) |
-| **Mistral-5-Nano** (`3.9bpw`, `131K` ctx, `#300`, partial) | `2×` V620 (`TP=2`, `int8` KV, MTP) | `55.5 / 48.1 tok/s` | `1,115 tok/s` (`64K`) |
-| **Qwen3.8-Flash-Next** (`3.9bpw`) | `4×` V620 (`TP=4`, MTP) | `186.4 / 128.7 tok/s` | `4,992 / 4,870 / 4,696 tok/s` (`16K–128K`) |
-| **Qwen4-35B-A3B** (`HI2 v6`, `4bpw`) | `1×` V620 (MTP / no-spec) | `107.8 / 84.8 tok/s` (`65.5` off) | `3,344 / 3,258 / 3,167 tok/s` (`16K–128K`) |
-| **Qwen4-35B-A3B** (`HI2 v5`, `262K`) | `4×` V520 (`gfx1011`, `TP=4`, no-vision) | `112.6 / 92.6 tok/s` | `3,371 / 3,139 / 2,926 / 2,818 tok/s` (`64K–256K`) |
-| **Qwen4-35B-A3B** (`HI2 v5`, `262K`) | `2×` V520 (`gfx1011`, offload, no-vision) | `72.3 / 55.0 tok/s` | `792 / 779 / 762 / 757 tok/s` (`64K–256K`) |
-| **Qwen4-35B-A3B** (`GGUF IQ4_NL`) | `1×` V620 (MTP) | `115.7 / 78.3 tok/s` | `1,711 / 1,687 / 1,669 tok/s` (`16K–128K`) |
-| **Muse-Glimmer-1.5** (`30B`, `262K`) | RX 7900 XTX (`gfx1100`) | `60.8 tok/s` (`c=4` agg) | `636 tok/s` (`256K`) |
-| **Inkling-2-Mini** (`3.5bpw`, `262K`) | RX 7900 XTX (`gfx1100`) | `99.8 / 99.0 tok/s` | `1,362 tok/s` (`256K`) |
-| **Inkling-2-Mini** (`3.5bpw`, `262K`) | `4×` V520 (`gfx1011`, `TP=4`) | `64.8 / 65.0 tok/s` | `1,393 / 1,223 / 1,056 / 961 tok/s` (`64K–256K`) |
+| **Mistral-5-Nano** (`FITQ 2.0` `3.15bpw`, `fp16` KV, `262K`) | `4×` V620 (`gfx1030`, `175 W`, `TP=4`, MTP `k=3`) | `112.3 / 115.3 tok/s` (`82.6 / 84.0` off; `c=4` `181.9` agg; `99.5` @ `64K`) | `5,063 / 4,568 / 4,000 / 3,718 tok/s` (`64K–256K`) |
+| **DeepSeek-V4.1** (`FITQ 2.0`, `hi2-8b` `lb12` KV, `262K`) | `4×` V620 (`gfx1030`, `175 W`, `TP=4` offload, `DSpine2`) | `33.2 / 32.3 tok/s` (`28.6` @ `64K`, `24.3` @ `252K`) | `1,537 / 1,490 / 1,458 / 1,480 tok/s` (`64K–252K`; `fp16` `1,505 / 1,457` @ `64K / 200K`) |
+| **DeepSeek-V4.1** (`HI2 v6.2` `2.8bpw`, `fp16` KV, `262K`) | Apple M5 Ultra (Metal 4, NVMe Engrams, `DSpark`) | `42.9 / 36.9 tok/s` (`37.0 / 37.0` off) | `1,504 / 1,361 / 1,225 / 1,144 tok/s` (`64K–256K`) |
+| **Inkling-2-Mini** (`HI2 v7.0` `3.75bpw`, `fp16` KV, `180K`) | `4×` V520 (`gfx1011`, `TP=4`, `DSpark`) | `76.3 / 89.7 tok/s` (`74.0` @ `67K`, `49.4` @ `129K`) | `1,645 / 1,396 / 1,273 tok/s` (`67K / 129K / 169K`) |
+| **Inkling-2-Mini** (`HI2 v7.0` `3.75bpw`, `int8` KV, `262K`) | `4×` V520 (`gfx1011`, `TP=4`, `DSpark`) | `78.0 / 88.4 tok/s` (`c=4` `100.6` agg; `73.3` @ `67K`) | `1,705 / 1,481 / 1,291 / 1,211 tok/s` (`67K–246K`) |
+| **Inkling-2-Mini** (`HI2 v7.0` `3.75bpw`, `int8` KV, `262K`) | `2×` V620 (`gfx1030`, `175 W`, `TP=2`, `DSpark` / off) | `38.1 / 33.1 tok/s` (`32.0 / 32.2` off; `c=2` `59.6` off) | `2,561 / 2,172 / 1,852 / 1,669 tok/s` (`64K–252K`) |
+| **Qwen4-35B-A3B** (`FITQ 2.0` `3.75bpw`, `fp16` KV, `262K`) | Apple M5 Ultra (Metal 4 / NAX, MTP / off) | `267.7 / 233.7 tok/s` (`c=4` `386.6` agg; `138.9` @ `64K` off) | `8,000 / 7,824 / 7,545 / 7,342 tok/s` (`64K–262K`; `8,433 / 7,668` off) |
+| **Qwen4-35B-A3B** (`HI2 v7.0` `3.75bpw`, `fp16` KV, `262K`) | `4×` V620 (`gfx1030`, `175 W`, `TP=4`, no-spec) | `74.4 / 75.9 tok/s` (`c=4` `138.5` agg; `52.9` @ `64K`) | `6,686 / 6,369 / 6,096 / 5,920 tok/s` (`64K–262K`) |
+| **Qwen4-35B-A3B** (`HI2 v7.0` `3.75bpw`, `262K`) | RX 7900 XTX (`gfx1100`, MTP) | `263.6 / 162.3 tok/s` (`c=4` `96.9` agg; `214.0` @ `64K`, `208.0` @ `256K`) | `4,722 / 4,635 / 4,554 / 4,497 tok/s` (`64K–256K`; `chunk=1536` up to `5,452 / 5,157`) |
+| **Qwen4-35B-A3B** (`HI2 v7.0` `3.75bpw`, `262K`) | `4×` V520 (`gfx1011`, `TP=4`, MTP) | `185.1 / 137.6 tok/s` (`148.9` @ `64K`, `152.5` @ `256K`) | `2,793 / 2,648 / 2,491 / 2,404 tok/s` (`64K–256K`; `int8` `3,745 / 3,195` @ `85K / 259K`) |
+| **Muse-Glimmer-1.5** (`HI2 v7.0` `3.07bpw`, `int8` KV, `200K`) | `4×` V520 (`gfx1011`, `TP=4`, no-spec) | `63.9 tok/s` (`c=4` `82.6` agg; `54.2` @ `64K`, `44.2` @ `200K`) | `706 / 545 tok/s` (`64K / 200K`) |
+| **Muse-Glimmer-1.5** (`HI2 v7.0`, `fp16` KV, `262K`) | Apple M5 Ultra (Metal 4 / NAX, no-spec) | `40.0 tok/s` (`35.7` @ `66K`, `32.4` @ `141K`) | `884 / 715 tok/s` (`66K / 141K`) |
+| **LFM3-1.7B** (`HI2-KV` `hi2-8b`, `69K`) | Apple M5 Ultra (Metal 4 / NAX, no-spec) | `72.7 tok/s` (`69K`) | `7,502 tok/s` (`69K`) |
+| **LFM3-Omni-2B** (`FP16`, `128K`) | RX 7900 XTX (`gfx1100`, no-spec) | `238.9 / 238.9 tok/s` | `7,543 tok/s` (`64K`) |
 
-Decode pairs report `c=1` `math512 / code512` where measured (`#315`/`#316`/`#300` partial: `#315` `max_seqs=1` queued `C4_4K`/`MIXED`, all three omit sustained `16K`/`64K` `c=1` decode, and `#315`/`#316` top cold prompt is `~238K` tokens under `--max-seq-len 262144`; `#315`/`#316`/`#300` `8× V620` host runs left caps untouched: `GPU[1..7]=175 W`, pre-existing `GPU[0]=250 W` default, observed draw `93–121 W/GPU` on `#315`/`#316`; `#315`/`#316` with `--speculator auto`, `#300` with MTP active). Full receipts, `LFM3-Omni` / speech RT results, concurrency tables, needle checks, and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [BENCHMARKING.md](BENCHMARKING.md).
+Decode pairs report sustained `c=1` `math512 / code512` (`math700 / code512` on `DeepSeek-V4.1` `TP=4`); `off` denotes `--speculator none`. On `Mistral-5-Nano` `TP=4`, decode numbers come from `#953` and prefill tiers from `#949`/`#951` (`v0.6.16`), with `#954` cutting `dsa_mqa_prefill_f16` an additional `1.51×` (`-505 ms` at `64K`). On `Qwen4-35B-A3B` (`RX 7900 XTX`, `chunk=1536`), `FITQ 2.0` (`#518`) measures `5,432 / 5,311 / 5,216 / 5,142 tok/s` (`64K–256K`) and `151.4 / 127.7 tok/s` decode; on `M5 Ultra` (`#829`), `hi2-8b` KV reaches `8,166 / 7,489 tok/s` (`64K / 262K`). Full receipts, speech/vision/APU (`gfx1036`) results, concurrency tables, needle checks, and methodology: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [BENCHMARKING.md](BENCHMARKING.md).
 
 ## Docs
 
