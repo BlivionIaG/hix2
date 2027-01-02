@@ -503,44 +503,326 @@ static inline Hix2PrefillAttnSplitArgs ink2_wrap_single(Hix2PrefillAttnArgs a) {
     return sa;
 }
 
+#if HIX2_METAL_HAS_NAX
+// Metal 4 NAX 32x32x128 FlashAttention for Inkling-2 FP16/INT8 prefill (SG=4, 128t).
+// Splits BR=16 (48 rows) into at most 2 sub-tiles of <= 10 tokens (<= 30 rows <= 32)
+// reusing hix2_metal::nax_fa_32x32_d128_loop + Ink2RelBiasFn + Ink2NaxFaSmem (23.9 KiB).
+template <bool IsFp16, bool IsSplit>
+static inline void ink2_prefill_attn_nax_impl(
+    Hix2PrefillAttnSplitArgs args,
+    uint3 tg_id,
+    uint tid,
+    threadgroup Ink2NaxFaSmem& smem) {
+    constexpr uint32_t G = 3u;
+    const uint32_t t_tile = tg_id.x;
+    const uint32_t kvh = tg_id.y;
+    const uint32_t split = IsSplit ? tg_id.z : 0u;
+    const uint32_t i0 = t_tile * kInk2TileBR;
+    if (kvh >= args.num_kv_heads || i0 >= args.m_tokens) return;
+
+    const uint32_t ntok = min(kInk2TileBR, args.m_tokens - i0);
+    const uint32_t nh = args.num_heads;
+    const uint32_t nkv = args.num_kv_heads;
+    const uint32_t win = args.window;
+    const uint32_t p_first = args.seq_pos_start + i0;
+    const uint32_t p_last = p_first + ntok - 1u;
+    const uint32_t lo_all = (win > 0u && p_first >= win) ? (p_first - win + 1u) : 0u;
+    const uint32_t hi_all = p_last + 1u;
+    const uint32_t t0 = lo_all / kInk2TileBC;
+    const uint32_t t1 = (hi_all + kInk2TileBC - 1u) / kInk2TileBC;
+    const uint32_t t_lo = IsSplit ? (t0 + split * args.tiles_per_split) : t0;
+    const uint32_t t_hi = IsSplit ? min(t1, t_lo + args.tiles_per_split) : t1;
+    if (IsSplit && t_lo >= t_hi) {
+        const uint32_t active_rows = ntok * G;
+        if (tid < active_rows) {
+            const uint32_t tq = tid / G;
+            const uint32_t g = tid - tq * G;
+            const uint64_t ml_idx = (uint64_t(split) * args.m_tokens + (i0 + tq)) * nh + (kvh * G + g);
+            reinterpret_cast<device float*>(args.split_m_va)[ml_idx] = kInk2NegInf;
+            reinterpret_cast<device float*>(args.split_l_va)[ml_idx] = 0.0f;
+        }
+        return;
+    }
+
+    const uint32_t k_start = t_lo * kInk2TileBC;
+    const uint32_t k_end = min(hi_all, t_hi * kInk2TileBC);
+    const uint32_t win_mask = (win > 0u) ? (win - 1u) : 0xFFFFFFFFu;
+    const uint32_t bs_mask = args.block_size - 1u;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    device const uint16_t* q_base = reinterpret_cast<device const uint16_t*>(args.q_raw_va);
+    device const float* qs_base = reinterpret_cast<device const float*>(args.q_scale_va);
+    device const uint16_t* r_base = reinterpret_cast<device const uint16_t*>(args.rel_raw_va);
+    device const float* rs_base = reinterpret_cast<device const float*>(args.rel_scale_va);
+    device const uint16_t* rel_proj = reinterpret_cast<device const uint16_t*>(args.rel_proj_t_va);
+    device const uint32_t* blk_tbl = reinterpret_cast<device const uint32_t*>(args.block_table_va);
+    device const uint8_t* kv_pool = reinterpret_cast<device const uint8_t*>(args.kv_pool_va);
+
+    struct Ink2KvLoader {
+        device const uint8_t* kv_pool;
+        device const uint32_t* blk_tbl;
+        uint32_t kvh, nkv, block_size, bs_mask, win, win_mask, c1_lim;
+        uint64_t k_slot;
+        bool ok_ld;
+        uint4 vreg_f16[4];
+        half vreg_i8[32];
+
+        inline void resolve_meta(uint32_t, uint32_t, uint32_t) {}
+
+        inline void load_k(uint32_t k0, uint32_t tile_len, uint32_t t, threadgroup half* dst) {
+            const uint32_t key_ld = t >> 2;
+            const uint32_t grp_ld = t & 3u;
+            ok_ld = (key_ld < tile_len) && ((k0 + key_ld) < c1_lim);
+            threadgroup half* kd = dst + key_ld * 128u + grp_ld * 32u;
+            if (ok_ld) {
+                const uint32_t kp = k0 + key_ld;
+                const uint32_t eff = (win > 0u) ? (kp & win_mask) : kp;
+                const uint32_t blk = blk_tbl[eff / block_size];
+                const uint32_t sl = eff & bs_mask;
+                k_slot = ((uint64_t(blk) * block_size + sl) * nkv + kvh) * 2u;
+                if (IsFp16) {
+                    device const uint4* src = reinterpret_cast<device const uint4*>(kv_pool + k_slot * 256u + grp_ld * 64u);
+                    threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(kd);
+                    #pragma unroll
+                    for (uint32_t u = 0u; u < 4u; ++u) d4[u] = src[u];
+                } else {
+                    device const uint8_t* rec = kv_pool + k_slot * HIX2_KV_INT8_HEAD_BYTES;
+                    #pragma unroll
+                    for (uint32_t o = 0u; o < 4u; ++o) {
+                        float vf[8];
+                        ink2_unpack_kv_i8_u8(rec, grp_ld, o, vf);
+                        #pragma unroll
+                        for (uint32_t i = 0u; i < 8u; ++i) kd[o * 8u + i] = half(vf[i]);
+                    }
+                }
+            } else {
+                threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(kd);
+                #pragma unroll
+                for (uint32_t u = 0u; u < 4u; ++u) d4[u] = uint4(0u);
+            }
+        }
+
+        inline void prefetch_v(uint32_t t) {
+            const uint32_t grp_ld = t & 3u;
+            if (ok_ld) {
+                const uint64_t v_slot = k_slot + 1u;
+                if (IsFp16) {
+                    device const uint4* src = reinterpret_cast<device const uint4*>(kv_pool + v_slot * 256u + grp_ld * 64u);
+                    #pragma unroll
+                    for (uint32_t u = 0u; u < 4u; ++u) vreg_f16[u] = src[u];
+                } else {
+                    device const uint8_t* rec = kv_pool + v_slot * HIX2_KV_INT8_HEAD_BYTES;
+                    #pragma unroll
+                    for (uint32_t o = 0u; o < 4u; ++o) {
+                        float vf[8];
+                        ink2_unpack_kv_i8_u8(rec, grp_ld, o, vf);
+                        #pragma unroll
+                        for (uint32_t i = 0u; i < 8u; ++i) vreg_i8[o * 8u + i] = half(vf[i]);
+                    }
+                }
+            } else {
+                if (IsFp16) {
+                    #pragma unroll
+                    for (uint32_t u = 0u; u < 4u; ++u) vreg_f16[u] = uint4(0u);
+                } else {
+                    #pragma unroll
+                    for (uint32_t i = 0u; i < 32u; ++i) vreg_i8[i] = half(0.0f);
+                }
+            }
+        }
+
+        inline void store_v(uint32_t t, threadgroup half* dst) {
+            const uint32_t key_ld = t >> 2;
+            const uint32_t grp_ld = t & 3u;
+            threadgroup half* vd = dst + key_ld * 128u + grp_ld * 32u;
+            if (IsFp16) {
+                threadgroup uint4* d4 = reinterpret_cast<threadgroup uint4*>(vd);
+                #pragma unroll
+                for (uint32_t u = 0u; u < 4u; ++u) d4[u] = vreg_f16[u];
+            } else {
+                #pragma unroll
+                for (uint32_t i = 0u; i < 32u; ++i) vd[i] = vreg_i8[i];
+            }
+        }
+    };
+
+    constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(
+        32, 128, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroups<4>> pv_op;
+    using TgMat = metal::tensor<threadgroup half, metal::dextents<int32_t, 2>, metal::tensor_inline>;
+    auto pv_cT = pv_op.template get_destination_cooperative_tensor<TgMat, TgMat, float>();
+    constexpr uint16_t PV_CAP = 32u;
+    uint8_t pv_lm[PV_CAP];
+    #pragma unroll
+    for (uint16_t i = 0u; i < PV_CAP; ++i) {
+        if (pv_cT.is_valid_element(i)) pv_lm[i] = uint8_t(pv_cT.get_multidimensional_index(i)[1]);
+        else pv_lm[i] = 0u;
+    }
+
+    const uint32_t n_sub = (ntok > 10u) ? 2u : 1u;
+    for (uint32_t si = 0u; si < n_sub; ++si) {
+        const uint32_t sub_t0 = i0 + si * 10u;
+        const uint32_t sub_ntok = min(10u, ntok - si * 10u);
+        const uint32_t active_rows = sub_ntok * G;
+
+        // 1. Load, scale, L2-clip, and log-scale Q[active_rows, 128] into tg_q (zero unused rows).
+        for (uint32_t row = wave; row < 32u; row += 4u) {
+            threadgroup half* qd = smem.fa.tg_q + row * 128u + lane * 4u;
+            if (row < active_rows) {
+                const uint32_t tq = row / G;
+                const uint32_t g = row - tq * G;
+                const uint32_t tg = sub_t0 + tq;
+                const uint32_t pg = args.seq_pos_start + tg;
+                const uint32_t hq = kvh * G + g;
+                float x[4], ss = 0.0f;
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint32_t d = lane * 4u + k;
+                    x[k] = hix2_h_bits2f(q_base[(uint64_t(tg) * nh + hq) * kInk2HeadDim + d]) * qs_base[hq * kInk2HeadDim + d];
+                    ss += x[k] * x[k];
+                }
+                const float f = fmin(1.0f, args.qk_clip / (sqrt(simd_sum(ss)) + 1.0e-6f));
+                const float tau = (win == 0u) ? (1.0f + args.log_alpha * log(fmax(float(pg + 1u) / args.log_n_floor, 1.0f))) : 1.0f;
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    float y = hix2_round_f16_f(x[k] * f);
+                    if (win == 0u) y = hix2_round_f16_f(y * tau);
+                    qd[k] = half(y);
+                }
+            } else {
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) qd[k] = half(0.0f);
+            }
+        }
+        // 2. Load, scale, L2-clip, and log-scale Rel[active_rows, 16] into tg_rel.
+        for (uint32_t row = wave; row < active_rows; row += 4u) {
+            const uint32_t tq = row / G;
+            const uint32_t g = row - tq * G;
+            const uint32_t tg = sub_t0 + tq;
+            const uint32_t pg = args.seq_pos_start + tg;
+            const uint32_t hq = kvh * G + g;
+            const float v = (lane < kInk2DRel)
+                ? (hix2_h_bits2f(r_base[(uint64_t(tg) * nh + hq) * kInk2DRel + lane]) * rs_base[hq * kInk2DRel + lane])
+                : 0.0f;
+            const float f = fmin(1.0f, args.rel_clip / (sqrt(simd_sum(v * v)) + 1.0e-6f));
+            const float tau = (win == 0u) ? (1.0f + args.log_alpha * log(fmax(float(pg + 1u) / args.log_n_floor, 1.0f))) : 1.0f;
+            if (lane < kInk2DRel) {
+                float y = hix2_round_f16_f(v * f);
+                if (win == 0u) y = hix2_round_f16_f(y * tau);
+                smem.tg_rel[row * kInk2DRel + lane] = half(y);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint16_t i = 0u; i < PV_CAP; ++i) {
+            if (pv_cT.is_valid_element(i)) pv_cT[i] = 0.0f;
+        }
+
+        const uint32_t sub_c1 = min(k_end, args.seq_pos_start + sub_t0 + sub_ntok);
+        Ink2KvLoader loader{kv_pool, blk_tbl, kvh, nkv, args.block_size, bs_mask, win, win_mask, sub_c1, 0ull, false, {}, {}};
+        Ink2RelBiasFn bias_fn{smem.tg_rel, rel_proj, sub_t0, args.seq_pos_start, args.rel_extent, kInk2Log2e};
+        float m_cur[8], l_cur[8];
+        hix2_metal::nax_fa_32x32_d128_loop<4u>(
+            k_start, sub_c1, sub_t0, args.m_tokens, args.seq_pos_start, win, G, active_rows,
+            kInk2AttnScale128 * kInk2Log2e, tid,
+            smem.fa.tg_q, smem.fa.tg_kv, smem.fa.tg_s, smem.fa.tg_p, smem.fa.tg_alpha,
+            loader, m_cur, l_cur, pv_cT, pv_lm, bias_fn);
+
+        // Stage FP32 O into contiguous tg_q+tg_kv (16,384 B exact) before epilogue.
+        threadgroup float* ofp = reinterpret_cast<threadgroup float*>(smem.fa.tg_q);
+        #pragma unroll
+        for (uint16_t i = 0u; i < PV_CAP; ++i) {
+            if (pv_cT.is_valid_element(i)) {
+                auto cd = pv_cT.get_multidimensional_index(i);
+                ofp[uint32_t(cd[1]) * 128u + uint32_t(cd[0])] = pv_cT[i];
+            }
+        }
+        #pragma unroll
+        for (uint32_t g = 0u; g < 8u; ++g) {
+            if (lane == 0u) {
+                const uint32_t r = wave * 8u + g;
+                smem.fa.tg_m[r] = m_cur[g];
+                smem.fa.tg_l[r] = l_cur[g];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint32_t row = wave; row < active_rows; row += 4u) {
+            threadgroup const float* op = ofp + row * 128u + lane * 4u;
+            const float o4[4] = { op[0], op[1], op[2], op[3] };
+            const uint32_t tq = row / G;
+            const uint32_t hq = kvh * G + (row - tq * G);
+            ink2_prefill_store_row_out(
+                IsSplit, split, args.m_tokens, sub_t0 + tq, nh, hq, lane,
+                smem.fa.tg_m[row], smem.fa.tg_l[row], o4,
+                args.split_m_va, args.split_l_va, args.split_o_va,
+                args.sinks_va, args.gate_raw_va, args.out_va, args.out_stride);
+        }
+        if (si + 1u < n_sub) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+#endif
+
 kernel void hix2_prefill_attn_tiled_fp16(
     constant Hix2PrefillAttnArgs& args [[buffer(0)]],
     uint3 tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
+#if HIX2_METAL_HAS_NAX
+    threadgroup Ink2NaxFaSmem smem;
+    ink2_prefill_attn_nax_impl<true, false>(ink2_wrap_single(args), tg_id, tid, smem);
+#else
     threadgroup half sQ[48u * kInk2HeadDim];
     threadgroup half sRel[48u * kInk2DRel];
     threadgroup half sKV[32u * kInk2HeadDim];
     ink2_prefill_attn_impl<true, false>(ink2_wrap_single(args), tg_id, tid, sQ, sRel, sKV);
+#endif
 }
 
 kernel void hix2_prefill_attn_tiled_i8(
     constant Hix2PrefillAttnArgs& args [[buffer(0)]],
     uint3 tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
+#if HIX2_METAL_HAS_NAX
+    threadgroup Ink2NaxFaSmem smem;
+    ink2_prefill_attn_nax_impl<false, false>(ink2_wrap_single(args), tg_id, tid, smem);
+#else
     threadgroup half sQ[48u * kInk2HeadDim];
     threadgroup half sRel[48u * kInk2DRel];
     threadgroup half sKV[32u * kInk2HeadDim];
     ink2_prefill_attn_impl<false, false>(ink2_wrap_single(args), tg_id, tid, sQ, sRel, sKV);
+#endif
 }
 
 kernel void hix2_prefill_attn_l3_split_fp16(
     constant Hix2PrefillAttnSplitArgs& args [[buffer(0)]],
     uint3 tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
+#if HIX2_METAL_HAS_NAX
+    threadgroup Ink2NaxFaSmem smem;
+    ink2_prefill_attn_nax_impl<true, true>(args, tg_id, tid, smem);
+#else
     threadgroup half sQ[48u * kInk2HeadDim];
     threadgroup half sRel[48u * kInk2DRel];
     threadgroup half sKV[32u * kInk2HeadDim];
     ink2_prefill_attn_impl<true, true>(args, tg_id, tid, sQ, sRel, sKV);
+#endif
 }
 
 kernel void hix2_prefill_attn_l3_split_i8(
     constant Hix2PrefillAttnSplitArgs& args [[buffer(0)]],
     uint3 tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
+#if HIX2_METAL_HAS_NAX
+    threadgroup Ink2NaxFaSmem smem;
+    ink2_prefill_attn_nax_impl<false, true>(args, tg_id, tid, smem);
+#else
     threadgroup half sQ[48u * kInk2HeadDim];
     threadgroup half sRel[48u * kInk2DRel];
     threadgroup half sKV[32u * kInk2HeadDim];
     ink2_prefill_attn_impl<false, true>(args, tg_id, tid, sQ, sRel, sKV);
+#endif
 }
 
 // 4. 1-Wave L3 Split-KV Combine: grid=(m_tokens, num_heads), block=(32)
