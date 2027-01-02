@@ -306,6 +306,7 @@ pub const RankState = struct {
     dev_idx: u32,
     q: hal.QueueHandle,
     q_copy: ?hal.QueueHandle = null,
+    q_ar: ?hal.QueueHandle = null,
     k: types.Kernels,
     w: types.Weights,
     arena_weights: Arena,
@@ -765,8 +766,15 @@ pub const Runner = struct {
     pp_out: [abi.HIX2_TP_MAX_WORLD]?*p2p_pp.StageChannel = @splat(null),
     pp_seq: u32 = 1,
     tp_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
+    ar_queues: [abi.HIX2_TP_MAX_WORLD]hal.QueueHandle = undefined,
     sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined,
     router_sigs: [abi.HIX2_TP_MAX_WORLD]hal.Signal = undefined,
+    ar_ready_sigs: []hal.Signal = &.{},
+    ar_done_sigs: []hal.Signal = &.{},
+    ar_sig_stride: usize = 0,
+    ar_last_layer: usize = 0,
+    ar_sh_in_flight: bool = false,
+    ar_sh_done_mask: u8 = 0,
     router_sig_armed: bool = false,
     max_m: u32,
     max_seq_len: u32,
@@ -980,6 +988,17 @@ pub const Runner = struct {
         var init_cnt: usize = 0;
         var sig_cnt: usize = 0;
         var router_sig_cnt: usize = 0;
+        var ar_ready_list: []hal.Signal = if (tp_world > 1)
+            try allocator.alloc(hal.Signal, mc.num_hidden_layers * tp_world)
+        else
+            &.{};
+        errdefer if (ar_ready_list.len > 0) allocator.free(ar_ready_list);
+        var ar_done_list: []hal.Signal = if (tp_world > 1)
+            try allocator.alloc(hal.Signal, mc.num_hidden_layers * tp_world)
+        else
+            &.{};
+        errdefer if (ar_done_list.len > 0) allocator.free(ar_done_list);
+        var ar_sig_cnt: usize = 0;
         var res = Runner{
             .allocator = allocator,
             .device = device,
@@ -1013,6 +1032,13 @@ pub const Runner = struct {
             ),
         };
         errdefer {
+            for (0..ar_sig_cnt) |si| {
+                const ri = si % tp_world;
+                device.freeSignal(@intCast(ri), res.ar_done_sigs[si]);
+                device.freeSignal(@intCast(ri), res.ar_ready_sigs[si]);
+            }
+            if (res.ar_done_sigs.len > 0) allocator.free(res.ar_done_sigs);
+            if (res.ar_ready_sigs.len > 0) allocator.free(res.ar_ready_sigs);
             for (0..router_sig_cnt) |ri| {
                 device.freeSignal(@intCast(ri), res.router_sigs[ri]);
             }
@@ -1025,6 +1051,7 @@ pub const Runner = struct {
                 allocator.free(ranks[ri].kv_pool_v);
                 allocator.free(ranks[ri].kv_pool_idx_k);
                 ranks[ri].w.deinit(allocator);
+                if (ranks[ri].q_ar) |qa| device.destroyQueue(qa);
                 if (ranks[ri].q_copy) |qc| device.destroyQueue(qc);
                 ranks[ri].arena_kv.deinit(device);
                 ranks[ri].arena_scratch.deinit(device);
@@ -1045,6 +1072,8 @@ pub const Runner = struct {
             errdefer device.destroyQueue(q);
             const qc_opt: ?hal.QueueHandle = if (need_pager) try device.createQueue(dev_i, .normal) else null;
             errdefer if (qc_opt) |qc| device.destroyQueue(qc);
+            const qa_opt: ?hal.QueueHandle = if (tp_world > 1) try device.createQueue(dev_i, .normal) else null;
+            errdefer if (qa_opt) |qa| device.destroyQueue(qa);
             var aw = try Arena.init(device, dev_i, weights_vram_budget, mem_kind);
             errdefer aw.deinit(device);
             var as = try Arena.init(device, dev_i, scratch_vram_budget, mem_kind);
@@ -1129,6 +1158,7 @@ pub const Runner = struct {
                 .dev_idx = dev_i,
                 .q = q,
                 .q_copy = qc_opt,
+                .q_ar = qa_opt,
                 .k = k,
                 .w = w,
                 .arena_weights = aw,
@@ -1147,10 +1177,30 @@ pub const Runner = struct {
             };
             init_cnt += 1;
             res.tp_queues[ri] = q;
+            if (qa_opt) |qa| res.ar_queues[ri] = qa;
             res.sigs[ri] = try device.allocSignal(dev_i);
             sig_cnt += 1;
             res.router_sigs[ri] = try device.allocSignal(dev_i);
             router_sig_cnt += 1;
+        }
+        if (tp_world > 1) {
+            // Allocate per-layer ready/done signals so layer L+1 never resets layer L's
+            // ar_done_sigs on CPU before rk.q consumes layer L's wait(ar_done_sigs).
+            res.ar_ready_sigs = ar_ready_list;
+            res.ar_done_sigs = ar_done_list;
+            res.ar_sig_stride = tp_world;
+            ar_ready_list = &.{};
+            ar_done_list = &.{};
+            for (0..mc.num_hidden_layers) |li| {
+                for (0..tp_world) |ri| {
+                    const idx = li * tp_world + ri;
+                    const dev_i: u32 = @intCast(ri);
+                    res.ar_ready_sigs[idx] = try device.allocSignal(dev_i);
+                    errdefer device.freeSignal(dev_i, res.ar_ready_sigs[idx]);
+                    res.ar_done_sigs[idx] = try device.allocSignal(dev_i);
+                    ar_sig_cnt += 1;
+                }
+            }
         }
 
         if (tp_world > 1) {
@@ -1301,7 +1351,34 @@ pub const Runner = struct {
         }
         self.free_blocks.deinit(self.allocator);
         self.allocator.free(self.ref_counts);
+        if (self.ar_sh_done_mask != 0 and self.ar_sig_stride > 0) {
+            const base = self.ar_last_layer * self.ar_sig_stride;
+            for (self.ranks, 0..) |*rk, ri| {
+                if ((self.ar_sh_done_mask & (@as(u8, 1) << @intCast(ri))) != 0) {
+                    if (rk.q_ar) |qa| {
+                        self.device.waitSignal(qa, &self.ar_done_sigs[base + ri], 65_000_000_000) catch {};
+                    }
+                }
+            }
+            self.ar_sh_done_mask = 0;
+            self.ar_sh_in_flight = false;
+        }
         if (self.tp_group) |*tp| tp.deinit();
+        if (self.ar_sig_stride > 0) {
+            const n_layers_sig = self.ar_ready_sigs.len / self.ar_sig_stride;
+            for (0..n_layers_sig) |li| {
+                for (self.ranks, 0..) |*rk, ri| {
+                    const idx = li * self.ar_sig_stride + ri;
+                    self.device.freeSignal(rk.dev_idx, self.ar_done_sigs[idx]);
+                    self.device.freeSignal(rk.dev_idx, self.ar_ready_sigs[idx]);
+                }
+            }
+            self.allocator.free(self.ar_done_sigs);
+            self.allocator.free(self.ar_ready_sigs);
+            self.ar_done_sigs = &.{};
+            self.ar_ready_sigs = &.{};
+            self.ar_sig_stride = 0;
+        }
         for (self.ranks, 0..) |*rk, ri| {
             self.device.freeSignal(rk.dev_idx, self.router_sigs[ri]);
             self.device.freeSignal(rk.dev_idx, self.sigs[ri]);
@@ -1312,6 +1389,7 @@ pub const Runner = struct {
             self.allocator.free(rk.kv_pool_idx_k);
             if (rk.dsa_rkv_side_slot.len > 0) self.allocator.free(rk.dsa_rkv_side_slot);
             rk.w.deinit(self.allocator);
+            if (rk.q_ar) |qa| self.device.destroyQueue(qa);
             if (rk.q_copy) |qc| self.device.destroyQueue(qc);
             rk.arena_kv.deinit(self.device);
             rk.arena_scratch.deinit(self.device);
@@ -3233,6 +3311,39 @@ pub const Runner = struct {
         return false;
     }
 
+    /// Returns true when MoE `shared_out` (`[M, H]`, 80% of MoE AR payload) can safely
+    /// overlap on lane-1 queue `q_ar` behind `routed_down` and all routed expert waves.
+    /// Restricts to eager prefill (`m_tokens >= 64`) so decode graph capture stays intact
+    /// and guarantees at most one `TpGroup` collective is ever in flight at a time.
+    pub fn shouldOverlapSharedOutAr(
+        tp_world: usize,
+        is_mtp: bool,
+        has_ar_q: bool,
+        capturing: bool,
+        m_tokens: u32,
+    ) bool {
+        return tp_world > 1 and !is_mtp and has_ar_q and !capturing and m_tokens >= 64;
+    }
+
+    pub fn arSignalIndex(layer_idx: usize, rank_idx: usize, tp_world: usize) usize {
+        return layer_idx * tp_world + rank_idx;
+    }
+
+    fn waitSharedOutArDone(self: *Runner) !void {
+        self.ar_sh_in_flight = false;
+        if (self.ar_sh_done_mask == 0 or self.ar_sig_stride == 0) return;
+        const base = self.ar_last_layer * self.ar_sig_stride;
+        for (self.ranks, 0..) |*rk, ri| {
+            const bit = @as(u8, 1) << @intCast(ri);
+            if ((self.ar_sh_done_mask & bit) != 0) {
+                if (rk.q_ar) |qa| {
+                    try self.device.waitSignal(qa, &self.ar_done_sigs[base + ri], 65_000_000_000);
+                }
+                self.ar_sh_done_mask &= ~bit;
+            }
+        }
+    }
+
     fn submitShortcutMoePre(
         self: *Runner,
         block_idx: usize,
@@ -3315,6 +3426,47 @@ pub const Runner = struct {
                     try self.submitMat(rk, moe.shared_w2, rk.scratch.ffn_h.va, shared_out_va[ri], m_tokens, moe.shared_w2_col_off, false);
                 }
             }
+        }
+        // Overlap `shared_out` AllReduce ([M, H]) on dedicated lane-1 queue `q_ar` behind
+        // `routed_down` and all routed expert waves while keeping at most one TpGroup
+        // collective in flight at any time (zero staging-buffer aliasing).
+        const overlap_sh = self.tp_group != null and
+            self.ar_sig_stride == self.ranks.len and
+            block_idx < (self.ar_ready_sigs.len / self.ar_sig_stride) and
+            shouldOverlapSharedOutAr(self.ranks.len, is_mtp, self.ranks[0].q_ar != null, self.device.isCapturingQueue(self.ranks[0].q), m_tokens);
+        if (overlap_sh) {
+            try self.waitSharedOutArDone();
+            const w = self.ranks.len;
+            const H = mc0.hidden_size;
+            const ar_base = arSignalIndex(block_idx, 0, w);
+            for (self.ranks, 0..) |*rk, ri| {
+                // `.system` release/acquire ensures peer GPUs reading `shared_out_va[ri]` inside
+                // `allReduceF16Async` observe `shared_w2` writes cleanly across P2P on gfx1030.
+                try self.device.submitBarrierEx(rk.q, &.{}, &self.ar_ready_sigs[ar_base + ri], .{
+                    .barrier = true,
+                    .release = .system,
+                    .flush_doorbell = true,
+                });
+                try self.device.submitBarrierEx(rk.q_ar.?, &.{self.ar_ready_sigs[ar_base + ri]}, null, .{
+                    .barrier = true,
+                    .acquire = .system,
+                    .flush_doorbell = false,
+                });
+            }
+            try self.tp_group.?.allReduceF16Async(shared_out_va[0..w], shared_out_va[0..w], @as(usize, m_tokens) * H, self.ar_queues[0..w]);
+            self.ar_last_layer = block_idx;
+            for (self.ranks, 0..) |*rk, ri| {
+                try self.device.submitBarrierEx(rk.q_ar.?, &.{}, &self.ar_done_sigs[ar_base + ri], .{
+                    .barrier = true,
+                    .release = .system,
+                    .flush_doorbell = true,
+                });
+                self.ar_sh_done_mask |= @as(u8, 1) << @intCast(ri);
+            }
+            self.ar_sh_in_flight = true;
+        }
+        for (self.ranks, 0..) |*rk, ri| {
+            const moe = if (is_mtp) rk.w.mtp.?.moe else rk.w.blocks[block_idx].moe.?;
             rk.moe_latent_prequant = false;
             const fused_rd_to_w1 = blk_fu: {
                 if (moe.routed_down != .fitq2 or moe.experts != .fitq2 or !rk.k.fitq2.loaded) break :blk_fu false;
@@ -4045,7 +4197,8 @@ pub const Runner = struct {
         const top_k = mc0.num_experts_per_tok;
         const l_lat = mc0.moe_latent_dim;
         const H = mc0.hidden_size;
-        const dual_ar = self.m5_moe_dual_ar and (w > 1) and blk_da: {
+        const overlapped_sh = self.ar_sh_in_flight;
+        const dual_ar = !overlapped_sh and self.m5_moe_dual_ar and (w > 1) and blk_da: {
             const tp_bytes: usize = if (self.tp_group) |tp| tp.max_bytes else 0;
             break :blk_da (@as(usize, m_tokens) * (H + l_lat) * 2 <= tp_bytes);
         };
@@ -4233,6 +4386,17 @@ pub const Runner = struct {
         }
 
         // AllReduce latent [M, 768] + AllReduce shared_out [M, 3072], then norm + routed_up
+        if (overlapped_sh) {
+            self.ar_sh_in_flight = false;
+            const ar_base = arSignalIndex(self.ar_last_layer, 0, self.ar_sig_stride);
+            for (self.ranks, 0..) |*rk, ri| {
+                try self.device.submitBarrierEx(rk.q, &.{self.ar_done_sigs[ar_base + ri]}, null, .{
+                    .barrier = true,
+                    .acquire = .system,
+                    .flush_doorbell = false,
+                });
+            }
+        }
         if (w > 1) {
             var sh_vas: [abi.HIX2_TP_MAX_WORLD]u64 = undefined;
             for (0..w) |ri| sh_vas[ri] = shared_out_va[ri];
@@ -4244,7 +4408,9 @@ pub const Runner = struct {
                         return rk.scratch.moe_latent.va;
                     }
                 }.f, @as(usize, m_tokens) * l_lat);
-                try self.tp_group.?.allReduceF16Async(sh_vas[0..w], sh_vas[0..w], @as(usize, m_tokens) * H, self.tp_queues[0..w]);
+                if (!overlapped_sh) {
+                    try self.tp_group.?.allReduceF16Async(sh_vas[0..w], sh_vas[0..w], @as(usize, m_tokens) * H, self.tp_queues[0..w]);
+                }
             }
         }
 
@@ -4356,6 +4522,7 @@ pub const Runner = struct {
 
         var active_graph_ent: ?*GraphEntry = null;
         errdefer if (active_graph_ent != null) self.abortActiveGraphCapture();
+        errdefer if (self.ar_sh_in_flight) self.waitSharedOutArDone() catch {};
         const steer_active = (self.steer != null);
         var steer_ctxs: [types.MAX_TP_WORLD]glp_runtime.GlpStepCtx = @splat(.{});
         if (self.steer) |*st| {
@@ -7023,4 +7190,16 @@ test "Mistral5 shouldPrefetchNextLayer enables single-seq decode and MTP verify 
     }
     try std.testing.expect(!Runner.shouldPrefetchNextLayer(true, true, 0));
     try std.testing.expect(!Runner.shouldPrefetchNextLayer(true, true, 2 + types.MAX_MTP_K));
+    try std.testing.expect(Runner.shouldOverlapSharedOutAr(4, false, true, false, 64));
+    try std.testing.expect(Runner.shouldOverlapSharedOutAr(2, false, true, false, 4096));
+    try std.testing.expect(!Runner.shouldOverlapSharedOutAr(1, false, true, false, 4096));
+    try std.testing.expect(!Runner.shouldOverlapSharedOutAr(4, true, true, false, 4096));
+    try std.testing.expect(!Runner.shouldOverlapSharedOutAr(4, false, false, false, 4096));
+    try std.testing.expect(!Runner.shouldOverlapSharedOutAr(4, false, true, true, 4096));
+    try std.testing.expect(!Runner.shouldOverlapSharedOutAr(4, false, true, false, 63));
+    // Per-layer signal indexing keeps consecutive layers on strictly disjoint signal slots.
+    try std.testing.expectEqual(@as(usize, 0), Runner.arSignalIndex(0, 0, 4));
+    try std.testing.expectEqual(@as(usize, 3), Runner.arSignalIndex(0, 3, 4));
+    try std.testing.expectEqual(@as(usize, 4), Runner.arSignalIndex(1, 0, 4));
+    try std.testing.expect(Runner.arSignalIndex(0, 3, 4) != Runner.arSignalIndex(1, 0, 4));
 }
