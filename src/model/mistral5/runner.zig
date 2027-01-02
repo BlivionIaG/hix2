@@ -2269,9 +2269,11 @@ pub const Runner = struct {
             const use_sk4 = if (use_v2_multi) (use_multi_sk8_u4 or use_plain8_r8_multi or use_v2_m4_sk8 or use_v2_m4_sk4) else (fd.r_total <= 32768 and (fd.r_total % 64) == 0);
             const bpw_x16 = fitq_loader_common.fitqBpwX16(true, fd.code);
             const eff_tile_bm: u32 = if (use_v2_multi and m_tokens > 4) 8 else 4;
-            const use_slc: u32 = if (use_multi_sk8_u4 or use_plain8_r8_multi or use_v2_m4_sk8 or use_v2_m4_sk4 or spec.l3_infinity_cache_mb == 0)
-                0
-            else if (arch_spec.useSlcForMatrix(spec, m_tokens, eff_tile_bm, fd.r_total, fd.k_cols, bpw_x16, m_tokens > 1))
+            const slc_on = !use_multi_sk8_u4 and !use_plain8_r8_multi and !use_v2_m4_sk8 and !use_v2_m4_sk4 and spec.hasMall() and
+                arch_spec.useSlcForMatrixInModelBatch(spec, m_tokens, eff_tile_bm, fd.r_total, fd.k_cols, bpw_x16, false, rk.arena_weights.offset);
+            const use_slc: u32 = if (use_v2_multi)
+                arch_spec.fitq2MultiUseSlcFlag(spec, slc_on)
+            else if (slc_on)
                 1
             else
                 0;
@@ -3478,12 +3480,10 @@ pub const Runner = struct {
             if (use_grouped) {
                 const use_sk4 = (n_rows <= 32768 and (n_rows % 64) == 0);
                 const bpw_x16 = fitq_loader_common.fitqBpwX16(true, cid);
-                const slc_on: u32 = if (spec.l3_infinity_cache_mb == 0)
-                    0
-                else if (arch_spec.useSlcForMoe(spec, sub_m, n_exp, n_rows, k_cols, bpw_x16))
-                    1
-                else
-                    0;
+                const slc_on: u32 = arch_spec.fitq2MultiUseSlcFlag(
+                    spec,
+                    arch_spec.useSlcForMoeInBatch(spec, sub_m, 8, n_exp, n_rows, k_cols, bpw_x16),
+                );
                 const ga = abi.Hix2FitqGemvA8GroupedArgs{
                     .x_i8_va = x_i8_va,
                     .x_sc_va = x_sc_va,

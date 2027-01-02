@@ -5,6 +5,7 @@ const std = @import("std");
 const util = @import("util");
 const abi = @import("abi");
 const hal = @import("../../hal/hal.zig");
+const arch_spec = @import("../../gpu/arch_spec.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const fitq = @import("../../loader/fitq_loader_common.zig");
 const fitq2_twopass = @import("../fitq2_twopass.zig");
@@ -516,6 +517,11 @@ pub const Projection = struct {
         const tile = verifyTile(matmul, tokens, k, n, self.multi_row_gemv and !ordered);
         const multi = multiRowGemv(matmul, tokens, self.multi_row_gemv and !ordered);
         const dispatch = if (self.row_select_world != 0 and tile != null) RowDispatch.select(true, self.row_select_world, device.gfxTarget(0) == hal.parseGfxTarget("gfx1030"), self.byte_desc_va != 0, self.desc.code, tokens, k, n) else RowDispatch.unchanged;
+        const spec = arch_spec.specForGfxTarget(device.gfxTarget(q.dev_idx));
+        const has_mall_bypass = (spec.family == .rdna3 or spec.family == .rdna4) and spec.hasMall();
+        const bpw_x16 = fitq.fitqBpwX16(true, self.desc.code);
+        const tile_bm: u32 = if (multi != null and tokens > 4) 8 else if (tile != null) 16 else 4;
+        const slc_on = has_mall_bypass and arch_spec.useSlcForMatrix(spec, tokens, tile_bm, n, k, bpw_x16, false);
         if (!dispatch.useWide(matmul) and (tokens <= 4 or ordered or multi != null or tile != null)) {
             const gemv = abi.Hix2FitqGemvA8Args{
                 .x_i8_va = scratch.activation.va,
@@ -529,7 +535,7 @@ pub const Projection = struct {
                 .expert_mod = 1,
                 .x_src_div = 1,
                 .out_f32 = 0,
-                .use_slc = 0,
+                .use_slc = if (multi != null) arch_spec.fitq2MultiUseSlcFlag(spec, slc_on) else @intFromBool(slc_on),
             };
             if (ordered and tokens >= 4 and k >= 512 and k % 128 == 0 and n % 32 == 0 and
                 matmul.tile_sk4 != null and matmul.gemv_a8_cta_sk4.symbol_ptr != 0)
