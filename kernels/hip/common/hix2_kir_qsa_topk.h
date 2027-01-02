@@ -259,7 +259,109 @@ __device__ __forceinline__ void kir_qsa_radix_topk_compact_u32_256(
         return;
     }
 
+    // Fast path: register-resident exact top-K for n_vis <= kRegCap (1024).
+    // Loads scores once into 4 uint32 registers/thread, skipping the 4096-word
+    // LDS clear and second global memory pass with zero extra static LDS and
+    // bitwise-identical descending-key / ascending-index tie-breaking.
+    constexpr uint32_t kRegPerTid = 4u;
+    constexpr uint32_t kRegCap = 256u * kRegPerTid;
     const uint32_t w_half = tid >> 7;
+    if (n_vis <= kRegCap && max_sel <= CandCap) {
+        uint32_t r_key[kRegPerTid];
+        #pragma unroll
+        for (uint32_t p = 0u; p < kRegPerTid; ++p) {
+            const uint32_t idx = tid + p * 256u;
+            r_key[p] = (idx < n_vis) ? scores_u32[idx] : 0u;
+        }
+
+        uint32_t prefix = 0u;
+        uint32_t rem = max_sel;
+        uint32_t eq_cnt = 0u;
+        uint32_t done_shift = 0u;
+        #pragma nounroll
+        for (int shift = 28; shift >= 0; shift -= 4) {
+            if (tid < 16u) {
+                s.u.lds.s_hist_lds[0][tid] = 0u;
+                s.u.lds.s_hist_lds[1][tid] = 0u;
+            }
+            kir_qsa_topk_lds_barrier();
+            #pragma unroll
+            for (uint32_t p = 0u; p < kRegPerTid; ++p) {
+                const uint32_t idx = tid + p * 256u;
+                if (idx < n_vis) {
+                    const uint32_t k = r_key[p];
+                    if (shift == 28 || (k >> (shift + 4)) == prefix) {
+                        atomicAdd(&s.u.lds.s_hist_lds[w_half][(k >> shift) & 15u], 1u);
+                    }
+                }
+            }
+            kir_qsa_topk_lds_barrier();
+            if (tid == 0u) {
+                uint32_t cur = 0u;
+                uint32_t pick = 0u;
+                uint32_t pick_cnt = 0u;
+                #pragma nounroll
+                for (int b = 15; b >= 0; --b) {
+                    const uint32_t c = s.u.lds.s_hist_lds[0][b] + s.u.lds.s_hist_lds[1][b];
+                    if (cur + c >= rem) {
+                        pick = static_cast<uint32_t>(b);
+                        pick_cnt = c;
+                        rem -= cur;
+                        break;
+                    }
+                    cur += c;
+                }
+                s.s_thresh = pick;
+                s.s_prefix_ok = rem;
+                s.s_gt0_tot = pick_cnt;
+            }
+            kir_qsa_topk_lds_barrier();
+            prefix = (prefix << 4) | s.s_thresh;
+            rem = s.s_prefix_ok;
+            eq_cnt = s.s_gt0_tot;
+            done_shift = static_cast<uint32_t>(shift);
+            if (eq_cnt == rem) break;
+        }
+
+        if (tid == 0u) s.s_gt_cnt = 0u;
+        kir_qsa_topk_lds_barrier();
+        if (eq_cnt == rem) {
+            #pragma unroll
+            for (uint32_t p = 0u; p < kRegPerTid; ++p) {
+                const uint32_t idx = tid + p * 256u;
+                if (idx < n_vis && (r_key[p] >> done_shift) >= prefix) {
+                    sel_blocks[atomicAdd(&s.s_gt_cnt, 1u)] = idx;
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t p = 0u; p < kRegPerTid; ++p) {
+                const uint32_t idx = tid + p * 256u;
+                if (idx < n_vis && r_key[p] > prefix) {
+                    sel_blocks[atomicAdd(&s.s_gt_cnt, 1u)] = idx;
+                }
+            }
+            kir_qsa_topk_lds_barrier();
+            const uint32_t gt_tot = s.s_gt_cnt;
+            uint32_t eq_emitted = 0u;
+            #pragma nounroll
+            for (uint32_t p = 0u; p < kRegPerTid && eq_emitted < rem; ++p) {
+                const uint32_t idx = tid + p * 256u;
+                const bool is_eq = (idx < n_vis && r_key[p] == prefix);
+                uint32_t step_tot = 0u;
+                const uint32_t rank = hix2_block256_exc_scan_u32(is_eq ? 1u : 0u, tid, s.s_wave_scan2[0], &step_tot);
+                if (is_eq && (eq_emitted + rank) < rem) {
+                    sel_blocks[gt_tot + eq_emitted + rank] = idx;
+                }
+                eq_emitted += step_tot;
+                kir_qsa_topk_lds_barrier();
+            }
+        }
+        kir_qsa_topk_sort_u32_asc_256(sel_blocks, max_sel, tid, s.u.lds.s_cand_idx, CandCap);
+        if (tid == 0u) sel_counts[0] = max_sel;
+        return;
+    }
+
     const uint32_t align_u32 = static_cast<uint32_t>((reinterpret_cast<uint64_t>(scores_u32) >> 2) & 3ull);
     const uint32_t head_raw = (4u - align_u32) & 3u;
     const uint32_t lead = (head_raw < n_vis) ? head_raw : n_vis;
