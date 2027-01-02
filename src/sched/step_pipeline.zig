@@ -372,9 +372,36 @@ pub const InflightStep = struct {
 /// in an in-flight GPU step so KV blocks and recurrent states cannot be freed or
 /// reused prematurely, and records deferred cancellations until the GPU signal
 /// retires cleanly.
+pub const DisjointOverlapCaps = struct {
+    /// Active tensor-parallel world size (`>= 1`).
+    tp_world: u32 = 1,
+    /// True iff every active rank has a host-mapped `.host_pinned` double-buffered
+    /// I/O buffer (`io_slot 0/1`) so step N+1 never writes to shared VRAM scratch.
+    all_ranks_io_pinned: bool = true,
+    /// True iff per-rank double-buffered completion signals (`chunk_sigs[r][0..2]`)
+    /// are initialized.
+    chunk_sigs_ready: bool = true,
+    /// True when any active subsystem uses single-buffered host-written metadata
+    /// shared across steps (e.g. `qsa_kvstream` resolve buffers, steering, or paged
+    /// expert/CPU-tail host scratch).
+    has_shared_host_scratch: bool = false,
+    /// True when any candidate in the next batch uses single-buffered vision
+    /// (`vis_emb`/`vis_dst_pos`) or MRoPE (`mrope_pos`) device scratch.
+    has_mrope_or_vision: bool = false,
+    /// True when async PLE ready signals are shared across `io_slot`s.
+    has_unbuffered_ple_sigs: bool = false,
+    /// True when the next step requires post-wait access to shared scratch (e.g. MTP
+    /// or DFlash2 capture).
+    next_needs_scratch_after_wait: bool = false,
+    /// True when the next step will run a synchronous speculator/logprobs/spotlight
+    /// pass that drains the queue.
+    next_is_spec_sync: bool = false,
+};
+
 pub const StepPipelineState = struct {
     enabled: bool = true,
     next_io_slot: u8 = 0,
+    io_slot_in_use: [2]bool = .{ false, false },
     inflight: ?InflightStep = null,
     slot_inflight: [MAX_PIPELINE_SLOTS]bool = @splat(false),
     slot_inflight_req: [MAX_PIPELINE_SLOTS]u64 = @splat(0),
@@ -466,17 +493,31 @@ pub const StepPipelineState = struct {
         return false;
     }
 
+    pub fn isIoSlotInUse(self: *const StepPipelineState, io_slot: u8) bool {
+        if (io_slot >= 2) return false;
+        return self.io_slot_in_use[io_slot];
+    }
+
+    /// Acquires the next double-buffered `io_slot` (`0` / `1`). When one slot is
+    /// currently owned by an in-flight GPU step, always selects the free alternate
+    /// slot so overlapping submissions never alias the active `io_slot`.
     pub fn acquireIoSlot(self: *StepPipelineState) u8 {
-        const slot = self.next_io_slot;
-        self.next_io_slot ^= 1;
+        var slot = self.next_io_slot & 1;
+        if (self.io_slot_in_use[slot] and !self.io_slot_in_use[slot ^ 1]) {
+            slot ^= 1;
+        }
+        self.next_io_slot = slot ^ 1;
         return slot;
     }
 
     pub fn beginInflight(self: *StepPipelineState, step_meta: InflightStep) void {
         std.debug.assert(self.inflight == null);
+        std.debug.assert(step_meta.io_slot < 2);
+        std.debug.assert(!self.io_slot_in_use[step_meta.io_slot]);
         std.debug.assert(step_meta.n_cands <= MAX_PIPELINE_CANDS);
         std.debug.assert(step_meta.n_sample <= step_meta.n_cands);
         self.inflight = step_meta;
+        self.io_slot_in_use[step_meta.io_slot] = true;
         for (step_meta.cands[0..step_meta.n_cands]) |c| {
             if (c.slot_idx < MAX_PIPELINE_SLOTS) {
                 self.slot_inflight[c.slot_idx] = true;
@@ -488,6 +529,9 @@ pub const StepPipelineState = struct {
 
     pub fn finishInflight(self: *StepPipelineState) ?InflightStep {
         const inf = self.inflight orelse return null;
+        if (inf.io_slot < 2) {
+            self.io_slot_in_use[inf.io_slot] = false;
+        }
         for (inf.cands[0..inf.n_cands]) |c| {
             if (c.slot_idx < MAX_PIPELINE_SLOTS) {
                 self.slot_inflight[c.slot_idx] = false;
@@ -500,9 +544,67 @@ pub const StepPipelineState = struct {
 
     pub fn clearOnError(self: *StepPipelineState) void {
         _ = self.finishInflight();
+        self.io_slot_in_use = .{ false, false };
         @memset(&self.slot_inflight, false);
         @memset(&self.slot_inflight_req, 0);
         @memset(&self.pending_cancel, 0);
+    }
+
+    /// Returns true when the in-flight GPU step must be retired BEFORE building the
+    /// next batch.
+    ///
+    /// - When `has_unpinned_runnable == false` (e.g. `c=1` or all active `c=4` slots
+    ///   are already in flight), returns `true` so retirement unpins those slots and
+    ///   the next step launches in the **same** `step()` call (zero `c=1` regression
+    ///   and zero extra scheduler round-trips).
+    /// - When `has_unpinned_runnable == true` and double-buffered per-rank I/O caps
+    ///   hold (including `tp_world > 1` and `inf.n_decode > 0`), returns `false` so
+    ///   the disjoint batch is prepared and enqueued into `io_slot ^ 1` before
+    ///   retiring `inf`.
+    pub fn shouldRetireBeforeBatchBuild(
+        self: *const StepPipelineState,
+        has_unpinned_runnable: bool,
+        caps: DisjointOverlapCaps,
+    ) bool {
+        const inf = self.inflight orelse return false;
+        if (!self.enabled or !has_unpinned_runnable) return true;
+        if (caps.tp_world == 0 or !caps.all_ranks_io_pinned or !caps.chunk_sigs_ready) return true;
+        if (caps.has_shared_host_scratch or caps.has_mrope_or_vision or caps.has_unbuffered_ple_sigs) return true;
+        if (caps.next_needs_scratch_after_wait or caps.next_is_spec_sync) return true;
+        if (inf.mode == .megakernel or inf.ple_async_active) return true;
+        if (inf.need_mtp_sync or inf.need_df2_prefill_sync or inf.any_stochastic) return true;
+        if (self.dual_queue.split_mode) {
+            const n_chk = @min(@as(usize, @intCast(caps.tp_world)), MAX_PIPELINE_RANKS);
+            for (0..n_chk) |r| {
+                if (!self.dual_queue.canOverlapRank(r)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Capability-aware disjoint overlap check supporting double-buffered `io_slot 0/1`
+    /// overlap across both `TP=1` and `TP>1` and across in-flight decode batches whenever
+    /// all participating slots are strictly disjoint and every rank has host-pinned I/O.
+    pub fn canOverlapDisjointBatchEx(
+        self: *const StepPipelineState,
+        cands: []const StepCandidateMeta,
+        caps: DisjointOverlapCaps,
+    ) bool {
+        if (!self.enabled or cands.len == 0) return false;
+        if (self.shouldRetireBeforeBatchBuild(true, caps)) return false;
+        const inf = self.inflight orelse return false;
+        if (inf.io_slot >= 2 or self.io_slot_in_use[inf.io_slot ^ 1]) return false;
+
+        var seen: [MAX_PIPELINE_SLOTS]bool = @splat(false);
+        for (cands) |c| {
+            if (c.slot_idx >= MAX_PIPELINE_SLOTS) return false;
+            if (seen[c.slot_idx]) return false;
+            seen[c.slot_idx] = true;
+            if (self.slot_inflight[c.slot_idx] or self.pending_cancel[c.slot_idx] != 0) return false;
+            // Stochastic TP>1 sampling uses a shared host logits scratch buffer on retirement.
+            if (caps.tp_world > 1 and c.do_sample and c.sampling.temperature > 0.0) return false;
+        }
+        return true;
     }
 
     /// Returns true when a disjoint prefill-only GPU step can be enqueued into the
@@ -2386,4 +2488,177 @@ test "TpPrefillTwoPieceOverlap plans 2x1024 split, bypasses unsafe regimes, and 
     dev = .{};
     rctx = .{ .dev = &dev, .compute_qs = &comp_qs, .comm_qs = &comm_qs, .fail_at_p1_compute = true };
     try t.expectError(error.OutOfMemory, submitTwoPieceTpPrefillOverlap(MockQ, MockSig, &dev, plan4, &comp_qs, &comm_qs, &p0_c, &p0_m, &rctx, RecCtx.onCompute, RecCtx.onCollective));
+}
+
+test "StepPipelineState TP>1 and decode disjoint overlap lifts drain wall safely with c=1 zero-regression" {
+    var ps = StepPipelineState.init(true);
+    const tp4_caps = DisjointOverlapCaps{
+        .tp_world = 4,
+        .all_ranks_io_pinned = true,
+        .chunk_sigs_ready = true,
+    };
+
+    var dec_inf = InflightStep{
+        .mode = .batch_graph,
+        .io_slot = ps.acquireIoSlot(), // 0
+        .n_cands = 2,
+        .n_sample = 2,
+        .n_decode = 2,
+    };
+    dec_inf.cands[0] = .{ .slot_idx = 0, .req_id = 10, .pos_start = 4, .len = 1, .is_decode = true, .is_last = false, .do_sample = true };
+    dec_inf.cands[1] = .{ .slot_idx = 1, .req_id = 11, .pos_start = 9, .len = 1, .is_decode = true, .is_last = false, .do_sample = true };
+    ps.beginInflight(dec_inf);
+
+    // Ownership tracking: io_slot 0 is active; acquireIoSlot must return 1 without aliasing.
+    try std.testing.expect(ps.isIoSlotInUse(0));
+    try std.testing.expect(!ps.isIoSlotInUse(1));
+    try std.testing.expectEqual(@as(u8, 1), ps.acquireIoSlot());
+    // Even if acquired again before slot 0 retires, it must still pick free slot 1 (never 0).
+    try std.testing.expectEqual(@as(u8, 1), ps.acquireIoSlot());
+
+    // Strict c=1 / all-slots-inflight zero-regression rule:
+    // when no unpinned runnable slots exist, retire immediately so the next step launches in the same step().
+    try std.testing.expect(ps.shouldRetireBeforeBatchBuild(false, tp4_caps));
+
+    // When an unpinned disjoint slot IS ready on TP=4, defer retirement to overlap io_slot 1.
+    try std.testing.expect(!ps.shouldRetireBeforeBatchBuild(true, tp4_caps));
+
+    const disjoint_dec = [_]StepCandidateMeta{
+        .{ .slot_idx = 2, .req_id = 12, .pos_start = 1, .len = 1, .is_decode = true, .is_last = false, .do_sample = true },
+        .{ .slot_idx = 3, .req_id = 13, .pos_start = 3, .len = 1, .is_decode = true, .is_last = false, .do_sample = true },
+    };
+    const disjoint_pf = [_]StepCandidateMeta{
+        .{ .slot_idx = 4, .req_id = 14, .pos_start = 0, .len = 512, .is_decode = false, .is_last = false, .do_sample = false },
+    };
+    const overlapping_dec = [_]StepCandidateMeta{
+        .{ .slot_idx = 1, .req_id = 11, .pos_start = 10, .len = 1, .is_decode = true, .is_last = false, .do_sample = true },
+    };
+    const dup_slot_dec = [_]StepCandidateMeta{
+        .{ .slot_idx = 2, .req_id = 12, .pos_start = 1, .len = 1, .is_decode = true, .is_last = false, .do_sample = true },
+        .{ .slot_idx = 2, .req_id = 12, .pos_start = 2, .len = 1, .is_decode = true, .is_last = false, .do_sample = true },
+    };
+    const stoch_tp4_dec = [_]StepCandidateMeta{
+        .{ .slot_idx = 2, .req_id = 12, .pos_start = 1, .len = 1, .is_decode = true, .is_last = false, .do_sample = true, .sampling = .{ .temperature = 0.7 } },
+    };
+
+    // Allowed on TP=4 for both disjoint decode and disjoint prefill!
+    try std.testing.expect(ps.canOverlapDisjointBatchEx(&disjoint_dec, tp4_caps));
+    try std.testing.expect(ps.canOverlapDisjointBatchEx(&disjoint_pf, tp4_caps));
+
+    // Safety guards fail closed on aliasing, duplicates, missing pinned I/O, shared scratch, PLE, and TP>1 stochastic.
+    try std.testing.expect(!ps.canOverlapDisjointBatchEx(&overlapping_dec, tp4_caps));
+    try std.testing.expect(!ps.canOverlapDisjointBatchEx(&dup_slot_dec, tp4_caps));
+    try std.testing.expect(!ps.canOverlapDisjointBatchEx(&stoch_tp4_dec, tp4_caps));
+    try std.testing.expect(!ps.canOverlapDisjointBatchEx(&disjoint_dec, .{ .tp_world = 4, .all_ranks_io_pinned = false }));
+    try std.testing.expect(!ps.canOverlapDisjointBatchEx(&disjoint_dec, .{ .tp_world = 4, .chunk_sigs_ready = false }));
+    try std.testing.expect(!ps.canOverlapDisjointBatchEx(&disjoint_dec, .{ .tp_world = 4, .has_shared_host_scratch = true }));
+    try std.testing.expect(!ps.canOverlapDisjointBatchEx(&disjoint_dec, .{ .tp_world = 4, .has_mrope_or_vision = true }));
+    try std.testing.expect(ps.shouldRetireBeforeBatchBuild(true, .{ .tp_world = 4, .has_mrope_or_vision = true }));
+    try std.testing.expect(!ps.canOverlapDisjointBatchEx(&disjoint_dec, .{ .tp_world = 4, .has_unbuffered_ple_sigs = true }));
+    try std.testing.expect(!ps.canOverlapDisjointBatchEx(&disjoint_dec, .{ .tp_world = 4, .next_needs_scratch_after_wait = true }));
+    try std.testing.expect(!ps.canOverlapDisjointBatchEx(&disjoint_dec, .{ .tp_world = 4, .next_is_spec_sync = true }));
+
+    // Retiring slot 0 releases io_slot 0 and unpins slots 0/1.
+    _ = ps.finishInflight();
+    try std.testing.expect(!ps.isIoSlotInUse(0));
+    try std.testing.expect(!ps.isSlotPinned(0));
+    try std.testing.expect(!ps.isSlotPinned(1));
+}
+
+test "StepPipelineState TP=4 alternating double-buffered io_slot 0/1 decode overlap preserves exact parity" {
+    // Simulates two disjoint decode micro-batches (slots {0,1} and slots {2,3}) alternating
+    // on TP=4 across io_slot 0 and io_slot 1 with live overlap (submit N+1 before retiring N),
+    // verifying zero io_slot collisions and bit-exact token output vs synchronous execution.
+    const nextTok = struct {
+        fn eval(prev: u32, slot_idx: usize) u32 {
+            return (prev * 11 + @as(u32, @intCast(slot_idx)) * 5 + 17) % 251;
+        }
+    }.eval;
+
+    var sync_out: [4][6]u32 = @splat(@splat(0));
+    for (0..4) |s| {
+        var tok: u32 = @intCast(10 + s);
+        for (0..6) |t| {
+            tok = nextTok(tok, s);
+            sync_out[s][t] = tok;
+        }
+    }
+
+    var ps = StepPipelineState.init(true);
+    const caps = DisjointOverlapCaps{ .tp_world = 4, .all_ranks_io_pinned = true, .chunk_sigs_ready = true };
+    var gpu_io_out: [2][2]u32 = @splat(@splat(0));
+    var cur_tok: [4]u32 = .{ 10, 11, 12, 13 };
+    var emitted: [4]usize = @splat(0);
+    var pipe_out: [4][6]u32 = @splat(@splat(0));
+
+    var group: usize = 0; // alternates between slots {0,1} and slots {2,3}
+    while (emitted[0] < 6 or emitted[1] < 6 or emitted[2] < 6 or emitted[3] < 6 or ps.hasInflight()) {
+        const s_base = group * 2;
+        group ^= 1;
+        const can_run = (emitted[s_base] < 6) and !ps.isSlotPinned(s_base) and !ps.isSlotPinned(s_base + 1);
+
+        if (can_run) {
+            var next_cands: [2]StepCandidateMeta = undefined;
+            for (0..2) |bi| {
+                const si = s_base + bi;
+                next_cands[bi] = .{
+                    .slot_idx = si,
+                    .req_id = @intCast(100 + si),
+                    .pos_start = @intCast(emitted[si]),
+                    .len = 1,
+                    .is_decode = true,
+                    .is_last = false,
+                    .do_sample = true,
+                };
+            }
+
+            if (ps.hasInflight()) {
+                try std.testing.expect(!ps.shouldRetireBeforeBatchBuild(true, caps));
+                try std.testing.expect(ps.canOverlapDisjointBatchEx(&next_cands, caps));
+            }
+
+            // Acquire guaranteed-free alternate io_slot BEFORE retiring prior in-flight step.
+            const io_slot = ps.acquireIoSlot();
+            try std.testing.expect(!ps.isIoSlotInUse(io_slot));
+            for (0..2) |bi| {
+                const si = s_base + bi;
+                gpu_io_out[io_slot][bi] = nextTok(cur_tok[si], si);
+            }
+
+            // Now retire prior in-flight step while new io_slot is already queued on GPU.
+            if (ps.finishInflight()) |done| {
+                try std.testing.expect(done.io_slot != io_slot);
+                ps.total_overlapped_launches += 1;
+                for (done.candsSlice(), 0..) |c, bi| {
+                    const tok = gpu_io_out[done.io_slot][bi];
+                    pipe_out[c.slot_idx][emitted[c.slot_idx]] = tok;
+                    cur_tok[c.slot_idx] = tok;
+                    emitted[c.slot_idx] += 1;
+                }
+            }
+
+            var inf = InflightStep{
+                .mode = .batch_graph,
+                .io_slot = io_slot,
+                .n_cands = 2,
+                .n_sample = 2,
+                .n_decode = 2,
+            };
+            inf.cands[0] = next_cands[0];
+            inf.cands[1] = next_cands[1];
+            ps.beginInflight(inf);
+        } else if (ps.finishInflight()) |done| {
+            for (done.candsSlice(), 0..) |c, bi| {
+                const tok = gpu_io_out[done.io_slot][bi];
+                pipe_out[c.slot_idx][emitted[c.slot_idx]] = tok;
+                cur_tok[c.slot_idx] = tok;
+                emitted[c.slot_idx] += 1;
+            }
+        }
+    }
+
+    try std.testing.expect(ps.total_overlapped_launches >= 10);
+    for (0..4) |s| {
+        try std.testing.expectEqualSlices(u32, &sync_out[s], &pipe_out[s]);
+    }
 }
