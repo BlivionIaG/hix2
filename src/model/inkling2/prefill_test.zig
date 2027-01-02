@@ -1600,7 +1600,8 @@ fn testPrefillAttnTiled(
                 .pad = 0,
             };
             const ak = if (mode == .fp16) k.attn_tiled_fp16 else k.attn_tiled_i8;
-            try device.submitKernel(q, ak, .{ (M + 15) / 16, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at), sig);
+            const attn_blk = prefill.prefillAttnBlockThreads(device.gfxTarget(q.dev_idx));
+            try device.submitKernel(q, ak, .{ (M + 15) / 16, nkv, 1 }, .{ attn_blk, 1, 1 }, 0, std.mem.asBytes(&at), sig);
             try device.waitSignal(q, sig, 10_000_000_000);
 
             try arena.copyOut(device, host_pool, pool_s);
@@ -1704,7 +1705,7 @@ fn testPrefillAttnTiled(
                     .tiles_per_split = st_cfg.tps,
                     .pad = 0,
                 };
-                try device.submitKernel(q, sk, .{ (M + 15) / 16, nkv, st_cfg.ns }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_a), null);
+                try device.submitKernel(q, sk, .{ (M + 15) / 16, nkv, st_cfg.ns }, .{ prefill.prefillAttnBlockThreads(device.gfxTarget(q.dev_idx)), 1, 1 }, 0, std.mem.asBytes(&sp_a), null);
 
                 const cb_a = abi.Hix2PrefillAttnCombineArgs{
                     .split_o_va = split_o_s.va,
@@ -1972,7 +1973,7 @@ pub fn benchFlashAttnL3Suite(
                 .pad = 0,
             };
             const ak1 = if (mode == .fp16) k.attn_tiled_fp16 else k.attn_tiled_i8;
-            try device.submitKernel(q, ak1, .{ (Mp + 15) / 16, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at1), sig);
+            try device.submitKernel(q, ak1, .{ (Mp + 15) / 16, nkv, 1 }, .{ prefill.prefillAttnBlockThreads(device.gfxTarget(q.dev_idx)), 1, 1 }, 0, std.mem.asBytes(&at1), sig);
             try device.waitSignal(q, sig, 10_000_000_000);
             try arena.copyOut(device, std.mem.sliceAsBytes(got_1p), .{ .va = out_1p_s.va, .offset = out_1p_s.offset, .size = Mp * q_ch * @sizeOf(u16) });
             for (0..Mp * q_ch) |i| f_1p[i] = @floatCast(test_utils.f16BitsToF64(got_1p[i]));
@@ -2014,7 +2015,7 @@ pub fn benchFlashAttnL3Suite(
                     .tiles_per_split = tps,
                     .pad = 0,
                 };
-                try device.submitKernel(q, skp, .{ (Mp + 15) / 16, nkv, ns }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_a), null);
+                try device.submitKernel(q, skp, .{ (Mp + 15) / 16, nkv, ns }, .{ prefill.prefillAttnBlockThreads(device.gfxTarget(q.dev_idx)), 1, 1 }, 0, std.mem.asBytes(&sp_a), null);
                 const cb_a = abi.Hix2PrefillAttnCombineArgs{
                     .split_o_va = split_o_s.va,
                     .split_m_va = split_m_s.va,
@@ -2093,7 +2094,7 @@ pub fn benchFlashAttnL3Suite(
                                 .pad = 0,
                             };
                             const ak = if (mode == .fp16) k.attn_tiled_fp16 else k.attn_tiled_i8;
-                            try device.submitKernel(q, ak, .{ q_tiles, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at1), sig);
+                            try device.submitKernel(q, ak, .{ q_tiles, nkv, 1 }, .{ prefill.prefillAttnBlockThreads(device.gfxTarget(q.dev_idx)), 1, 1 }, 0, std.mem.asBytes(&at1), sig);
                         } else {
                             const tps: u32 = (t1 + S_val - 1) / S_val;
                             const sp_a = abi.Hix2PrefillAttnSplitArgs{
@@ -2130,7 +2131,7 @@ pub fn benchFlashAttnL3Suite(
                                 .pad = 0,
                             };
                             const sk = if (mode == .fp16) k.attn_l3_split_fp16 else k.attn_l3_split_i8;
-                            try device.submitKernel(q, sk, .{ q_tiles, nkv, S_val }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_a), null);
+                            try device.submitKernel(q, sk, .{ q_tiles, nkv, S_val }, .{ prefill.prefillAttnBlockThreads(device.gfxTarget(q.dev_idx)), 1, 1 }, 0, std.mem.asBytes(&sp_a), null);
                             const cb_a = abi.Hix2PrefillAttnCombineArgs{
                                 .split_o_va = split_o_s.va,
                                 .split_m_va = split_m_s.va,
