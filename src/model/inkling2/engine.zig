@@ -519,7 +519,7 @@ pub const ContinuousBatchEngine = struct {
     total_requests_cancelled: u64 = 0,
     spec_k_r: u32 = 3,
     spec_ema: f32 = 0.6,
-    dspark_sched: spec.AdaptiveSpecSchedule = .{ .max_draft = 6, .ema_accept = 0.72, .initial_ema = 0.72 },
+    dspark_sched: spec.AdaptiveSpecSchedule = .{ .max_draft = 6, .ema_accept = 0.72, .initial_ema = 0.72, .is_sparse_moe = true },
     dspark_last_req_id: u64 = 0,
     enable_dspark: bool = true,
     enable_megakernel: bool = true,
@@ -4198,7 +4198,8 @@ pub const ContinuousBatchEngine = struct {
             );
             var all_can_spec = self.enable_dspark and
                 (!self.b_ws.enforce_zero_eager_decode or strict_verify_graph_ok) and
-                (n_dec <= 3) and (self.dm != null) and (self.dk != null) and
+                (self.dm != null) and (self.dk != null) and
+                (n_dec <= self.dm.?.cfg_m.max_reqs) and
                 (self.p3_k.batch_copy_u32 != null);
             if (all_can_spec and n_dec == 1) {
                 const solo_req_id = self.slots[dec_slots[0]].req_id;
