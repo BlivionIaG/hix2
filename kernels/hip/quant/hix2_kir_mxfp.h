@@ -251,17 +251,18 @@ __device__ __forceinline__ float mxfp_scale_to_f32(uint32_t scale_mode, uint32_t
 }
 
 // Branch-free E2M1 8-nibble unpack -> 4 packed v2h pairs (exact E2M1 values in fp16).
-// Places each nibble at bits 15 (sign) and 11..9 (val * 2^-14), then multiplies by
-// 2^14 (0x74007400u in v2h) so the UE8M0 scale can be applied once in FP32.
+// kdec8_lean: v_perm_b32 lookup + hardware zero-byte selector 12 (zero v_pk_mul_f16).
+// Low byte of every E2M1 fp16 is 0x00; high bytes for mag 0..7 are:
+//   0x00 (0.0), 0x38 (0.5), 0x3C (1.0), 0x3E (1.5), 0x40 (2.0), 0x42 (3.0), 0x44 (4.0), 0x46 (6.0).
 __device__ __forceinline__ void mxfp4_dequant_8_f16(uint32_t qa, uint32_t (&dq)[4]) {
-    const v2h k2p14 = hix2_as_v2h(0x74007400u);
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t b = (qa >> (8 * i)) & 0xFFu;
-        const uint32_t h2 = ((b & 0x08u) << 12) | ((b & 0x07u) << 9) |
-                            ((b & 0x80u) << 24) | ((b & 0x70u) << 21);
-        dq[i] = __builtin_bit_cast(uint32_t, hix2_as_v2h(h2) * k2p14);
-    }
+    constexpr uint32_t kTblLo = 0x3E3C3800u;
+    constexpr uint32_t kTblHi = 0x46444240u;
+    const uint32_t hi_e = hix2_v_perm_u32(kTblHi, kTblLo, qa & 0x07070707u) | ((qa & 0x08080808u) << 4);
+    const uint32_t hi_o = hix2_v_perm_u32(kTblHi, kTblLo, (qa >> 4) & 0x07070707u) | (qa & 0x80808080u);
+    dq[0] = hix2_v_perm_u32(hi_o, hi_e, 0x040C000Cu);
+    dq[1] = hix2_v_perm_u32(hi_o, hi_e, 0x050C010Cu);
+    dq[2] = hix2_v_perm_u32(hi_o, hi_e, 0x060C020Cu);
+    dq[3] = hix2_v_perm_u32(hi_o, hi_e, 0x070C030Cu);
 }
 
 // Register-only E2M1x2 unpack for W4A8 (`sdot4` / `sudot4`): maps 4 nibbles
@@ -288,10 +289,26 @@ __device__ __forceinline__ int32_t mxfp4_unpack4_i8x2(uint32_t lo16) {
 }
 
 // Unpack 8 E2M1 nibbles (one uint32 word) -> two int8x4 words (2 * E2M1).
+// Uses split even/odd byte-aligned nibbles + v_perm_b32 interleave.
 __device__ __forceinline__ void mxfp4_unpack8_i8x2(
     uint32_t w, int32_t& q_lo, int32_t& q_hi) {
-    q_lo = mxfp4_unpack4_i8x2(w & 0xFFFFu);
-    q_hi = mxfp4_unpack4_i8x2(w >> 16);
+    constexpr uint32_t kPosLo = 0x03020100u;
+    constexpr uint32_t kPosHi = 0x0C080604u;
+    constexpr uint32_t kNegLo = 0xFDFEFF00u;
+    constexpr uint32_t kNegHi = 0xF4F8FAFCu;
+
+    const uint32_t mag_e = w & 0x07070707u;
+    const uint32_t mag_o = (w >> 4) & 0x07070707u;
+    const uint32_t pos_e = hix2_v_perm_u32(kPosHi, kPosLo, mag_e);
+    const uint32_t neg_e = hix2_v_perm_u32(kNegHi, kNegLo, mag_e);
+    const uint32_t pos_o = hix2_v_perm_u32(kPosHi, kPosLo, mag_o);
+    const uint32_t neg_o = hix2_v_perm_u32(kNegHi, kNegLo, mag_o);
+    const uint32_t sel_e = ((w & 0x08080808u) >> 1) | 0x03020100u;
+    const uint32_t sel_o = ((w & 0x80808080u) >> 5) | 0x03020100u;
+    const uint32_t e = hix2_v_perm_u32(neg_e, pos_e, sel_e);
+    const uint32_t o = hix2_v_perm_u32(neg_o, pos_o, sel_o);
+    q_lo = static_cast<int32_t>(hix2_v_perm_u32(o, e, 0x05010400u));
+    q_hi = static_cast<int32_t>(hix2_v_perm_u32(o, e, 0x07030602u));
 }
 
 // ---------------------------------------------------------------------------
