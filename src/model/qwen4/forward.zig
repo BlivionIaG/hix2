@@ -12842,7 +12842,7 @@ fn readBatchTokensPostWait(
     if (w == 1 or !any_stochastic) {
         if (self.step_io_bufs[0]) |io_buf| {
             if (io_buf.host_ptr) |hp| {
-                if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
+                hal.pinned_meta.acquireHostLoadFence();
                 const out_ptr: [*]const u32 = @ptrCast(@alignCast(hp + self.step_io_out_off + @as(usize, io_slot) * self.step_io_out_stride));
                 for (0..n_sample) |s_idx| {
                     out_tokens[sample_idx_slice[s_idx]] = out_ptr[s_idx];
@@ -12863,7 +12863,7 @@ fn readBatchTokensPostWait(
     }
 
     if (all_staged) {
-        if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("lfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishld" ::: .{ .memory = true });
+        hal.pinned_meta.acquireHostLoadFence();
     }
     for (0..n_sample) |s_idx| {
         const bi = sample_idx_slice[s_idx];
@@ -13619,7 +13619,7 @@ fn forwardBatchImpl(
         is_pure_decode_batch and
         self.step_pipeline.enabled and
         self.chunk_sigs_inited and
-        (self.step_io_bufs[0] != null) and
+        self.allStepIoPinned() and
         (self.w.expert_pager == null) and
         (self.cpu_tail == null) and
         (self.w.num_ple_layers == 0 or self.ple_worker.use_async) and
@@ -13701,7 +13701,7 @@ fn forwardBatchImpl(
         try aql_graph.GraphCaptureSink.init(sink_mode, can_use_graph)
     else
         null;
-    const io_slot: u8 = if (want_async_submit or !can_use_graph) self.step_pipeline.acquireIoSlot() else 0;
+    const io_slot: u8 = if (want_async_submit or !can_use_graph or self.step_pipeline.hasInflight()) self.step_pipeline.acquireIoSlot() else 0;
     if (self.chunk_inflight[io_slot]) {
         try self.drainChunkSlot(io_slot);
     }
@@ -13779,7 +13779,7 @@ fn forwardBatchImpl(
         }
     }
     if (used_pinned_tok or steer_ctx.active) {
-        if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true }) else if (comptime @import("builtin").cpu.arch == .aarch64) asm volatile ("dmb ishst" ::: .{ .memory = true });
+        hal.pinned_meta.releaseHostStoreFence();
     }
 
     const ple_dim: usize = mc.ple_embed_dim;
@@ -14607,7 +14607,7 @@ fn forwardBatchImpl(
                 (mrope_src == null) and
                 (self.w.num_ple_layers == 0 or self.ple_worker.use_async) and
                 self.chunk_sigs_inited and
-                (self.step_io_bufs[0] != null);
+                self.allStepIoPinned();
             if (can_defer_wait) {
                 for (0..w) |r| {
                     const rk = self.rankAt(r);

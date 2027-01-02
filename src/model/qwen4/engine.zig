@@ -827,6 +827,48 @@ pub const Qwen4Engine = struct {
             slotVerifyMegaEligible(sl, self.w.mc.indexer_compress_ratio);
     }
 
+    pub fn allStepIoPinned(self: *const Qwen4Engine) bool {
+        const w: usize = @intCast(self.tp_world);
+        if (w == 0) return false;
+        for (0..w) |r| {
+            const b = self.step_io_bufs[r] orelse return false;
+            if (b.host_ptr == null) return false;
+        }
+        return true;
+    }
+
+    fn hasUnpinnedRunnableSlot(self: *const Qwen4Engine) bool {
+        for (self.slots) |sl| {
+            if (!sl.in_use or sl.is_spotlight or sl.pending_cancel) continue;
+            if (!self.step_pipeline.isSlotPinned(sl.slot_idx)) return true;
+        }
+        for (self.active_spotlights.items) |aj| {
+            const sl = &self.slots[aj.slot_idx];
+            if (!sl.in_use or sl.pending_cancel) continue;
+            if (!self.step_pipeline.isSlotPinned(aj.slot_idx)) return true;
+        }
+        return false;
+    }
+
+    fn overlapCaps(
+        self: *const Qwen4Engine,
+        next_needs_scratch: bool,
+        next_is_spec_sync: bool,
+    ) step_pipeline_mod.DisjointOverlapCaps {
+        return .{
+            .tp_world = self.tp_world,
+            .all_ranks_io_pinned = self.allStepIoPinned(),
+            .chunk_sigs_ready = self.chunk_sigs_inited,
+            .has_shared_host_scratch = (self.qsa_kvstream != null) or
+                (self.steer != null) or
+                (self.w.expert_pager != null) or
+                (self.cpu_tail != null),
+            .has_unbuffered_ple_sigs = (self.w.num_ple_layers > 0),
+            .next_needs_scratch_after_wait = next_needs_scratch,
+            .next_is_spec_sync = next_is_spec_sync,
+        };
+    }
+
     pub fn stepTokIdsVa(self: *const Qwen4Engine, r: usize, io_slot: u8, rk: weights.Qwen4RankView) u64 {
         if (self.step_io_bufs[r]) |b| {
             if (b.host_ptr != null) return b.va + @as(u64, io_slot) * self.step_io_tok_stride;
@@ -4304,16 +4346,10 @@ pub const Qwen4Engine = struct {
             if (inf.mode != .megakernel and (self.waiting.items.len > 0 or self.pending_spotlights.items.len > 0)) {
                 try self.admitQueuedFairly();
             }
-            if (inf.mode == .megakernel or
-                inf.n_decode > 0 or
-                self.tp_world > 1 or
-                inf.need_mtp_sync or
-                inf.need_df2_prefill_sync or
-                inf.any_stochastic or
-                self.mtp != null or
-                self.dflash2 != null or
-                self.solospec != null)
-            {
+            if (self.step_pipeline.shouldRetireBeforeBatchBuild(
+                self.hasUnpinnedRunnableSlot(),
+                self.overlapCaps(false, false),
+            )) {
                 retired_any = try self.retireInflightStep();
             }
         }
@@ -4690,8 +4726,9 @@ pub const Qwen4Engine = struct {
             break :blk true;
         });
 
-        // Disjoint pure-prefill batches on TP=1 can enqueue into the alternate double-buffered
-        // I/O slot before waiting for the prior in-flight prefill step.
+        // Disjoint batches (prefill or decode, TP=1 or TP>1 when all ranks have pinned
+        // double-buffered I/O and chunk_sigs) can enqueue into the alternate `io_slot ^ 1`
+        // before waiting for the prior in-flight step to retire.
         if (self.step_pipeline.hasInflight()) {
             var cand_metas: [step_pipeline_mod.MAX_PIPELINE_CANDS]step_pipeline_mod.StepCandidateMeta = undefined;
             for (self.batch_cands[0..n_batch], 0..) |c, bi| {
@@ -4703,10 +4740,21 @@ pub const Qwen4Engine = struct {
                     .is_decode = c.is_decode,
                     .is_last = c.is_last,
                     .do_sample = c.do_sample,
+                    .sampling = .{
+                        .max_tokens = c.sampling.max_tokens,
+                        .temperature = c.sampling.temperature,
+                        .top_p = c.sampling.top_p,
+                        .top_k = c.sampling.top_k,
+                        .seed = c.sampling.seed,
+                    },
                 };
             }
             const next_needs_scratch = need_df2_prefill_sync or (need_mtp_sync and !pure_prefill_mid);
-            if (!self.step_pipeline.canOverlapDisjointBatch(cand_metas[0..n_batch], self.tp_world, next_needs_scratch)) {
+            const next_is_spec_sync = any_logprobs or (active_sp_scoring_job != null);
+            if (!self.step_pipeline.canOverlapDisjointBatchEx(
+                cand_metas[0..n_batch],
+                self.overlapCaps(next_needs_scratch, next_is_spec_sync),
+            )) {
                 _ = try self.retireInflightStep();
             }
         }
@@ -4826,6 +4874,10 @@ pub const Qwen4Engine = struct {
                 .{},
             );
             try self.commitRetiredBatch(&sync_meta, self.host_batch_out_toks[0..n_batch], step_ns);
+        }
+        if (self.step_pipeline.hasInflight()) {
+            self.step_pipeline.total_overlapped_launches += 1;
+            _ = try self.retireInflightStep();
         }
         if (active_sp_scoring_job) |aj| {
             self.finishActiveSpotlightQueryChunk(aj, active_sp_scoring_chunk);
