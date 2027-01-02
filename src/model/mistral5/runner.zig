@@ -19,6 +19,7 @@ const vocab_head = @import("../../loader/vocab_head.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 const fitq2_twopass = @import("../fitq2_twopass.zig");
 const tp_group_mod = @import("../../sched/p2p_tp.zig");
+const prof_mod = @import("../../sched/prof.zig");
 const sparse_bypass = @import("../../sched/sparse_bypass.zig");
 const pp_plan = @import("../../sched/pp_plan.zig");
 const p2p_pp = @import("../../hal/p2p_pp.zig");
@@ -798,6 +799,7 @@ pub const Runner = struct {
     last_layer_eids_len: []u32 = &.{},
     steer: ?types.Mistral5SteerRuntime = null,
     spotlight: ?SpotlightHook = null,
+    prof_session: ?*prof_mod.ProfSession = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -1162,6 +1164,12 @@ pub const Runner = struct {
             });
         }
         try res.graphs.ensureTotalCapacity(allocator, MAX_CACHED_GRAPHS_MAIN + MAX_CACHED_GRAPHS_MTP);
+        if (prof_mod.parseProfModeEnv() == .full and device.vtable.setQueueKernelTrace != null) {
+            res.prof_session = prof_mod.ProfSession.initOnDevice(allocator, device, res.ranks[0].q, dev_indices[0], .full) catch |err| blk_ps: {
+                std.debug.print("[mistral5-prof] warning: failed to init --profile full kernel trace on dev {d}: {s}\n", .{ dev_indices[0], @errorName(err) });
+                break :blk_ps null;
+            };
+        }
         return res;
     }
 
@@ -1276,6 +1284,11 @@ pub const Runner = struct {
     }
 
     pub fn deinit(self: *Runner) void {
+        if (self.prof_session) |ps| {
+            ps.printSummaryDebug();
+            ps.deinit(true);
+            self.prof_session = null;
+        }
         for (self.graphs.items) |*ge| {
             for (0..ge.n_ranks) |ri| {
                 ge.graphs[ri].deinit();
@@ -3358,8 +3371,8 @@ pub const Runner = struct {
         const max_ctas: u32 = @min(sub_pairs, n_exp) + (sub_pairs + tile_bm - 1) / tile_bm;
         const spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
         var mask: u32 = if (code_mask_in != 0) code_mask_in else (@as(u32, 1) << @intCast(desc0.code));
-        const v4_lo_mask: u32 = if (use_grouped and rk.k.fitq2.has_v4_split) (mask & fitq_loader_common.FITQ2_V4_LO_CODE_MASK) else 0;
-        const v4_hi_mask: u32 = if (use_grouped and rk.k.fitq2.has_v4_split) (mask & fitq_loader_common.FITQ2_V4_HI_CODE_MASK) else 0;
+        const v4_lo_mask: u32 = if (rk.k.fitq2.has_v4_split) (mask & fitq_loader_common.FITQ2_V4_LO_CODE_MASK) else 0;
+        const v4_hi_mask: u32 = if (rk.k.fitq2.has_v4_split) (mask & fitq_loader_common.FITQ2_V4_HI_CODE_MASK) else 0;
         var dispatch_v4_lo = (@popCount(v4_lo_mask) > 1);
         var dispatch_v4_hi = (@popCount(v4_hi_mask) > 1);
         if (dispatch_v4_lo) mask &= ~v4_lo_mask;
@@ -3419,8 +3432,16 @@ pub const Runner = struct {
                 try self.device.submitKernelEx(rk.q, gk, .{ g_r, sub_pairs, 1 }, .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 }, 0, std.mem.asBytes(&ga), null, launch_opts);
             } else {
                 const is_bm16 = (tile_bm == 16);
+                const is_bm32 = (tile_bm == 32);
                 const is_bm64 = (tile_bm == 64);
                 const use_code_bn128 = is_bm64 and use_bn128 and fk.has_bm64_bn128;
+                const bm32_k: ?hal.KernelDesc = if (is_bm32 and use_v4_lo)
+                    (rk.k.fitq2.v4_lo_bm32_bn128 orelse rk.k.fitq2.v4_lo_bm32_bn64)
+                else if (is_bm32 and use_v4_hi)
+                    (rk.k.fitq2.v4_hi_bm32_bn128 orelse rk.k.fitq2.v4_hi_bm32_bn64)
+                else
+                    null;
+                const bm32_bn128 = is_bm32 and bm32_k != null and ((use_v4_lo and rk.k.fitq2.v4_lo_bm32_bn128 != null) or (use_v4_hi and rk.k.fitq2.v4_hi_bm32_bn128 != null));
                 const mm = abi.Hix2FitqGemmA8Args{
                     .x_i8_va = x_i8_va,
                     .x_sc_va = x_sc_va,
@@ -3439,14 +3460,17 @@ pub const Runner = struct {
                 };
                 const gk = if (is_bm16)
                     fk.gemm_a8_bm16
+                else if (bm32_k) |k32|
+                    k32
                 else if (use_code_bn128)
                     fk.gemm_a8_bm64_bn128
                 else if (is_bm64)
                     fk.gemm_a8_bm64
                 else
                     fk.gemm_a8;
-                const gy: u32 = if (is_bm16 or use_code_bn128) (n_rows + 127) / 128 else g_r;
-                try self.device.submitKernelEx(rk.q, gk, .{ max_ctas, gy, 1 }, .{ if (is_bm64) @as(u32, 256) else 128, 1, 1 }, 0, std.mem.asBytes(&mm), null, launch_opts);
+                const gy: u32 = if (is_bm16 or use_code_bn128 or bm32_bn128) (n_rows + 127) / 128 else g_r;
+                const nt: u32 = if (is_bm64 or bm32_k != null) @as(u32, 256) else 128;
+                try self.device.submitKernelEx(rk.q, gk, .{ max_ctas, gy, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&mm), null, launch_opts);
             }
         }
     }
@@ -3503,7 +3527,19 @@ pub const Runner = struct {
                     allFitq2CodesSupportBn128(&rk.k.fitq2, eb.w1_code_mask, eb.w1_desc0.code);
                 const w2_bn128 = !use_grouped and sub_m >= 64 and eb.w2_rows >= 128 and (eb.w2_rows & 127) == 0 and
                     allFitq2CodesSupportBn128(&rk.k.fitq2, eb.w2_code_mask, eb.w2_desc0.code);
-                const tile_bm: u32 = if (w1_bn128 or w2_bn128 or sub_m >= 64) 64 else 16;
+                const w1_codes = if (eb.w1_code_mask != 0) eb.w1_code_mask else (@as(u32, 1) << @intCast(eb.w1_desc0.code));
+                const w2_codes = if (eb.w2_code_mask != 0) eb.w2_code_mask else (@as(u32, 1) << @intCast(eb.w2_desc0.code));
+                const all_codes = w1_codes | w2_codes;
+                const all_v4 = (all_codes != 0) and ((all_codes & ~(fitq_loader_common.FITQ2_V4_LO_CODE_MASK | fitq_loader_common.FITQ2_V4_HI_CODE_MASK)) == 0);
+                const has_v4_bm32 = rk.k.fitq2.has_v4_split and
+                    ((rk.k.fitq2.v4_lo_bm32_bn128 != null and rk.k.fitq2.v4_hi_bm32_bn128 != null) or
+                        (rk.k.fitq2.v4_lo_bm32_bn64 != null and rk.k.fitq2.v4_hi_bm32_bn64 != null));
+                const use_v4_bm32 = !use_grouped and rk.is_rdna2 and has_v4_bm32 and all_v4 and
+                    sub_pairs > n_exp * 2 and sub_pairs <= n_exp * 32 and
+                    ((w1_codes & fitq_loader_common.FITQ2_V4_LO_CODE_MASK) == w1_codes or (w1_codes & fitq_loader_common.FITQ2_V4_HI_CODE_MASK) == w1_codes) and
+                    ((w2_codes & fitq_loader_common.FITQ2_V4_LO_CODE_MASK) == w2_codes or (w2_codes & fitq_loader_common.FITQ2_V4_HI_CODE_MASK) == w2_codes) and
+                    @popCount(w1_codes) > 1 and @popCount(w2_codes) > 1;
+                const tile_bm: u32 = if (use_v4_bm32) 32 else if (w1_bn128 or w2_bn128 or sub_m >= 64) 64 else 16;
                 if (use_grouped) {
                     const ga = abi.Hix2Qwen4MoeGroupSmallMArgs{
                         .router_ids_va = ids_sub_va,
@@ -4339,7 +4375,14 @@ pub const Runner = struct {
             self.pp_seq = if (pp_seq_cur == std.math.maxInt(u32)) 1 else pp_seq_cur + 1;
         };
 
-        const eff_capture_sink: ?*aql_graph.GraphCaptureSink = if (kvo1_tier0_on or is_pp_partial) null else capture_sink;
+        const ktrace_on = self.prof_session != null;
+        var ktrace_ok = false;
+        if (ktrace_on) self.prof_session.?.beginKernelTraceStep();
+        defer if (ktrace_on) {
+            self.syncAll() catch {};
+            self.prof_session.?.endKernelTraceStep(self.ranks[0].dev_idx, ktrace_ok);
+        };
+        const eff_capture_sink: ?*aql_graph.GraphCaptureSink = if (kvo1_tier0_on or is_pp_partial or ktrace_on) null else capture_sink;
         const use_split_graph = (eff_capture_sink != null and is_decode and seqs.len >= 1 and self.ranks[0].w.expert_pager != null);
         const opt_steer: ?[]const glp_runtime.GlpStepCtx = if (steer_active) steer_ctxs[0..w] else null;
         var base_gkey: ?GraphKey = null;
@@ -5220,6 +5263,7 @@ pub const Runner = struct {
             if (self.ranks[0].w.expert_pager != null) {
                 try self.unpinAndRebalancePagedExperts();
             }
+            ktrace_ok = true;
             return;
         }
 
@@ -5294,6 +5338,7 @@ pub const Runner = struct {
         } else if (self.ranks[0].kv_o1 != null and self.ranks[0].kv_o1.?.opts.mode == .shadow_observe) {
             try self.finishKvO1ShadowStep(seqs, toks_per_seq, want_logits, kvo1_shadow_replayed);
         }
+        ktrace_ok = true;
     }
 
     fn finishKvO1ShadowStep(
