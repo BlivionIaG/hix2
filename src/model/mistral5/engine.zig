@@ -552,7 +552,7 @@ pub const MtpSlotTracker = struct {
             1 => if (alpha_ema >= 0.65) 3 else if (alpha_ema >= 0.25) 2 else 1,
             2 => if (alpha_ema >= 0.75) 3 else if (alpha_ema >= 0.40) 2 else 1,
             3 => if (alpha_ema >= 0.65) 2 else 1,
-            4 => if (alpha_ema >= 0.45) 1 else 0,
+            4 => if (alpha_ema >= 0.72) 3 else if (alpha_ema >= 0.45) 2 else if (alpha_ema >= 0.25) 1 else 0,
             else => if (alpha_ema >= 0.88) 1 else 0,
         };
         return @min(hard_cap, k);
@@ -1929,7 +1929,7 @@ pub const Mistral5Engine = struct {
         var total_m: u32 = 0;
 
         for (dec, 0..) |sl, i| {
-            const k_i: u32 = @min(@max(@as(u32, 1), sl.num_drafts), types.MAX_MTP_K);
+            const k_i: u32 = @min(sl.num_drafts, types.MAX_MTP_K);
             verify_k[i] = k_i;
             base_pos[i] = sl.seq.pos;
             base_bank[i] = sl.seq.active_bank;
@@ -1972,10 +1972,12 @@ pub const Mistral5Engine = struct {
                 if (targets[row0 + n_acc] != verify_toks[i][1 + n_acc]) break;
             }
             const next_tok = targets[row0 + n_acc];
-            self.total_mtp_steps += 1;
-            self.total_mtp_drafted += k_i;
-            self.total_mtp_accepted += n_acc;
-            sl.mtp_tracker.observe(n_acc, k_i);
+            if (k_i > 0) {
+                self.total_mtp_steps += 1;
+                self.total_mtp_drafted += k_i;
+                self.total_mtp_accepted += n_acc;
+                sl.mtp_tracker.observe(n_acc, k_i);
+            }
 
             const new_pos = base_pos[i] + 1 + n_acc;
             sl.seq.pos = new_pos;
@@ -2420,35 +2422,26 @@ pub const Mistral5Engine = struct {
         max_seq_len: u32,
         has_radix: bool,
     ) bool {
-        if (sl.num_drafts == 0) return false;
-        return canBatchMtpState(
-            active_mtp,
-            batch_mtp,
-            gdp_split,
-            max_m,
-            n_dec,
-            sl.has_draft,
-            sl.sampling.temperature,
-            sl.processed_pos,
-            sl.seq.pos,
-            sl.last_captured_prefix_pos,
-            max_seq_len,
-            has_radix,
-        );
+        // Allow mixed k_i == 0 (ver_n = 1) slots inside runMtpVerifyBatch so one aligning or
+        // un-drafted slot never kicks the entire batch back into runDecodeBatch.
+        if (n_dec < 2 or n_dec > 8 or (2 * n_dec) > max_m or !active_mtp or !batch_mtp or !gdp_split) return false;
+        if (sl.sampling.temperature > 0.0 or sl.processed_pos + 2 >= max_seq_len) return false;
+        if (sl.num_drafts == 0 or !sl.has_draft) return true;
+        return !isDecodeBoundaryAlignNeeded(sl.seq.pos, sl.last_captured_prefix_pos, has_radix);
     }
 
     pub fn trimBatchMtpDraftCounts(num_drafts: []u32, max_m: u32) bool {
         if (num_drafts.len < 2 or num_drafts.len > 8) return false;
         const row_cap: u32 = @min(max_m, 16);
-        if (2 * @as(u32, @intCast(num_drafts.len)) > row_cap) return false;
         var total: u32 = 0;
         for (num_drafts) |*k| {
-            k.* = @min(@max(@as(u32, 1), k.*), types.MAX_MTP_K);
+            k.* = @min(k.*, types.MAX_MTP_K);
             total += 1 + k.*;
         }
+        if (total > row_cap and num_drafts.len > row_cap) return false;
         while (total > row_cap) {
             var best_idx: ?usize = null;
-            var best_k: u32 = 1;
+            var best_k: u32 = 0;
             for (num_drafts, 0..) |k, i| {
                 if (k > best_k) {
                     best_k = k;
@@ -2627,13 +2620,18 @@ pub const Mistral5Engine = struct {
                 try self.runMtpVerifyStep(sl0);
             } else if (n_dec >= 2 and n_dec <= 8 and (2 * n_dec) <= mtp_max_m and self.active_mtp and self.rn.m5_batch_mtp and self.rn.m5_gdp_split and blk_bm: {
                 var k_buf: [8]u32 = undefined;
+                var any_draft = false;
                 for (dec_slots[0..n_dec], 0..) |sl, idx| {
                     if (!canBatchMtpSlot(self.active_mtp, self.rn.m5_batch_mtp, self.rn.m5_gdp_split, mtp_max_m, n_dec, sl, self.cfg.max_seq_len, self.radix != null)) {
                         break :blk_bm false;
                     }
+                    const align_now = self.needDecodeBoundaryAlign(sl);
                     const room_k: u32 = @intCast(@min(@as(usize, self.cfg.max_seq_len - 1) - sl.processed_pos - 1, types.MAX_MTP_K));
-                    k_buf[idx] = @min(sl.num_drafts, room_k);
+                    const k_eff: u32 = if (align_now or !sl.has_draft) 0 else @min(sl.num_drafts, room_k);
+                    k_buf[idx] = k_eff;
+                    if (k_eff > 0) any_draft = true;
                 }
+                if (!any_draft) break :blk_bm false;
                 if (!trimBatchMtpDraftCounts(k_buf[0..n_dec], mtp_max_m)) break :blk_bm false;
                 for (dec_slots[0..n_dec], 0..) |sl, idx| sl.num_drafts = k_buf[idx];
                 break :blk_bm true;
@@ -3665,20 +3663,21 @@ test "mistral5 MtpSlotTracker renewal estimator and concurrency-adaptive K selec
     try std.testing.expectApproxEqAbs(@as(f64, 0.50), mean_unbiased, 0.03);
     try std.testing.expect(mean_naive < 0.38);
 
-    // High acceptance (0.80): K=3 at c=1,2; K=2 at c=3; K=1 at c=4 (m=8 fast GEMV); skip at c>=5 unless >=0.88.
+    // High acceptance (0.80): K=3 at c=1,2,4; K=2 at c=3; skip at c>=5 unless >=0.88.
     try std.testing.expectEqual(@as(u32, 3), MtpSlotTracker.selectK(.auto, 1, 3, 16, 0.80, 1024, 128));
     try std.testing.expectEqual(@as(u32, 3), MtpSlotTracker.selectK(.auto, 2, 3, 16, 0.80, 1024, 128));
     try std.testing.expectEqual(@as(u32, 2), MtpSlotTracker.selectK(.auto, 3, 3, 16, 0.80, 1024, 128));
-    try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 4, 3, 16, 0.80, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 3), MtpSlotTracker.selectK(.auto, 4, 3, 16, 0.80, 1024, 128));
     try std.testing.expectEqual(@as(u32, 0), MtpSlotTracker.selectK(.auto, 5, 3, 16, 0.80, 1024, 128));
     try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 5, 3, 16, 0.90, 1024, 128));
 
-    // Typical acceptance (0.50..0.60): K=2 at c=1,2; K=1 at c=3,4; adaptive skip at c=4 (<0.45) and c>=5.
+    // Typical acceptance (0.50..0.60): K=2 at c=1,2,4; K=1 at c=3; adaptive skip at c=4 (<0.25) and c>=5.
     try std.testing.expectEqual(@as(u32, 2), MtpSlotTracker.selectK(.auto, 1, 3, 16, 0.55, 1024, 128));
     try std.testing.expectEqual(@as(u32, 2), MtpSlotTracker.selectK(.auto, 2, 3, 16, 0.55, 1024, 128));
     try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 3, 3, 16, 0.55, 1024, 128));
-    try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 4, 3, 16, 0.55, 1024, 128));
-    try std.testing.expectEqual(@as(u32, 0), MtpSlotTracker.selectK(.auto, 4, 3, 16, 0.35, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 2), MtpSlotTracker.selectK(.auto, 4, 3, 16, 0.55, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 4, 3, 16, 0.35, 1024, 128));
+    try std.testing.expectEqual(@as(u32, 0), MtpSlotTracker.selectK(.auto, 4, 3, 16, 0.15, 1024, 128));
     try std.testing.expectEqual(@as(u32, 0), MtpSlotTracker.selectK(.auto, 8, 3, 16, 0.55, 1024, 128));
     // Low acceptance never latches K=0 at c=1..3 so EMA can recover when acceptance rises.
     try std.testing.expectEqual(@as(u32, 1), MtpSlotTracker.selectK(.auto, 1, 3, 16, 0.10, 1024, 128));
@@ -3761,7 +3760,15 @@ test "mistral5 K=1..3 circular GDP bank rollback, radix checkpoint guard, and ba
     try std.testing.expectEqual(@as(u32, 16), sum_rows);
 
     var d3_tight = [_]u32{ 3, 3, 3 };
-    try std.testing.expect(!Mistral5Engine.trimBatchMtpDraftCounts(&d3_tight, 4));
+    try std.testing.expect(Mistral5Engine.trimBatchMtpDraftCounts(&d3_tight, 4));
+    try std.testing.expectEqualSlices(u32, &.{ 1, 0, 0 }, &d3_tight);
+
+    var d5_tight = [_]u32{ 1, 1, 1, 1, 1 };
+    try std.testing.expect(!Mistral5Engine.trimBatchMtpDraftCounts(&d5_tight, 4));
+
+    var d4_mixed = [_]u32{ 0, 3, 3, 3 };
+    try std.testing.expect(Mistral5Engine.trimBatchMtpDraftCounts(&d4_mixed, 16));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 3, 3, 3 }, &d4_mixed);
 }
 
 test "mistral5 --no-vision drops ViT weights and vision scratch from VRAM budget" {
