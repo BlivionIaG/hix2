@@ -1066,7 +1066,7 @@ pub const Runner = struct {
                 break :blk_roc r_oc;
             } else null;
             var w = if (is_fitq2)
-                try weights.loadWeightsFromFitq2Ex(allocator, io, device, &aw, pack_path, tp_world, @intCast(ri), rank_offload_cfg, qc_opt)
+                try weights.loadWeightsFromFitq2ExMtp(allocator, io, device, &aw, pack_path, tp_world, @intCast(ri), load_mtp, rank_offload_cfg, qc_opt)
             else
                 try weights.loadWeightsExStage(allocator, device, &aw, &pack_opt.?, &mc, tp_world, @intCast(ri), load_vision, load_mtp, rank_offload_cfg, qc_opt, stage_opt);
             errdefer w.deinit(allocator);
