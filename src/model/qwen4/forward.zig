@@ -2057,7 +2057,7 @@ pub fn submitV5DenseMatmulGroupUnrot(
                     else if (rk.k.is_metal and (fd0.k_cols & 127) == 0 and bn_fk.gemm_a8_bm64_bn128_bk128 != null)
                         bn_fk.gemm_a8_bm64_bn128_bk128.?
                     else
-                        bn_fk.gemm_a8_bm64_bn128)
+                        rk.k.fitq2.forCodeBm64Bn128Dense(fd0.code) orelse bn_fk.gemm_a8_bm64_bn128)
                 else if (is_bm64)
                     (if (sk > 1) fk.gemm_a8_bm64_splitk else fk.gemm_a8_bm64)
                 else

@@ -2513,7 +2513,7 @@ pub const Runner = struct {
                 const kern = if (is_bm16)
                     (if (sk > 1) fk.gemm_a8_bm16_splitk else fk.gemm_a8_bm16)
                 else if (plan.use_bn128)
-                    (if (sk > 1) bn_fk.gemm_a8_bm64_bn128_splitk else bn_fk.gemm_a8_bm64_bn128)
+                    (if (sk > 1) bn_fk.gemm_a8_bm64_bn128_splitk else rk.k.fitq2.forCodeBm64Bn128Dense(fd.code) orelse bn_fk.gemm_a8_bm64_bn128)
                 else if (is_bm64)
                     (if (sk > 1) fk.gemm_a8_bm64_splitk else fk.gemm_a8_bm64)
                 else

@@ -1518,6 +1518,7 @@ pub const Fitq2CodeKernels = struct {
     gemm_a8_bm64: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemm_a8_bm64_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemm_a8_bm64_bn128: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
+    gemm_a8_bm64_bn128_dense: ?hal.KernelDesc = null,
     gemm_a8_bm64_bn128_bk128: ?hal.KernelDesc = null,
     gemm_a8_bm64_bn128_splitk: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     decode_to_i8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
@@ -1733,6 +1734,17 @@ pub const Fitq2Kernels = struct {
         return fk;
     }
 
+    /// Resolves the dense-only (`sorted_ids_va == 0`, `x_src_div == 1`, `split_k == 1`)
+    /// scalar-K$ `bm64_bn128` kernel for V4-low codes (prefers specialized `fq3`/`fq4`).
+    pub fn forCodeBm64Bn128Dense(self: *const Fitq2Kernels, code_id: u32) ?hal.KernelDesc {
+        if (self.forCode(code_id).gemm_a8_bm64_bn128_dense) |k| return k;
+        if (self.has_v4_split and code_id < 32) {
+            const cbit = @as(u32, 1) << @intCast(code_id);
+            if ((FITQ2_V4_LO_CODE_MASK & cbit) != 0) return self.v4_lo.gemm_a8_bm64_bn128_dense;
+        }
+        return null;
+    }
+
     pub fn forCodeM4Sk4(self: *const Fitq2Kernels, code_id: u32) Fitq2CodeKernels {
         const fk = self.forCode(code_id);
         if (fk.has_m4_sk4) return fk;
@@ -1919,6 +1931,9 @@ pub const Fitq2Kernels = struct {
         }
         fk.v4_lo = try loadCodeSuite(device, mod, "v4_lo", true, true);
         fk.v4_hi = try loadCodeSuite(device, mod, "v4_hi", true, true);
+        fk.v4_lo.gemm_a8_bm64_bn128_dense = device.getKernel(mod, "hix2_fitq2_v4_lo_gemm_a8_bm64_bn128_dense") catch null;
+        fk.by_code[abi.HIX2_FITQ_CODE_FQ3 - abi.HIX2_FITQ_CODE_V2_BASE].gemm_a8_bm64_bn128_dense = device.getKernel(mod, "hix2_fitq2_fq3_gemm_a8_bm64_bn128_dense") catch null;
+        fk.by_code[abi.HIX2_FITQ_CODE_FQ4 - abi.HIX2_FITQ_CODE_V2_BASE].gemm_a8_bm64_bn128_dense = device.getKernel(mod, "hix2_fitq2_fq4_gemm_a8_bm64_bn128_dense") catch null;
         fk.has_v4_split = true;
         fk.v4_lo_bm32_bn64 = device.getKernel(mod, "hix2_fitq2_v4_lo_gemm_a8_bm32_bn64") catch null;
         fk.v4_hi_bm32_bn64 = device.getKernel(mod, "hix2_fitq2_v4_hi_gemm_a8_bm32_bn64") catch null;
@@ -2339,4 +2354,27 @@ test "Fitq2Kernels.forCodeSk4U4 falls back to v4_lo for FQ2..FQ4" {
     try t.expectEqual(@as(?u64, 0x6666), if (fk.forCodeM4Sk8U4(abi.HIX2_FITQ_CODE_FQ6)) |k| k.symbol_ptr else null);
     try t.expectEqual(@as(?hal.KernelDesc, null), fk.forCodeM4Sk8U4(abi.HIX2_FITQ_CODE_FQ1P75));
     try t.expectEqual(@as(?hal.KernelDesc, null), fk.forCodeM8Sk8U4(abi.HIX2_FITQ_CODE_FQ5));
+}
+
+test "Fitq2Kernels.forCodeBm64Bn128Dense prefers fq3/fq4 and falls back to v4_lo" {
+    const t = std.testing;
+    var fk: Fitq2Kernels = .{ .has_v4_split = true };
+    var lo_k = std.mem.zeroes(hal.KernelDesc);
+    lo_k.symbol_ptr = 0x7100;
+    var fq3_k = std.mem.zeroes(hal.KernelDesc);
+    fq3_k.symbol_ptr = 0x7300;
+    var fq4_k = std.mem.zeroes(hal.KernelDesc);
+    fq4_k.symbol_ptr = 0x7400;
+    fk.v4_lo.gemm_a8_bm64_bn128_dense = lo_k;
+    fk.by_code[abi.HIX2_FITQ_CODE_FQ3 - abi.HIX2_FITQ_CODE_V2_BASE].gemm_a8_bm64_bn128_dense = fq3_k;
+    fk.by_code[abi.HIX2_FITQ_CODE_FQ4 - abi.HIX2_FITQ_CODE_V2_BASE].gemm_a8_bm64_bn128_dense = fq4_k;
+
+    try t.expectEqual(@as(?u64, 0x7300), if (fk.forCodeBm64Bn128Dense(abi.HIX2_FITQ_CODE_FQ3)) |k| k.symbol_ptr else null);
+    try t.expectEqual(@as(?u64, 0x7400), if (fk.forCodeBm64Bn128Dense(abi.HIX2_FITQ_CODE_FQ4)) |k| k.symbol_ptr else null);
+    for ([_]u32{ abi.HIX2_FITQ_CODE_FQ1P75, abi.HIX2_FITQ_CODE_FQ2, abi.HIX2_FITQ_CODE_FQ2P5, abi.HIX2_FITQ_CODE_FQ3P5 }) |cid| {
+        try t.expectEqual(@as(?u64, 0x7100), if (fk.forCodeBm64Bn128Dense(cid)) |k| k.symbol_ptr else null);
+    }
+    try t.expectEqual(@as(?hal.KernelDesc, null), fk.forCodeBm64Bn128Dense(abi.HIX2_FITQ_CODE_FQ1P5));
+    try t.expectEqual(@as(?hal.KernelDesc, null), fk.forCodeBm64Bn128Dense(abi.HIX2_FITQ_CODE_FQ5));
+    try t.expectEqual(@as(?hal.KernelDesc, null), fk.forCodeBm64Bn128Dense(abi.HIX2_FITQ_CODE_FQ6));
 }
