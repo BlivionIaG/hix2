@@ -150,39 +150,45 @@ static inline void m5_conv2d_causal_silu_k4(
     uint32_t chunk_t,
     uint3 tg_id,
     uint tid) {
-    const uint32_t c = tg_id.x * 256u + tid;
+    // Grid launches ceil(max_ch / 512) CTAs of 256 threads -> 2 channels/thread (matching hix2_conv2d.h).
+    const uint32_t c0 = (tg_id.x * 256u + tid) * 2u;
     const uint32_t t0 = tg_id.y * chunk_t;
-    if (c >= channels || t0 >= m_tokens) return;
+    if (c0 >= channels || t0 >= m_tokens) return;
     const uint32_t t1 = metal::min(m_tokens, t0 + chunk_t);
 
     device const uint16_t* x_p = reinterpret_cast<device const uint16_t*>(in_va);
     device uint16_t* y_p = reinterpret_cast<device uint16_t*>(out_va);
-    device const uint16_t* cw = reinterpret_cast<device const uint16_t*>(w_va) + uint64_t(c) * 4u;
-    device const uint16_t* st = reinterpret_cast<device const uint16_t*>(state_va) + uint64_t(c) * 3u;
 
-    const float w0 = hix2_h_bits2f(cw[0]);
-    const float w1 = hix2_h_bits2f(cw[1]);
-    const float w2 = hix2_h_bits2f(cw[2]);
-    const float w3 = hix2_h_bits2f(cw[3]);
+    for (uint32_t ci = 0u; ci < 2u; ++ci) {
+        const uint32_t c = c0 + ci;
+        if (c >= channels) break;
+        device const uint16_t* cw = reinterpret_cast<device const uint16_t*>(w_va) + uint64_t(c) * 4u;
+        device const uint16_t* st = reinterpret_cast<device const uint16_t*>(state_va) + uint64_t(c) * 3u;
 
-    auto load_x = [&](int32_t ti) -> float {
-        if (ti < 0) {
-            const int32_t si = 3 + ti;
-            return (si >= 0 && si < 3 && state_va != 0ull) ? hix2_h_bits2f(st[si]) : 0.0f;
+        const float w0 = hix2_h_bits2f(cw[0]);
+        const float w1 = hix2_h_bits2f(cw[1]);
+        const float w2 = hix2_h_bits2f(cw[2]);
+        const float w3 = hix2_h_bits2f(cw[3]);
+
+        auto load_x = [&](int32_t ti) -> float {
+            if (ti < 0) {
+                const int32_t si = 3 + ti;
+                return (si >= 0 && si < 3 && state_va != 0ull) ? hix2_h_bits2f(st[si]) : 0.0f;
+            }
+            return hix2_h_bits2f(x_p[uint64_t(ti) * channels + c]);
+        };
+
+        float x0 = load_x(int32_t(t0) - 3);
+        float x1 = load_x(int32_t(t0) - 2);
+        float x2 = load_x(int32_t(t0) - 1);
+        for (uint32_t t = t0; t < t1; ++t) {
+            const float x3 = hix2_h_bits2f(x_p[uint64_t(t) * channels + c]);
+            const float y = w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3;
+            y_p[uint64_t(t) * channels + c] = hix2_f2h_bits(m5_silu_f32(y));
+            x0 = x1;
+            x1 = x2;
+            x2 = x3;
         }
-        return hix2_h_bits2f(x_p[uint64_t(ti) * channels + c]);
-    };
-
-    float x0 = load_x(int32_t(t0) - 3);
-    float x1 = load_x(int32_t(t0) - 2);
-    float x2 = load_x(int32_t(t0) - 1);
-    for (uint32_t t = t0; t < t1; ++t) {
-        const float x3 = hix2_h_bits2f(x_p[uint64_t(t) * channels + c]);
-        const float y = w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3;
-        y_p[uint64_t(t) * channels + c] = hix2_f2h_bits(m5_silu_f32(y));
-        x0 = x1;
-        x1 = x2;
-        x2 = x3;
     }
 }
 
@@ -193,22 +199,27 @@ static inline void m5_conv2d_state_commit_k4(
     uint32_t channels,
     uint3 tg_id,
     uint tid) {
-    const uint32_t c = tg_id.x * 256u + tid;
-    if (c >= channels || state_va == 0ull || m_tokens == 0u) return;
+    // Grid launches ceil(max_ch / 512) CTAs of 256 threads -> 2 channels/thread (matching hix2_conv2d.h).
+    const uint32_t c0 = (tg_id.x * 256u + tid) * 2u;
+    if (c0 >= channels || state_va == 0ull || m_tokens == 0u) return;
 
     device const uint16_t* x_p = reinterpret_cast<device const uint16_t*>(in_va);
-    device uint16_t* st = reinterpret_cast<device uint16_t*>(state_va) + uint64_t(c) * 3u;
-    const uint16_t o0 = st[0];
-    const uint16_t o1 = st[1];
-    const uint16_t o2 = st[2];
+    for (uint32_t ci = 0u; ci < 2u; ++ci) {
+        const uint32_t c = c0 + ci;
+        if (c >= channels) break;
+        device uint16_t* st = reinterpret_cast<device uint16_t*>(state_va) + uint64_t(c) * 3u;
+        const uint16_t o0 = st[0];
+        const uint16_t o1 = st[1];
+        const uint16_t o2 = st[2];
 
-    for (uint32_t k = 0u; k < 3u; ++k) {
-        const int32_t src_t = int32_t(m_tokens) - 3 + int32_t(k);
-        if (src_t >= 0) {
-            st[k] = x_p[uint64_t(src_t) * channels + c];
-        } else {
-            const int32_t old_i = 3 + src_t;
-            st[k] = (old_i == 0) ? o0 : ((old_i == 1) ? o1 : o2);
+        for (uint32_t k = 0u; k < 3u; ++k) {
+            const int32_t src_t = int32_t(m_tokens) - 3 + int32_t(k);
+            if (src_t >= 0) {
+                st[k] = x_p[uint64_t(src_t) * channels + c];
+            } else {
+                const int32_t old_i = 3 + src_t;
+                st[k] = (old_i == 0) ? o0 : ((old_i == 1) ? o1 : o2);
+            }
         }
     }
 }
@@ -538,7 +549,7 @@ kernel void hix2_mistral5_wide_write_v4_f16(
     const uint32_t d8 = (tg_id.y * 256u + tid) * 8u;
     const uint32_t H = args.hidden_size;
     const uint32_t S = args.num_streams;
-    if (t >= args.m_tokens || d8 + 8u > H || S > 8u) return;
+    if (t >= args.m_tokens || S > 8u) return;
 
     threadgroup float s_rfac[8];
     threadgroup float s_wfac[8];
@@ -549,6 +560,7 @@ kernel void hix2_mistral5_wide_write_v4_f16(
         s_wfac[tid] = 2.0f * m5_sigmoid_f32(wl);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d8 + 8u > H) return;
 
     const uint64_t y_idx = uint64_t(t) * H + d8;
     const uint4 yv0 = *reinterpret_cast<device const uint4*>(reinterpret_cast<device const uint16_t*>(args.y0_va) + y_idx);
