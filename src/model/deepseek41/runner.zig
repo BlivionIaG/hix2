@@ -1644,6 +1644,7 @@ pub const Ds41Kernels = struct {
             try kernel_bundle.loadOptionalInto(&out, device, mla_mod, .{
                 .sparse_mla_splitk_reduce = "hix2_ds41_sparse_mla_splitk_reduce",
                 .kv_quant_rkv = "hix2_ds41_kv_quant_rkv",
+                .kv_quant_rkv_8b = "hix2_ds41_kv_quant_rkv_8b",
                 .kv_quant_fp8_e4m3 = "hix2_ds41_kv_quant_fp8_e4m3",
                 .kv_quant_fp8_e5m2 = "hix2_ds41_kv_quant_fp8_e5m2",
                 .sparse_mla_rkv_8b = "hix2_ds41_sparse_mla_rkv_8b",
