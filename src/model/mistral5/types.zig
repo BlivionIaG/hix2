@@ -18,7 +18,7 @@ const glp_runtime = @import("../glp_runtime.zig");
 const fitq_loader_common = @import("../../loader/fitq_loader_common.zig");
 
 pub const MAX_TP_WORLD: usize = abi.HIX2_TP_MAX_WORLD;
-pub const MAX_MTP_K: u32 = 3;
+pub const MAX_MTP_K: u32 = 8;
 pub const MAX_GDP_BANKS: usize = MAX_MTP_K + 1;
 pub const GDP_BANKS: usize = 2;
 
