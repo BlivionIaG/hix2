@@ -1778,7 +1778,7 @@ pub const TpGroup = struct {
     ) !bool {
         const is_dual = (extra_elems != 0);
         const norm_dim: u32 = if (is_dual) extra_elems else hidden_size;
-        if (self.world != 4 or kerns[0] == null or m_tokens == 0 or m_tokens > 8 or
+        if (self.world != 4 or kerns[0] == null or m_tokens == 0 or m_tokens > 16 or
             self.max_bytes % 16 != 0 or self.has_asymmetric_shards or self.coded_mode != .off) return false;
         if (hidden_size == 0 or (hidden_size & 7) != 0) return false;
         if (!is_dual and (hidden_size > 3072 or (hidden_size & 127) != 0 or num_streams == 0 or num_streams > 8)) return false;
