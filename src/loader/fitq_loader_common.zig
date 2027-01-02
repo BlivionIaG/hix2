@@ -1660,6 +1660,64 @@ pub const Fitq2Kernels = struct {
         return self.by_code[idx];
     }
 
+    /// Returns `gemv_a8_r8_sk8` when eligible for single-token `V2_PLAIN8` decode on non-Metal GPUs.
+    pub fn selectPlain8R8Sk8(
+        self: *const Fitq2Kernels,
+        is_metal: bool,
+        m_tokens: u32,
+        code_id: u32,
+        k_cols: u32,
+        r_total: u32,
+    ) ?hal.KernelDesc {
+        if (is_metal or m_tokens != 1 or code_id != abi.HIX2_FITQ_CODE_V2_PLAIN8) return null;
+        if (k_cols < 512 or (k_cols & 15) != 0 or (r_total & 15) != 0) return null;
+        return self.forCode(code_id).gemv_a8_r8_sk8;
+    }
+
+    /// Returns `gemv_a8_cta_sk4_u4` for single-token `FQ2..FQ6` small/medium-N decode on non-Metal GPUs,
+    /// reusing `forCodeSk4U4` for the `v4_lo` suite fallback.
+    pub fn selectCtaSk4U4(
+        self: *const Fitq2Kernels,
+        is_metal: bool,
+        m_tokens: u32,
+        code_id: u32,
+        g_r: u32,
+        cu_count: u32,
+    ) ?hal.KernelDesc {
+        if (is_metal or m_tokens != 1) return null;
+        if (code_id < abi.HIX2_FITQ_CODE_FQ2 or code_id > abi.HIX2_FITQ_CODE_FQ6) return null;
+        if (g_r > @max(@as(u32, 1), cu_count) * 6) return null;
+        return self.forCodeSk4U4(code_id);
+    }
+
+    /// Returns `gemv_a8_cta_sk4_u4` directly from a `Fitq2CodeKernels` suite (e.g. mixed `v4_lo` MoE).
+    pub fn selectSuiteCtaSk4U4(
+        ck: Fitq2CodeKernels,
+        is_metal: bool,
+        m_tokens: u32,
+        g_r: u32,
+        cu_count: u32,
+    ) ?hal.KernelDesc {
+        if (is_metal or m_tokens != 1) return null;
+        if (g_r > @max(@as(u32, 1), cu_count) * 6) return null;
+        return ck.gemv_a8_cta_sk4_u4;
+    }
+
+    /// Selects `gemv_a8_cta_sk4_grouped_m4_u4` on non-Metal `v4_lo` `m<=4` MoE decode, reusing
+    /// `forCodeGroupedM4U4` for the `v4_lo` suite fallback.
+    pub fn selectGroupedKernelU4(
+        self: *const Fitq2Kernels,
+        is_metal: bool,
+        code_id: u32,
+        use_sk4: bool,
+        m_tokens: u32,
+    ) hal.KernelDesc {
+        if (!is_metal and use_sk4 and m_tokens <= 4) {
+            if (self.forCodeGroupedM4U4(code_id)) |k| return k;
+        }
+        return self.forCode(code_id).selectGroupedKernel(true, use_sk4, m_tokens);
+    }
+
     pub fn forCodeBm64Bn128(self: *const Fitq2Kernels, code_id: u32) Fitq2CodeKernels {
         const fk = self.forCode(code_id);
         if (fk.has_bm64_bn128) return fk;
@@ -2008,6 +2066,50 @@ test "fitq_loader_common helpers: dir path, quantDynLdsBytes, v4 masks, selectGr
     try std.testing.expectEqual(@as(u64, 0x202), ck.selectGroupedKernel(true, true, 4).symbol_ptr);
     try std.testing.expectEqual(@as(u64, 0x101), ck.selectGroupedKernel(true, false, 5).symbol_ptr);
     try std.testing.expectEqual(@as(u64, 0x102), ck.selectGroupedKernel(false, true, 4).symbol_ptr);
+}
+
+test "FITQ2 u4 and plain8 r8_sk8 selectors handle v4_lo fallback and eligibility guards" {
+    const mkDesc = struct {
+        fn make(ptr: u64) hal.KernelDesc {
+            var d = std.mem.zeroes(hal.KernelDesc);
+            d.symbol_ptr = ptr;
+            return d;
+        }
+    }.make;
+    var fk = std.mem.zeroes(Fitq2Kernels);
+    fk.has_v4_split = true;
+    fk.v4_lo.gemv_a8_cta_sk4_u4 = mkDesc(0xA01);
+    fk.v4_lo.gemv_a8_cta_sk4_grouped_m4_u4 = mkDesc(0xB01);
+    fk.by_code[abi.HIX2_FITQ_CODE_FQ3 - abi.HIX2_FITQ_CODE_V2_BASE].has_m4_m8 = true;
+    fk.by_code[abi.HIX2_FITQ_CODE_FQ3 - abi.HIX2_FITQ_CODE_V2_BASE].gemv_a8_grouped_m4 = mkDesc(0xC01);
+    fk.by_code[abi.HIX2_FITQ_CODE_FQ3 - abi.HIX2_FITQ_CODE_V2_BASE].gemv_a8_cta_sk4_grouped_m4 = mkDesc(0xC02);
+    fk.by_code[abi.HIX2_FITQ_CODE_FQ3 - abi.HIX2_FITQ_CODE_V2_BASE].gemv_a8_cta_sk4_grouped = mkDesc(0xC03);
+    fk.by_code[abi.HIX2_FITQ_CODE_FQ5 - abi.HIX2_FITQ_CODE_V2_BASE].gemv_a8_cta_sk4_u4 = mkDesc(0xA05);
+    fk.by_code[abi.HIX2_FITQ_CODE_V2_PLAIN8 - abi.HIX2_FITQ_CODE_V2_BASE].gemv_a8_r8_sk8 = mkDesc(0xD08);
+
+    // plain8 r8_sk8
+    try std.testing.expectEqual(@as(u64, 0xD08), fk.selectPlain8R8Sk8(false, 1, abi.HIX2_FITQ_CODE_V2_PLAIN8, 512, 1024).?.symbol_ptr);
+    try std.testing.expect(fk.selectPlain8R8Sk8(true, 1, abi.HIX2_FITQ_CODE_V2_PLAIN8, 512, 1024) == null);
+    try std.testing.expect(fk.selectPlain8R8Sk8(false, 2, abi.HIX2_FITQ_CODE_V2_PLAIN8, 512, 1024) == null);
+    try std.testing.expect(fk.selectPlain8R8Sk8(false, 1, abi.HIX2_FITQ_CODE_FQ5, 512, 1024) == null);
+    try std.testing.expect(fk.selectPlain8R8Sk8(false, 1, abi.HIX2_FITQ_CODE_V2_PLAIN8, 256, 1024) == null);
+    try std.testing.expect(fk.selectPlain8R8Sk8(false, 1, abi.HIX2_FITQ_CODE_V2_PLAIN8, 512, 1020) == null);
+
+    // cta_sk4_u4: FQ3 falls back to v4_lo, FQ5 uses per-code, Metal / m>1 / large g_r / FQ1P5 return null
+    try std.testing.expectEqual(@as(u64, 0xA01), fk.selectCtaSk4U4(false, 1, abi.HIX2_FITQ_CODE_FQ3, 64, 72).?.symbol_ptr);
+    try std.testing.expectEqual(@as(u64, 0xA05), fk.selectCtaSk4U4(false, 1, abi.HIX2_FITQ_CODE_FQ5, 432, 72).?.symbol_ptr);
+    try std.testing.expect(fk.selectCtaSk4U4(false, 1, abi.HIX2_FITQ_CODE_FQ5, 433, 72) == null);
+    try std.testing.expect(fk.selectCtaSk4U4(true, 1, abi.HIX2_FITQ_CODE_FQ3, 64, 72) == null);
+    try std.testing.expect(fk.selectCtaSk4U4(false, 2, abi.HIX2_FITQ_CODE_FQ3, 64, 72) == null);
+    try std.testing.expect(fk.selectCtaSk4U4(false, 1, abi.HIX2_FITQ_CODE_FQ1P5, 64, 72) == null);
+    try std.testing.expectEqual(@as(u64, 0xA01), Fitq2Kernels.selectSuiteCtaSk4U4(fk.v4_lo, false, 1, 64, 72).?.symbol_ptr);
+    try std.testing.expect(Fitq2Kernels.selectSuiteCtaSk4U4(fk.v4_lo, false, 2, 64, 72) == null);
+
+    // grouped_m4_u4: FQ3 falls back to v4_lo when !metal && sk4 && m<=4
+    try std.testing.expectEqual(@as(u64, 0xB01), fk.selectGroupedKernelU4(false, abi.HIX2_FITQ_CODE_FQ3, true, 4).symbol_ptr);
+    try std.testing.expectEqual(@as(u64, 0xC02), fk.selectGroupedKernelU4(true, abi.HIX2_FITQ_CODE_FQ3, true, 4).symbol_ptr);
+    try std.testing.expectEqual(@as(u64, 0xC03), fk.selectGroupedKernelU4(false, abi.HIX2_FITQ_CODE_FQ3, true, 5).symbol_ptr);
+    try std.testing.expectEqual(@as(u64, 0xC01), fk.selectGroupedKernelU4(false, abi.HIX2_FITQ_CODE_FQ3, false, 4).symbol_ptr);
 }
 
 test "Fitq2Kernels.selectQuantA8Blk128 and selectUnrotQuantA8Blk128" {

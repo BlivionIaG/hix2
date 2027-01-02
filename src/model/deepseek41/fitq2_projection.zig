@@ -8,6 +8,7 @@ const hal = @import("../../hal/hal.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const fitq = @import("../../loader/fitq_loader_common.zig");
 const fitq2_twopass = @import("../fitq2_twopass.zig");
+const prefill_heuristics = @import("../prefill_heuristics.zig");
 
 /// Returns whether ordered greedy verification supports `tokens` rows.
 /// Remains capped at `8` until Wave PR C `.hip` lifts `entries > 8u` and
@@ -554,11 +555,18 @@ pub const Projection = struct {
                     opts,
                 );
             } else {
+                const is_metal = (device.gfxTarget(q.dev_idx) == hal.METAL_GFX_TARGET);
+                const cu_count = prefill_heuristics.cuCount(device, q.dev_idx);
+                const g_r = (n + 63) / 64;
                 const use_sk4 = (k >= 512 and matmul.gemv_a8_cta_sk4.symbol_ptr != 0);
+                const sk4_u4 = if (use_sk4)
+                    kernels.selectCtaSk4U4(is_metal, tokens, self.desc.code, g_r, cu_count)
+                else
+                    null;
                 try device.submitKernelEx(
                     q,
-                    if (use_sk4) matmul.gemv_a8_cta_sk4 else matmul.gemv_a8,
-                    .{ (n + 63) / 64, tokens, 1 },
+                    sk4_u4 orelse if (use_sk4) matmul.gemv_a8_cta_sk4 else matmul.gemv_a8,
+                    .{ g_r, tokens, 1 },
                     .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
                     0,
                     std.mem.asBytes(&gemv),

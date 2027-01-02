@@ -1807,8 +1807,17 @@ pub fn dispatchDenseMatPreQuanted(
 
     switch (route) {
         .gemv_sk4, .gemv, .gemv_m4, .gemv_m8 => {
+            const is_metal = (device.gfxTarget(q.dev_idx) == hal.METAL_GFX_TARGET);
             const use_v2_multi = (route == .gemv_m4 or route == .gemv_m8);
             const use_sk4 = (route == .gemv_sk4);
+            const r8_sk8 = if (!use_v2_multi)
+                k.selectPlain8R8Sk8(is_metal, m_tokens, fd.code, fd.k_cols, fd.r_total)
+            else
+                null;
+            const sk4_u4 = if (r8_sk8 == null and use_sk4)
+                k.selectCtaSk4U4(is_metal, m_tokens, fd.code, g_r, cu_count)
+            else
+                null;
             const dv = abi.Hix2FitqGemvA8Args{
                 .x_i8_va = x_i8_va,
                 .x_sc_va = x_sc_va,
@@ -1823,16 +1832,17 @@ pub fn dispatchDenseMatPreQuanted(
                 .out_f32 = @intFromBool(out_f32),
                 .use_slc = @intFromBool(use_slc),
             };
-            const dv_kern = switch (route) {
+            const dv_kern = if (r8_sk8) |rk| rk else switch (route) {
                 .gemv_m4 => fk.gemv_a8_m4,
                 .gemv_m8 => fk.gemv_a8_m8,
-                .gemv_sk4 => fk.gemv_a8_cta_sk4,
+                .gemv_sk4 => sk4_u4 orelse fk.gemv_a8_cta_sk4,
                 .gemv => fk.gemv_a8,
                 else => unreachable,
             };
+            const dv_gx: u32 = if (r8_sk8 != null) (fd.r_total + 7) / 8 else g_r;
             const dv_gy: u32 = if (use_v2_multi) 1 else m_tokens;
-            const nt: u32 = if (use_sk4) 256 else 64;
-            try device.submitKernelEx(q, dv_kern, .{ g_r, dv_gy, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&dv), null, opts);
+            const nt: u32 = if (use_sk4 or r8_sk8 != null) 256 else 64;
+            try device.submitKernelEx(q, dv_kern, .{ dv_gx, dv_gy, 1 }, .{ nt, 1, 1 }, 0, std.mem.asBytes(&dv), null, opts);
         },
         .gemm_bm16, .gemm_bm32, .gemm_bm64, .gemm_bm64_bn128 => {
             fused_unrot = !skip_unrot and route == .gemm_bm64_bn128 and fd.rot_out == 128 and (fd.r_total & 127) == 0 and (out_stride & 3) == 0;
@@ -1996,7 +2006,8 @@ pub fn dispatchExpertGrouped(
     use_sk4: bool,
     opts: hal.DispatchOpts,
 ) !void {
-    const kern = selectExpertGroupedKernel(k, code_id, use_sk4, m_tokens);
+    const is_metal = (device.gfxTarget(q.dev_idx) == hal.METAL_GFX_TARGET);
+    const kern = k.selectGroupedKernelU4(is_metal, code_id, use_sk4, m_tokens);
     const args = abi.Hix2FitqGemvA8GroupedArgs{
         .x_i8_va = x_i8_va,
         .x_sc_va = x_sc_va,

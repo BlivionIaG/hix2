@@ -5,6 +5,7 @@ const util = @import("util");
 const abi = @import("abi");
 const model_config = @import("../../loader/model_config.zig");
 const fitq = @import("../../loader/fitq_loader_common.zig");
+const prefill_heuristics = @import("../prefill_heuristics.zig");
 const hal = @import("../../hal/hal.zig");
 const aql_graph = @import("../../hal/aql_graph.zig");
 const numa_pool = @import("../../hal/numa_pool.zig");
@@ -2209,7 +2210,11 @@ pub const Forward = struct {
             if (self.kernels.has_v4_split and @popCount(pending & group.mask) > 1) {
                 var k_opts = opts;
                 if (!first_dispatch) k_opts.barrier = false;
-                try submitMatmul(device, q, group.kernels, group.bm32, group.bm32_128, args, dispatch, k_opts);
+                const v4_lo_grp_u4: ?hal.KernelDesc = if (group.mask == fitq.FITQ2_V4_LO_CODE_MASK)
+                    self.kernels.v4_lo.gemv_a8_cta_sk4_grouped_m4_u4
+                else
+                    null;
+                try submitMatmul(device, q, group.kernels, group.bm32, group.bm32_128, v4_lo_grp_u4, args, dispatch, k_opts);
                 first_dispatch = false;
                 pending &= ~group.mask;
             }
@@ -2229,9 +2234,10 @@ pub const Forward = struct {
                 self.kernels.v4_hi_bm32_bn128
             else
                 null;
+            const v4_lo_grp_u4: ?hal.KernelDesc = self.kernels.forCodeGroupedM4U4(code);
             var k_opts = opts;
             if (!first_dispatch) k_opts.barrier = false;
-            try submitMatmul(device, q, self.kernels.forCode(code), bm32, bm32_128, args, dispatch, k_opts);
+            try submitMatmul(device, q, self.kernels.forCode(code), bm32, bm32_128, v4_lo_grp_u4, args, dispatch, k_opts);
             first_dispatch = false;
         }
     }
@@ -2247,6 +2253,9 @@ pub const Forward = struct {
         opts: hal.DispatchOpts,
     ) !void {
         const small_m = (tokens <= 4);
+        const is_metal = (device.gfxTarget(q.dev_idx) == hal.METAL_GFX_TARGET);
+        const cu_count = prefill_heuristics.cuCount(device, q.dev_idx);
+        const g_r = (args.out_stride + 63) / 64;
         var pending = codes;
         var first_dispatch = true;
         for ([_]struct { mask: u32, kernels: fitq.Fitq2CodeKernels }{
@@ -2258,7 +2267,8 @@ pub const Forward = struct {
             if (self.kernels.has_v4_split and @popCount(pending & group.mask) > 1) {
                 var k_opts = opts;
                 if (small_m and !first_dispatch) k_opts.barrier = false;
-                try submitRoutedGemv(device, q, group.kernels, k_cols, small_m, args, k_opts);
+                const u4_k = fitq.Fitq2Kernels.selectSuiteCtaSk4U4(group.kernels, is_metal, tokens, g_r, cu_count);
+                try submitRoutedGemv(device, q, group.kernels, u4_k, k_cols, small_m, args, k_opts);
                 first_dispatch = false;
                 pending &= ~group.mask;
             }
@@ -2268,7 +2278,8 @@ pub const Forward = struct {
             pending &= pending - 1;
             var k_opts = opts;
             if (small_m and !first_dispatch) k_opts.barrier = false;
-            try submitRoutedGemv(device, q, self.kernels.forCode(code), k_cols, small_m, args, k_opts);
+            const u4_k = self.kernels.selectCtaSk4U4(is_metal, tokens, code, g_r, cu_count);
+            try submitRoutedGemv(device, q, self.kernels.forCode(code), u4_k, k_cols, small_m, args, k_opts);
             first_dispatch = false;
         }
     }
@@ -2277,6 +2288,7 @@ pub const Forward = struct {
         device: hal.DeviceHAL,
         q: hal.QueueHandle,
         kernels: fitq.Fitq2CodeKernels,
+        u4_kern: ?hal.KernelDesc,
         k_cols: u32,
         small_m: bool,
         args: abi.Hix2FitqGemvA8Args,
@@ -2285,7 +2297,7 @@ pub const Forward = struct {
         const use_sk4 = (small_m and k_cols >= 512 and kernels.gemv_a8_cta_sk4.symbol_ptr != 0);
         try device.submitKernelEx(
             q,
-            if (use_sk4) kernels.gemv_a8_cta_sk4 else kernels.gemv_a8,
+            if (use_sk4) (u4_kern orelse kernels.gemv_a8_cta_sk4) else kernels.gemv_a8,
             .{ (args.out_stride + 63) / 64, args.m_tokens, 1 },
             .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 },
             0,
@@ -2301,6 +2313,7 @@ pub const Forward = struct {
         kernels: fitq.Fitq2CodeKernels,
         v4_bm32_bn64: ?hal.KernelDesc,
         v4_bm32_bn128: ?hal.KernelDesc,
+        v4_lo_grouped_u4: ?hal.KernelDesc,
         args: abi.Hix2FitqGemvA8Args,
         dispatch: Dispatch,
         opts: hal.DispatchOpts,
@@ -2329,7 +2342,12 @@ pub const Forward = struct {
                     return;
                 }
             }
-            const kernel = kernels.selectGroupedKernel(true, groups.split4, groups.tokens);
+            const is_metal = (device.gfxTarget(q.dev_idx) == hal.METAL_GFX_TARGET);
+            const grp_u4 = if (!is_metal and groups.split4 and groups.tokens <= 4)
+                (kernels.gemv_a8_cta_sk4_grouped_m4_u4 orelse v4_lo_grouped_u4)
+            else
+                null;
+            const kernel = grp_u4 orelse kernels.selectGroupedKernel(true, groups.split4, groups.tokens);
             const threads: u32 = if (groups.split4) 256 else 64;
             try device.submitKernelEx(q, kernel, .{ (args.out_stride + 63) / 64, args.m_tokens, 1 }, .{ threads, 1, 1 }, 0, std.mem.asBytes(&gemv), null, opts);
         } else if (dispatch == .grouped_prefill) {
