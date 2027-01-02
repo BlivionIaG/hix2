@@ -4079,6 +4079,7 @@ fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step, filter: *Hip
         .{ .src = "kernels/metal/inkling2/inkling2_rkv_attn.metal", .stem = "inkling2_rkv_attn" },
         .{ .src = "kernels/metal/qwen4/qwen4_ops.metal", .stem = "qwen4_ops" },
         .{ .src = "kernels/metal/qwen4/dflash2.metal", .stem = "dflash2" },
+        .{ .src = "kernels/metal/mistral5/mistral5_ops.metal", .stem = "mistral5_ops" },
         .{ .src = "kernels/metal/mistral5/mistral5_rkv_dsa.metal", .stem = "mistral5_rkv_dsa" },
         .{ .src = "kernels/metal/quant/hi2_v6_metal.metal", .stem = "hi2_v6" },
         .{ .src = "kernels/metal/quant/fitq2_metal.metal", .stem = "fitq2_metal" },

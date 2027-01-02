@@ -261,6 +261,63 @@ kernel void hix2_dense_gemv_f16_m8_r2(
     }
 }
 
+// Small-N FP16 GEMV (one 512-thread TG per output row, m_tokens tiled by 8).
+// Mirrors `hix2_dense_gemv_f16_smalln` in `kernels/hip/common/common_ops.hip`.
+// Grid: (n_rows, ceil(m_tokens / 8), 1), Threadgroup: (512, 1, 1).
+kernel void hix2_dense_gemv_f16_smalln(
+    constant Hix2DenseGemvArgs& args [[buffer(0)]],
+    uint3 bg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint32_t m_base = bg.y * 8u;
+    const uint32_t row = bg.x;
+    if (m_base >= args.m_tokens || row >= args.n_rows || args.k_cols == 0u) return;
+    const uint32_t rem_m = metal::min(args.m_tokens - m_base, 8u);
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    threadgroup float s_red[16][8];
+
+    device const uint16_t* x_base = reinterpret_cast<device const uint16_t*>(args.x_va) + uint64_t(m_base) * args.k_cols;
+    device const uint16_t* w_row = reinterpret_cast<device const uint16_t*>(args.w_va) + uint64_t(row) * args.k_cols;
+    const bool can_v4 = ((args.k_cols & 7u) == 0u) &&
+        (((args.x_va | args.w_va) & 15ull) == 0ull);
+
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    if (can_v4) {
+        const uint32_t n_v4 = args.k_cols >> 3;
+        device const uint4* x4 = reinterpret_cast<device const uint4*>(x_base);
+        device const uint4* w4 = reinterpret_cast<device const uint4*>(w_row);
+        for (uint32_t p = tid; p < n_v4; p += 512u) {
+            const uint4 wv = w4[p];
+            for (uint32_t m = 0u; m < rem_m; ++m) {
+                acc[m] = hix2_dot_u4_f16(x4[uint64_t(m) * n_v4 + p], wv, acc[m]);
+            }
+        }
+    } else {
+        for (uint32_t p = tid; p < args.k_cols; p += 512u) {
+            const float wv = hix2_h_bits2f(w_row[p]);
+            for (uint32_t m = 0u; m < rem_m; ++m) {
+                acc[m] += hix2_h_bits2f(x_base[uint64_t(m) * args.k_cols + p]) * wv;
+            }
+        }
+    }
+    for (uint32_t m = 0u; m < rem_m; ++m) {
+        const float ws = simd_sum(acc[m]);
+        if (lane == 0u) s_red[wave][m] = ws;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (wave == 0u) {
+        for (uint32_t m = 0u; m < rem_m; ++m) {
+            const float v = (lane < 16u) ? s_red[lane][m] : 0.0f;
+            const float tot = simd_sum(v);
+            if (lane == 0u) {
+                const uint64_t idx = uint64_t(m_base + m) * args.n_rows + row;
+                if (args.out_f32_va != 0ull) reinterpret_cast<device float*>(args.out_f32_va)[idx] = tot;
+                if (args.out_f16_va != 0ull) reinterpret_cast<device uint16_t*>(args.out_f16_va)[idx] = hix2_f2h_bits(tot);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. Multi-Segment Decode GEMV / Batched Dense Multi (FP16 & W8A16)
 // ---------------------------------------------------------------------------

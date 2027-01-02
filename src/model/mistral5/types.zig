@@ -537,7 +537,8 @@ pub fn loadKernelsForMode(
     const dgemm_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "dense_gemm.hsaco");
     const mxfp_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "mxfp_gemm.hsaco");
 
-    const qmoe_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "qwen4_moe.hsaco");
+    const qmoe_stem = if (device.gfxTarget(dev_idx) == hal.METAL_GFX_TARGET) "qwen4_ops.hsaco" else "qwen4_moe.hsaco";
+    const qmoe_mod = try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, qmoe_stem);
     const v5_mod = if (!load_fitq2 and !load_hi2v7) try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v5.hsaco") else null;
     const v6_mod = if (!load_fitq2 and !load_hi2v7) try device.loadHsacoFile(allocator, io, dev_idx, hsaco_dir, "hi2_v6.hsaco") else null;
 
