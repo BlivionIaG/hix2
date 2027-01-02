@@ -2202,14 +2202,14 @@ pub const Forward = struct {
         }
         var pending = codes;
         var first_dispatch = true;
-        for ([_]struct { mask: u32, kernels: fitq.Fitq2CodeKernels, bm32: ?hal.KernelDesc }{
-            .{ .mask = fitq.FITQ2_V4_LO_CODE_MASK, .kernels = self.kernels.v4_lo, .bm32 = self.kernels.v4_lo_bm32_bn64 },
-            .{ .mask = fitq.FITQ2_V4_HI_CODE_MASK, .kernels = self.kernels.v4_hi, .bm32 = self.kernels.v4_hi_bm32_bn64 },
+        for ([_]struct { mask: u32, kernels: fitq.Fitq2CodeKernels, bm32: ?hal.KernelDesc, bm32_128: ?hal.KernelDesc }{
+            .{ .mask = fitq.FITQ2_V4_LO_CODE_MASK, .kernels = self.kernels.v4_lo, .bm32 = self.kernels.v4_lo_bm32_bn64, .bm32_128 = self.kernels.v4_lo_bm32_bn128 },
+            .{ .mask = fitq.FITQ2_V4_HI_CODE_MASK, .kernels = self.kernels.v4_hi, .bm32 = self.kernels.v4_hi_bm32_bn64, .bm32_128 = self.kernels.v4_hi_bm32_bn128 },
         }) |group| {
             if (self.kernels.has_v4_split and @popCount(pending & group.mask) > 1) {
                 var k_opts = opts;
                 if (!first_dispatch) k_opts.barrier = false;
-                try submitMatmul(device, q, group.kernels, group.bm32, args, dispatch, k_opts);
+                try submitMatmul(device, q, group.kernels, group.bm32, group.bm32_128, args, dispatch, k_opts);
                 first_dispatch = false;
                 pending &= ~group.mask;
             }
@@ -2223,9 +2223,15 @@ pub const Forward = struct {
                 self.kernels.v4_hi_bm32_bn64
             else
                 null;
+            const bm32_128: ?hal.KernelDesc = if ((fitq.FITQ2_V4_LO_CODE_MASK & (@as(u32, 1) << @intCast(code))) != 0)
+                self.kernels.v4_lo_bm32_bn128
+            else if ((fitq.FITQ2_V4_HI_CODE_MASK & (@as(u32, 1) << @intCast(code))) != 0)
+                self.kernels.v4_hi_bm32_bn128
+            else
+                null;
             var k_opts = opts;
             if (!first_dispatch) k_opts.barrier = false;
-            try submitMatmul(device, q, self.kernels.forCode(code), bm32, args, dispatch, k_opts);
+            try submitMatmul(device, q, self.kernels.forCode(code), bm32, bm32_128, args, dispatch, k_opts);
             first_dispatch = false;
         }
     }
@@ -2294,6 +2300,7 @@ pub const Forward = struct {
         q: hal.QueueHandle,
         kernels: fitq.Fitq2CodeKernels,
         v4_bm32_bn64: ?hal.KernelDesc,
+        v4_bm32_bn128: ?hal.KernelDesc,
         args: abi.Hix2FitqGemvA8Args,
         dispatch: Dispatch,
         opts: hal.DispatchOpts,
@@ -2350,6 +2357,8 @@ pub const Forward = struct {
                 try device.submitKernelEx(q, kernels.gemm_a8_bm64_bn128, .{ max_ctas, (args.out_stride + 127) / 128, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gemm), null, opts);
             } else if (tiles.rows == 64) {
                 try device.submitKernelEx(q, kernels.gemm_a8_bm64, .{ max_ctas, (args.out_stride + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gemm), null, opts);
+            } else if (tiles.rows == 32 and v4_bm32_bn128 != null) {
+                try device.submitKernelEx(q, v4_bm32_bn128.?, .{ max_ctas, (args.out_stride + 127) / 128, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gemm), null, opts);
             } else if (tiles.rows == 32 and v4_bm32_bn64 != null) {
                 try device.submitKernelEx(q, v4_bm32_bn64.?, .{ max_ctas, (args.out_stride + 63) / 64, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&gemm), null, opts);
             } else {

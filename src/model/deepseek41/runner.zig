@@ -7913,7 +7913,8 @@ pub const Runner = struct {
                     }
                     const sort = rk.k.qwen4_moe_sort_tiles_1cta orelse break :mode .routed;
                     const all_codes = bank.gate_up_codes | bank.down_codes;
-                    const has_v4_bm32 = forward.kernels.v4_lo_bm32_bn64 != null and forward.kernels.v4_hi_bm32_bn64 != null;
+                    const has_v4_bm32 = (forward.kernels.v4_lo_bm32_bn128 != null and forward.kernels.v4_hi_bm32_bn128 != null) or
+                        (forward.kernels.v4_lo_bm32_bn64 != null and forward.kernels.v4_hi_bm32_bn64 != null);
                     const tile_bm = fitq2_experts.GroupedTiles.selectRows(
                         pairs,
                         bank.n_experts_local,

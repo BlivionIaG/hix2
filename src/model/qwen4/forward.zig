@@ -949,8 +949,9 @@ fn submitFitqMoeMatmulEx(
     if (can_fuse_bm64_unrot) {
         if (out_fused_unrot) |p| p.* = true;
     }
+    const has_v4_bm32_bn128 = rk.k.fitq2.v4_lo_bm32_bn128 != null and rk.k.fitq2.v4_hi_bm32_bn128 != null;
     const use_bm32_bn64_v4 = mode == .sorted_gemm and is_v2 and !rk.k.is_metal and
-        rk.k.fitq2.has_v4_split and rk.k.fitq2.v4_lo_bm32_bn64 != null and rk.k.fitq2.v4_hi_bm32_bn64 != null;
+        rk.k.fitq2.has_v4_split and (has_v4_bm32_bn128 or (rk.k.fitq2.v4_lo_bm32_bn64 != null and rk.k.fitq2.v4_hi_bm32_bn64 != null));
     const use_v4_for_mode = is_v2 and rk.k.fitq2.has_v4_split and
         (mode == .routed_gemv or mode == .grouped_gemv or use_bm32_bn64_v4);
     const use_bm16_wave32 = mode == .sorted_gemm_bm16 and is_v2 and rk.k.fitq2.has_v4_split and
@@ -1091,8 +1092,11 @@ fn submitFitqMoeMatmulEx(
                     .split_k = if (can_fuse_bm64_unrot) abi.HIX2_FITQ_GEMM_SPLITK_FLAG_UNROT else 0,
                 };
                 const use_v4_bm32_bn64_launch = use_bm32_bn64_v4 and (use_v4_lo or use_v4_hi);
+                const use_v4_bm32_bn128_launch = use_v4_bm32_bn64_launch and has_v4_bm32_bn128;
                 const kern = if (use_bm16_wave32 and use_v4_lo)
                     rk.k.fitq2.bm16_wave32.?
+                else if (use_v4_bm32_bn128_launch)
+                    (if (use_v4_lo) rk.k.fitq2.v4_lo_bm32_bn128.? else rk.k.fitq2.v4_hi_bm32_bn128.?)
                 else if (use_v4_bm32_bn64_launch)
                     (if (use_v4_lo) rk.k.fitq2.v4_lo_bm32_bn64.? else rk.k.fitq2.v4_hi_bm32_bn64.?)
                 else if (is_bm16)
@@ -1109,7 +1113,7 @@ fn submitFitqMoeMatmulEx(
                 try self.device.submitKernelEx(
                     rk.q,
                     kern,
-                    .{ moe_grid_x, if (is_bm16 or use_bn128) (fd0.r_total + 127) / 128 else g_r, 1 },
+                    .{ moe_grid_x, if (is_bm16 or use_bn128 or use_v4_bm32_bn128_launch) (fd0.r_total + 127) / 128 else g_r, 1 },
                     .{ if (is_bm64 or use_v4_bm32_bn64_launch) @as(u32, 256) else 128, 1, 1 },
                     0,
                     std.mem.asBytes(&args),
@@ -4351,7 +4355,8 @@ pub fn submitRoutedMoeWave(
         } else {
             const is_rdna2_f = hal.isRdna2GfxTarget(self.device.gfxTarget(@intCast(rk.dev_idx)));
             const has_v2_bm32_bn64 = is_fitq2_moe and is_rdna2_f and
-                rk.k.fitq2.v4_lo_bm32_bn64 != null and rk.k.fitq2.v4_hi_bm32_bn64 != null and
+                ((rk.k.fitq2.v4_lo_bm32_bn128 != null and rk.k.fitq2.v4_hi_bm32_bn128 != null) or
+                    (rk.k.fitq2.v4_lo_bm32_bn64 != null and rk.k.fitq2.v4_hi_bm32_bn64 != null)) and
                 fitq2MaskAllV4(lw.moe.w13) and fitq2MaskAllV4(lw.moe.w2);
             const bm16_max_pairs: u32 = n_exp_local_q * (if (is_fitq2_moe and is_rdna2_f) @as(u32, 2) else 12);
             const tile_bm: u32 = if (pairs <= bm16_max_pairs)
