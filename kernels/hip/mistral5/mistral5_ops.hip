@@ -2314,7 +2314,7 @@ __device__ __forceinline__ void m5_dsa_mqa_prefill_tile16(Hix2Mistral5DsaMqaPref
                         continue;
                     }
                 }
-                #pragma unroll 4
+                #pragma unroll
                 for (uint32_t r = 0u; r < 16u; ++r) {
                     const int32_t idr = s_ids[r];
                     if (idr >= 0) {
