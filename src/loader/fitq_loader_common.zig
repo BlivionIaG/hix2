@@ -1480,6 +1480,7 @@ pub const Fitq2CodeKernels = struct {
     gemv_a8_m4_cta_sk8: hal.KernelDesc = std.mem.zeroes(hal.KernelDesc),
     gemv_a8_m4_cta_sk8_u4: ?hal.KernelDesc = null,
     gemv_a8_m8_cta_sk8_u4: ?hal.KernelDesc = null,
+    gemv_a8_m16_cta_sk8_u4: ?hal.KernelDesc = null,
     gemv_a8_cta_sk4_m4: ?hal.KernelDesc = null,
     gemv_a8_cta_sk4_m8: ?hal.KernelDesc = null,
     gemv_a8_cta_sk8_t2: ?hal.KernelDesc = null,
@@ -1492,6 +1493,7 @@ pub const Fitq2CodeKernels = struct {
     gemv_a8_r8_sk8: ?hal.KernelDesc = null,
     gemv_a8_r8_sk8_m4: ?hal.KernelDesc = null,
     gemv_a8_r8_sk8_m8: ?hal.KernelDesc = null,
+    gemv_a8_r8_sk8_m16: ?hal.KernelDesc = null,
     gemv_a8_t1_sk8_unrot128: ?hal.KernelDesc = null,
     gemv_a8_t1_sk16: ?hal.KernelDesc = null,
     gemv_a8_t1_sk16_unrot128: ?hal.KernelDesc = null,
@@ -1807,6 +1809,16 @@ pub const Fitq2Kernels = struct {
         return null;
     }
 
+    /// Resolves `m16_cta_sk8_u4` for `code_id`: prefers a per-code kernel (`fq4p5..fq6`),
+    /// falling back to the shared `v4_lo` suite for `FQ2..FQ4`.
+    pub fn forCodeM16Sk8U4(self: *const Fitq2Kernels, code_id: u32) ?hal.KernelDesc {
+        if (self.forCode(code_id).gemv_a8_m16_cta_sk8_u4) |k| return k;
+        if (self.has_v4_split and code_id >= abi.HIX2_FITQ_CODE_FQ2 and code_id <= abi.HIX2_FITQ_CODE_FQ4) {
+            return self.v4_lo.gemv_a8_m16_cta_sk8_u4;
+        }
+        return null;
+    }
+
     fn loadCodeSuite(
         device: hal.DeviceHAL,
         mod: hal.ModuleHandle,
@@ -1834,8 +1846,10 @@ pub const Fitq2Kernels = struct {
             .gemv_a8_r8_sk8 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_r8_sk8") catch null,
             .gemv_a8_r8_sk8_m4 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_r8_sk8_m4") catch null,
             .gemv_a8_r8_sk8_m8 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_r8_sk8_m8") catch null,
+            .gemv_a8_r8_sk8_m16 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_r8_sk8_m16") catch null,
             .gemv_a8_m4_cta_sk8_u4 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_m4_cta_sk8_u4") catch null,
             .gemv_a8_m8_cta_sk8_u4 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_m8_cta_sk8_u4") catch null,
+            .gemv_a8_m16_cta_sk8_u4 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_m16_cta_sk8_u4") catch null,
             .gemv_a8_t1_sk8_unrot128 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_t1_sk8_unrot128") catch null,
             .gemv_a8_t1_sk16 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_t1_sk16") catch null,
             .gemv_a8_t1_sk16_unrot128 = device.getKernel(mod, "hix2_fitq2_" ++ sfx ++ "_gemv_a8_t1_sk16_unrot128") catch null,
@@ -2319,6 +2333,10 @@ test "Fitq2Kernels.forCodeSk4U4 falls back to v4_lo for FQ2..FQ4" {
     fq5p5_k.symbol_ptr = 0x2222;
     fk.v4_lo.gemv_a8_cta_sk4_u4 = lo_k;
     fk.by_code[abi.HIX2_FITQ_CODE_FQ5P5 - abi.HIX2_FITQ_CODE_V2_BASE].gemv_a8_cta_sk4_u4 = fq5p5_k;
+    fk.v4_lo.gemv_a8_m16_cta_sk8_u4 = lo_k;
+    fk.by_code[abi.HIX2_FITQ_CODE_FQ5P5 - abi.HIX2_FITQ_CODE_V2_BASE].gemv_a8_m16_cta_sk8_u4 = fq5p5_k;
+    try std.testing.expectEqual(lo_k.symbol_ptr, fk.forCodeM16Sk8U4(abi.HIX2_FITQ_CODE_FQ3).?.symbol_ptr);
+    try std.testing.expectEqual(fq5p5_k.symbol_ptr, fk.forCodeM16Sk8U4(abi.HIX2_FITQ_CODE_FQ5P5).?.symbol_ptr);
 
     for ([_]u32{
         abi.HIX2_FITQ_CODE_FQ2,

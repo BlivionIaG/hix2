@@ -5449,7 +5449,7 @@ void hix2_p2p_tp4_ar_wide_wr_rmsnorm_fitq2_quant_f16(Hix2P2pTp4WideWriteReadNorm
     const uint32_t H = a.hidden_size;
     const uint32_t S = a.num_streams;
     const uint32_t tiles = H >> 7;
-    if (a.m_tokens == 0u || a.m_tokens > 8u || tiles == 0u || tiles > 24u || (H & 127u) != 0u || S == 0u || S > 8u) return;
+    if (a.m_tokens == 0u || a.m_tokens > 16u || tiles == 0u || tiles > 24u || (H & 127u) != 0u || S == 0u || S > 8u) return;
 
     G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(a.p2p_state_va);
     G_CPTR(uint16_t) y0_p = reinterpret_cast<G_CPTR(uint16_t)>(a.y0_va);
@@ -5534,7 +5534,7 @@ void hix2_p2p_tp4_dual_ar_rmsnorm_fitq2_quant_f16(Hix2P2pTp4WideWriteReadNormQua
     const uint32_t H = a.hidden_size;
     const uint32_t l_lat = a.extra_elems;
     const uint32_t tiles = l_lat >> 7;
-    if (a.m_tokens == 0u || a.m_tokens > 8u || H == 0u || (H & 7u) != 0u || tiles == 0u || tiles > 24u || (l_lat & 127u) != 0u) return;
+    if (a.m_tokens == 0u || a.m_tokens > 16u || H == 0u || (H & 7u) != 0u || tiles == 0u || tiles > 24u || (l_lat & 127u) != 0u) return;
 
     G_CPTR(Hix2P2pState) ps = reinterpret_cast<G_CPTR(Hix2P2pState)>(a.p2p_state_va);
     G_PTR(uint16_t) y0_p = reinterpret_cast<G_PTR(uint16_t)>(a.y0_va);
