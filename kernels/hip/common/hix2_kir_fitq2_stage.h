@@ -73,7 +73,7 @@ __device__ __forceinline__ void prepare_fitq2_decode(const Hix2Ds41Fitq2DecodeSt
                 candidate = expert;
         }
         candidates[pair] = candidate;
-        __syncthreads();
+        kir_lds_barrier();
         // One lane per cache slot. Protect hits before ranking victims.
         // A larger priority evicts first. Slot index breaks ties.
         __shared__ uint32_t priority[kMaxSlots];
@@ -87,12 +87,12 @@ __device__ __forceinline__ void prepare_fitq2_decode(const Hix2Ds41Fitq2DecodeSt
         if constexpr (Frequency) {
             for (uint32_t i = pair; i < 512u; i += Threads)
                 scores[i] = 0u;
-            __syncthreads();
+            kir_lds_barrier();
             bool first = candidate != HIX2_MOE_SKIP_EID;
             for (uint32_t i = 0; i < pair && first; ++i)
                 first = candidates[i] != candidate;
             if (first) scores[candidate] = 256u;
-            __syncthreads();
+            kir_lds_barrier();
             G_PTR(uint64_t) history = tags + HIX2_DS41_FITQ2_LOAN_HOT_EXPERTS;
             for (uint32_t i = pair; i < args.experts; i += Threads) {
                 const uint64_t old = history[i];
@@ -144,7 +144,7 @@ __device__ __forceinline__ void prepare_fitq2_decode(const Hix2Ds41Fitq2DecodeSt
                 priority[pair] = hit ? 0u : valid ? age + 1u : 257u;
             if (valid && !hit && age < 255u) tags[pair] = tag + 512ull;
         }
-        __syncthreads();
+        kir_lds_barrier();
         if (pair < args.pairs) {
             bool miss = candidate != HIX2_MOE_SKIP_EID;
             for (uint32_t slot = 0; slot < cache_slots && miss; ++slot)
@@ -153,7 +153,7 @@ __device__ __forceinline__ void prepare_fitq2_decode(const Hix2Ds41Fitq2DecodeSt
                 miss = candidates[prev] != candidate;
             misses[pair] = miss ? candidate : HIX2_MOE_SKIP_EID;
         }
-        __syncthreads();
+        kir_lds_barrier();
         if constexpr (Frequency) {
             // Match the hottest miss to the coldest unprotected slot.
             // Equal miss scores prefer the earliest route. An incumbent
@@ -351,7 +351,7 @@ __device__ __forceinline__ void group24_fitq2_routes(const Hix2Qwen4MoeGroupSmal
     const uint32_t id = p < args.pairs ? routes[p] : HIX2_MOE_SKIP_EID;
     ids[p] = id;
     if (p == 0) count = 0;
-    __syncthreads();
+    kir_lds_barrier();
     if (id < args.expert_mod) {
         uint32_t before = 0;
         for (uint32_t i = 0; i < p; ++i) before += ids[i] == id;

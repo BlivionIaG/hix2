@@ -16,6 +16,7 @@ const moe_prefetch_policy = @import("moe_prefetch_policy.zig");
 const cache_aware_router = @import("cache_aware_router.zig");
 const vram_arbiter = @import("vram_arbiter.zig");
 const pcie_pacer = @import("../sched/pcie_pacer.zig");
+const expert_profile = @import("../sched/expert_profile.zig");
 const numa_pool = @import("../hal/numa_pool.zig");
 const hybrid_deque = @import("../cpu/hybrid_deque.zig");
 
@@ -571,6 +572,7 @@ pub fn ExpertPager(comptime Format: type) type {
         lookahead_prefetches: u64 = 0,
         cpu_cold_evals: u64 = 0,
         rebalances: u64 = 0,
+        trailing_window: ?expert_profile.TrailingPrefillWindow = null,
         dual_stage_cap: usize = 0,
         dual_stage_base_va: [2]u64 = .{ 0, 0 },
         dual_stage_vram_buf: ?hal.GpuBuf = null,
@@ -1583,6 +1585,7 @@ pub fn ExpertPager(comptime Format: type) type {
             self.dual_stage_blit_descs.deinit(self.allocator);
             self.dual_stage_perm_eids.deinit(self.allocator);
             self.dual_stage_sigs_to_free.deinit(self.allocator);
+            if (self.trailing_window) |*tw| tw.deinit();
             if (self.outlier_slot_sizes) |sizes| self.allocator.free(sizes);
             if (self.outlier_vram_buf) |ob| {
                 if (self.device) |dev| dev.freeMem(ob);
@@ -1942,6 +1945,44 @@ pub fn ExpertPager(comptime Format: type) type {
             if (self.rebalance_step_ctr < self.rebalance_interval) return;
             self.rebalance_step_ctr = 0;
             _ = try self.rebalanceStep(null);
+        }
+
+        pub fn enableTrailingPrefillWindow(self: *Self, window_tokens: u64) !void {
+            if (self.trailing_window) |*tw| tw.deinit();
+            self.trailing_window = try expert_profile.TrailingPrefillWindow.init(
+                self.allocator,
+                self.num_layers,
+                self.num_experts,
+                window_tokens,
+            );
+        }
+
+        pub fn beginTrailingPrefillChunk(self: *Self, chunk_tokens: u64) void {
+            if (self.trailing_window) |*tw| tw.beginPrefillChunk(chunk_tokens);
+        }
+
+        pub fn recordTrailingPrefillExperts(
+            self: *Self,
+            layer: usize,
+            expert_ids: []const u32,
+            perm: ?[]const u32,
+            weight: u64,
+        ) void {
+            if (self.trailing_window) |*tw| tw.recordLayerSlice(layer, expert_ids, perm, weight);
+        }
+
+        pub fn promoteTrailingPrefillOrder(
+            self: *const Self,
+            profile: *expert_profile.ExpertProfile,
+            phase_weights: expert_profile.PhaseWeights,
+        ) !void {
+            if (self.trailing_window) |*tw| {
+                try tw.promoteOrder(profile, phase_weights);
+            }
+        }
+
+        pub fn resetTrailingPrefillWindow(self: *Self) void {
+            if (self.trailing_window) |*tw| tw.reset();
         }
 
         pub fn canUsePrefillDualStage(self: *const Self) bool {
@@ -3791,6 +3832,36 @@ pub const MoeExpertPager = struct {
 
     pub fn maybeRebalance(self: *MoeExpertPager) !void {
         return self.core.maybeRebalance();
+    }
+
+    pub fn enableTrailingPrefillWindow(self: *MoeExpertPager, window_tokens: u64) !void {
+        return self.core.enableTrailingPrefillWindow(window_tokens);
+    }
+
+    pub fn beginTrailingPrefillChunk(self: *MoeExpertPager, chunk_tokens: u64) void {
+        self.core.beginTrailingPrefillChunk(chunk_tokens);
+    }
+
+    pub fn recordTrailingPrefillExperts(
+        self: *MoeExpertPager,
+        layer: usize,
+        expert_ids: []const u32,
+        perm: ?[]const u32,
+        weight: u64,
+    ) void {
+        self.core.recordTrailingPrefillExperts(layer, expert_ids, perm, weight);
+    }
+
+    pub fn promoteTrailingPrefillOrder(
+        self: *const MoeExpertPager,
+        profile: *expert_profile.ExpertProfile,
+        phase_weights: expert_profile.PhaseWeights,
+    ) !void {
+        return self.core.promoteTrailingPrefillOrder(profile, phase_weights);
+    }
+
+    pub fn resetTrailingPrefillWindow(self: *MoeExpertPager) void {
+        self.core.resetTrailingPrefillWindow();
     }
 
     pub fn canUsePrefillDualStage(self: *const MoeExpertPager) bool {
@@ -8181,4 +8252,48 @@ test "fsm_check: SymmetricMoEPayloadMask property and VramBudgetArbiter bounded 
     defer bfs.deinit(std.testing.allocator);
     try std.testing.expect(bfs == .ok);
     try std.testing.expectEqual(@as(usize, 20), bfs.ok.visited_states); // 10 (kv+exp<=3) pairs x 2 phases
+}
+
+test "ExpertPager TrailingPrefillWindow promotes tail experts without altering raw counts" {
+    const t = std.testing;
+    const pb = [_]usize{256};
+    var pager = try ExpertPager(Qwen4Format).initStaged(
+        t.allocator,
+        null,
+        null,
+        1,
+        8,
+        &pb,
+        .{ .vram_slots_per_layer = 2, .ram_slots_per_layer = 2, .min_slots_per_layer = 1 },
+    );
+    defer pager.deinit();
+
+    var prof = try expert_profile.ExpertProfile.init(t.allocator, "deepseek41", 1, 8, 4);
+    defer prof.deinit();
+
+    try pager.enableTrailingPrefillWindow(4096);
+    const early = [_]u32{ 0, 0, 0, 0 };
+    const tail = [_]u32{ 5, 5, 5, 5 };
+    for (0..30) |_| {
+        pager.beginTrailingPrefillChunk(2048);
+        pager.recordTrailingPrefillExperts(0, &early, null, 1);
+        prof.recordSliceMapped(.prefill, 0, &early, null, 1);
+        prof.recordPhaseTokens(.prefill, 2048);
+    }
+    for (0..2) |_| {
+        pager.beginTrailingPrefillChunk(2048);
+        pager.recordTrailingPrefillExperts(0, &tail, null, 1);
+        prof.recordSliceMapped(.prefill, 0, &tail, null, 1);
+        prof.recordPhaseTokens(.prefill, 2048);
+    }
+    const raw_0_before = prof.prefill_counts[0];
+    const raw_5_before = prof.prefill_counts[5];
+
+    try pager.promoteTrailingPrefillOrder(&prof, .{ .prefill = 1, .decode = 4, .draft = 1 });
+    try t.expectEqual(raw_0_before, prof.prefill_counts[0]);
+    try t.expectEqual(raw_5_before, prof.prefill_counts[5]);
+    try t.expectEqual(@as(u32, 5), prof.order()[0][0]);
+
+    pager.resetTrailingPrefillWindow();
+    try t.expectEqual(@as(u64, 0), pager.trailing_window.?.total_tokens_seen);
 }

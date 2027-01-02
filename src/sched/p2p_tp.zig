@@ -32,6 +32,27 @@ pub fn pickBlocks(staged_bytes: usize, world: u32) u32 {
     return 72;
 }
 
+/// Max CTA count matching the per-CTA flag-page contract in `p2p_allreduce.hip`
+/// (`kTi8CtaFlagBase = 64`, `kTi8CtaFlagMaxBlocks = 72`, 4 u32 words x 2 parities).
+pub const ABI_CTA_FLAG_MAX_BLOCKS: u32 = 72;
+
+comptime {
+    if (64 + (2 * ABI_CTA_FLAG_MAX_BLOCKS * 4) > abi.HIX2_AR_FLAG_PAGE / 4) {
+        @compileError("ABI_CTA_FLAG_MAX_BLOCKS exceeds HIX2_AR_FLAG_PAGE capacity");
+    }
+}
+
+/// Derive maximum all-reduce CTA count from live topology (`simd_count / simd_per_cu`).
+/// RDNA1 (gfx1010..gfx101f) caps at 16 CTAs to avoid PCIe BAR / atomic barrier thrash.
+pub fn pickMaxArBlocks(info: hal.GpuInfo) u32 {
+    const cu_count: u32 = if (info.simd_count > 0)
+        @max(@as(u32, 1), info.simd_count / @max(@as(u32, 1), info.simd_per_cu))
+    else
+        pickBlocks(std.math.maxInt(usize), 1);
+    const rdna1_cap: u32 = if (info.gfx_target >= 100100 and info.gfx_target < 100200) 16 else ABI_CTA_FLAG_MAX_BLOCKS;
+    return @min(cu_count, @min(rdna1_cap, ABI_CTA_FLAG_MAX_BLOCKS));
+}
+
 pub fn pickBlocksForTarget(staged_bytes: usize, world: u32, gfx_target: u32) u32 {
     const base = pickBlocks(staged_bytes, world);
     // RDNA1 (gfx1010..gfx101f): >16 CTAs thrash PCIe BAR and atomic barrier sync on 36-CU V520
@@ -353,7 +374,7 @@ pub const TpGroup = struct {
     done_armed: [abi.HIX2_TP_MAX_WORLD][HANDOFF_RING_LEN]bool = @splat(@splat(false)),
     handoff_seq: usize = 0,
     p2p_stage_kind: hal.MemKind = .device_cached,
-    max_ar_blocks: u32 = 72,
+    max_ar_blocks: u32 = 0,
     ti8_3k_ok: bool = false,
     ti8_3k_stage_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined,
     ti8_3k_sig_bufs: [abi.HIX2_TP_MAX_WORLD]hal.GpuBuf = undefined,
@@ -477,12 +498,13 @@ pub const TpGroup = struct {
         };
         var pcie_buses: [abi.HIX2_TP_MAX_WORLD]u32 = @splat(0);
         var pcie_switch_ids: [abi.HIX2_TP_MAX_WORLD]u64 = @splat(0);
-        var max_ar_blocks: u32 = 72;
+        var max_ar_blocks: u32 = 0;
         var all_use_ti8_3k = true;
         for (gpu_list, 0..) |gi, r| {
             self.gpu_indices[r] = gi;
             const info = device.gpuInfo(@intCast(r));
-            max_ar_blocks = @min(max_ar_blocks, pickBlocksForTarget(std.math.maxInt(usize), w, info.gfx_target));
+            const dev_max = pickMaxArBlocks(info);
+            max_ar_blocks = if (r == 0) dev_max else @min(max_ar_blocks, dev_max);
             all_use_ti8_3k = all_use_ti8_3k and shouldUseTi8ThreeKernel(info.gfx_target, p2p_cached_mode);
             pcie_buses[r] = (info.location_id >> 8) & 0xFF;
             if (info.drm_render_minor > 0) {
@@ -492,6 +514,7 @@ pub const TpGroup = struct {
                 pcie_switch_ids[r] = probed.pcie_switch_id;
             }
         }
+        if (max_ar_blocks == 0) max_ar_blocks = pickBlocks(std.math.maxInt(usize), w);
         self.max_ar_blocks = max_ar_blocks;
         self.hier_group_size = deriveHierGroupSizeFromTopo(w, pcie_switch_ids[0..w], pcie_buses[0..w], self.numa_nodes[0..w]);
 
@@ -4497,4 +4520,38 @@ test "shouldUseTi8ThreeKernel handles auto/on/off across RDNA1/2/3" {
     try std.testing.expectEqual(false, shouldUseTi8ThreeKernel(100101, .off));
     try std.testing.expectEqual(false, shouldUseTi8ThreeKernel(100300, .off));
     try std.testing.expectEqual(false, shouldUseTi8ThreeKernel(110000, .off));
+}
+
+test "pickMaxArBlocks derives live CU cap per architecture and ABI flag page" {
+    const base: hal.GpuInfo = .{
+        .dev_idx = 0,
+        .gpu_id = 0,
+        .drm_render_minor = 128,
+        .simd_count = 0,
+        .gfx_target = 100300,
+    };
+    var v520 = base;
+    v520.gfx_target = 100101;
+    v520.simd_count = 72; // 36 CUs -> capped at 16 on RDNA1
+    try std.testing.expectEqual(@as(u32, 16), pickMaxArBlocks(v520));
+
+    var rx6700 = base;
+    rx6700.gfx_target = 100301;
+    rx6700.simd_count = 80; // 40 CUs
+    try std.testing.expectEqual(@as(u32, 40), pickMaxArBlocks(rx6700));
+
+    var v620 = base;
+    v620.gfx_target = 100300;
+    v620.simd_count = 144; // 72 CUs
+    try std.testing.expectEqual(@as(u32, 72), pickMaxArBlocks(v620));
+
+    var rx7900 = base;
+    rx7900.gfx_target = 110000;
+    rx7900.simd_count = 192; // 96 CUs -> capped at ABI_CTA_FLAG_MAX_BLOCKS (72)
+    try std.testing.expectEqual(ABI_CTA_FLAG_MAX_BLOCKS, pickMaxArBlocks(rx7900));
+
+    var apu = base;
+    apu.gfx_target = 100306;
+    apu.simd_count = 4; // 2 CUs
+    try std.testing.expectEqual(@as(u32, 2), pickMaxArBlocks(apu));
 }

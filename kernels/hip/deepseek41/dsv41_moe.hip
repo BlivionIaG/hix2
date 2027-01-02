@@ -63,7 +63,7 @@ void hix2_ds41_router(Hix2Ds41RouterArgs a) {
             s_choice[e] = sc + bv;
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     G_PTR(int32_t) out_eids = reinterpret_cast<G_PTR(int32_t)>(a.out_eids_va) + static_cast<uint64_t>(m) * a.top_k;
     G_PTR(float) out_w = reinterpret_cast<G_PTR(float)>(a.out_weights_va) + static_cast<uint64_t>(m) * a.top_k;
@@ -88,7 +88,7 @@ void hix2_ds41_router(Hix2Ds41RouterArgs a) {
             sel_sum += w;
             s_choice[best] = -__builtin_huge_valf();
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
     }
 
     if (tid == 0u) {
@@ -543,7 +543,7 @@ void hix2_ds41_router_gemm_i8(Hix2Ds41RouterGemmI8Args a) {
         if (has_next) {
             const int nxt_buf = cur_buf ^ 1;
             store_lds(nxt_buf, x_pref, w_pref0, w_pref1);
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             cur_buf = nxt_buf;
         }
     }
@@ -846,7 +846,7 @@ void hix2_ds41_dense_bf16_gemm(Hix2Ds41Bf16GemvArgs a) {
         uint4 xv_cur, wv_cur;
         load_tile_vec(0u, xv_cur, wv_cur);
         store_tile_vec(0u, xv_cur, wv_cur);
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         uint32_t buf = 0u;
         for (uint32_t k0 = 16u; k0 < k_full; k0 += 16u) {
             uint4 xv_nxt, wv_nxt;
@@ -854,13 +854,13 @@ void hix2_ds41_dense_bf16_gemm(Hix2Ds41Bf16GemvArgs a) {
             compute_tile(buf);
             buf ^= 1u;
             store_tile_vec(buf, xv_nxt, wv_nxt);
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
         }
         compute_tile(buf);
     }
 
     if (k_full < a.k_cols) {
-        if (k_full > 0u) __syncthreads();
+        if (k_full > 0u) hix2_kir::kir_lds_barrier();
         for (uint32_t k0 = k_full; k0 < a.k_cols; k0 += 16u) {
             const uint32_t k_rem = a.k_cols - k0;
             const uint32_t bk = (k_rem < 16u) ? k_rem : 16u;
@@ -875,9 +875,9 @@ void hix2_ds41_dense_bf16_gemm(Hix2Ds41Bf16GemvArgs a) {
                 }
                 s_w[0][kk][lr] = v;
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             compute_tile(0u);
-            if (k0 + 16u < a.k_cols) __syncthreads();
+            if (k0 + 16u < a.k_cols) hix2_kir::kir_lds_barrier();
         }
     }
 
@@ -964,7 +964,7 @@ void hix2_ds41_moe_bucket(Hix2Ds41MoeBucketArgs a) {
         const uint32_t eid = static_cast<uint32_t>(eids[p]) % a.n_experts;
         atomicAdd(&s_cnt[eid], 1u);
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (tid == 0u) {
         uint32_t off = 0u;
@@ -981,7 +981,7 @@ void hix2_ds41_moe_bucket(Hix2Ds41MoeBucketArgs a) {
             }
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     for (uint32_t p = tid; p < a.pairs; p += 256u) {
         const uint32_t eid = static_cast<uint32_t>(eids[p]) % a.n_experts;
@@ -1017,10 +1017,10 @@ __device__ __forceinline__ float ds41_reduce_tok_am_256(
     uint32_t wave,
     uint32_t lane,
     float* s_red) {
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     local_am = hix2_wave_max_f32(local_am);
     if (lane == 0u) s_red[wave] = local_am;
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     float tok_am = 0.0f;
     #pragma unroll
     for (int wg = 0; wg < 8; ++wg) tok_am = fmaxf(tok_am, s_red[wg]);
@@ -1482,7 +1482,7 @@ void hix2_ds41_moe_accum_vec8(Hix2Ds41MoeAccumArgs a) {
     __shared__ float s_w[16];
     G_CPTR(float) weights = reinterpret_cast<G_CPTR(float)>(a.weights_va) + static_cast<uint64_t>(m) * a.top_k;
     if (tid < a.top_k) s_w[tid] = weights[tid];
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (d0 >= a.hidden) return;
     G_CPTR(uint16_t) routed = reinterpret_cast<G_CPTR(uint16_t)>(a.routed_va);
@@ -1566,7 +1566,7 @@ void hix2_ds41_moe_unrot_accum(Hix2Ds41MoeUnrotAccumArgs a) {
             s_osig[tid] = desc->out_signs_va;
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (b128 * 128u >= a.hidden) return;
     G_CPTR(uint16_t) routed_m = reinterpret_cast<G_CPTR(uint16_t)>(a.routed_va) +
@@ -1660,7 +1660,7 @@ void hix2_ds41_moe_accum_vec8_p2p_stage(Hix2Ds41MoeAccumP2pArgs a) {
         s_chunk_elems = chunk_vecs << 3;
         s_abort = (timeout != 0u || chunk_vecs == 0u || topo.group_size < 2u || topo.n_islands < 2u) ? 1u : 0u;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (s_abort != 0u || d0 >= a.hidden) return;
     G_CPTR(uint16_t) routed = reinterpret_cast<G_CPTR(uint16_t)>(a.routed_va);
@@ -1843,12 +1843,12 @@ void hix2_ds41_rmsnorm_fwht_router_i8(Hix2Ds41RmsNormFwhtRouterArgs a) {
         }
         const float wm_rot = hix2_wave_max_f32(local_am_rot);
         const float wm_unr = hix2_wave_max_f32(local_am_unr);
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         if (lane == 0u) {
             s_red[0][wave] = wm_rot;
             s_red[1][wave] = wm_unr;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         float tok_am_rot = 0.0f;
         float tok_am_unr = 0.0f;
         #pragma unroll
@@ -1924,12 +1924,12 @@ void hix2_ds41_rmsnorm_fwht_router_i8(Hix2Ds41RmsNormFwhtRouterArgs a) {
     }
     const float wm_rot = hix2_wave_max_f32(local_am_rot);
     const float wm_unr = hix2_wave_max_f32(local_am_unr);
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     if (lane == 0u) {
         s_red[0][wave] = wm_rot;
         s_red[1][wave] = wm_unr;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     float tok_am_rot = 0.0f;
     float tok_am_unr = 0.0f;
     #pragma unroll
@@ -2065,10 +2065,10 @@ __device__ __forceinline__ void ds41_swiglu_fwht_row_128(
     G_PTR(float) out_sc = reinterpret_cast<G_PTR(float)>(out_sc_va);
 
     auto reduce_128 = [&](float lam) __attribute__((always_inline)) -> float {
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         lam = hix2_wave_max_f32(lam);
         if (lane == 0u) s_red[wave] = lam;
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         return fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
     };
 

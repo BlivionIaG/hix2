@@ -80,7 +80,7 @@ __device__ __forceinline__ void ds41_verify_tile(const Hix2FitqGemvA8Args& args)
     Ds41VerifySum<split4> acc;
     for (uint32_t start = 0; start < nk; start += blocks) {
         const uint32_t count = nk - start < blocks ? nk - start : blocks;
-        if (start) __syncthreads();
+        if (start) kir_lds_barrier();
         #pragma unroll 1
         for (uint32_t b = 0; b < blocks; b += rows) {
             const uint32_t slot = wave + b;
@@ -108,7 +108,7 @@ __device__ __forceinline__ void ds41_verify_tile(const Hix2FitqGemvA8Args& args)
             for (uint32_t m = 0; m < rows; ++m)
                 dots[m][slot][lane] = dot[m];
         }
-        __syncthreads();
+        kir_lds_barrier();
         const uint32_t __attribute__((address_space(4)))* sc_p =
             ds41_uniform_cptr<uint32_t>(reinterpret_cast<uint64_t>(scales + start));
         const uint32_t __attribute__((address_space(4)))* sm_p =
@@ -250,11 +250,11 @@ __device__ __forceinline__ void ds41_groups_lo_code(
                     }
                 }
             }
-            __syncthreads();
+            kir_lds_barrier();
             #pragma unroll
             for (uint32_t m = 0; m < 4u; ++m)
                 dots[m][wave][lane] = sum[m];
-            __syncthreads();
+            kir_lds_barrier();
             if (wave < rows) {
                 const uint32_t __attribute__((address_space(4)))* sc_p =
                     ds41_uniform_cptr<uint32_t>(args.x_sc_va + static_cast<uint64_t>(first + start) * 4ull);
@@ -336,13 +336,13 @@ __device__ __forceinline__ void ds41_groups_lo_code(
                     sum1[3] += fitq_dot16_u4(q, x7);
                 }
             }
-            __syncthreads();
+            kir_lds_barrier();
             #pragma unroll
             for (uint32_t m = 0; m < 4u; ++m) {
                 dots[m][wave][lane] = sum0[m];
                 dots[4u + m][wave][lane] = sum1[m];
             }
-            __syncthreads();
+            kir_lds_barrier();
             const uint32_t first0 = ((xr0 >> (8u * wave)) & 255u) * nk;
             const uint32_t __attribute__((address_space(4)))* sc0_p =
                 ds41_uniform_cptr<uint32_t>(args.x_sc_va + static_cast<uint64_t>(first0 + start) * 4ull);
@@ -529,10 +529,10 @@ __device__ __forceinline__ void verify_bytes(const Hix2FitqGemvA8Args& args) {
                     if (m < m_count) sum[m] += fitq_dot16_u4(q, x[m * nk * 8u + t]);
             }
         }
-        if (base) __syncthreads();
+        if (base) kir_lds_barrier();
         #pragma unroll
         for (uint32_t m = 0; m < 4u; ++m) dots[m][wave][lane] = sum[m];
-        __syncthreads();
+        kir_lds_barrier();
         if (wave < 4u && row < args.m_tokens) {
             #pragma unroll
             for (uint32_t b = 0; b < 8u; ++b) {

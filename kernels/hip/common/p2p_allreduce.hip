@@ -53,7 +53,7 @@ __device__ __forceinline__ bool p2p_barrier_sync_mask(
                 s_abort = 1u;
             }
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         p2p_barrier_cache_inv();
         return s_abort != 0u;
     }
@@ -110,7 +110,7 @@ __device__ __forceinline__ bool p2p_barrier_sync_mask(
             }
         }
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
     p2p_barrier_cache_inv();
     return s_abort != 0u;
 }
@@ -203,7 +203,7 @@ __device__ __forceinline__ bool p2p_exchange_barrier(
         s_seq = __hip_atomic_load(seq_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
         s_abort = (__hip_atomic_load(timeout_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) ? 1u : 0u;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const uint32_t seq = s_seq;
     const uint32_t p = seq & 1u;
@@ -522,7 +522,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_impl(Hix2P2pAllReduceArgs ar
         s_seq = __atomic_load_n(seq_p, __ATOMIC_ACQUIRE) + 1u;
         s_abort = (__atomic_load_n(timeout_p, __ATOMIC_RELAXED) != 0u) ? 1u : 0u;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const uint32_t seq1 = s_seq;
     const uint32_t p1 = seq1 & 1u;
@@ -1675,7 +1675,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
         s_seq = __hip_atomic_load(seq_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
         s_abort = (__hip_atomic_load(timeout_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) ? 1u : 0u;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const uint32_t seq1 = s_seq;
     const uint32_t p1 = seq1 & 1u;
@@ -1766,13 +1766,13 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
                 __builtin_nontemporal_store(v4u32{q.x, q.y, q.z, q.w}, dst_c4 + static_cast<uint64_t>(g) * 2u + sub);
                 if (sub == 0u) s_sc[lp] = sc_h;
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             const uint32_t n_sc4 = (cnt + 7u) >> 3;
             if (t < n_sc4) {
                 const uint4 sv = s_i8.sc4[t];
                 __builtin_nontemporal_store(v4u32{sv.x, sv.y, sv.z, sv.w}, dst_sc4 + (g0 >> 3) + t);
             }
-            if (g0 + 256u < gE || step + 1u < world) __syncthreads();
+            if (g0 + 256u < gE || step + 1u < world) hix2_kir::kir_lds_barrier();
         }
     }
     if (tail_elems > 0u && b == 0u && rank != 0u && t < tail_elems) {
@@ -1838,7 +1838,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
             if (sub == 0u) s_sc[lp] = sc2_h;
             store16_f16(my_out_c4 + base_u4, acc);
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         const uint32_t n_c4 = cnt * 2u;
         const uint32_t n_sc4 = (cnt + 7u) >> 3;
         for (uint32_t step = 1u; step < world; ++step) {
@@ -1855,7 +1855,7 @@ __device__ __forceinline__ void p2p_allreduce_rs_ag_i8_impl(Hix2P2pAllReduceArgs
                 __builtin_nontemporal_store(v4u32{sv.x, sv.y, sv.z, sv.w}, dj_sc4 + (g0 >> 3) + t);
             }
         }
-        if (g0 + 256u < gM) __syncthreads();
+        if (g0 + 256u < gM) hix2_kir::kir_lds_barrier();
     }
     if (tail_elems > 0u && b == 0u && rank == 0u && t < tail_elems) {
         const uint64_t teb = static_cast<uint64_t>(n_groups) * 32ull;
@@ -1990,13 +1990,13 @@ void hix2_p2p_ti8_rs_f16(Hix2P2pTi8PhaseArgs args) {
                 __builtin_nontemporal_store(v4u32{q.x, q.y, q.z, q.w}, dc4 + static_cast<uint64_t>(g) * 2u + sub);
                 if (sub == 0u) s_sc[pair] = sc_h;
             }
-            __syncthreads();
+            hix2_kir::kir_lds_barrier();
             const uint32_t n_sc4 = (cnt + 7u) >> 3;
             if (t < n_sc4) {
                 const uint4 sv = s_sc4[t];
                 __builtin_nontemporal_store(v4u32{sv.x, sv.y, sv.z, sv.w}, dsc4 + (g0 >> 3) + t);
             }
-            if (g0 + 128u < gB || si + 1u < 3u) __syncthreads();
+            if (g0 + 128u < gB || si + 1u < 3u) hix2_kir::kir_lds_barrier();
         }
     }
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
@@ -2061,7 +2061,7 @@ void hix2_p2p_ti8_ag_f16(Hix2P2pTi8PhaseArgs args) {
             }
             p2p_ti8_store16_f16(my_out + bu4, acc);
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         const uint32_t n_sc4 = (cnt + 7u) >> 3;
         if (t < n_sc4) {
             const uint4 sv = s_sc4[t];
@@ -2071,7 +2071,7 @@ void hix2_p2p_ti8_ag_f16(Hix2P2pTi8PhaseArgs args) {
                 __builtin_nontemporal_store(v4u32{sv.x, sv.y, sv.z, sv.w}, dsc4 + (g0 >> 3) + t);
             }
         }
-        if (g0 + 128u < gB) __syncthreads();
+        if (g0 + 128u < gB) hix2_kir::kir_lds_barrier();
     }
     asm volatile("s_waitcnt_vscnt null, 0" ::: "memory");
 }
@@ -2554,7 +2554,7 @@ void hix2_p2p_allgather_f16(Hix2P2pAllReduceArgs args) {
             s_seq = __hip_atomic_load(seq_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
             s_abort = (__hip_atomic_load(timeout_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) ? 1u : 0u;
         }
-        __syncthreads();
+        hix2_kir::kir_lds_barrier();
         const uint32_t seq = s_seq;
         const uint32_t p = seq & 1u;
 
@@ -3987,7 +3987,7 @@ __device__ __forceinline__ void p2p_hier_4x2_impl(
         s_abort = (__hip_atomic_load(timeout_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) ? 1u : 0u;
         if constexpr (FuseMhc) s_hidden_fd = make_hier_fast_div(hidden);
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     if (s_abort != 0u) {
         const uint32_t seq_bail = s_seq_base + 1u;
@@ -4719,7 +4719,7 @@ void hix2_p2p_hier_4x2_allgather_rows_i8_f16(Hix2P2pAllReduceArgs args) {
         s_seq = __hip_atomic_load(seq_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
         s_abort = (__hip_atomic_load(timeout_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) ? 1u : 0u;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const uint32_t seq = s_seq;
     const uint32_t p = seq & 1u;
@@ -4948,7 +4948,7 @@ void hix2_p2p_hier_4x2_allgather_rows_f16(Hix2P2pAllReduceArgs args) {
         s_seq = __hip_atomic_load(seq_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
         s_abort = (__hip_atomic_load(timeout_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) ? 1u : 0u;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const uint32_t seq = s_seq;
     const uint32_t p = seq & 1u;
@@ -5123,7 +5123,7 @@ void hix2_p2p_island_host_gather_u32(Hix2P2pAllReduceArgs args) {
         s_seq = __hip_atomic_load(seq_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
         s_abort = (__hip_atomic_load(timeout_p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) ? 1u : 0u;
     }
-    __syncthreads();
+    hix2_kir::kir_lds_barrier();
 
     const uint32_t seq = s_seq;
     const uint32_t p = seq & 1u;
