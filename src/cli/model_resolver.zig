@@ -7,6 +7,7 @@ const hf_hub = @import("../loader/hf_hub.zig");
 const fitq = @import("../loader/fitq.zig");
 const fitq2 = @import("../loader/fitq2.zig");
 const fitq_loader_common = @import("../loader/fitq_loader_common.zig");
+const mistral5_hi2v7 = @import("../model/mistral5/hi2_v7_loader.zig");
 const gguf = @import("../loader/gguf.zig");
 const hix2pack = @import("../loader/hix2pack.zig");
 const st_loader = @import("../loader/safetensors.zig");
@@ -539,6 +540,32 @@ fn prepareDirPack(
             .served_model_name = served_name,
             .config = cfg_f2,
             .eos_token_id = cfg_f2.eos_token_id,
+            .snapshot_dir = snap_dir_dup,
+            .from_cache = true,
+            .packed_now = false,
+        };
+    }
+
+    if (!is_fitq_file and !is_gguf_file and mistral5_hi2v7.isHi2V7Dir(io, effective_dir)) {
+        const cfg_v7 = try mistral5_hi2v7.loadDirModelConfig(allocator, io, effective_dir);
+        try cfg_v7.validateKernelSupport();
+        var tok_v7: ?[]u8 = if (opts.tokenizer_override) |t| try allocator.dupe(u8, t) else null;
+        errdefer if (tok_v7) |tp| allocator.free(tp);
+        if (tok_v7 == null) {
+            tok_v7 = try findTokenizerInDir(allocator, io, effective_dir);
+        }
+        const served_name = try allocator.dupe(u8, opts.served_model_name_override orelse default_served_name);
+        errdefer allocator.free(served_name);
+        const snap_dir_dup = try allocator.dupe(u8, effective_dir);
+        errdefer allocator.free(snap_dir_dup);
+        const ret_pack = try allocator.dupe(u8, effective_dir);
+        return .{
+            .allocator = allocator,
+            .pack_path = ret_pack,
+            .tokenizer_path = tok_v7,
+            .served_model_name = served_name,
+            .config = cfg_v7,
+            .eos_token_id = cfg_v7.eos_token_id,
             .snapshot_dir = snap_dir_dup,
             .from_cache = true,
             .packed_now = false,

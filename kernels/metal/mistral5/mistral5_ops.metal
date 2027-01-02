@@ -1120,22 +1120,6 @@ static inline void m5_gdp_step_impl(
     const uint32_t lane = tid & 31u;
 
     const uint64_t head_state_elems = 64ull * 128ull;
-    device const float* st_src = nullptr;
-    if constexpr (BANKED) {
-        st_src = reinterpret_cast<device const float*>(args.state_bank_vas[args.base_bank]) +
-                 uint64_t(hv) * head_state_elems;
-    } else {
-        st_src = reinterpret_cast<device const float*>(args.state_io_va) +
-                 uint64_t(hv) * head_state_elems;
-    }
-
-    // 4 SIMD32 waves, each owning 16 dv rows (dv = wave * 16 + r), 4 dk cols/lane (float4).
-    float4 s_reg[16];
-    for (uint32_t r = 0u; r < 16u; ++r) {
-        const uint32_t dv = wave * 16u + r;
-        s_reg[r] = *reinterpret_cast<device const float4*>(st_src + uint64_t(dv) * 128ull + lane * 4u);
-    }
-
     device const uint16_t* q_p = reinterpret_cast<device const uint16_t*>(args.q_va);
     device const uint16_t* k_p = reinterpret_cast<device const uint16_t*>(args.k_va);
     device const uint16_t* v_p = reinterpret_cast<device const uint16_t*>(args.v_va);
@@ -1148,34 +1132,29 @@ static inline void m5_gdp_step_impl(
     const float exp_a = metal::exp(reinterpret_cast<device const float*>(args.a_log_va)[hv]);
     const float dt_b = reinterpret_cast<device const float*>(args.dt_bias_va)[hv];
 
+    // Keep only 1 float4 state row live per thread so AGXMetalG17X compiles fast with
+    // low register pressure (32 KiB per-head state stays SLC/L1-resident).
     for (uint32_t t = 0u; t < args.m_tokens; ++t) {
-        const float a_raw = hix2_h_bits2f(a_p[uint64_t(t) * args.num_heads + hv]);
+        const uint32_t th = t * args.num_heads + hv;
+        const float a_raw = hix2_h_bits2f(a_p[th]);
         const float decay_t = metal::exp(-exp_a * m5_softplus_f32(a_raw + dt_b));
 
+        float4 kn_arr[3];
+        float beta_arr[3];
         for (uint32_t hh = 0u; hh < 3u; ++hh) {
-            const uint64_t k_off = ((uint64_t(t) * args.num_heads + hv) * 3ull + hh) * 128ull + lane * 4u;
+            const uint32_t thh = th * 3u + hh;
+            const uint32_t k_off = thh * 128u + lane * 4u;
             const uint2 kv2 = *reinterpret_cast<device const uint2*>(k_p + k_off);
             float kf0, kf1, kf2, kf3;
             hix2_unpack_h2_word(kv2.x, kf0, kf1);
             hix2_unpack_h2_word(kv2.y, kf2, kf3);
             const float k_sq = kir_metal_wave_sum_f32(kf0 * kf0 + kf1 * kf1 + kf2 * kf2 + kf3 * kf3);
             const float k_inv = metal::rsqrt(k_sq + args.l2_eps);
-            const float4 kn = float4(kf0 * k_inv, kf1 * k_inv, kf2 * k_inv, kf3 * k_inv);
-
-            const float beta = m5_sigmoid_f32(hix2_h_bits2f(b_p[(uint64_t(t) * args.num_heads + hv) * 3ull + hh]));
-            const float decay = (hh == 0u) ? decay_t : 1.0f;
-            const uint64_t v_base = ((uint64_t(t) * args.num_heads + hv) * 3ull + hh) * 64ull;
-
-            for (uint32_t r = 0u; r < 16u; ++r) {
-                const uint32_t dv = wave * 16u + r;
-                const float dsum = kir_metal_wave_sum_f32(metal::dot(s_reg[r], kn));
-                const float vf = hix2_h_bits2f(v_p[v_base + dv]);
-                const float scale = beta * (vf - decay * dsum);
-                s_reg[r] = decay * s_reg[r] + kn * scale;
-            }
+            kn_arr[hh] = float4(kf0 * k_inv, kf1 * k_inv, kf2 * k_inv, kf3 * k_inv);
+            beta_arr[hh] = m5_sigmoid_f32(hix2_h_bits2f(b_p[thh]));
         }
 
-        const uint64_t q_off = (uint64_t(t) * args.num_heads + hv) * 128ull + lane * 4u;
+        const uint32_t q_off = th * 128u + lane * 4u;
         const uint2 qv2 = *reinterpret_cast<device const uint2*>(q_p + q_off);
         float qf0, qf1, qf2, qf3;
         hix2_unpack_h2_word(qv2.x, qf0, qf1);
@@ -1184,44 +1163,49 @@ static inline void m5_gdp_step_impl(
         const float q_inv = metal::rsqrt(q_sq + args.l2_eps) * args.q_scale;
         const float4 qn = float4(qf0 * q_inv, qf1 * q_inv, qf2 * q_inv, qf3 * q_inv);
 
+        device const float* st_in = nullptr;
+        device float* st_out = nullptr;
+        bool write_st = false;
+        if constexpr (BANKED) {
+            const uint32_t src_bank = (t == 0u) ? args.base_bank : ((args.base_bank + t - 1u) % args.num_banks);
+            const uint32_t dst_bank = (args.base_bank + t) % args.num_banks;
+            st_in = reinterpret_cast<device const float*>(args.state_bank_vas[src_bank]) + uint64_t(hv) * head_state_elems;
+            st_out = reinterpret_cast<device float*>(args.state_bank_vas[dst_bank]) + uint64_t(hv) * head_state_elems;
+            write_st = true;
+        } else {
+            st_in = reinterpret_cast<device const float*>(args.state_io_va) + uint64_t(hv) * head_state_elems;
+            st_out = reinterpret_cast<device float*>(args.state_io_va) + uint64_t(hv) * head_state_elems;
+            write_st = (args.update_state != 0u);
+        }
+
         for (uint32_t r = 0u; r < 16u; ++r) {
             const uint32_t dv = wave * 16u + r;
-            const float ysum = kir_metal_wave_sum_f32(metal::dot(s_reg[r], qn));
+            const uint32_t st_off = dv * 128u + lane * 4u;
+            float4 s = *reinterpret_cast<device const float4*>(st_in + st_off);
+            for (uint32_t hh = 0u; hh < 3u; ++hh) {
+                const float decay = (hh == 0u) ? decay_t : 1.0f;
+                const float dsum = kir_metal_wave_sum_f32(metal::dot(s, kn_arr[hh]));
+                const uint32_t v_idx = (th * 3u + hh) * 64u + dv;
+                const float vf = hix2_h_bits2f(v_p[v_idx]);
+                const float scale = beta_arr[hh] * (vf - decay * dsum);
+                s = decay * s + kn_arr[hh] * scale;
+            }
+            const float ysum = kir_metal_wave_sum_f32(metal::dot(s, qn));
             if (lane == 0u) s_dot[dv] = ysum;
+            if (write_st) *reinterpret_cast<device float4*>(st_out + st_off) = s;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const float yg = (tid < 64u)
-            ? (s_dot[tid] * m5_silu_f32(hix2_h_bits2f(z_p[(uint64_t(t) * args.num_heads + hv) * 64ull + tid])))
+            ? (s_dot[tid] * m5_silu_f32(hix2_h_bits2f(z_p[th * 64u + tid])))
             : 0.0f;
         const float y_sq = kir_metal_block_sum_f32<128>(yg * yg, tid, s_red);
         if (tid < 64u) {
             const float inv_rms = metal::rsqrt(y_sq / 64.0f + args.norm_eps);
             const float nw_val = hix2_h_bits2f(nw_p[tid]);
-            out_p[(uint64_t(t) * args.num_heads + hv) * 64ull + tid] = hix2_f2h_bits((yg * inv_rms) * nw_val);
+            out_p[th * 64u + tid] = hix2_f2h_bits((yg * inv_rms) * nw_val);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if constexpr (BANKED) {
-            const uint32_t dst_bank = (args.base_bank + t) % args.num_banks;
-            device float* st_dst = reinterpret_cast<device float*>(args.state_bank_vas[dst_bank]) +
-                                   uint64_t(hv) * head_state_elems;
-            for (uint32_t r = 0u; r < 16u; ++r) {
-                const uint32_t dv = wave * 16u + r;
-                *reinterpret_cast<device float4*>(st_dst + uint64_t(dv) * 128ull + lane * 4u) = s_reg[r];
-            }
-        }
-    }
-
-    if constexpr (!BANKED) {
-        if (args.update_state != 0u) {
-            device float* st_dst = reinterpret_cast<device float*>(args.state_io_va) +
-                                   uint64_t(hv) * head_state_elems;
-            for (uint32_t r = 0u; r < 16u; ++r) {
-                const uint32_t dv = wave * 16u + r;
-                *reinterpret_cast<device float4*>(st_dst + uint64_t(dv) * 128ull + lane * 4u) = s_reg[r];
-            }
-        }
     }
 }
 
@@ -1265,10 +1249,10 @@ kernel void hix2_mistral5_gdp_prefill_prep_f32(
     uint2 raw_u2;
     if (wave == 0u) {
         raw_u2 = *reinterpret_cast<device const uint2*>(
-            q_p + (uint64_t(t) * args.num_heads + hv) * 128ull + d0);
+            q_p + (t * args.num_heads + hv) * 128u + d0);
     } else {
         raw_u2 = *reinterpret_cast<device const uint2*>(
-            k_p + ((uint64_t(t) * args.num_heads + hv) * 3ull + (wave - 1u)) * 128ull + d0);
+            k_p + ((t * args.num_heads + hv) * 3u + (wave - 1u)) * 128u + d0);
     }
 
     float x0, x1, x2, x3;
@@ -1290,7 +1274,7 @@ kernel void hix2_mistral5_gdp_prefill_prep_f32(
             reinterpret_cast<device const uint16_t*>(args.a_va)[uint64_t(t) * args.num_heads + hv]);
         s_meta[0] = metal::exp(-exp_a * m5_softplus_f32(a_raw + dt_b));
         device const uint16_t* bp = reinterpret_cast<device const uint16_t*>(args.b_va) +
-                                    (uint64_t(t) * args.num_heads + hv) * 3ull;
+                                    (t * args.num_heads + hv) * 3u;
         s_meta[1] = m5_sigmoid_f32(hix2_h_bits2f(bp[0]));
         s_meta[2] = m5_sigmoid_f32(hix2_h_bits2f(bp[1]));
         s_meta[3] = m5_sigmoid_f32(hix2_h_bits2f(bp[2]));
@@ -1449,12 +1433,14 @@ kernel void hix2_mistral5_gdp_step_split_f32(
     const uint32_t m_seq = args.seq_ms[seq_i];
 
     for (uint32_t t = 0u; t < m_seq; ++t) {
-        const uint64_t gt = uint64_t(tok0 + t);
-        const float a_raw = hix2_h_bits2f(a_p[gt * args.num_heads + hv]);
+        const uint32_t gt = tok0 + t;
+        const uint32_t th = gt * args.num_heads + hv;
+        const float a_raw = hix2_h_bits2f(a_p[th]);
         const float decay_t = metal::exp(-exp_a * m5_softplus_f32(a_raw + dt_b));
 
         for (uint32_t hh = 0u; hh < 3u; ++hh) {
-            const uint64_t k_off = ((gt * args.num_heads + hv) * 3ull + hh) * 128ull + uint64_t(lane) * 4ull;
+            const uint32_t thh = th * 3u + hh;
+            const uint32_t k_off = thh * 128u + lane * 4u;
             const uint2 kv2 = *reinterpret_cast<device const uint2*>(k_p + k_off);
             float kf0, kf1, kf2, kf3;
             hix2_unpack_h2_word(kv2.x, kf0, kf1);
@@ -1464,14 +1450,14 @@ kernel void hix2_mistral5_gdp_step_split_f32(
             const float4 kn = float4(kf0 * k_inv, kf1 * k_inv, kf2 * k_inv, kf3 * k_inv);
 
             const float dsum = kir_metal_wave_sum_f32(metal::dot(sv, kn));
-            const float beta = m5_sigmoid_f32(hix2_h_bits2f(b_p[(gt * args.num_heads + hv) * 3ull + hh]));
+            const float beta = m5_sigmoid_f32(hix2_h_bits2f(b_p[thh]));
             const float decay = (hh == 0u) ? decay_t : 1.0f;
-            const float vf = hix2_h_bits2f(v_p[((gt * args.num_heads + hv) * 3ull + hh) * 64ull + dv]);
+            const float vf = hix2_h_bits2f(v_p[thh * 64u + dv]);
             const float scale = beta * (vf - decay * dsum);
             sv = decay * sv + kn * scale;
         }
 
-        const uint64_t q_off = (gt * args.num_heads + hv) * 128ull + uint64_t(lane) * 4ull;
+        const uint32_t q_off = th * 128u + lane * 4u;
         const uint2 qv2 = *reinterpret_cast<device const uint2*>(q_p + q_off);
         float qf0, qf1, qf2, qf3;
         hix2_unpack_h2_word(qv2.x, qf0, qf1);
@@ -1480,7 +1466,7 @@ kernel void hix2_mistral5_gdp_step_split_f32(
         const float q_inv = metal::rsqrt(q_sq + args.l2_eps) * args.q_scale;
         const float4 qn = float4(qf0 * q_inv, qf1 * q_inv, qf2 * q_inv, qf3 * q_inv);
         const float ysum = kir_metal_wave_sum_f32(metal::dot(sv, qn));
-        if (lane == 0u) y_raw_p[(gt * args.num_heads + hv) * 64ull + dv] = ysum;
+        if (lane == 0u) y_raw_p[th * 64u + dv] = ysum;
 
         if (args.banked_mode == 1u) {
             if (t < 16u && args.state_dst_vas[t] != 0ull) {
