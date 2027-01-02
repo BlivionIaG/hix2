@@ -486,6 +486,8 @@ pub const ContinuousBatchEngine = struct {
     vram_snaps: []VramSnapSlot,
     snap_lru_clock: u64 = 0,
     spec_snaps: [abi.HIX2_TP_MAX_WORLD]?prefill.VramSeqSnapshot = @splat(null),
+    // Lazily allocated extra snapshots for batched DSpark (c >= 2); slot 0 reuses spec_snaps.
+    spec_snaps_batch: [abi.HIX2_TP_MAX_WORLD][7]?prefill.VramSeqSnapshot = @splat(@splat(null)),
     conv_zero_descs: [abi.HIX2_TP_MAX_WORLD]?hal.GpuBuf = @splat(null),
     spec_draft_logits_f16: []u16 = &.{},
     spec_ver_logits_f32: []f32 = &.{},
@@ -519,7 +521,7 @@ pub const ContinuousBatchEngine = struct {
     total_requests_cancelled: u64 = 0,
     spec_k_r: u32 = 3,
     spec_ema: f32 = 0.6,
-    dspark_sched: spec.AdaptiveSpecSchedule = .{ .max_draft = 6, .ema_accept = 0.72, .initial_ema = 0.72 },
+    dspark_sched: spec.AdaptiveSpecSchedule = .{ .max_draft = 6, .ema_accept = 0.72, .initial_ema = 0.72, .is_sparse_moe = true },
     dspark_last_req_id: u64 = 0,
     enable_dspark: bool = true,
     enable_megakernel: bool = true,
@@ -1502,6 +1504,14 @@ pub const ContinuousBatchEngine = struct {
             if (sp_opt.*) |*sp| {
                 sp.deinit(self.device);
                 sp_opt.* = null;
+            }
+        }
+        for (&self.spec_snaps_batch) |*rank_snaps| {
+            for (rank_snaps) |*sp_opt| {
+                if (sp_opt.*) |*sp| {
+                    sp.deinit(self.device);
+                    sp_opt.* = null;
+                }
             }
         }
         if (self.spec_draft_logits_f16.len > 0) self.allocator.free(self.spec_draft_logits_f16);
@@ -3681,6 +3691,197 @@ pub const ContinuousBatchEngine = struct {
         return v_cnt;
     }
 
+    fn saveSpecSnapsForBatchSlot(self: *ContinuousBatchEngine, di: usize, seq_idx: usize, pos_before: usize, k_r: u32) !void {
+        if (di == 0) return self.saveSpecSnaps(seq_idx, pos_before, k_r);
+        const w: usize = if (self.tp) |tp| @intCast(tp.world) else 1;
+        const pos_count: usize = @as(usize, k_r) + 1;
+        for (0..w) |r| {
+            const m: *const decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
+            const q = if (r == 0) self.q else self.tp.?.queues[r];
+            const copy_k = if (r == 0) self.p3_k.batch_copy_u32.? else self.tp.?.kernels[r].batch_copy_u32.?;
+            if (self.spec_snaps_batch[r][di - 1] == null or self.spec_snaps_batch[r][di - 1].?.prefix_tokens < cfg.sliding_window_size) {
+                if (self.spec_snaps_batch[r][di - 1]) |*sp| sp.deinit(self.device);
+                self.spec_snaps_batch[r][di - 1] = try prefill.VramSeqSnapshot.init(self.device, m, cfg.sliding_window_size);
+            }
+            try self.spec_snaps_batch[r][di - 1].?.saveRangeAsync(m, q, copy_k, seq_idx, pos_before, pos_count);
+        }
+    }
+
+    fn restoreSpecSnapsForBatchSlotAndTruncate(self: *ContinuousBatchEngine, di: usize, seq_idx: usize, pos_before: usize, k_r: u32) !void {
+        if (di == 0) return self.restoreSpecSnapsAndTruncate(seq_idx, pos_before, k_r);
+        const w: usize = if (self.tp) |tp| @intCast(tp.world) else 1;
+        const pos_count: usize = @as(usize, k_r) + 1;
+        for (0..w) |r| {
+            const m: *const decode.MegaModel = if (r == 0) &self.m else &self.tp.?.models[r];
+            const q = if (r == 0) self.q else self.tp.?.queues[r];
+            const copy_k = if (r == 0) self.p3_k.batch_copy_u32.? else self.tp.?.kernels[r].batch_copy_u32.?;
+            try self.spec_snaps_batch[r][di - 1].?.restoreRangeAsync(m, q, copy_k, seq_idx, pos_before, pos_count);
+            m.pager.truncateSequence(seq_idx, pos_before);
+        }
+    }
+
+    fn runDsparkBatchForSlots(self: *ContinuousBatchEngine, h: *ExecHandles, slot_ids: []const usize, k_r_in: u32) !void {
+        const H = cfg.hidden_size;
+        const B = slot_ids.len;
+        if (B < 2 or B > 8) return error.InvalidArgs;
+        var dm = &(self.dm.?);
+        const dk = self.dk.?;
+        const use_hot = (dm.hot_vocab_len > 0);
+
+        var k_batch: u32 = @min(k_r_in, 6);
+        for (slot_ids) |si| {
+            const rem_new: u32 = @intCast(self.slots[si].max_new_tokens - self.slots[si].generated.items.len);
+            k_batch = @min(k_batch, rem_new - 1);
+        }
+        const ver_n: usize = @as(usize, k_batch) + 1;
+        const M_tot: usize = B * ver_n;
+
+        var pos_before: [8]usize = undefined;
+        var anchor_toks: [8]u32 = undefined;
+        var anchor_pos: [8]u32 = undefined;
+        var tap_slices: [8][]const u16 = undefined;
+        for (slot_ids, 0..) |si, di| {
+            const sl = &self.slots[si];
+            pos_before[di] = sl.seq_pos;
+            anchor_toks[di] = sl.last_tok;
+            anchor_pos[di] = sl.seq_pos;
+            tap_slices[di] = sl.last_taps_bf16;
+            try self.saveSpecSnapsForBatchSlot(di, si, pos_before[di], k_batch);
+        }
+
+        const draft_toks = try self.allocator.alloc(u32, B * @as(usize, k_batch));
+        defer self.allocator.free(draft_toks);
+        try dm.runDraftBatchForReqs(
+            self.q,
+            &self.sig,
+            dk,
+            slot_ids,
+            anchor_toks[0..B],
+            anchor_pos[0..B],
+            tap_slices[0..B],
+            k_batch,
+            use_hot,
+            draft_toks,
+        );
+
+        const ver_in = try self.allocator.alloc(u32, M_tot);
+        defer self.allocator.free(ver_in);
+        const ver_out = try self.allocator.alloc(u32, M_tot);
+        defer self.allocator.free(ver_out);
+        for (0..B) |di| {
+            ver_in[di * ver_n] = anchor_toks[di];
+            @memcpy(ver_in[di * ver_n + 1 ..][0..k_batch], draft_toks[di * @as(usize, k_batch) ..][0..k_batch]);
+        }
+
+        try prefill.runBatchVerify48VisitTpDev(
+            h.m_ptrs[0..h.w],
+            h.p_ws_ptrs[0..h.w],
+            h.queues[0..h.w],
+            h.sigs[0..h.w],
+            h.kernels[0..h.w],
+            if (self.tp) |tp| &tp.group else null,
+            self.kv_mode,
+            slot_ids,
+            pos_before[0..B],
+            ver_in,
+            ver_n,
+            ver_out,
+        );
+        if (self.tp != null) {
+            try self.commitExecSignals(h);
+        }
+
+        const tap_row_bytes: usize = decode.NUM_TAPS * H * @sizeOf(u16);
+        for (slot_ids, 0..) |si, di| {
+            const sl = &self.slots[si];
+            const d_row = draft_toks[di * @as(usize, k_batch) ..][0..k_batch];
+            const vo_row = ver_out[di * ver_n ..][0..ver_n];
+            const vi_row = ver_in[di * ver_n ..][0..ver_n];
+            var accepted: usize = 0;
+            while (accepted < k_batch) : (accepted += 1) {
+                if (vo_row[accepted] != d_row[accepted]) break;
+            }
+            var commit_n: usize = 0;
+            var finished_in_spec = false;
+            for (0..(accepted + 1)) |ci| {
+                const ctok = vo_row[ci];
+                commit_n += 1;
+                const hit_eos = if (sl.eos_token_id) |eid| ctok == eid else false;
+                const hit_len = (sl.generated.items.len + commit_n >= sl.max_new_tokens) or (pos_before[di] + commit_n >= self.m.pager.max_seq_len);
+                if (hit_eos or hit_len) {
+                    finished_in_spec = true;
+                    break;
+                }
+            }
+            self.total_spec_steps += 1;
+            self.total_spec_proposed += k_batch;
+            self.total_spec_accepted += accepted;
+            self.dspark_sched.observeRenewal(@intCast(accepted), k_batch);
+
+            if (!finished_in_spec and commit_n < ver_n) {
+                try self.restoreSpecSnapsForBatchSlotAndTruncate(di, si, pos_before[di], k_batch);
+                if (self.tp) |tp| {
+                    try prefill.runPrefillSeqRange48VisitTpEx(
+                        h.m_ptrs[0..h.w],
+                        h.p_ws_ptrs[0..h.w],
+                        h.queues[0..h.w],
+                        h.sigs[0..h.w],
+                        h.kernels[0..h.w],
+                        &tp.group,
+                        self.kv_mode,
+                        si,
+                        pos_before[di],
+                        vi_row[0..commit_n],
+                        false,
+                        null,
+                        null,
+                        0,
+                        null,
+                        null,
+                    );
+                    try self.commitExecSignals(h);
+                } else {
+                    try prefill.runPrefillSeqRange48Visit(
+                        &self.m,
+                        &self.p_ws,
+                        self.q,
+                        &self.sig,
+                        self.p3_k,
+                        self.kv_mode,
+                        si,
+                        pos_before[di],
+                        vi_row[0..commit_n],
+                        false,
+                        null,
+                        null,
+                    );
+                }
+            }
+
+            if (!finished_in_spec and commit_n > 0) {
+                var ctx_pos: [7]u32 = undefined;
+                for (0..commit_n) |ci| ctx_pos[ci] = @intCast(pos_before[di] + ci);
+                const tap_base_off: usize = di * ver_n * tap_row_bytes;
+                try dm.precomputeContextKvAtVa(self.q, &self.sig, dk, self.p_ws.verify_taps_s.va + tap_base_off, ctx_pos[0..commit_n], si);
+                try self.device.copyD2H(
+                    std.mem.sliceAsBytes(sl.last_taps_bf16),
+                    self.p_ws.arena.buf,
+                    self.p_ws.verify_taps_s.offset + tap_base_off + (commit_n - 1) * tap_row_bytes,
+                );
+            }
+
+            for (0..commit_n) |ci| {
+                if (sl.in_use) {
+                    sl.seq_pos = @intCast(pos_before[di] + ci + 1);
+                    sl.last_tok = vo_row[ci];
+                    try self.recordCompletedRequest(si, vo_row[ci]);
+                }
+            }
+        }
+        const k1 = self.dspark_sched.selectK(1);
+        self.spec_k_r = @max(@as(u32, 1), @min(@as(u32, 6), if (k1 > 0) k1 else 1));
+    }
+
     fn runDsparkForSlot(self: *ContinuousBatchEngine, h: *ExecHandles, si: usize, k_r_in: u32) !void {
         const H = cfg.hidden_size;
         const sl = &self.slots[si];
@@ -4198,7 +4399,8 @@ pub const ContinuousBatchEngine = struct {
             );
             var all_can_spec = self.enable_dspark and
                 (!self.b_ws.enforce_zero_eager_decode or strict_verify_graph_ok) and
-                (n_dec <= 3) and (self.dm != null) and (self.dk != null) and
+                (self.dm != null) and (self.dk != null) and
+                (n_dec <= self.dm.?.cfg_m.max_reqs) and
                 (self.p3_k.batch_copy_u32 != null);
             if (all_can_spec and n_dec == 1) {
                 const solo_req_id = self.slots[dec_slots[0]].req_id;
@@ -4250,8 +4452,32 @@ pub const ContinuousBatchEngine = struct {
 
             if (all_can_spec and n_dec > 0) {
                 self.stopAllPersistentWorkers();
-                for (0..n_dec) |di| {
-                    try self.runDsparkForSlot(&h, dec_slots[di], k_spec_cfg);
+                if (n_dec == 1) {
+                    // Strict c=1 zero-regression rule: keep single-slot DSpark path 100% untouched.
+                    try self.runDsparkForSlot(&h, dec_slots[0], k_spec_cfg);
+                } else {
+                    var any_stoch = false;
+                    var all_batch_kernels = true;
+                    for (0..n_dec) |di| {
+                        if (self.slots[dec_slots[di]].sampling.temperature > 0.0) any_stoch = true;
+                    }
+                    for (0..h.w) |r| {
+                        const kr = h.kernels[r];
+                        if (kr.sconv_residual_f32 == null or kr.sconv_state_commit_f32 == null or kr.moe_weighted_sum_f32 == null) {
+                            all_batch_kernels = false;
+                        }
+                    }
+                    const ver_max_n: usize = @as(usize, @min(k_spec_cfg, 6)) + 1;
+                    const can_batch_dspark = !any_stoch and !any_pager and !any_steer and !any_spotlight and
+                        !PagerMod.isHi2Kv(self.kv_mode) and all_batch_kernels and
+                        (n_dec <= 8) and (n_dec * ver_max_n <= self.p_ws.max_chunk);
+                    if (can_batch_dspark) {
+                        try self.runDsparkBatchForSlots(&h, dec_slots[0..n_dec], k_spec_cfg);
+                    } else {
+                        for (0..n_dec) |di| {
+                            try self.runDsparkForSlot(&h, dec_slots[di], k_spec_cfg);
+                        }
+                    }
                 }
             } else if (self.tp != null and canUseSoloMegakernel(
                 self.steer != null,
