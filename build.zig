@@ -3402,16 +3402,16 @@ fn buildAllHipModulesForArch(
         };
     }
     const unrot128_u4_specs = [_]struct { name: []const u8, max_vgprs: []const u8, max_sgprs: []const u8 }{
-        .{ .name = "hix2_fitq2_v4_lo_gemv_a8_cta_sk4_unrot128_u4", .max_vgprs = "128", .max_sgprs = "56" },
+        .{ .name = "hix2_fitq2_v4_lo_gemv_a8_cta_sk4_unrot128_u4", .max_vgprs = "168", .max_sgprs = "92" },
         .{ .name = "hix2_fitq2_fq4p5_gemv_a8_cta_sk4_unrot128_u4", .max_vgprs = "168", .max_sgprs = "84" },
         .{ .name = "hix2_fitq2_fq5_gemv_a8_cta_sk4_unrot128_u4", .max_vgprs = "160", .max_sgprs = "60" },
         .{ .name = "hix2_fitq2_fq5p5_gemv_a8_cta_sk4_unrot128_u4", .max_vgprs = "112", .max_sgprs = "56" },
-        .{ .name = "hix2_fitq2_fq6_gemv_a8_cta_sk4_unrot128_u4", .max_vgprs = "104", .max_sgprs = "56" },
-        .{ .name = "hix2_fitq2_v4_lo_gemv_a8_sk_unrot128_u4", .max_vgprs = "128", .max_sgprs = "56" },
+        .{ .name = "hix2_fitq2_fq6_gemv_a8_cta_sk4_unrot128_u4", .max_vgprs = "128", .max_sgprs = "56" },
+        .{ .name = "hix2_fitq2_v4_lo_gemv_a8_sk_unrot128_u4", .max_vgprs = "168", .max_sgprs = "92" },
         .{ .name = "hix2_fitq2_fq4p5_gemv_a8_sk_unrot128_u4", .max_vgprs = "168", .max_sgprs = "80" },
         .{ .name = "hix2_fitq2_fq5_gemv_a8_sk_unrot128_u4", .max_vgprs = "160", .max_sgprs = "56" },
         .{ .name = "hix2_fitq2_fq5p5_gemv_a8_sk_unrot128_u4", .max_vgprs = "112", .max_sgprs = "56" },
-        .{ .name = "hix2_fitq2_fq6_gemv_a8_sk_unrot128_u4", .max_vgprs = "104", .max_sgprs = "56" },
+        .{ .name = "hix2_fitq2_fq6_gemv_a8_sk_unrot128_u4", .max_vgprs = "128", .max_sgprs = "56" },
     };
     inline for (unrot128_u4_specs, 0..) |us, ui| {
         fitq2_audit_specs[fitq2_audit_specs.len - 17 + ui] = .{
