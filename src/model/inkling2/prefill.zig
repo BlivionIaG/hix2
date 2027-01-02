@@ -155,6 +155,12 @@ pub const Phase3Kernels = struct {
     rkv_batched_attn: [5]?hal.KernelDesc = .{ null, null, null, null, null },
 };
 
+pub fn prefillAttnBlockThreads(gfx_target: u32) u32 {
+    if (gfx_target < 100100 or gfx_target == hal.METAL_GFX_TARGET) return 128;
+    const spec = arch_spec.specForGfxTarget(gfx_target);
+    return if (spec.family == .rdna1 or spec.family == .rdna2) 256 else 128;
+}
+
 pub fn selectPrefillAttnTiledKernel(k: Phase3Kernels, kv_mode: PagerMod.KvCacheMode) hal.KernelDesc {
     if (kv_mode == .fp16) return k.attn_tiled_fp16;
     if (kv_mode == .int8_per32) {
@@ -1761,7 +1767,8 @@ fn submitVisitPreD1(
             .pad = 0,
         };
         const attn_k = selectPrefillAttnTiledKernel(k, kv_mode);
-        try submitPosPatched(m.device, q, cap_g, attn_k, .{ q_tiles, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at_args), null, q_pipe, @offsetOf(abi.Hix2PrefillAttnArgs, "seq_pos_start"));
+        const attn_blk: u32 = prefillAttnBlockThreads(m.device.gfxTarget(q.dev_idx));
+        try submitPosPatched(m.device, q, cap_g, attn_k, .{ q_tiles, nkv, 1 }, .{ attn_blk, 1, 1 }, 0, std.mem.asBytes(&at_args), null, q_pipe, @offsetOf(abi.Hix2PrefillAttnArgs, "seq_pos_start"));
     } else {
         const sp_args = abi.Hix2PrefillAttnSplitArgs{
             .q_raw_va = ws.q_raw_s.va,
@@ -1797,7 +1804,8 @@ fn submitVisitPreD1(
             .pad = 0,
         };
         const split_k = selectPrefillAttnSplitKernel(k, kv_mode);
-        try submitPosPatched(m.device, q, cap_g, split_k, .{ q_tiles, nkv, l3_cfg.num_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_args), null, q_pipe, @offsetOf(abi.Hix2PrefillAttnSplitArgs, "seq_pos_start"));
+        const split_blk: u32 = prefillAttnBlockThreads(m.device.gfxTarget(q.dev_idx));
+        try submitPosPatched(m.device, q, cap_g, split_k, .{ q_tiles, nkv, l3_cfg.num_splits }, .{ split_blk, 1, 1 }, 0, std.mem.asBytes(&sp_args), null, q_pipe, @offsetOf(abi.Hix2PrefillAttnSplitArgs, "seq_pos_start"));
 
         const cb_args = abi.Hix2PrefillAttnCombineArgs{
             .split_o_va = ws.split_o_s.va,
@@ -5146,7 +5154,8 @@ pub fn runRaggedStep48VisitTp(
                     .pad = 0,
                 };
                 const attn_k = selectPrefillAttnTiledKernel(k, kv_mode);
-                try m.device.submitKernelEx(queues[r], attn_k, .{ q_tiles, nkv, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&at_args), null, q_par);
+                const attn_blk: u32 = prefillAttnBlockThreads(m.device.gfxTarget(queues[r].dev_idx));
+                try m.device.submitKernelEx(queues[r], attn_k, .{ q_tiles, nkv, 1 }, .{ attn_blk, 1, 1 }, 0, std.mem.asBytes(&at_args), null, q_par);
             } else {
                 const sp_args = abi.Hix2PrefillAttnSplitArgs{
                     .q_raw_va = ws.q_raw_s.va + pref_q_off_u16,
@@ -5182,7 +5191,8 @@ pub fn runRaggedStep48VisitTp(
                     .pad = 0,
                 };
                 const split_k = selectPrefillAttnSplitKernel(k, kv_mode);
-                try m.device.submitKernelEx(queues[r], split_k, .{ q_tiles, nkv, l3_cfg.num_splits }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&sp_args), null, q_par);
+                const split_blk: u32 = prefillAttnBlockThreads(m.device.gfxTarget(queues[r].dev_idx));
+                try m.device.submitKernelEx(queues[r], split_k, .{ q_tiles, nkv, l3_cfg.num_splits }, .{ split_blk, 1, 1 }, 0, std.mem.asBytes(&sp_args), null, q_par);
             }
 
             const drd = abi.Hix2BatchedAttnReduceArgs{
@@ -5784,4 +5794,14 @@ test "canUseVerifyGraph gates verifier and commit paths cleanly" {
     try std.testing.expect(!canUseVerifyGraph(true, 9, false, false, false, 0, true, false, 0.0, false, false, false));
     try std.testing.expect(!canUseVerifyGraph(true, 4, false, false, false, 0, false, true, 0.0, false, false, false));
     try std.testing.expect(!canUseVerifyGraph(false, 7, false, false, false, 0, true, false, 0.0, false, false, false));
+}
+
+test "prefillAttnBlockThreads selects 256 on RDNA1/2 and 128 elsewhere" {
+    try std.testing.expectEqual(@as(u32, 128), prefillAttnBlockThreads(0));
+    try std.testing.expectEqual(@as(u32, 128), prefillAttnBlockThreads(hal.METAL_GFX_TARGET));
+    try std.testing.expectEqual(@as(u32, 256), prefillAttnBlockThreads(100101));
+    try std.testing.expectEqual(@as(u32, 256), prefillAttnBlockThreads(100300));
+    try std.testing.expectEqual(@as(u32, 256), prefillAttnBlockThreads(100306));
+    try std.testing.expectEqual(@as(u32, 128), prefillAttnBlockThreads(110000));
+    try std.testing.expectEqual(@as(u32, 128), prefillAttnBlockThreads(120000));
 }
