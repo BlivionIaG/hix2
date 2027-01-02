@@ -585,14 +585,14 @@ pub fn kvMainRowBytes(kv_dim: u32, is_i8: bool) u32 {
 
 pub fn isMlaRkvMode(mode: kv_pager.KvCacheMode) bool {
     return switch (mode) {
-        .hi2_8b, .hi2_6b, .hi2_5b, .hi2_4b, .hi4_kv, .fp8_e4m3, .fp8_e5m2 => true,
+        .hi2_8b, .hi2_6b, .hi2_5b, .hi2_4b, .hi4_kv, .hi2_8b_u8rel, .hi2_6b_u8rel, .fp8_e4m3, .fp8_e5m2 => true,
         .fp16, .int8_per32 => false,
     };
 }
 
 pub fn isMlaRkvSupported(mode: kv_pager.KvCacheMode, head_dim: u32, rope_dim: u32) bool {
     if (!isMlaRkvMode(mode)) return false;
-    if (mode == .fp8_e4m3 or mode == .fp8_e5m2) {
+    if (mode == .fp8_e4m3 or mode == .fp8_e5m2 or kv_pager.isHi2U8RelKv(mode)) {
         return head_dim == 512 and rope_dim == 64;
     }
     if (head_dim == 0 or head_dim > 512 or rope_dim >= head_dim) return false;
@@ -848,7 +848,7 @@ pub const KvState = struct {
         const use_ring = (rcfg.kv_resident_tokens > 0) and (backend_kind != .metal) and (backend_kind != .cpu);
         const use_rkv = (!use_ring) and (backend_kind != .cpu) and
             isMlaRkvSupported(rcfg.kv_mode, @intCast(kv_dim), mc.qk_rope_head_dim) and
-            (backend_kind != .metal or (kv_dim == 512 and mc.qk_rope_head_dim == 64));
+            (backend_kind != .metal or (!kv_pager.isHi2U8RelKv(rcfg.kv_mode) and kv_dim == 512 and mc.qk_rope_head_dim == 64));
         const use_kv_i8 = (!use_ring) and (!use_rkv) and rcfg.kv_i8 and (backend_kind != .metal) and ((kv_dim & 31) == 0);
         const main_rb: usize = kvMainRowBytesForMode(@intCast(kv_dim), mc.qk_rope_head_dim, if (use_rkv) rcfg.kv_mode else .fp16, use_kv_i8);
         var comp_bytes: usize = 0;
@@ -941,7 +941,7 @@ pub const KvState = struct {
         const use_ring = (rcfg.kv_resident_tokens > 0) and !is_mtl and !is_cpu;
         const use_rkv = (!use_ring) and !is_cpu and
             isMlaRkvSupported(rcfg.kv_mode, @intCast(kv_dim), mc.qk_rope_head_dim) and
-            (!is_mtl or (kv_dim == 512 and mc.qk_rope_head_dim == 64));
+            (!is_mtl or (!kv_pager.isHi2U8RelKv(rcfg.kv_mode) and kv_dim == 512 and mc.qk_rope_head_dim == 64));
         const use_kv_i8 = (!use_ring) and (!use_rkv) and rcfg.kv_i8 and !is_mtl and ((kv_dim & 31) == 0);
         const eff_kv_mode: kv_pager.KvCacheMode = if (use_rkv) rcfg.kv_mode else if (use_kv_i8) .int8_per32 else .fp16;
         const main_rb: u32 = kvMainRowBytesForMode(@intCast(kv_dim), mc.qk_rope_head_dim, if (use_rkv) rcfg.kv_mode else .fp16, use_kv_i8);
@@ -1413,6 +1413,7 @@ pub const Ds41Kernels = struct {
     kv_quant_i8_g32: ?hal.KernelDesc = null,
     kv_quant_rkv: ?hal.KernelDesc = null,
     kv_quant_rkv_8b: ?hal.KernelDesc = null,
+    kv_quant_rkv_u8rel: ?hal.KernelDesc = null,
     kv_quant_fp8_e4m3: ?hal.KernelDesc = null,
     kv_quant_fp8_e5m2: ?hal.KernelDesc = null,
     sparse_mla: hal.KernelDesc,
@@ -1428,6 +1429,8 @@ pub const Ds41Kernels = struct {
     sparse_mla_rkv_5b: ?hal.KernelDesc = null,
     sparse_mla_rkv_4b: ?hal.KernelDesc = null,
     sparse_mla_rkv_hi4: ?hal.KernelDesc = null,
+    sparse_mla_rkv_8b_u8rel: ?hal.KernelDesc = null,
+    sparse_mla_rkv_6b_u8rel: ?hal.KernelDesc = null,
     sparse_mla_rkv_fp8_e4m3: ?hal.KernelDesc = null,
     sparse_mla_rkv_fp8_e5m2: ?hal.KernelDesc = null,
     sparse_mla_mqa8_splitk_premat: ?hal.KernelDesc = null,
@@ -1747,6 +1750,7 @@ pub const Ds41Kernels = struct {
             try kernel_bundle.loadOptionalInto(&out, device, rkv_mod, .{
                 .kv_quant_rkv = "hix2_ds41_kv_quant_rkv",
                 .kv_quant_rkv_8b = "hix2_ds41_kv_quant_rkv_8b",
+                .kv_quant_rkv_u8rel = "hix2_ds41_kv_quant_rkv_u8rel",
                 .kv_quant_fp8_e4m3 = "hix2_ds41_kv_quant_fp8_e4m3",
                 .kv_quant_fp8_e5m2 = "hix2_ds41_kv_quant_fp8_e5m2",
                 .sparse_mla_rkv_8b = "hix2_ds41_sparse_mla_rkv_8b",
@@ -1756,6 +1760,8 @@ pub const Ds41Kernels = struct {
                 .sparse_mla_rkv_5b = "hix2_ds41_sparse_mla_rkv_5b",
                 .sparse_mla_rkv_4b = "hix2_ds41_sparse_mla_rkv_4b",
                 .sparse_mla_rkv_hi4 = "hix2_ds41_sparse_mla_rkv_hi4",
+                .sparse_mla_rkv_8b_u8rel = "hix2_ds41_sparse_mla_rkv_8b_u8rel",
+                .sparse_mla_rkv_6b_u8rel = "hix2_ds41_sparse_mla_rkv_6b_u8rel",
                 .sparse_mla_rkv_fp8_e4m3 = "hix2_ds41_sparse_mla_rkv_fp8_e4m3",
                 .sparse_mla_rkv_fp8_e5m2 = "hix2_ds41_sparse_mla_rkv_fp8_e5m2",
             }, .allow_missing);
@@ -8924,14 +8930,17 @@ pub const Runner = struct {
                 const use_rkv_8b_vec = (rkv.kv_mode == .hi2_8b and rk.k.kv_quant_rkv_8b != null and
                     head_dim == 512 and mc.qk_rope_head_dim == 64 and rkv.main_kv_row_bytes == 608 and
                     ((main_dst_va | rkv.main_kv_vas[owner] | rkv.main_kv_sink_vas[owner]) & 7) == 0);
+                const is_u8rel = kv_pager.isHi2U8RelKv(rkv.kv_mode);
                 const rkv_k = switch (rkv.kv_mode) {
                     .fp8_e4m3 => rk.k.kv_quant_fp8_e4m3,
                     .fp8_e5m2 => rk.k.kv_quant_fp8_e5m2,
+                    .hi2_8b_u8rel, .hi2_6b_u8rel => rk.k.kv_quant_rkv_u8rel,
                     else => if (use_rkv_8b_vec) rk.k.kv_quant_rkv_8b else rk.k.kv_quant_rkv,
                 } orelse return error.MissingRkvKernel;
-                const grid_y: u32 = if (kv_pager.isFp8Kv(rkv.kv_mode) or use_rkv_8b_vec) 1 else ((head_dim + 31) / 32 + 7) / 8;
-                const blk_x: u32 = if (use_rkv_8b_vec) 128 else 256;
-                try self.sub(rk, rkv_k, .{ new_rows, grid_y, 1 }, .{ blk_x, 1, 1 }, abi.Hix2Ds41KvQuantRkvArgs{
+                const grid_x: u32 = if (is_u8rel) (new_rows + 3) / 4 else new_rows;
+                const grid_y: u32 = if (kv_pager.isFp8Kv(rkv.kv_mode) or use_rkv_8b_vec or is_u8rel) 1 else ((head_dim + 31) / 32 + 7) / 8;
+                const blk_x: u32 = if (use_rkv_8b_vec or is_u8rel) 128 else 256;
+                try self.sub(rk, rkv_k, .{ grid_x, grid_y, 1 }, .{ blk_x, 1, 1 }, abi.Hix2Ds41KvQuantRkvArgs{
                     .src_f16_va = main_dst_va,
                     .dst_rkv_va = rkv.main_kv_vas[owner] + @as(u64, row_start) * rkv.main_kv_row_bytes,
                     .sink_f16_va = rkv.main_kv_sink_vas[owner],
@@ -9441,6 +9450,8 @@ pub const Runner = struct {
             .hi2_5b => rk.k.sparse_mla_rkv_5b,
             .hi2_4b => rk.k.sparse_mla_rkv_4b,
             .hi4_kv => rk.k.sparse_mla_rkv_hi4,
+            .hi2_8b_u8rel => rk.k.sparse_mla_rkv_8b_u8rel,
+            .hi2_6b_u8rel => rk.k.sparse_mla_rkv_6b_u8rel,
             .fp8_e4m3 => rk.k.sparse_mla_rkv_fp8_e4m3,
             .fp8_e5m2 => rk.k.sparse_mla_rkv_fp8_e5m2,
             else => null,
@@ -9685,6 +9696,8 @@ pub const Runner = struct {
                 .hi2_5b => rk.k.sparse_mla_rkv_5b,
                 .hi2_4b => rk.k.sparse_mla_rkv_4b,
                 .hi4_kv => rk.k.sparse_mla_rkv_hi4,
+                .hi2_8b_u8rel => rk.k.sparse_mla_rkv_8b_u8rel,
+                .hi2_6b_u8rel => rk.k.sparse_mla_rkv_6b_u8rel,
                 .fp8_e4m3 => rk.k.sparse_mla_rkv_fp8_e4m3,
                 .fp8_e5m2 => rk.k.sparse_mla_rkv_fp8_e5m2,
                 else => null,
@@ -18334,6 +18347,10 @@ test "HI2-KV DSv4.1 MLA geometry guards, row strides, and 262K VRAM savings" {
     try std.testing.expect(isMlaRkvSupported(.hi2_5b, 512, 64));
     try std.testing.expect(isMlaRkvSupported(.hi2_4b, 512, 64));
     try std.testing.expect(isMlaRkvSupported(.hi4_kv, 512, 64));
+    try std.testing.expect(isMlaRkvSupported(.hi2_8b_u8rel, 512, 64));
+    try std.testing.expect(isMlaRkvSupported(.hi2_6b_u8rel, 512, 64));
+    try std.testing.expect(!isMlaRkvSupported(.hi2_8b_u8rel, 512, 32));
+    try std.testing.expect(!isMlaRkvSupported(.hi2_6b_u8rel, 256, 64));
     try std.testing.expect(isMlaRkvSupported(.fp8_e4m3, 512, 64));
     try std.testing.expect(isMlaRkvSupported(.fp8_e5m2, 512, 64));
     try std.testing.expect(!isMlaRkvSupported(.fp8_e4m3, 512, 32));
@@ -18348,6 +18365,8 @@ test "HI2-KV DSv4.1 MLA geometry guards, row strides, and 262K VRAM savings" {
     try std.testing.expectEqual(@as(u32, 576), kvMainRowBytesForMode(512, 64, .int8_per32, true));
     try std.testing.expectEqual(@as(u32, 608), kvMainRowBytesForMode(512, 64, .hi2_8b, false));
     try std.testing.expectEqual(@as(u32, 496), kvMainRowBytesForMode(512, 64, .hi2_6b, false));
+    try std.testing.expectEqual(@as(u32, 608), kvMainRowBytesForMode(512, 64, .hi2_8b_u8rel, false));
+    try std.testing.expectEqual(@as(u32, 496), kvMainRowBytesForMode(512, 64, .hi2_6b_u8rel, false));
     try std.testing.expectEqual(@as(u32, 448), kvMainRowBytesForMode(512, 64, .hi2_5b, false));
     try std.testing.expectEqual(@as(u32, 384), kvMainRowBytesForMode(512, 64, .hi2_4b, false));
     try std.testing.expectEqual(@as(u32, 528), kvMainRowBytesForMode(512, 64, .fp8_e4m3, false));

@@ -2820,7 +2820,7 @@ fn fitq2StagedPoolMb(fp: anytype, initial_mb: usize, available: u64, floor: u64)
 
 fn defaultSymmetricPresetOffloadPct(kv_mode: kv_conv_pager.KvCacheMode) u8 {
     return switch (kv_mode) {
-        .hi4_kv, .hi2_4b, .hi2_5b, .hi2_6b, .hi2_8b, .fp8_e4m3, .fp8_e5m2 => 74,
+        .hi4_kv, .hi2_4b, .hi2_5b, .hi2_6b, .hi2_8b, .hi2_6b_u8rel, .hi2_8b_u8rel, .fp8_e4m3, .fp8_e5m2 => 74,
         .int8_per32 => 75,
         .fp16 => 76,
     };
@@ -2836,6 +2836,8 @@ test "defaultSymmetricPresetOffloadPct reclaims freed KV VRAM for compact modes"
     try std.testing.expectEqual(@as(u8, 74), defaultSymmetricPresetOffloadPct(.hi2_5b));
     try std.testing.expectEqual(@as(u8, 74), defaultSymmetricPresetOffloadPct(.hi2_6b));
     try std.testing.expectEqual(@as(u8, 74), defaultSymmetricPresetOffloadPct(.hi2_8b));
+    try std.testing.expectEqual(@as(u8, 74), defaultSymmetricPresetOffloadPct(.hi2_6b_u8rel));
+    try std.testing.expectEqual(@as(u8, 74), defaultSymmetricPresetOffloadPct(.hi2_8b_u8rel));
 }
 
 /// Auto-select the preferred layer-batched prefill span sub-chunk count (4 -> 2)
@@ -3260,7 +3262,7 @@ fn runDeepSeek41ServeImpl(opts: DeepSeek41ServeOpts, out: anytype) !void {
     const dsv41_kv_ring: u32 = if (c.topo.backend != .metal) c.kv_resident_tokens else 0;
     const req_kv_mode: kv_conv_pager.KvCacheMode = opts.kv_cache_mode_opt orelse .fp16;
     const dsv41_kv_rkv: bool = (dsv41_kv_ring == 0) and ds41_runner.isMlaRkvMode(req_kv_mode) and
-        (c.topo.backend != .metal or (c.active_model_cfg.head_dim == 512 and c.active_model_cfg.qk_rope_head_dim == 64));
+        (c.topo.backend != .metal or (!kv_conv_pager.isHi2U8RelKv(req_kv_mode) and c.active_model_cfg.head_dim == 512 and c.active_model_cfg.qk_rope_head_dim == 64));
     if (dsv41_kv_rkv and !ds41_runner.isMlaRkvSupported(req_kv_mode, c.active_model_cfg.head_dim, c.active_model_cfg.qk_rope_head_dim)) {
         try out.print("Error: --kv-cache '{s}' requires (head_dim - rope_dim) % 64 == 0, rope_dim % 32 == 0, head_dim <= 512\n", .{@tagName(req_kv_mode)});
         return error.InvalidArgs;

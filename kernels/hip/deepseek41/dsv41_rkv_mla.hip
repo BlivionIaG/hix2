@@ -18,6 +18,7 @@
 #include "deepseek41/hix2_deepseek41_abi.h"
 #include "hix2_kir_mall.h"
 #include "hix2_kir_rkv.h"
+#include "hix2_kir_rkv_u8rel.h"
 
 namespace {
 
@@ -2179,4 +2180,498 @@ extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(256, 16)
 void hix2_ds41_sparse_mla_rkv_fp8_e5m2(Hix2Ds41SparseMlaRkvArgs a) {
     if (a.head_dim != kFp8HeadDim || a.rope_dim != kFp8RopeDim) return;
     rkv_fp8_mla_512_64_impl<false, false>(a);
+}
+
+namespace {
+
+// Bit-identical FWHT-16 for 4 contiguous elements/lane (4 lanes per g16 half, 2 shuffles).
+// Matches hix2_kir::rkv_fwht16_fwd / rkv_fwht16_inv and rkv_u8rel_oracle bit-for-bit.
+__device__ __forceinline__ void rkv_fwht16_b4(float& x0, float& x1, float& x2, float& x3, uint32_t lane) {
+    float a0 = x0 + x1, a1 = x0 - x1;
+    float a2 = x2 + x3, a3 = x2 - x3;
+    x0 = a0 + a2; x1 = a1 + a3;
+    x2 = a0 - a2; x3 = a1 - a3;
+
+    float p0 = hix2_kir::shfl_xor_f32<1>(x0), p1 = hix2_kir::shfl_xor_f32<1>(x1);
+    float p2 = hix2_kir::shfl_xor_f32<1>(x2), p3 = hix2_kir::shfl_xor_f32<1>(x3);
+    const bool s4 = (lane & 1u) != 0u;
+    x0 = s4 ? (p0 - x0) : (x0 + p0); x1 = s4 ? (p1 - x1) : (x1 + p1);
+    x2 = s4 ? (p2 - x2) : (x2 + p2); x3 = s4 ? (p3 - x3) : (x3 + p3);
+
+    p0 = hix2_kir::shfl_xor_f32<2>(x0); p1 = hix2_kir::shfl_xor_f32<2>(x1);
+    p2 = hix2_kir::shfl_xor_f32<2>(x2); p3 = hix2_kir::shfl_xor_f32<2>(x3);
+    const bool s8 = (lane & 2u) != 0u;
+    x0 = (s8 ? (p0 - x0) : (x0 + p0)) * hix2_kir::kRkvInvSqrt16;
+    x1 = (s8 ? (p1 - x1) : (x1 + p1)) * hix2_kir::kRkvInvSqrt16;
+    x2 = (s8 ? (p2 - x2) : (x2 + p2)) * hix2_kir::kRkvInvSqrt16;
+    x3 = (s8 ? (p3 - x3) : (x3 + p3)) * hix2_kir::kRkvInvSqrt16;
+}
+
+__device__ __forceinline__ void rkv_fwht16_fwd_b4(float& x0, float& x1, float& x2, float& x3, uint32_t g, uint32_t lane) {
+    rkv_flip_signs_b4(x0, x1, x2, x3, g, lane);
+    rkv_fwht16_b4(x0, x1, x2, x3, lane);
+}
+
+__device__ __forceinline__ void rkv_fwht16_inv_b4(float& x0, float& x1, float& x2, float& x3, uint32_t g, uint32_t lane) {
+    rkv_fwht16_b4(x0, x1, x2, x3, lane);
+    rkv_flip_signs_b4(x0, x1, x2, x3, g, lane);
+}
+
+__device__ __forceinline__ float rkv_g16_max_b4(float x0, float x1, float x2, float x3) {
+    float am = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
+    am = fmaxf(am, hix2_kir::shfl_xor_f32<1>(am));
+    am = fmaxf(am, hix2_kir::shfl_xor_f32<2>(am));
+    return am;
+}
+
+// Two-pass FP16 -> g16+u8rel MLA encoder (head_dim=512, rope_dim=64, c_dim=448, exact FP16 k_pe).
+// 1 Wave32 per row (4 rows/CTA), reuses hix2_kir_rkv_u8rel.h layout & r16g16 codec verbatim.
+//   hi2-8b+: c_bytes=478 -> pad16=480 -> k_pe_off=480 -> row_bytes=608 (matches hi2-8b)
+//   hi2-6b+: c_bytes=366 -> pad16=368 -> k_pe_off=368 -> row_bytes=496 (matches hi2-6b)
+template <uint32_t Bits>
+__device__ __forceinline__ void rkv_u8rel_mla_quant_512_64_impl(const Hix2Ds41KvQuantRkvArgs& a) {
+    constexpr uint32_t kHeadDim = 512u;
+    constexpr uint32_t kCDim = 448u;
+    constexpr uint32_t kCGrp = 14u;
+    constexpr uint32_t kTailOff = (Bits == 8u) ? (kCDim + (kCDim >> 4)) : (kCGrp * hix2_kir::kRkv6bU8RelChunkBytes);
+    constexpr uint32_t kPeOff = (Bits == 8u) ? 480u : 368u;
+    constexpr uint32_t kRowBytes = kPeOff + 128u;
+    constexpr float kDiv = (Bits == 8u) ? (1.0f / 127.0f) : (1.0f / 31.5f);
+    constexpr float kSmax = (Bits == 8u) ? (65504.0f / 127.0f) : (65504.0f / 31.5f);
+
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * 4u + wave;
+    if (row >= a.n_rows) return;
+    if (a.row_bytes != 0u && a.row_bytes != kRowBytes) return;
+
+    const uint32_t src_stride = (a.src_stride > 0u) ? a.src_stride : kHeadDim;
+    G_CPTR(uint16_t) src_row = reinterpret_cast<G_CPTR(uint16_t)>(a.src_f16_va) +
+        static_cast<uint64_t>(row) * src_stride;
+    G_PTR(uint8_t) dst_rec = reinterpret_cast<G_PTR(uint8_t)>(a.dst_rkv_va) +
+        static_cast<uint64_t>(row) * kRowBytes;
+
+    const uint32_t logical_row = a.row_start + row;
+    const bool write_sink = (a.sink_f16_va != 0ull && logical_row < kRkvMaxSinkRows);
+    G_PTR(uint16_t) sink_row = write_sink
+        ? (reinterpret_cast<G_PTR(uint16_t)>(a.sink_f16_va) + static_cast<uint64_t>(logical_row) * kHeadDim)
+        : nullptr;
+
+    // Pass 1: head-wide max g16 scale across all 14 c_kv chunks (while copying exact FP16 sink & k_pe).
+    float head_s_raw = 0.0f;
+    for (uint32_t c = 0u; c < kCGrp; ++c) {
+        const uint16_t x_bits = src_row[c * 32u + lane];
+        if (write_sink) sink_row[c * 32u + lane] = x_bits;
+        const float y = hix2_kir::rkv_fwht16_fwd(hix2_h_bits2f(x_bits), lane, c);
+        const float am_g = hix2_kir::rkv_halfwave_max_f32(fabsf(y));
+        const float sf = (Bits == 8u)
+            ? fminf(fmaxf(am_g * kDiv, (am_g > 0.0f) ? 1.0e-8f : 0.0f), kSmax)
+            : fminf(am_g * kDiv, kSmax);
+        head_s_raw = fmaxf(head_s_raw, sf);
+    }
+    #pragma unroll
+    for (uint32_t p = 0u; p < 2u; ++p) {
+        const uint32_t pe_idx = p * 32u + lane;
+        const uint16_t pe_bits = src_row[kCDim + pe_idx];
+        if (write_sink) sink_row[kCDim + pe_idx] = pe_bits;
+        reinterpret_cast<G_PTR(uint16_t)>(dst_rec + kPeOff)[pe_idx] = pe_bits;
+    }
+
+    head_s_raw = hix2_kir::rkv_wave_max_f32(head_s_raw);
+    const uint16_t head_sh = hix2_f2h_bits(head_s_raw);
+    const float head_s = hix2_h_bits2f(head_sh);
+    const float inv_head = (head_s > 0.0f) ? (1.0f / head_s) : 0.0f;
+
+    // Pass 2: quantize and pack every 32-element chunk using the exact hix2_kir_rkv_u8rel.h layout.
+    for (uint32_t c = 0u; c < kCGrp; ++c) {
+        const float x = hix2_h_bits2f(src_row[c * 32u + lane]);
+        const float y = hix2_kir::rkv_fwht16_fwd(x, lane, c);
+        const float am_g = hix2_kir::rkv_halfwave_max_f32(fabsf(y));
+        uint32_t u8rel = 0u;
+        float inv_g = 0.0f;
+        if (head_s > 0.0f && am_g > 0.0f) {
+            const float sf = (Bits == 8u)
+                ? fminf(fmaxf(am_g * kDiv, 1.0e-8f), kSmax)
+                : fminf(am_g * kDiv, kSmax);
+            const int ri = static_cast<int>(rintf(sf * inv_head * 255.0f));
+            u8rel = static_cast<uint32_t>(min(255, max(1, ri)));
+            const float s_eff = head_s * (static_cast<float>(u8rel) * hix2_kir::kRkvU8RelInv255);
+            inv_g = (s_eff > 0.0f) ? (1.0f / s_eff) : 0.0f;
+        }
+        if constexpr (Bits == 8u) {
+            const int q = (inv_g > 0.0f) ? min(127, max(-127, static_cast<int>(rintf(y * inv_g)))) : 0;
+            dst_rec[c * 32u + lane] = static_cast<uint8_t>(static_cast<int8_t>(q));
+            if (lane == 0u) dst_rec[kCDim + c * 2u] = static_cast<uint8_t>(u8rel);
+            if (lane == 16u) dst_rec[kCDim + c * 2u + 1u] = static_cast<uint8_t>(u8rel);
+        } else {
+            const int q = (inv_g > 0.0f)
+                ? static_cast<int>(fminf(fmaxf(floorf(y * inv_g), -32.0f), 31.0f))
+                : 0;
+            const uint32_t uq = static_cast<uint32_t>(q);
+            G_PTR(uint8_t) cp = dst_rec + c * hix2_kir::kRkv6bU8RelChunkBytes;
+            const uint32_t even_n = __shfl(uq & 15u, static_cast<int>((lane & 15u) * 2u), 32);
+            const uint32_t odd_n = __shfl(uq & 15u, static_cast<int>((lane & 15u) * 2u + 1u), 32);
+            if (lane < 16u) cp[lane] = static_cast<uint8_t>(even_n | (odd_n << 4));
+            uint32_t hp = (uq >> 4) & 3u;
+            hp |= hix2_kir::shfl_xor_u32<1>(hp) << 2;
+            hp |= hix2_kir::shfl_xor_u32<2>(hp) << 4;
+            if ((lane & 3u) == 0u) cp[16u + (lane >> 2)] = static_cast<uint8_t>(hp & 0xFFu);
+            if (lane == 0u) cp[24u] = static_cast<uint8_t>(u8rel);
+            if (lane == 16u) cp[25u] = static_cast<uint8_t>(u8rel);
+        }
+    }
+    if (lane == 0u) {
+        reinterpret_cast<G_PTR(uint16_t)>(dst_rec + kTailOff)[0] = head_sh;
+    }
+}
+
+// Sparse MLA attention decode/prefill for g16+u8rel (`hi2-8b+`, `hi2-6b+`, head_dim=512, rope_dim=64).
+// - Phase 1a/1b: exact FP16 sliding window & S4 sink rows (zero loss).
+// - Single basis change: rkv_fwht16_fwd_b4 applied once to Q and acc before Phase 2.
+// - Phase 2: direct sdot4 Q8xK8 / Q8xK6 (with exact midrise bias_q) on rotated c_kv + exact FP16 dot2 on k_pe.
+// - Epilogue: single rkv_fwht16_inv_b4 applied once before split-K partial store or final FP16 output.
+// Grid: (ceil(n_heads / 8), m_tokens, split_k), Block: (256, 1, 1) (8 Wave32/CTA, 1 head/wave).
+template <uint32_t Bits>
+__device__ __forceinline__ void rkv_sparse_mla_u8rel_512_64_impl(const Hix2Ds41SparseMlaRkvArgs& a) {
+    constexpr uint32_t kHeadDim = 512u;
+    constexpr uint32_t kCDim = 448u;
+    constexpr uint32_t kCGrp = 14u;
+    constexpr uint32_t kTailOff = (Bits == 8u) ? (kCDim + (kCDim >> 4)) : (kCGrp * hix2_kir::kRkv6bU8RelChunkBytes);
+    constexpr uint32_t kPeOff = (Bits == 8u) ? 480u : 368u;
+    constexpr uint32_t kRowBytes = kPeOff + 128u;
+    constexpr uint32_t kRowU32 = kRowBytes >> 2;
+    constexpr uint32_t kFp16U4 = 64u;
+
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t g_in_b = lane >> 3;
+    const uint32_t t = lane & 7u;
+    const uint32_t head = blockIdx.x * 8u + wave;
+    const uint32_t m = blockIdx.y;
+    const uint32_t sp = blockIdx.z;
+    const uint32_t split_k = (a.split_k > 0u) ? a.split_k : 1u;
+    if (m >= a.m_tokens || sp >= split_k) return;
+    const bool active = (head < a.n_heads);
+
+    const uint32_t cur_pos = a.start_pos + m;
+    const uint32_t swa_count = ((cur_pos + 1u) < a.window_cap) ? (cur_pos + 1u) : a.window_cap;
+    const uint32_t swa_first = cur_pos + 1u - swa_count;
+
+    G_CPTR(int32_t) sel_ptr = (a.selected_va != 0ull)
+        ? (reinterpret_cast<G_CPTR(int32_t)>(a.selected_va) + static_cast<uint64_t>(m) * a.selected_stride)
+        : nullptr;
+    const uint32_t sel_avail = (a.ratio > 0u && sel_ptr != nullptr) ? ((cur_pos + 1u) / a.ratio) : 0u;
+    const uint32_t sel_count = (sel_avail < a.selected_k) ? sel_avail : a.selected_k;
+    const uint32_t total_keys = swa_count + sel_count;
+
+    const uint32_t chunk = (total_keys + split_k - 1u) / split_k;
+    const uint32_t k_start = sp * chunk;
+    const uint32_t k_end = ((k_start + chunk) < total_keys) ? (k_start + chunk) : total_keys;
+
+    __shared__ union {
+        uint2 k_f16[kRkvTileKeys][128];
+        uint32_t k_rkv[kRkvTileKeys][kRowU32];
+    } s_m;
+    __shared__ uint8_t s_valid[kRkvTileKeys];
+    __shared__ uint32_t s_sink_cnt[kRkvMaxSinkRows];
+
+    uint2 qp[4];
+    float acc[16];
+    G_CPTR(uint16_t) q_ptr = active
+        ? (reinterpret_cast<G_CPTR(uint16_t)>(a.q_va) + (static_cast<uint64_t>(m) * a.n_heads + head) * kHeadDim)
+        : nullptr;
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const uint32_t d = static_cast<uint32_t>(b) * 128u + lane * 4u;
+        acc[b * 4 + 0] = 0.0f; acc[b * 4 + 1] = 0.0f;
+        acc[b * 4 + 2] = 0.0f; acc[b * 4 + 3] = 0.0f;
+        if (active) {
+            qp[b] = *reinterpret_cast<G_CPTR(uint2)>(q_ptr + d);
+        } else {
+            qp[b] = make_uint2(0u, 0u);
+        }
+    }
+
+    float high = -1.0e30f;
+    float denom = 0.0f;
+
+    // Phase 1a: Exact FP16 sliding window.
+    const uint32_t swa_lo = (k_start < swa_count) ? k_start : swa_count;
+    const uint32_t swa_hi = (k_end < swa_count) ? k_end : swa_count;
+    if (swa_lo < swa_hi) {
+        G_CPTR(uint16_t) win_ptr = reinterpret_cast<G_CPTR(uint16_t)>(a.window_va);
+        G_CPTR(uint16_t) rec_ptr = reinterpret_cast<G_CPTR(uint16_t)>(a.recent_kv_va);
+        for (uint32_t k_base = swa_lo; k_base < swa_hi; k_base += kRkvTileKeys) {
+            const uint32_t rem = swa_hi - k_base;
+            const uint32_t n_kt = (rem < kRkvTileKeys) ? rem : kRkvTileKeys;
+            if (wave < n_kt) {
+                const uint32_t kpos = swa_first + k_base + wave;
+                G_CPTR(uint16_t) k_row = (a.prefill_kv_len > 0u && kpos >= a.start_pos)
+                    ? (rec_ptr + static_cast<uint64_t>(kpos - a.start_pos) * kHeadDim)
+                    : (win_ptr + static_cast<uint64_t>(kpos % a.window_cap) * kHeadDim);
+                for (uint32_t ui = lane; ui < kFp16U4; ui += 32u) {
+                    *reinterpret_cast<uint4*>(&s_m.k_f16[wave][ui * 2u]) = reinterpret_cast<G_CPTR(uint4)>(k_row)[ui];
+                }
+                if (lane == 0u) s_valid[wave] = 1u;
+            } else if (lane == 0u) {
+                s_valid[wave] = 0u;
+            }
+            hix2_kir::kir_lds_barrier();
+            if (active) {
+                for (uint32_t kt = 0u; kt < n_kt; ++kt) {
+                    if (s_valid[kt] == 0u) continue;
+                    float dot = 0.0f;
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        const uint2 kv = s_m.k_f16[kt][static_cast<uint32_t>(b) * 32u + lane];
+                        dot = rkv_dot2_h2(qp[b].x, kv.x, dot);
+                        dot = rkv_dot2_h2(qp[b].y, kv.y, dot);
+                    }
+                    const float score = hix2_kir::rkv_wave_sum_asc_f32(dot) * a.scale;
+                    float p;
+                    if (score > high) {
+                        const float corr = rkv_exp_f32(high - score);
+                        denom *= corr;
+                        #pragma unroll
+                        for (int i = 0; i < 16; ++i) acc[i] *= corr;
+                        high = score;
+                        p = 1.0f;
+                    } else {
+                        p = rkv_exp_f32(score - high);
+                    }
+                    denom += p;
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        const uint2 kv = s_m.k_f16[kt][static_cast<uint32_t>(b) * 32u + lane];
+                        float k0, k1, k2, k3;
+                        hix2_unpack_h2_word(kv.x, k0, k1);
+                        hix2_unpack_h2_word(kv.y, k2, k3);
+                        acc[b * 4 + 0] = fmaf(p, k0, acc[b * 4 + 0]);
+                        acc[b * 4 + 1] = fmaf(p, k1, acc[b * 4 + 1]);
+                        acc[b * 4 + 2] = fmaf(p, k2, acc[b * 4 + 2]);
+                        acc[b * 4 + 3] = fmaf(p, k3, acc[b * 4 + 3]);
+                    }
+                }
+            }
+            hix2_kir::kir_lds_barrier();
+        }
+    }
+
+    // Phase 1b: Exact FP16 sink rows hoisted before FWHT-16 basis change.
+    const uint32_t sel_lo = (k_start > swa_count) ? (k_start - swa_count) : 0u;
+    const uint32_t sel_hi = (k_end > swa_count) ? (k_end - swa_count) : 0u;
+    G_CPTR(uint16_t) sink_kv_ptr = (a.sink_kv_va != 0ull && a.sink_rows > 0u)
+        ? reinterpret_cast<G_CPTR(uint16_t)>(a.sink_kv_va)
+        : nullptr;
+    rkv_phase1b_attend_sinks(sel_lo, sel_hi, a.sink_rows, sel_ptr, sink_kv_ptr, s_sink_cnt, active, lane, a.scale, qp, acc, high, denom);
+
+    // Phase 2: Direct sdot4 Q8xK8 / Q8xK6 on rotated c_kv + exact FP16 dot2 on k_pe.
+    if (sel_lo < sel_hi && a.main_kv_va != 0ull && sel_ptr != nullptr) {
+        uint32_t q_i8[4] = {0u, 0u, 0u, 0u};
+        float q_sc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float q_bias[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (active) {
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const uint32_t g = static_cast<uint32_t>(b) * 4u + g_in_b;
+                if (g < kCGrp) {
+                    float q0, q1, q2, q3;
+                    hix2_unpack_h2_word(qp[b].x, q0, q1);
+                    hix2_unpack_h2_word(qp[b].y, q2, q3);
+                    rkv_fwht16_fwd_b4(q0, q1, q2, q3, g, lane);
+                    const float am = rkv_g16_max_b4(q0, q1, q2, q3);
+                    const float sq = am * (1.0f / 127.0f);
+                    const float inv_q = (sq > 0.0f) ? (1.0f / sq) : 0.0f;
+                    const int32_t qi0 = min(127, max(-127, static_cast<int32_t>(rintf(q0 * inv_q))));
+                    const int32_t qi1 = min(127, max(-127, static_cast<int32_t>(rintf(q1 * inv_q))));
+                    const int32_t qi2 = min(127, max(-127, static_cast<int32_t>(rintf(q2 * inv_q))));
+                    const int32_t qi3 = min(127, max(-127, static_cast<int32_t>(rintf(q3 * inv_q))));
+                    q_i8[b] = rkv_pack_i8x4_raw(qi0, qi1, qi2, qi3);
+                    q_sc[b] = sq;
+                    if constexpr (Bits == 6u) {
+                        q_bias[b] = 0.5f * sq * static_cast<float>(qi0 + qi1 + qi2 + qi3);
+                    }
+                    rkv_fwht16_fwd_b4(acc[b * 4 + 0], acc[b * 4 + 1], acc[b * 4 + 2], acc[b * 4 + 3], g, lane);
+                }
+            }
+        }
+
+        G_CPTR(uint8_t) main_ptr = reinterpret_cast<G_CPTR(uint8_t)>(a.main_kv_va);
+        const uint32_t skip_sink = (sink_kv_ptr != nullptr) ? a.sink_rows : 0u;
+        for (uint32_t s_base = sel_lo; s_base < sel_hi; s_base += kRkvTileKeys) {
+            const uint32_t rem = sel_hi - s_base;
+            const uint32_t n_kt = (rem < kRkvTileKeys) ? rem : kRkvTileKeys;
+            uint32_t pv = 0u;
+            if (wave < n_kt) {
+                const int32_t crow = sel_ptr[s_base + wave];
+                if (crow >= 0 && static_cast<uint32_t>(crow) >= skip_sink) {
+                    pv = 1u;
+                    G_CPTR(uint32_t) rec_u32 = reinterpret_cast<G_CPTR(uint32_t)>(
+                        main_ptr + static_cast<uint64_t>(static_cast<uint32_t>(crow)) * kRowBytes);
+                    for (uint32_t ui = lane; ui < kRowU32; ui += 32u) {
+                        s_m.k_rkv[wave][ui] = rec_u32[ui];
+                    }
+                }
+            }
+            if (lane == 0u) s_valid[wave] = static_cast<uint8_t>(pv);
+            hix2_kir::kir_lds_barrier();
+
+            if (active) {
+                for (uint32_t kt = 0u; kt < n_kt; ++kt) {
+                    if (s_valid[kt] == 0u) continue;
+                    const uint8_t* row_u8 = reinterpret_cast<const uint8_t*>(&s_m.k_rkv[kt][0]);
+                    const uint16_t head_sh = static_cast<uint16_t>(row_u8[kTailOff]) |
+                        (static_cast<uint16_t>(row_u8[kTailOff + 1u]) << 8);
+                    const float head_s = hix2_h_bits2f(head_sh);
+
+                    uint32_t kw_c[4];
+                    float sc_c[4];
+                    float c_dot = 0.0f;
+                    float pe_dot = 0.0f;
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        const uint32_t g = static_cast<uint32_t>(b) * 4u + g_in_b;
+                        if (g < kCGrp) {
+                            const uint32_t half = t >> 2;
+                            uint32_t kw = 0u;
+                            float rel_s = 0.0f;
+                            if constexpr (Bits == 8u) {
+                                kw = s_m.k_rkv[kt][g * 8u + t];
+                                rel_s = static_cast<float>(row_u8[kCDim + g * 2u + half]) * hix2_kir::kRkvU8RelInv255;
+                            } else {
+                                const uint8_t* cp = row_u8 + g * hix2_kir::kRkv6bU8RelChunkBytes;
+                                const uint16_t pk = static_cast<uint16_t>(cp[t * 2u]) |
+                                    (static_cast<uint16_t>(cp[t * 2u + 1u]) << 8);
+                                kw = hix2_kir::rkv_u8rel_6b_unpack_i8x4(pk, cp[16u + t]);
+                                rel_s = static_cast<float>(cp[24u + half]) * hix2_kir::kRkvU8RelInv255;
+                            }
+                            kw_c[b] = kw;
+                            sc_c[b] = head_s * rel_s;
+                            const int32_t d4 = hix2_kir::kir_dot4_i8(q_i8[b], kw, 0);
+                            const float qt = (Bits == 6u)
+                                ? fmaf(static_cast<float>(d4), q_sc[b], q_bias[b])
+                                : (static_cast<float>(d4) * q_sc[b]);
+                            c_dot = fmaf(rel_s, qt, c_dot);
+                        } else {
+                            const uint32_t pe_off_u32 = (kPeOff >> 2) + (g - kCGrp) * 8u + t * 2u;
+                            const uint2 kv_pe = make_uint2(s_m.k_rkv[kt][pe_off_u32], s_m.k_rkv[kt][pe_off_u32 + 1u]);
+                            kw_c[b] = kv_pe.x;
+                            sc_c[b] = __uint_as_float(kv_pe.y);
+                            pe_dot = rkv_dot2_h2(qp[b].x, kv_pe.x, pe_dot);
+                            pe_dot = rkv_dot2_h2(qp[b].y, kv_pe.y, pe_dot);
+                        }
+                    }
+                    const float score = hix2_kir::rkv_wave_sum_asc_f32(fmaf(head_s, c_dot, pe_dot)) * a.scale;
+                    float p;
+                    if (score > high) {
+                        const float corr = rkv_exp_f32(high - score);
+                        denom *= corr;
+                        #pragma unroll
+                        for (int i = 0; i < 16; ++i) acc[i] *= corr;
+                        high = score;
+                        p = 1.0f;
+                    } else {
+                        p = rkv_exp_f32(score - high);
+                    }
+                    denom += p;
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        const uint32_t g = static_cast<uint32_t>(b) * 4u + g_in_b;
+                        if (g < kCGrp) {
+                            const float ps = p * sc_c[b];
+                            const float bias = (Bits == 6u) ? 0.5f : 0.0f;
+                            const uint32_t kw = kw_c[b];
+                            acc[b * 4 + 0] = fmaf(ps, static_cast<float>(static_cast<int8_t>(kw & 0xFFu)) + bias, acc[b * 4 + 0]);
+                            acc[b * 4 + 1] = fmaf(ps, static_cast<float>(static_cast<int8_t>((kw >> 8) & 0xFFu)) + bias, acc[b * 4 + 1]);
+                            acc[b * 4 + 2] = fmaf(ps, static_cast<float>(static_cast<int8_t>((kw >> 16) & 0xFFu)) + bias, acc[b * 4 + 2]);
+                            acc[b * 4 + 3] = fmaf(ps, static_cast<float>(static_cast<int8_t>((kw >> 24) & 0xFFu)) + bias, acc[b * 4 + 3]);
+                        } else {
+                            float k0, k1, k2, k3;
+                            hix2_unpack_h2_word(kw_c[b], k0, k1);
+                            hix2_unpack_h2_word(__float_as_uint(sc_c[b]), k2, k3);
+                            acc[b * 4 + 0] = fmaf(p, k0, acc[b * 4 + 0]);
+                            acc[b * 4 + 1] = fmaf(p, k1, acc[b * 4 + 1]);
+                            acc[b * 4 + 2] = fmaf(p, k2, acc[b * 4 + 2]);
+                            acc[b * 4 + 3] = fmaf(p, k3, acc[b * 4 + 3]);
+                        }
+                    }
+                }
+            }
+            hix2_kir::kir_lds_barrier();
+        }
+
+        if (active) {
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const uint32_t g = static_cast<uint32_t>(b) * 4u + g_in_b;
+                if (g < kCGrp) {
+                    rkv_fwht16_inv_b4(acc[b * 4 + 0], acc[b * 4 + 1], acc[b * 4 + 2], acc[b * 4 + 3], g, lane);
+                }
+            }
+        }
+    }
+
+    if (!active) return;
+
+    if (split_k > 1u) {
+        const uint64_t lse_idx = (static_cast<uint64_t>(m) * split_k + sp) * a.n_heads + head;
+        reinterpret_cast<G_PTR(float2)>(a.partial_lse_va)[lse_idx] = (denom > 0.0f)
+            ? make_float2(high, denom)
+            : make_float2(-1.0e30f, 0.0f);
+        if (denom > 0.0f) {
+            G_PTR(float) po_row = reinterpret_cast<G_PTR(float)>(a.partial_o_va) + lse_idx * kHeadDim;
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const uint32_t d = static_cast<uint32_t>(b) * 128u + lane * 4u;
+                *reinterpret_cast<G_PTR(float4)>(po_row + d) = make_float4(
+                    acc[b * 4 + 0], acc[b * 4 + 1], acc[b * 4 + 2], acc[b * 4 + 3]);
+            }
+        }
+        return;
+    }
+
+    const float sink_val = reinterpret_cast<G_CPTR(float)>(a.sink_va)[head];
+    const float max_high = fmaxf(high, sink_val);
+    const float corr_w = (denom > 0.0f) ? rkv_exp_f32(high - max_high) : 0.0f;
+    const float tot_denom = rkv_exp_f32(sink_val - max_high) + ((denom > 0.0f) ? (denom * corr_w) : 0.0f);
+    const float scale_out = (tot_denom > 0.0f) ? (corr_w / tot_denom) : 0.0f;
+
+    G_PTR(uint16_t) out_row = reinterpret_cast<G_PTR(uint16_t)>(a.out_va) +
+        (static_cast<uint64_t>(m) * a.n_heads + head) * kHeadDim;
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const uint32_t d = static_cast<uint32_t>(b) * 128u + lane * 4u;
+        *reinterpret_cast<G_PTR(uint2)>(out_row + d) = make_uint2(
+            rkv_pack_h2(acc[b * 4 + 0] * scale_out, acc[b * 4 + 1] * scale_out),
+            rkv_pack_h2(acc[b * 4 + 2] * scale_out, acc[b * 4 + 3] * scale_out));
+    }
+}
+
+} // namespace
+
+// Grid: (ceil(n_rows / 4), 1, 1), Block: (128, 1, 1).
+extern "C" __global__ __launch_bounds__(128)
+void hix2_ds41_kv_quant_rkv_u8rel(Hix2Ds41KvQuantRkvArgs a) {
+    if (a.head_dim != 512u || a.rope_dim != 64u) return;
+    if (a.kv_mode == HIX2_KV_MODE_HI2_8B_U8REL) {
+        rkv_u8rel_mla_quant_512_64_impl<8u>(a);
+    } else if (a.kv_mode == HIX2_KV_MODE_HI2_6B_U8REL) {
+        rkv_u8rel_mla_quant_512_64_impl<6u>(a);
+    }
+}
+
+// Grid: (ceil(n_heads / 8), m_tokens, split_k), Block: (256, 1, 1).
+extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(256, 8)
+void hix2_ds41_sparse_mla_rkv_8b_u8rel(Hix2Ds41SparseMlaRkvArgs a) {
+    if (a.head_dim != 512u || a.rope_dim != 64u || (a.row_bytes != 0u && a.row_bytes != 608u)) return;
+    if (((a.main_kv_va | a.q_va | a.sink_kv_va) & 15ull) != 0ull) return;
+    rkv_sparse_mla_u8rel_512_64_impl<8u>(a);
+}
+
+// Grid: (ceil(n_heads / 8), m_tokens, split_k), Block: (256, 1, 1).
+extern "C" __global__ KIR_LAUNCH_BOUNDS_W32(256, 8)
+void hix2_ds41_sparse_mla_rkv_6b_u8rel(Hix2Ds41SparseMlaRkvArgs a) {
+    if (a.head_dim != 512u || a.rope_dim != 64u || (a.row_bytes != 0u && a.row_bytes != 496u)) return;
+    if (((a.main_kv_va | a.q_va | a.sink_kv_va) & 15ull) != 0ull) return;
+    rkv_sparse_mla_u8rel_512_64_impl<6u>(a);
 }

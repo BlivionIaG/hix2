@@ -3765,6 +3765,9 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_ds41_kv_quant_fp8_e5m2", .max_vgprs = "32", .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_sparse_mla_rkv_fp8_e4m3", .max_vgprs = "64", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_ds41_sparse_mla_rkv_fp8_e5m2", .max_vgprs = "64", .require_insns = &.{DOT2_F16}, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_ds41_kv_quant_rkv_u8rel", .max_vgprs = "48", .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_ds41_sparse_mla_rkv_8b_u8rel", .max_vgprs = "80", .require_insns = &.{ DOT4_I8, DOT2_F16 }, .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
+        .{ .name = "hix2_ds41_sparse_mla_rkv_6b_u8rel", .max_vgprs = "96", .require_insns = &.{ DOT4_I8, DOT2_F16 }, .forbid_insns = &.{ "flat_load_|flat_store_", "v_movrel" } },
     });
 
     _ = buildHipHsacoModule(b, kir_exe, llvm_bin, rocm_path, gpu_arch, multi_arch, filter, built_hsacos, "kernels/hip/deepseek41/dsv41_spotlight_mla.hip", "dsv41_spotlight_mla", isa_audit_step, &.{
@@ -3990,6 +3993,7 @@ fn buildMetalModule(
         "kernels/metal/common/hix2_metal_reduce.h",
         "kernels/metal/common/hix2_metal_rkv.h",
         "kernels/metal/common/hix2_metal_rkv_gqa.h",
+        "kernels/metal/common/hix2_metal_rkv_u8rel.h",
         "kernels/metal/common/hix2_metal_tiles.h",
         "kernels/metal/common/hix2_metal_u24_k0.h",
         "kernels/metal/inkling2/hix2_inkling2_metal.h",
@@ -4031,6 +4035,7 @@ fn buildAllMetalModules(b: *std.Build, metal_step: *std.Build.Step, filter: *Hip
         .{ .src = "kernels/metal/common/grammar_mask_metal.metal", .stem = "grammar_mask_metal" },
         .{ .src = "kernels/metal/common/kv_o1_metal.metal", .stem = "kv_o1_metal" },
         .{ .src = "kernels/metal/common/rkv_emit.metal", .stem = "rkv_kir" },
+        .{ .src = "kernels/metal/common/rkv_u8rel_emit.metal", .stem = "rkv_u8rel_kir" },
         .{ .src = "kernels/metal/lfm3/lfm3_block.metal", .stem = "lfm3_block" },
         .{ .src = "kernels/metal/lfm3/lfm3_vision.metal", .stem = "lfm3_vision" },
         .{ .src = "kernels/metal/lfm3/lfm3_audio.metal", .stem = "lfm3_audio" },

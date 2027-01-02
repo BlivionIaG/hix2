@@ -1706,7 +1706,7 @@ pub const DeepSeek41Engine = struct {
         const eff_kv_ring: u32 = if (backend_kind != .metal and backend_kind != .cpu) cfg.kv_resident_tokens else 0;
         const eff_kv_rkv: bool = (eff_kv_ring == 0) and (backend_kind != .cpu) and
             ds41_runner.isMlaRkvSupported(cfg.kv_mode, w_ranks[0].mc.head_dim, w_ranks[0].mc.qk_rope_head_dim) and
-            (backend_kind != .metal or (w_ranks[0].mc.head_dim == 512 and w_ranks[0].mc.qk_rope_head_dim == 64));
+            (backend_kind != .metal or (!kv_pager.isHi2U8RelKv(cfg.kv_mode) and w_ranks[0].mc.head_dim == 512 and w_ranks[0].mc.qk_rope_head_dim == 64));
         const eff_kv_i8: bool = (eff_kv_ring == 0) and (!eff_kv_rkv) and (backend_kind != .metal and backend_kind != .cpu) and switch (util.env.getDsv41KvI8Mode()) {
             .on => true,
             .off => false,

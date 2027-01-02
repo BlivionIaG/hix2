@@ -17,12 +17,21 @@ pub const KvCacheMode = enum(u32) {
     hi4_kv = abi.HIX2_KV_MODE_HI4_KV,
     fp8_e4m3 = abi.HIX2_KV_MODE_FP8_E4M3,
     fp8_e5m2 = abi.HIX2_KV_MODE_FP8_E5M2,
+    hi2_8b_u8rel = abi.HIX2_KV_MODE_HI2_8B_U8REL,
+    hi2_6b_u8rel = abi.HIX2_KV_MODE_HI2_6B_U8REL,
 };
 
 pub fn isHi2Kv(mode: KvCacheMode) bool {
     return switch (mode) {
         .hi2_8b, .hi2_6b, .hi2_5b, .hi2_4b, .hi4_kv => true,
-        .fp16, .int8_per32, .fp8_e4m3, .fp8_e5m2 => false,
+        .fp16, .int8_per32, .fp8_e4m3, .fp8_e5m2, .hi2_8b_u8rel, .hi2_6b_u8rel => false,
+    };
+}
+
+pub fn isHi2U8RelKv(mode: KvCacheMode) bool {
+    return switch (mode) {
+        .hi2_8b_u8rel, .hi2_6b_u8rel => true,
+        else => false,
     };
 }
 
@@ -47,6 +56,8 @@ pub fn headRecordBytesK(mode: KvCacheMode, head_dim: usize) usize {
         .hi2_4b, .hi4_kv => (head_dim / 2) + 2 * g,
         .fp8_e4m3 => head_dim + 16,
         .fp8_e5m2 => head_dim,
+        .hi2_8b_u8rel => rkv_u8rel_oracle.recordBytes(.hi2_8b_u8rel, head_dim),
+        .hi2_6b_u8rel => rkv_u8rel_oracle.recordBytes(.hi2_6b_u8rel, head_dim),
     };
 }
 
@@ -60,6 +71,8 @@ pub fn headRecordBytesV(mode: KvCacheMode, head_dim: usize) usize {
         .hi2_5b, .hi2_4b, .hi4_kv => (head_dim / 2) + 2 * g, // V uses 4-bit for hi2_5b asym GQA
         .fp8_e4m3 => head_dim + 16,
         .fp8_e5m2 => head_dim,
+        .hi2_8b_u8rel => rkv_u8rel_oracle.recordBytes(.hi2_8b_u8rel, head_dim),
+        .hi2_6b_u8rel => rkv_u8rel_oracle.recordBytes(.hi2_6b_u8rel, head_dim),
     };
 }
 
@@ -72,12 +85,14 @@ pub fn mlaLatentRecordBytes(mode: KvCacheMode, c_kv_dim: usize) usize {
     };
 }
 
-/// 16B-aligned row stride for DeepSeek-V4.1 MLA compressed rows under HI2-KV / FP8:
-/// - HI2-KV: `[rotated c_kv (head_dim - rope_dim)] [pad to 16B] [exact FP16 k_pe (rope_dim * 2)]`.
-/// - FP8:    `[fp8_e4m3 (512 B) + 16 B hdr w/ fp16 row scale = 528 B]` or `[fp8_e5m2 (512 B)]`.
+/// 16B-aligned row stride for DeepSeek-V4.1 MLA compressed rows under HI2-KV / u8rel / FP8:
+/// - HI2-KV / u8rel: `[rotated c_kv (head_dim - rope_dim)] [pad to 16B] [exact FP16 k_pe (rope_dim * 2)]`.
+/// - FP8:            `[fp8_e4m3 (512 B) + 16 B hdr w/ fp16 row scale = 528 B]` or `[fp8_e5m2 (512 B)]`.
 pub fn mlaRkvRowBytes(mode: KvCacheMode, head_dim: u32, rope_dim: u32) u32 {
     if (mode == .fp8_e4m3) return head_dim + 16;
     if (mode == .fp8_e5m2) return head_dim;
+    if (mode == .hi2_8b_u8rel) return rkv_u8rel_oracle.mlaRowBytes(.hi2_8b_u8rel, head_dim, rope_dim);
+    if (mode == .hi2_6b_u8rel) return rkv_u8rel_oracle.mlaRowBytes(.hi2_6b_u8rel, head_dim, rope_dim);
     if (!isHi2Kv(mode)) {
         return if (mode == .int8_per32) head_dim + 4 * (head_dim / 32) else head_dim * 2;
     }
@@ -1653,6 +1668,18 @@ test "HI2-KV record sizing, asymmetric K6/V4 bytesPerBlock, and S4+W32 side-slot
     try t.expectEqual(@as(u32, 384), mlaRkvRowBytes(.hi2_4b, 512, 64));
     try t.expectEqual(@as(u32, 528), mlaRkvRowBytes(.fp8_e4m3, 512, 64));
     try t.expectEqual(@as(u32, 512), mlaRkvRowBytes(.fp8_e5m2, 512, 64));
+    try t.expectEqual(@as(u32, 608), mlaRkvRowBytes(.hi2_8b_u8rel, 512, 64));
+    try t.expectEqual(@as(u32, 496), mlaRkvRowBytes(.hi2_6b_u8rel, 512, 64));
+    try t.expectEqual(@as(usize, 138), headRecordBytesK(.hi2_8b_u8rel, 128));
+    try t.expectEqual(@as(usize, 106), headRecordBytesK(.hi2_6b_u8rel, 128));
+    try t.expectEqual(@as(usize, 138), headRecordBytesV(.hi2_8b_u8rel, 128));
+    try t.expectEqual(@as(usize, 106), headRecordBytesV(.hi2_6b_u8rel, 128));
+    try t.expectEqual(@as(usize, 478), mlaLatentRecordBytes(.hi2_8b_u8rel, 448));
+    try t.expectEqual(@as(usize, 366), mlaLatentRecordBytes(.hi2_6b_u8rel, 448));
+    try t.expect(isHi2U8RelKv(.hi2_8b_u8rel) and isHi2U8RelKv(.hi2_6b_u8rel));
+    try t.expect(!isHi2U8RelKv(.hi2_8b) and !isHi2U8RelKv(.hi2_6b) and !isHi2U8RelKv(.fp16));
+    try t.expect(!isHi2Kv(.hi2_8b_u8rel) and !isHi2Kv(.hi2_6b_u8rel));
+    try t.expect(!isFp8Kv(.hi2_8b_u8rel) and !isFp8Kv(.hi2_6b_u8rel));
     try t.expect(isFp8Kv(.fp8_e4m3) and isFp8Kv(.fp8_e5m2));
     try t.expect(!isHi2Kv(.fp8_e4m3) and !isHi2Kv(.fp8_e5m2));
     for ([_]KvCacheMode{ .hi2_8b, .hi2_6b, .hi2_5b, .hi2_4b, .fp8_e4m3, .fp8_e5m2 }) |m| {
