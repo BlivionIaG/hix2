@@ -4351,6 +4351,8 @@ pub fn build(b: *std.Build) void {
         main_tests.root_module.linkFramework("IOSurface", .{});
     }
 
+    var cpu_avx2_obj_opt: ?*std.Build.Step.Compile = null;
+    var cpu_avx512_obj_opt: ?*std.Build.Step.Compile = null;
     const cpu_isa_audit_step = b.step("cpu-isa-audit", "Verify x86_64 AVX2/AVX-512 SIMD object and binary ISA separation");
     if (target.result.cpu.arch == .x86_64) {
         const cpu_avx2_target = b.resolveTargetQuery(.{
@@ -4400,6 +4402,8 @@ pub fn build(b: *std.Build) void {
             }),
         });
         cpu_avx512_obj.use_llvm = true;
+        cpu_avx2_obj_opt = cpu_avx2_obj;
+        cpu_avx512_obj_opt = cpu_avx512_obj;
         exe.root_module.addObject(cpu_avx2_obj);
         exe.root_module.addObject(cpu_avx512_obj);
         main_tests.root_module.addObject(cpu_avx2_obj);
@@ -4668,6 +4672,9 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    unified_mat_tests.use_llvm = true;
+    if (cpu_avx2_obj_opt) |obj| unified_mat_tests.root_module.addObject(obj);
+    if (cpu_avx512_obj_opt) |obj| unified_mat_tests.root_module.addObject(obj);
     const iq4_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/loader/iq4.zig"),
