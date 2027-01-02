@@ -738,7 +738,7 @@ pub fn main(init: std.process.Init) !void {
     cli.backend_kind = cli_args.resolveEffectiveBackendKind(cli.backend_kind, is_modernbert_serve, cli.run_smoke);
     if (active_model_cfg.quant_format == .fitq and active_model_cfg.quant_version == 2 and (cli.run_test_server or cli.isServe())) {
         if (!isFitq2ServeSupported(active_model_cfg.arch, cli.backend_kind)) {
-            try out.print("Error: FITQ 2.0 (fitq_manifest.json) serving supports qwen4_moe, muse_glimmer, and the lfm3 family on KFD/Metal, and deepseek41 on KFD\n", .{});
+            try out.print("Error: FITQ 2.0 (fitq_manifest.json) serving supports qwen4_moe, muse_glimmer, mistral5, and the lfm3 family on KFD/Metal, and deepseek41 on KFD\n", .{});
             return error.UnsupportedPackFormat;
         }
     }
@@ -1953,7 +1953,7 @@ test {
 
 fn isFitq2ServeSupported(arch: model_config.ModelArch, backend_kind: hal.BackendKind) bool {
     if (arch == .deepseek41) return backend_kind == .kfd_aql;
-    const supported_arch = (arch == .qwen4_moe or arch == .muse_glimmer or arch == .lfm3 or arch == .lfm3_omni or arch == .lfm3_vl);
+    const supported_arch = (arch == .qwen4_moe or arch == .muse_glimmer or arch == .mistral5 or arch == .lfm3 or arch == .lfm3_omni or arch == .lfm3_vl);
     const supported_backend = switch (backend_kind) {
         .kfd_aql, .metal => true,
         else => false,
@@ -1966,6 +1966,8 @@ test "FITQ2 serving allows DeepSeek 4.1 on KFD and other supported models on KFD
     try std.testing.expect(isFitq2ServeSupported(.qwen4_moe, .metal));
     try std.testing.expect(isFitq2ServeSupported(.muse_glimmer, .kfd_aql));
     try std.testing.expect(isFitq2ServeSupported(.muse_glimmer, .metal));
+    try std.testing.expect(isFitq2ServeSupported(.mistral5, .kfd_aql));
+    try std.testing.expect(isFitq2ServeSupported(.mistral5, .metal));
     try std.testing.expect(isFitq2ServeSupported(.lfm3, .kfd_aql));
     try std.testing.expect(isFitq2ServeSupported(.lfm3, .metal));
     try std.testing.expect(isFitq2ServeSupported(.lfm3_omni, .kfd_aql));
