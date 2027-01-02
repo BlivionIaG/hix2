@@ -36,18 +36,24 @@ const q_sys: hal.DispatchOpts = .{ .barrier = true, .acquire = .system, .release
 const MAX_DSA_SPLITS: u32 = 64;
 pub const MAX_LOGIT_ROWS: u32 = 16;
 const MAX_DECODE_M: u32 = 16;
-/// Default upper-bound query rows per indexer launch when live CU count is unavailable (e.g. pre-init VRAM sizing).
-pub const DSA_IDX_BATCH_DEFAULT_CAP: u32 = 128;
+/// Upper-bound query rows per indexer launch when live CU count is unavailable (pre-init VRAM sizing).
+pub const DSA_IDX_BATCH_MAX: u32 = 256;
 pub const MAX_BATCHED_MOE_WAVES: usize = 8;
 
 /// Derive indexer query batch rows from detected GPU CU count (zero hardcoded GPU constants):
 /// `dsa_idx_topk` launches one CTA per row, so rounding CU count up to a power of two in `[64, 256]`
 /// keeps every CU busy (`36–60 CUs -> 64`, `72–128 CUs -> 128`, `144+ CUs -> 256`) while halving
 /// scores scratch on smaller GPUs and clamping to `alignForward(max_m, 32)`.
+/// Passing `cu_count == 0` returns the conservative upper bound (`DSA_IDX_BATCH_MAX`) so pre-init
+/// VRAM estimates never underestimate on `144+ CU` GPUs.
 pub fn dsaIdxBatchForCuCount(cu_count: u32, max_m: u32) u32 {
-    const raw: u32 = if (cu_count == 0) DSA_IDX_BATCH_DEFAULT_CAP else @max(@as(u32, 32), cu_count);
-    const ceil_pow2: u32 = std.math.ceilPowerOfTwoAssert(u32, @min(raw, 256));
-    const target: u32 = @min(@as(u32, 256), @max(@as(u32, 64), ceil_pow2));
+    const target: u32 = if (cu_count == 0)
+        DSA_IDX_BATCH_MAX
+    else blk: {
+        const raw: u32 = @max(@as(u32, 32), cu_count);
+        const ceil_pow2: u32 = std.math.ceilPowerOfTwoAssert(u32, @min(raw, DSA_IDX_BATCH_MAX));
+        break :blk @min(DSA_IDX_BATCH_MAX, @max(@as(u32, 64), ceil_pow2));
+    };
     return if (max_m > 0) @min(target, std.mem.alignForward(u32, max_m, 32)) else target;
 }
 
@@ -6230,7 +6236,7 @@ test "mistral5 router-first scratch and hoisted prequant buffers are disjoint" {
     try std.testing.expectEqual(@as(u32, 128), dsaIdxBatchForCuCount(72, 512));
     try std.testing.expectEqual(@as(u32, 128), dsaIdxBatchForCuCount(96, 512));
     try std.testing.expectEqual(@as(u32, 256), dsaIdxBatchForCuCount(144, 512));
-    try std.testing.expectEqual(@as(u32, 128), dsaIdxBatchForCuCount(0, 512));
+    try std.testing.expectEqual(@as(u32, 256), dsaIdxBatchForCuCount(0, 512));
     try std.testing.expectEqual(@as(u32, 32), dsaIdxBatchForCuCount(72, 16));
 
     // Router outputs must not alias shared_expert / routed_down / hoisted prequant scratch.
