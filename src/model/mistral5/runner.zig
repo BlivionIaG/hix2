@@ -2251,6 +2251,10 @@ pub const Runner = struct {
                 .out_f32 = @intFromBool(out_f32),
                 .use_slc = use_slc,
             };
+            const use_plain8_r8_sk8 = !is_metal and !use_v2_multi and m_tokens == 1 and
+                fd.code == abi.HIX2_FITQ_CODE_V2_PLAIN8 and fd.k_cols >= 512 and
+                (fd.k_cols & 15) == 0 and (fd.r_total & 15) == 0 and
+                fk.gemv_a8_r8_sk8 != null;
             const sk4_u4_kern: ?hal.KernelDesc = if (!is_metal and !use_v2_multi and use_sk4 and m_tokens == 1 and
                 fd.code >= abi.HIX2_FITQ_CODE_FQ2 and fd.code <= abi.HIX2_FITQ_CODE_FQ4 and
                 g_r <= @max(@as(u32, 1), rk.cu_count) * 6)
@@ -2263,15 +2267,23 @@ pub const Runner = struct {
                 multi_fk.gemv_a8_m4_cta_sk4
             else if (use_v2_multi)
                 (if (m_tokens <= 4) fk.gemv_a8_m4 else fk.gemv_a8_m8)
+            else if (use_plain8_r8_sk8)
+                fk.gemv_a8_r8_sk8.?
             else if (sk4_u4_kern) |uk|
                 uk
             else if (use_sk4)
                 fk.gemv_a8_cta_sk4
             else
                 fk.gemv_a8;
-            const dv_gx: u32 = if (use_v2_m4_sk8) (fd.r_total + 31) / 32 else g_r;
+            const dv_gx: u32 = if (use_v2_m4_sk8)
+                (fd.r_total + 31) / 32
+            else if (use_plain8_r8_sk8)
+                (fd.r_total + 7) / 8
+            else
+                g_r;
             const dv_gy: u32 = if (use_v2_multi) 1 else m_tokens;
-            try self.device.submitKernelEx(rk.q, dv_kern, .{ dv_gx, dv_gy, 1 }, .{ if (use_sk4) @as(u32, 256) else 64, 1, 1 }, 0, std.mem.asBytes(&dv), null, gemv_opts);
+            const dv_nt: u32 = if (use_sk4 or use_plain8_r8_sk8) 256 else 64;
+            try self.device.submitKernelEx(rk.q, dv_kern, .{ dv_gx, dv_gy, 1 }, .{ dv_nt, 1, 1 }, 0, std.mem.asBytes(&dv), null, gemv_opts);
         } else {
             const is_bm16 = (m_tokens <= 16);
             const is_bm64 = (m_tokens > 32);
