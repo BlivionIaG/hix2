@@ -24,6 +24,7 @@ const types = @import("types.zig");
 const vision_mod = @import("vision.zig");
 const weights_mod = @import("weights.zig");
 const prof_mod = @import("../../sched/prof.zig");
+const tp_group_mod = @import("../../sched/p2p_tp.zig");
 const TwoPassPlanner = @import("../../sched/two_pass_planner.zig");
 const pp_plan = @import("../../sched/pp_plan.zig");
 const pp_coord = @import("../../sched/pp_coord.zig");
@@ -88,6 +89,7 @@ pub const VramBreakdown = struct {
     moe_offload_vram_bytes: u64 = 0,
     scratch_bytes: u64,
     vision_scratch_bytes: u64 = 0,
+    tp_stage_bytes: u64 = 0,
     gdp_per_slot_bytes: u64,
     kv_pool_bytes: u64,
     kv_o1_bytes: u64 = 0,
@@ -319,6 +321,16 @@ fn estimateVisionScratchBytes(info: *const weights_mod.PackVramInfo, cfg: Engine
     return std.mem.alignForward(u64, vision_mod.Mistral5Vision.actBytes(vc, vc.maxPatches()) + staging_b, 4096);
 }
 
+pub fn tpMaxBytes(mc: *const model_config.ModelConfig, max_chunk: u32) usize {
+    return @max(@as(usize, 4 * 1024 * 1024), @as(usize, max_chunk) * mc.hidden_size * 4);
+}
+
+pub fn estimateTpStageBytes(mc: *const model_config.ModelConfig, max_chunk: u32, tp_world: u32) u64 {
+    if (tp_world <= 1) return 0;
+    // Include the 3-kernel ti8 staging pool for TP=4 so planning never undercounts VRAM on RDNA1 (`auto`) or `--p2p-cached on`.
+    return tp_group_mod.estimateStageBytesPerRank(tp_world, tpMaxBytes(mc, max_chunk), tp_world == 4);
+}
+
 pub fn estimateVramBreakdown(
     info: *const weights_mod.PackVramInfo,
     cfg: EngineConfig,
@@ -329,6 +341,7 @@ pub fn estimateVramBreakdown(
     const gdp_per = estimateGdpBytesPerSlotWithBanks(&info.mc, info.n_gdp, has_mtp_eff, cfg.max_seq_len, tp_world, n_banks);
     const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
     const vis_sc = estimateVisionScratchBytes(info, cfg);
+    const tp_stage_b = estimateTpStageBytes(&info.mc, cfg.max_chunk, tp_world);
     const pool_blks = effectivePoolBlocksWithO1(cfg.max_seq_len, cfg.max_active_seqs, cfg.kv_pool_blocks, cfg.kv_o1, cfg.max_chunk);
     const n_dsa_all: usize = @as(usize, info.n_dsa) + @as(usize, if (has_mtp_eff) 1 else 0);
     var pool_bytes: u64 = 0;
@@ -377,6 +390,7 @@ pub fn estimateVramBreakdown(
         .moe_offload_vram_bytes = pager_pool_b,
         .scratch_bytes = sc,
         .vision_scratch_bytes = vis_sc,
+        .tp_stage_bytes = tp_stage_b,
         .gdp_per_slot_bytes = gdp_per,
         .kv_pool_bytes = pool_bytes,
         .kv_o1_bytes = kv_o1_bytes,
@@ -387,7 +401,7 @@ pub fn estimateVramBreakdown(
         .kv_pool_blocks = pool_blks,
         .kv_per_slot_bytes = kv_per_equiv,
         .steer_bytes = sb,
-        .total_bytes = wb + sc + vis_sc + kv_tot + sb,
+        .total_bytes = wb + sc + vis_sc + tp_stage_b + kv_tot + sb,
     };
 }
 
@@ -402,6 +416,7 @@ pub fn computePoolBlocksForBudget(
     const gdp_per = estimateGdpBytesPerSlotWithBanks(&info.mc, info.n_gdp, has_mtp_eff, cfg.max_seq_len, tp_world, n_banks);
     const sc = estimateScratchBytes(&info.mc, cfg.max_chunk, cfg.max_seq_len, tp_world);
     const vis_sc = estimateVisionScratchBytes(info, cfg);
+    const tp_stage_b = estimateTpStageBytes(&info.mc, cfg.max_chunk, tp_world);
     const wb = effectiveWeightsBytes(info, cfg);
     const sb = steerVramBytes(info, cfg);
     const n_dsa_all: usize = @as(usize, info.n_dsa) + @as(usize, if (has_mtp_eff) 1 else 0);
@@ -419,7 +434,7 @@ pub fn computePoolBlocksForBudget(
             0)
     else
         0;
-    const overhead = wb + sc + vis_sc + gdp_per * @as(u64, cfg.max_active_seqs) + kv_o1_b + sb + 8 * 1024 * 1024;
+    const overhead = wb + sc + vis_sc + tp_stage_b + gdp_per * @as(u64, cfg.max_active_seqs) + kv_o1_b + sb + 8 * 1024 * 1024;
     if (budget_bytes <= overhead) return 0;
     const rem_pool_aligned = (budget_bytes - overhead) & ~@as(u64, 4095);
     if (rem_pool_aligned <= 65_536) return 0;
@@ -4584,4 +4599,36 @@ test "Mistral5 FITQ 2.0 VRAM breakdown tracks MoE pager pool and Metal kernel bu
     const br = estimateVramBreakdown(&info, .{ .max_seq_len = 65_536, .max_active_seqs = 2, .moe_offload_vram_mb = 2048 }, 1);
     try std.testing.expectEqual(@as(u64, 2048 * 1024 * 1024), br.moe_offload_vram_bytes);
     try std.testing.expect(br.weights_bytes >= br.moe_offload_vram_bytes);
+}
+
+test "Mistral5 VRAM breakdown and pool budget include TP stage pools" {
+    const mc = model_config.defaultsForArch(.mistral5);
+    const info = weights_mod.PackVramInfo{
+        .mc = mc,
+        .quant_mode = .fitq2,
+        .has_vision = false,
+        .has_mtp = false,
+        .n_gdp = 1,
+        .n_dsa = 1,
+        .n_moe = 2,
+        .weights_bytes_per_rank = 1 * 1024 * 1024 * 1024,
+        .mtp_weights_bytes_per_rank = 0,
+        .non_moe_weights_bytes_per_rank = 1 * 1024 * 1024 * 1024,
+        .max_moe_page_bytes = 64 * 1024 * 1024,
+        .vis_weights_bytes = 0,
+    };
+    const tp_b = tpMaxBytes(&mc, 4096);
+    const expected_tp4 = tp_group_mod.estimateStageBytesPerRank(4, tp_b, true);
+    try std.testing.expectEqual(expected_tp4, estimateTpStageBytes(&mc, 4096, 4));
+    try std.testing.expectEqual(@as(u64, 0), estimateTpStageBytes(&mc, 4096, 1));
+    const cfg_tp4 = EngineConfig{ .max_seq_len = 65_536, .max_chunk = 4096, .max_active_seqs = 2, .kv_mode = .fp16 };
+    const br_tp4 = estimateVramBreakdown(&info, cfg_tp4, 4);
+    try std.testing.expectEqual(expected_tp4, br_tp4.tp_stage_bytes);
+    try std.testing.expectEqual(@as(u64, 0), estimateVramBreakdown(&info, cfg_tp4, 1).tp_stage_bytes);
+    const blk_b = kvPoolBlockBytesTotal(&mc, info.n_dsa, false, .fp16);
+    const tight_budget = br_tp4.total_bytes - br_tp4.kv_pool_bytes + 65_536 + blk_b * 128;
+    const fit_blks = computePoolBlocksForBudget(&info, cfg_tp4, 4, tight_budget);
+    try std.testing.expect(fit_blks <= 128);
+    // Without TP stage deduction the same budget would appear to hold >128 blocks.
+    try std.testing.expect(computePoolBlocksForBudget(&info, cfg_tp4, 4, tight_budget + expected_tp4) > fit_blks);
 }
