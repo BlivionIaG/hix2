@@ -2048,7 +2048,7 @@ pub const Runner = struct {
         clamp_scale: f32,
     ) !void {
         try self.quantizeInputFitq2(rk, x_va, m_tokens, w1.desc.k_cols, w1.desc.rot_in, w1.desc.sign_in_va);
-        try self.submitFitq2MatOpts(rk, w1, h_va, m_tokens, false, pipe_opts, true);
+        const left_rot = try self.submitFitq2MatOpts(rk, w1, h_va, m_tokens, false, pipe_opts, true);
         const k_cols = w2.desc.k_cols;
         const k_blk = (k_cols + 127) / 128;
         const has_mask = (w1.desc.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0;
@@ -2061,7 +2061,7 @@ pub const Runner = struct {
             .out_sum_va = rk.scratch.x_sum.va,
             .n_rows = m_tokens,
             .k_cols = k_cols,
-            .rot_out = w1.desc.rot_out,
+            .rot_out = if (left_rot) w1.desc.rot_out else 1,
             .rot_in = w2.desc.rot_in,
             .y_stride = k_cols,
             .write_unrot = if (has_mask) 2 else 0,
@@ -2255,6 +2255,7 @@ pub const Runner = struct {
             const is_bm16 = (m_tokens <= 16);
             const is_bm64 = (m_tokens > 32);
             const has_out_mask = (fd.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) != 0;
+            const defer_unrot = has_out_mask or skip_unrot;
             const m5_spec = arch_spec.specForGfxTarget(self.device.gfxTarget(rk.dev_idx));
             var did_twopass = false;
             if (rk.k.fitq2.has_metal_nax_twopass and m_tokens >= fitq2_twopass.METAL_NAX_MIN_M) {
@@ -2268,7 +2269,7 @@ pub const Runner = struct {
                         .out_stride = fd.r_total,
                         .code = fd.code,
                         .rot_out = fd.rot_out,
-                        .apply_unrot = fd.rot_out > 1 and !has_out_mask,
+                        .apply_unrot = fd.rot_out > 1 and !defer_unrot,
                         .unit_bits = fd.pad[0],
                         .eff_scale_va = fd.eff_scale_va,
                         .out_signs_va = fd.out_signs_va,
@@ -2329,7 +2330,7 @@ pub const Runner = struct {
                         .out_stride = fd.r_total,
                         .code = fd.code,
                         .rot_out = fd.rot_out,
-                        .apply_unrot = fd.rot_out > 1 and !has_out_mask,
+                        .apply_unrot = fd.rot_out > 1 and !defer_unrot,
                         .unit_bits = fd.pad[0],
                         .eff_scale_va = fd.eff_scale_va,
                         .out_signs_va = fd.out_signs_va,
@@ -2411,7 +2412,7 @@ pub const Runner = struct {
             if (!did_twopass) {
                 const bn_fk = if (is_bm64) rk.k.fitq2.forCodeBm64Bn128(fd.code) else fk;
                 const max_partial_elems: usize = rk.scratch.gemm_partial.size / @sizeOf(f32);
-                const plan = planFitq2DenseDispatchForArch(m_tokens, fd.r_total, fd.k_cols, if (has_out_mask) 0 else fd.rot_out, bn_fk.has_bm64_bn128, rk.cu_count, max_partial_elems, is_rdna1);
+                const plan = planFitq2DenseDispatchForArch(m_tokens, fd.r_total, fd.k_cols, if (defer_unrot) 0 else fd.rot_out, bn_fk.has_bm64_bn128, rk.cu_count, max_partial_elems, is_rdna1);
                 const sk = plan.split_k;
                 const gx: u32 = (m_tokens + plan.bm - 1) / plan.bm;
                 const gy: u32 = if (is_bm16 or plan.use_bn128) (fd.r_total + 127) / 128 else g_r;
@@ -2481,7 +2482,6 @@ pub const Runner = struct {
             if (skip_unrot and (fd.flags & abi.HIX2_FITQ_FLAG_OUT_MASK) == 0) return true;
             try self.submitFitq2Unrot(rk, fm, out_va, m_tokens, out_f32, pipe_opts);
         }
-        return false;
         return false;
     }
 
@@ -3553,6 +3553,7 @@ pub const Runner = struct {
                 const can_fuse_moe_w1 = !rk.k.fitq2.is_metal and
                     rk.k.moe_unrot_clamped_relu2_quant_a8_blk128_rot128_2d != null and
                     eb.w1_rows_local == eb.w2_cols_local and k_blk_w2 > 0 and
+                    eb.w1_desc0.rot_out <= 128 and
                     (eb.w2_desc0.rot_in <= 1 or eb.w2_desc0.rot_in == 128) and
                     eb.w1_descs_va != 0 and ids_sub_va != 0;
                 if (can_fuse_moe_w1) {
