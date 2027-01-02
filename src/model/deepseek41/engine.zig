@@ -4370,14 +4370,36 @@ pub const DeepSeek41Engine = struct {
         return false;
     }
 
+    pub const MIXED_DECODE_BURST_ALPHA_NUM: i96 = 3;
+    pub const MIXED_DECODE_BURST_ALPHA_DEN: i96 = 4; // alpha = 0.75
+    pub const MIXED_DECODE_BURST_MIN_NS: i96 = 500_000_000;
+    pub const MIXED_DECODE_BURST_MAX_NS: i96 = 2_000_000_000;
+
     /// Choose the maximum prefill span width for the current step.
-    /// On RAM-offloaded MoE (cold PCIe sweeps), disabling span completely during mixed
-    /// prefill/decode multiplies PCIe sweeps 8x (236 tok/s, 9.1s ITL max on mixed_64k).
-    /// Capping mixed cold-MoE spans at 4 cuts sweeps 4x while lowering worst-case ITL.
+    /// Pure prefill (`!has_dec`) keeps the full `span_cap` untouched.
+    /// On RAM-offloaded MoE (cold PCIe sweeps) during mixed prefill+decode (`has_dec`),
+    /// cap spans to 1 single `max_chunk` (`2048`/`4096`) so cold PCIe sweeps stay amortized
+    /// over a full chunk without uninterruptible 4-chunk (`1.3-4.5s`) stalls.
     pub fn resolvePrefillSpanCap(has_dec: bool, has_cold_moe_sweep: bool, span_cap: usize) usize {
         if (!has_dec) return span_cap;
-        if (has_cold_moe_sweep) return @min(span_cap, 4);
+        if (has_cold_moe_sweep) return @min(span_cap, 1);
         return 0;
+    }
+
+    /// Proportional decode-burst budget granted after a mixed cold-MoE prefill chunk.
+    /// Returns `0` for pure prefill (`!has_dec`), all-resident MoE (`!has_cold_moe_sweep`),
+    /// or final chunks (`!more_prefill`) so pure-prefill, pure-decode, and resident-VRAM
+    /// mixed paths stay unchanged.
+    pub fn computeMixedDecodeBurstNs(
+        has_dec: bool,
+        has_cold_moe_sweep: bool,
+        more_prefill: bool,
+        prefill_dur_ns: i96,
+    ) i96 {
+        if (!has_dec or !has_cold_moe_sweep or !more_prefill) return 0;
+        if (prefill_dur_ns <= 0) return MIXED_DECODE_BURST_MIN_NS;
+        const scaled = @divTrunc(prefill_dur_ns * MIXED_DECODE_BURST_ALPHA_NUM, MIXED_DECODE_BURST_ALPHA_DEN);
+        return std.math.clamp(scaled, MIXED_DECODE_BURST_MIN_NS, MIXED_DECODE_BURST_MAX_NS);
     }
 
     fn trySharedTails(self: *DeepSeek41Engine) !bool {
@@ -4666,6 +4688,14 @@ pub const DeepSeek41Engine = struct {
             sl.processed_pos += chunk;
             self.total_prefill_tokens_computed += chunk;
             self.pf_cursor = (idx + 1) % n;
+            sl.resume_prefill_ns = 0;
+            const burst_ns = computeMixedDecodeBurstNs(
+                has_dec,
+                has_cold_moe_sweep,
+                sl.processed_pos < sl.orig_prompt_len,
+                t_pf0.durationTo(t_pf1).nanoseconds,
+            );
+            if (burst_ns > 0) sl.resume_prefill_ns = t_pf1.nanoseconds + burst_ns;
 
             var ckpt_d2h_ms: f64 = 0.0;
             var ckpt_d2h_bytes: usize = 0;
@@ -4801,8 +4831,9 @@ pub const DeepSeek41Engine = struct {
                 sl.orig_prompt_len > 4096 and self.mtp_rt != null and self.hasReadyDecoder();
             const begin = if (mixed) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
             const chunk: usize = if (sl.held_tail) |held| held.rows else if (mixed) sl.mixed.rows(rem) else if (alignment) |plan| plan.alignedChunk(rem, self.cfg.max_chunk, sl.cached_prompt_tokens) else @min(rem, self.cfg.max_chunk);
+            const has_dec_tp4 = self.hasReadyDecoder();
             const has_cold_moe_sweep = hasColdMoeExperts(self.rn.ranks[0].w) or hasColdMoeExperts(self.w);
-            const max_span_sub: usize = resolvePrefillSpanCap(self.hasReadyDecoder(), has_cold_moe_sweep, self.rn.spanCap());
+            const max_span_sub: usize = resolvePrefillSpanCap(has_dec_tp4, has_cold_moe_sweep, self.rn.spanCap());
             const mtp_min_tail: usize = if (self.mtp_rt) |*mr|
                 @as(usize, self.w.mc.sliding_window_size) +| mr.mw.block_size
             else
@@ -4948,6 +4979,7 @@ pub const DeepSeek41Engine = struct {
                     return true;
                 }
             }
+            const t_pf_tp4_0 = if (!mixed and has_dec_tp4 and has_cold_moe_sweep) std.Io.Timestamp.now(self.rn.io, .awake) else undefined;
             const greedy: ?u32 = if (sl.held_tail) |*held| blk: {
                 if (prefix_layers != null) return error.InvalidMixedTail;
                 const tok = try self.rn.resumeMixed(held, input);
@@ -5001,6 +5033,15 @@ pub const DeepSeek41Engine = struct {
                 std.debug.print("[fitq2-mixed] slot={d} rows={d} prefix={} us={d} cap={d} service_us={d}\n", .{
                     idx, chunk, prefix_layers != null, @divTrunc(ns, 1000), sl.mixed.cap, if (chunk < rem) @divTrunc(pause, 1000) else 0,
                 });
+            } else if (has_dec_tp4 and has_cold_moe_sweep) {
+                const end = std.Io.Timestamp.now(self.rn.io, .awake);
+                const burst_ns = computeMixedDecodeBurstNs(
+                    has_dec_tp4,
+                    has_cold_moe_sweep,
+                    chunk < rem,
+                    t_pf_tp4_0.durationTo(end).nanoseconds,
+                );
+                if (burst_ns > 0) sl.resume_prefill_ns = end.nanoseconds + burst_ns;
             }
             sl.processed_pos += chunk;
             self.total_prefill_tokens_computed += chunk;
@@ -5026,12 +5067,25 @@ pub const DeepSeek41Engine = struct {
         return false;
     }
 
-    fn inDecodeBudget(self: *const DeepSeek41Engine) bool {
-        for (self.slots) |*sl| {
+    fn inDecodeBudgetAt(slots: []const Slot, now_ns: i96) bool {
+        var has_dec = false;
+        for (slots) |*sl| {
+            if (slotReadyToDecode(sl)) {
+                has_dec = true;
+                break;
+            }
+        }
+        if (!has_dec) return false;
+        for (slots) |*sl| {
             if (sl.in_use and sl.resume_prefill_ns != 0 and sl.processed_pos < sl.orig_prompt_len and
-                std.Io.Timestamp.now(self.rn.io, .awake).nanoseconds < sl.resume_prefill_ns) return true;
+                now_ns < sl.resume_prefill_ns) return true;
         }
         return false;
+    }
+
+    fn inDecodeBudget(self: *const DeepSeek41Engine) bool {
+        if (!self.hasReadyDecoder()) return false;
+        return inDecodeBudgetAt(self.slots, std.Io.Timestamp.now(self.rn.io, .awake).nanoseconds);
     }
 
     pub fn step(self: *DeepSeek41Engine) !bool {
@@ -6322,12 +6376,27 @@ test "deepseek41 computeAdaptivePrefillChunk and alignChunkToCheckpoint prevent 
     try std.testing.expectEqual(@as(usize, 2048), DeepSeek41Engine.effectiveCkptIntervalForMode(65_536, 4096, 4096, false));
     try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.effectiveCkptIntervalForMode(65_536, 4096, 4096, true));
     try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.effectiveCkptIntervalForMode(65_536, 2048, 4096, true));
-    // Mixed prefill/decode span policy: keep full span when idle, cap cold-MoE mixed at 4, disable when all-resident.
+    // Mixed prefill/decode span policy: keep full span when idle, cap cold-MoE mixed at 1 single
+    // max_chunk (amortizes PCIe sweeps without 1.3-4.5s 4-chunk stalls), disable when all-resident.
     try std.testing.expectEqual(@as(usize, 8), DeepSeek41Engine.resolvePrefillSpanCap(false, true, 8));
     try std.testing.expectEqual(@as(usize, 8), DeepSeek41Engine.resolvePrefillSpanCap(false, false, 8));
-    try std.testing.expectEqual(@as(usize, 4), DeepSeek41Engine.resolvePrefillSpanCap(true, true, 8));
-    try std.testing.expectEqual(@as(usize, 2), DeepSeek41Engine.resolvePrefillSpanCap(true, true, 2));
+    try std.testing.expectEqual(@as(usize, 1), DeepSeek41Engine.resolvePrefillSpanCap(true, true, 8));
+    try std.testing.expectEqual(@as(usize, 1), DeepSeek41Engine.resolvePrefillSpanCap(true, true, 4));
+    try std.testing.expectEqual(@as(usize, 1), DeepSeek41Engine.resolvePrefillSpanCap(true, true, 2));
+    try std.testing.expectEqual(@as(usize, 0), DeepSeek41Engine.resolvePrefillSpanCap(true, true, 0));
     try std.testing.expectEqual(@as(usize, 0), DeepSeek41Engine.resolvePrefillSpanCap(true, false, 8));
+
+    // Proportional decode-burst budgeting: zero outside mixed cold-MoE with remaining prefill.
+    try std.testing.expectEqual(@as(i96, 0), DeepSeek41Engine.computeMixedDecodeBurstNs(false, true, true, 1_500_000_000));
+    try std.testing.expectEqual(@as(i96, 0), DeepSeek41Engine.computeMixedDecodeBurstNs(true, false, true, 1_500_000_000));
+    try std.testing.expectEqual(@as(i96, 0), DeepSeek41Engine.computeMixedDecodeBurstNs(true, true, false, 1_500_000_000));
+    // Mixed cold-MoE burst window: clamp(0.75 * T_pf, 500ms, 2000ms).
+    try std.testing.expectEqual(@as(i96, 500_000_000), DeepSeek41Engine.computeMixedDecodeBurstNs(true, true, true, 0));
+    try std.testing.expectEqual(@as(i96, 500_000_000), DeepSeek41Engine.computeMixedDecodeBurstNs(true, true, true, 400_000_000));
+    try std.testing.expectEqual(@as(i96, 900_000_000), DeepSeek41Engine.computeMixedDecodeBurstNs(true, true, true, 1_200_000_000));
+    try std.testing.expectEqual(@as(i96, 1_125_000_000), DeepSeek41Engine.computeMixedDecodeBurstNs(true, true, true, 1_500_000_000));
+    try std.testing.expectEqual(@as(i96, 1_500_000_000), DeepSeek41Engine.computeMixedDecodeBurstNs(true, true, true, 2_000_000_000));
+    try std.testing.expectEqual(@as(i96, 2_000_000_000), DeepSeek41Engine.computeMixedDecodeBurstNs(true, true, true, 4_000_000_000));
     try std.testing.expectEqual(@as(usize, 0), DeepSeek41Engine.effectiveCkptIntervalForMode(65_536, 0, 4096, true));
     try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.alignChunkToCheckpointForMode(0, 4096, 4096, 4096, true));
     try std.testing.expectEqual(@as(usize, 4096), DeepSeek41Engine.alignChunkToCheckpointForMode(512, 4096, 4096, 4096, true));
@@ -6337,6 +6406,54 @@ test "deepseek41 computeAdaptivePrefillChunk and alignChunkToCheckpoint prevent 
     try std.testing.expect(DeepSeek41Engine.crossedCheckpointBoundary(0, 4096, 4096));
     try std.testing.expect(!DeepSeek41Engine.crossedCheckpointBoundary(512, 1024, 4096));
     try std.testing.expect(!DeepSeek41Engine.crossedCheckpointBoundary(512, 4608, 0));
+}
+
+test "deepseek41 inDecodeBudgetAt isolates pure prefill, pure decode, and mixed burst pacing" {
+    const a = std.testing.allocator;
+    var pf_slot: Slot = .{
+        .slot_idx = 0,
+        .in_use = true,
+        .kv = undefined,
+        .ngram = undefined,
+        .orig_prompt_len = 65_536,
+        .processed_pos = 4096,
+        .resume_prefill_ns = 1_125_000_000,
+    };
+    defer pf_slot.history.deinit(a);
+    var dec_slot: Slot = .{
+        .slot_idx = 1,
+        .in_use = true,
+        .kv = undefined,
+        .ngram = undefined,
+        .orig_prompt_len = 1024,
+        .processed_pos = 1024,
+        .resume_prefill_ns = 0,
+    };
+    defer dec_slot.history.deinit(a);
+    try dec_slot.history.resize(a, 1025);
+
+    // Pure prefill: even with a non-zero resume_prefill_ns, no decoder => false.
+    const pf_only = [_]Slot{pf_slot};
+    try std.testing.expect(!DeepSeek41Engine.inDecodeBudgetAt(&pf_only, 0));
+
+    // Pure decode: no active prefill => false.
+    const dec_only = [_]Slot{dec_slot};
+    try std.testing.expect(!DeepSeek41Engine.inDecodeBudgetAt(&dec_only, 0));
+
+    // Mixed prefill+decode: active before deadline, expires exactly at deadline.
+    var mixed = [_]Slot{ pf_slot, dec_slot };
+    try std.testing.expect(DeepSeek41Engine.inDecodeBudgetAt(&mixed, 500_000_000));
+    try std.testing.expect(DeepSeek41Engine.inDecodeBudgetAt(&mixed, 1_124_999_999));
+    try std.testing.expect(!DeepSeek41Engine.inDecodeBudgetAt(&mixed, 1_125_000_000));
+
+    // Decoder finishes early during burst window => immediately resumes prefill.
+    mixed[1].in_use = false;
+    try std.testing.expect(!DeepSeek41Engine.inDecodeBudgetAt(&mixed, 500_000_000));
+
+    // Prefill slot finished => no burst budget.
+    mixed[1].in_use = true;
+    mixed[0].processed_pos = mixed[0].orig_prompt_len;
+    try std.testing.expect(!DeepSeek41Engine.inDecodeBudgetAt(&mixed, 500_000_000));
 }
 
 test "deepseek41 HostPrefixCache supports exact reuse, divergent-suffix checkpoint reuse, salt isolation, key affinity, and LRU eviction" {
