@@ -1161,10 +1161,12 @@ fn submitFitq2BatchedStageB(
         }
         if (!k.fitq2.loaded) return error.MissingKernelModule;
         try fitq2_loader.dispatchQuantA8(m.device, q, &k.fitq2, first.x_va, first.fm.desc.sign_in_va, x_i8.va, x_sc.va, x_sum.va, B, H, first.fm.desc.rot_in, 0, q_pipe);
+        var sib_idx: usize = 0;
         for (items[i..], i..) |it, j| {
             if (done[j] or !it.fm.hasDesc() or it.x_va != first.x_va) continue;
             if (!fitq2_loader.canShareActQuant(first.fm, it.fm)) continue;
-            try fitq2_loader.dispatchDenseMatPreQuanted(m.device, q, &k.fitq2, it.fm, x_i8.va, x_sc.va, x_sum.va, it.out_va, B, it.out_f32, 0, false, false, cu_count, q_pipe);
+            try fitq2_loader.dispatchDenseMatPreQuanted(m.device, q, &k.fitq2, it.fm, x_i8.va, x_sc.va, x_sum.va, it.out_va, B, it.out_f32, 0, false, false, cu_count, if (sib_idx == 0) q_pipe else q_par);
+            sib_idx += 1;
             done[j] = true;
         }
     }
@@ -1417,6 +1419,58 @@ fn submitVisitD2ToRouter(
     try visit_ops.submitVisitD3AndRouter(.batched, m.device, q, batchedStageOps(k), batchedWsVas(ws), lay, v, B, w8, n_blocks.*);
 }
 
+fn tryFusedTpArSconvRes(
+    models: []const *decode.MegaModel,
+    workspaces: []const *BatchedDecodeWorkspace,
+    queues: []const hal.QueueHandle,
+    tp_group: *p2p_tp.TpGroup,
+    n_blocks: []const u32,
+    v: usize,
+    layer_idx: usize,
+    B: u32,
+    mode: u32,
+) !bool {
+    const w = models.len;
+    if (w != 2 and w != 4) return false;
+    var ranks: [abi.HIX2_TP_MAX_WORLD]p2p_tp.TpGroup.TpArSconvResRank = undefined;
+    for (0..w) |r| {
+        if (workspaces[r].active_steer != null) return false;
+        const m = models[r];
+        const ws = workspaces[r];
+        const lay = &m.layer_descs[layer_idx];
+        ranks[r] = .{
+            .o_in_va = ws.moe_sum_s.va,
+            .attn_state_va = if (mode == 1) m.pager.attnStateVaForSeq(v, 0) else m.pager.mlpStateVaForSeq(v, 0),
+            .conv_w_va = if (mode == 1) lay.post_attn_conv_w_va else lay.post_mlp_conv_w_va,
+            .hidden_va = ws.hidden_s.va,
+            .residual_va = ws.residual_s.va,
+            .block_states_va = ws.block_states_s.va,
+            .seq_pos_va = ws.seq_pos_s.va,
+            .seq_ids_va = ws.seq_ids_s.va,
+            .is_boundary = lay.is_boundary,
+            .n_blocks = n_blocks[r],
+            .block_stride_elems = @intCast(ws.max_batch * cfg.hidden_size),
+        };
+    }
+    return tp_group.tryAllReduceTpSconvResF32Async(ranks[0..w], B, cfg.hidden_size, mode, queues[0..w]);
+}
+
+fn submitVisitD3AfterFusedD2(
+    m: *decode.MegaModel,
+    ws: *const BatchedDecodeWorkspace,
+    q: hal.QueueHandle,
+    k: BatchedDecodeKernels,
+    dense_mode: u32,
+    B: u32,
+    v: usize,
+    n_blocks: *u32,
+) !void {
+    const w8 = (dense_mode == abi.HIX2_DENSE_MODE_W8A16);
+    const lay = &m.layer_descs[PagerMod.VISIT_TABLE[v].layer_idx];
+    if (lay.is_boundary != 0) n_blocks.* += 1;
+    try visit_ops.submitVisitD3AndRouter(.batched, m.device, q, batchedStageOps(k), batchedWsVas(ws), lay, v, B, w8, n_blocks.*);
+}
+
 fn submitVisitLookaheadRouter(
     m: *decode.MegaModel,
     ws: *const BatchedDecodeWorkspace,
@@ -1487,6 +1541,9 @@ fn submitBatchedMoePostEpilogue(
     if (w > 1) {
         for (0..w) |r| {
             try submitBatchedMoeWeightedSum(models[r], workspaces[r], queues[r], kernels[r], B);
+        }
+        if (try tryFusedTpArSconvRes(models[0..w], workspaces[0..w], queues[0..w], tp_group.?, n_blocks[0..w], v, layer_idx, B, 2)) {
+            return;
         }
         try tp_group.?.allReduceF32Async(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w]);
         for (0..w) |r| {
@@ -1690,8 +1747,13 @@ fn submitVisitD2ToMoE(
     B: u32,
     v: usize,
     n_blocks: *u32,
+    d2_done: bool,
 ) !void {
-    try submitVisitD2ToRouter(m, ws, q, k, dense_mode, o_out_f32, B, v, n_blocks);
+    if (d2_done) {
+        try submitVisitD3AfterFusedD2(m, ws, q, k, dense_mode, B, v, n_blocks);
+    } else {
+        try submitVisitD2ToRouter(m, ws, q, k, dense_mode, o_out_f32, B, v, n_blocks);
+    }
 
     const top_k: u32 = cfg.num_experts_per_tok;
     const ve = PagerMod.VISIT_TABLE[v];
@@ -2291,11 +2353,19 @@ fn runBatchedDecodeStepCore(
                             &n_prev[r],
                         );
                     }
+                    var fused_d2 = false;
                     if (is_tp) {
-                        try tp_group.?.allReduceF32Async(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w]);
+                        fused_d2 = try tryFusedTpArSconvRes(models[0..w], workspaces[0..w], queues[0..w], tp_group.?, n_blocks[0..w], v, ve.layer_idx, B, 1);
+                        if (!fused_d2) {
+                            try tp_group.?.allReduceF32Async(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w]);
+                        }
                     }
                     for (0..w) |r| {
-                        try submitVisitD2ToRouter(models[r], workspaces[r], queues[r], kernels[r], dense_mode, is_tp, B, v, &n_blocks[r]);
+                        if (fused_d2) {
+                            try submitVisitD3AfterFusedD2(models[r], workspaces[r], queues[r], kernels[r], dense_mode, B, v, &n_blocks[r]);
+                        } else {
+                            try submitVisitD2ToRouter(models[r], workspaces[r], queues[r], kernels[r], dense_mode, is_tp, B, v, &n_blocks[r]);
+                        }
                         if (do_lookahead) {
                             try submitVisitLookaheadRouter(models[r], workspaces[r], queues[r], kernels[r], v);
                         }
@@ -2420,8 +2490,12 @@ fn runBatchedDecodeStepCore(
                     &n_prev[r],
                 );
             }
+            var fused_d2_ns = false;
             if (is_tp) {
-                try tp_group.?.allReduceF32Async(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w]);
+                fused_d2_ns = try tryFusedTpArSconvRes(models[0..w], workspaces[0..w], queues[0..w], tp_group.?, n_blocks[0..w], v, ve.layer_idx, B, 1);
+                if (!fused_d2_ns) {
+                    try tp_group.?.allReduceF32Async(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w]);
+                }
             }
             if (is_tp and models[0].hasExpertPager()) {
                 const tk_usize: usize = @intCast(top_k);
@@ -2431,7 +2505,11 @@ fn runBatchedDecodeStepCore(
                     PagerMod.VISIT_TABLE[v + 1].layer_idx != ve.layer_idx;
 
                 for (0..w) |r| {
-                    try submitVisitD2ToRouter(models[r], workspaces[r], queues[r], kernels[r], dense_mode, true, B, v, &n_blocks[r]);
+                    if (fused_d2_ns) {
+                        try submitVisitD3AfterFusedD2(models[r], workspaces[r], queues[r], kernels[r], dense_mode, B, v, &n_blocks[r]);
+                    } else {
+                        try submitVisitD2ToRouter(models[r], workspaces[r], queues[r], kernels[r], dense_mode, true, B, v, &n_blocks[r]);
+                    }
                     if (do_lookahead) {
                         try submitVisitLookaheadRouter(models[r], workspaces[r], queues[r], kernels[r], v);
                     }
@@ -2509,41 +2587,43 @@ fn runBatchedDecodeStepCore(
                     const ws = workspaces[r];
                     const k = kernels[r];
                     if (is_tp) {
-                        try submitVisitD2ToMoE(m, ws, queues[r], &sigs[r], k, dense_mode, true, B, v, &n_blocks[r]);
+                        try submitVisitD2ToMoE(m, ws, queues[r], &sigs[r], k, dense_mode, true, B, v, &n_blocks[r], fused_d2_ns);
                         try submitBatchedMoeWeightedSum(m, ws, queues[r], k, B);
                     } else {
-                        try submitVisitD2ToMoE(m, ws, queues[r], &sigs[r], k, dense_mode, false, B, v, &n_blocks[r]);
+                        try submitVisitD2ToMoE(m, ws, queues[r], &sigs[r], k, dense_mode, false, B, v, &n_blocks[r], false);
                     }
                 }
             }
             if (is_tp) {
-                try tp_group.?.allReduceF32Async(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w]);
-                for (0..w) |r| {
-                    const m = models[r];
-                    const ws = workspaces[r];
-                    const k = kernels[r];
-                    if (ws.active_steer) |sb| {
-                        try sb.submitVisitSite(queues[r], null, false, r, .ffn_out_pre_residual, v, B, ws.moe_sum_s.va, .f32);
+                if (!(try tryFusedTpArSconvRes(models[0..w], workspaces[0..w], queues[0..w], tp_group.?, n_blocks[0..w], v, ve.layer_idx, B, 2))) {
+                    try tp_group.?.allReduceF32Async(moe_sum_vas[0..w], moe_sum_vas[0..w], B_usize * H, queues[0..w]);
+                    for (0..w) |r| {
+                        const m = models[r];
+                        const ws = workspaces[r];
+                        const k = kernels[r];
+                        if (ws.active_steer) |sb| {
+                            try sb.submitVisitSite(queues[r], null, false, r, .ffn_out_pre_residual, v, B, ws.moe_sum_s.va, .f32);
+                        }
+                        const lay = &m.layer_descs[ve.layer_idx];
+                        const sr_k = k.sconv_res_f32 orelse return error.KernelNotLoaded;
+                        const scr = abi.Hix2BatchedSconvResArgs{
+                            .o_out_va = ws.moe_sum_s.va,
+                            .attn_state_va = m.pager.mlpStateVaForSeq(v, 0),
+                            .conv_w_va = lay.post_mlp_conv_w_va,
+                            .hidden_va = ws.hidden_s.va,
+                            .residual_va = ws.residual_s.va,
+                            .block_states_va = ws.block_states_s.va,
+                            .seq_pos_va = ws.seq_pos_s.va,
+                            .seq_ids_va = ws.seq_ids_s.va,
+                            .m_batch = B,
+                            .hidden_size = H,
+                            .is_boundary = lay.is_boundary,
+                            .n_blocks = n_blocks[r],
+                            .block_stride_elems = @intCast(ws.max_batch * H),
+                            .pad = 0,
+                        };
+                        try m.device.submitKernelEx(queues[r], sr_k, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe);
                     }
-                    const lay = &m.layer_descs[ve.layer_idx];
-                    const sr_k = k.sconv_res_f32 orelse return error.KernelNotLoaded;
-                    const scr = abi.Hix2BatchedSconvResArgs{
-                        .o_out_va = ws.moe_sum_s.va,
-                        .attn_state_va = m.pager.mlpStateVaForSeq(v, 0),
-                        .conv_w_va = lay.post_mlp_conv_w_va,
-                        .hidden_va = ws.hidden_s.va,
-                        .residual_va = ws.residual_s.va,
-                        .block_states_va = ws.block_states_s.va,
-                        .seq_pos_va = ws.seq_pos_s.va,
-                        .seq_ids_va = ws.seq_ids_s.va,
-                        .m_batch = B,
-                        .hidden_size = H,
-                        .is_boundary = lay.is_boundary,
-                        .n_blocks = n_blocks[r],
-                        .block_stride_elems = @intCast(ws.max_batch * H),
-                        .pad = 0,
-                    };
-                    try m.device.submitKernelEx(queues[r], sr_k, .{ h_grid, B, 1 }, .{ 256, 1, 1 }, 0, std.mem.asBytes(&scr), null, q_pipe);
                 }
             } else {
                 const m = models[0];

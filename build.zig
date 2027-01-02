@@ -3695,6 +3695,7 @@ fn buildAllHipModulesForArch(
         .{ .name = "hix2_p2p_tp4_oneshot_mhc_f16", .max_vgprs = "80", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep", "global_store_dwordx4|global_store_b128" }, .forbid_insns = &.{ "flat_load_", "v_fma_mixlo_f16", "v_fma_mixhi_f16" } },
         .{ .name = "hix2_p2p_tp4_ar_wide_wr_rmsnorm_fitq2_quant_f16", .max_vgprs = "96", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep", DOT4_I8 }, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_p2p_tp4_dual_ar_rmsnorm_fitq2_quant_f16", .max_vgprs = "72", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep", DOT4_I8 }, .forbid_insns = &.{"flat_load_|flat_store_"} },
+        .{ .name = "hix2_p2p_tp_ar_sconv_res_f32", .max_vgprs = "64", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep" }, .forbid_insns = &.{"flat_load_|flat_store_"} },
         .{ .name = "hix2_p2p_allreduce_f16", .max_vgprs = "80", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep", "global_store_dwordx4|global_store_b128" }, .forbid_insns = &.{"flat_load_"} },
         .{ .name = "hix2_p2p_allreduce_ti8_f16", .max_vgprs = "80", .require_insns = &.{ "s_waitcnt_vscnt", "s_sleep", "global_store_dwordx4|global_store_b128" }, .forbid_insns = &.{"flat_load_"} },
         .{ .name = "hix2_p2p_ti8_rs_f16", .max_vgprs = "64", .require_insns = &.{ "s_waitcnt_vscnt", "global_store_dwordx4|global_store_b128" }, .forbid_insns = &.{"flat_load_"} },
