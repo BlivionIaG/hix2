@@ -587,12 +587,13 @@ pub fn auditGraphFenceScopes(
         prev1 = trimmed;
     }
 
+    const viols = try violations.toOwnedSlice(allocator);
     return .{
         .path = rel_path,
         .total_system_fences = total_sys,
         .tagged_boundary_fences = tagged,
-        .violations = try violations.toOwnedSlice(allocator),
-        .passed = violations.items.len == 0,
+        .violations = viols,
+        .passed = viols.len == 0,
     };
 }
 
