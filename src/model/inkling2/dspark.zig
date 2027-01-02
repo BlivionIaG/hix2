@@ -9,6 +9,7 @@ const PagerMod = @import("kv_conv_pager.zig");
 const cfg = @import("config.zig").Inkling2Config;
 const spec = @import("../../spec/spec.zig");
 const decode = @import("decode.zig");
+const dense_gemm = @import("../dense_gemm.zig");
 const hi2_v7_pack = @import("hi2_v7_pack.zig");
 const prefill = @import("prefill.zig");
 
@@ -48,6 +49,7 @@ pub const DsparkKernels = struct {
     markov_step: hal.KernelDesc,
     head_logits: hal.KernelDesc,
     argmax: hal.KernelDesc,
+    dense_gemm_k: ?dense_gemm.Kernels = null,
 };
 
 pub const DsparkModelConfig = struct {
@@ -1104,19 +1106,35 @@ pub const DsparkModel = struct {
             self.computeContextSlots(li, req, positions, slots);
             try self.arena.copyIn(self.device, .{ .va = self.ctx_slot_s[li].va, .offset = self.ctx_slot_s[li].offset, .size = n * @sizeOf(i32) }, std.mem.sliceAsBytes(slots));
 
-            const lin_args = abi.Hix2DsparkLinearArgs{
-                .x_va = self.ctx_mix_s.va + @as(u64, li) * n * H * @sizeOf(u16),
-                .w_va = self.layer_vas[li].kvctx_w_va,
-                .w_row_ids_va = 0,
-                .out_va = self.ctx_kv_s.va,
-                .rows_m = n_u32,
-                .out_n = 2 * kv_ch,
-                .k_cols = H,
-                .ldx = H,
-                .ldo = 2 * kv_ch,
-                .out_f32 = 0,
-            };
-            try self.device.submitKernel(q, k.linear, .{ (2 * kv_ch + 3) / 4, (n_u32 + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&lin_args), null);
+            const x_va = self.ctx_mix_s.va + @as(u64, li) * n * H * @sizeOf(u16);
+            if (n_u32 >= 16 and k.dense_gemm_k != null) {
+                const seg = [_]abi.Hix2DenseGemmSeg{.{
+                    .x_va = x_va,
+                    .w_va = self.layer_vas[li].kvctx_w_va,
+                    .out_va = self.ctx_kv_s.va,
+                    .g_begin = 0,
+                    .g_end = 0,
+                    .n_rows = 2 * kv_ch,
+                    .ldx = H,
+                    .ldo = 2 * kv_ch,
+                    .out_f32 = 0,
+                }};
+                try dense_gemm.submitEx(self.device, q, k.dense_gemm_k.?, n_u32, H, &seg, true, .{});
+            } else {
+                const lin_args = abi.Hix2DsparkLinearArgs{
+                    .x_va = x_va,
+                    .w_va = self.layer_vas[li].kvctx_w_va,
+                    .w_row_ids_va = 0,
+                    .out_va = self.ctx_kv_s.va,
+                    .rows_m = n_u32,
+                    .out_n = 2 * kv_ch,
+                    .k_cols = H,
+                    .ldx = H,
+                    .ldo = 2 * kv_ch,
+                    .out_f32 = 0,
+                };
+                try self.device.submitKernel(q, k.linear, .{ (2 * kv_ch + 3) / 4, (n_u32 + 7) / 8, 1 }, .{ 128, 1, 1 }, 0, std.mem.asBytes(&lin_args), null);
+            }
 
             const qp = abi.Hix2DsparkQkvPrepArgs{
                 .qkv_va = self.ctx_kv_s.va,
