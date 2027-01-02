@@ -112,7 +112,7 @@ pub fn emitProbeHipSource(allocator: std.mem.Allocator, plan: BenchL3Plan) ![]u8
         plan.mcpu,
         plan.mcpu,
     });
-    return aw.toOwnedSlice(allocator);
+    return aw.toOwnedSlice();
 }
 
 fn findTargetSpec(mcpu: []const u8) ?targets.TargetSpec {
