@@ -1431,6 +1431,8 @@ pub const Ds41Kernels = struct {
     sparse_mla_rkv_hi4: ?hal.KernelDesc = null,
     sparse_mla_rkv_8b_u8rel: ?hal.KernelDesc = null,
     sparse_mla_rkv_6b_u8rel: ?hal.KernelDesc = null,
+    sparse_mla_rkv_8b_u8rel_pf_sdot4: ?hal.KernelDesc = null,
+    sparse_mla_rkv_6b_u8rel_pf_sdot4: ?hal.KernelDesc = null,
     sparse_mla_rkv_fp8_e4m3: ?hal.KernelDesc = null,
     sparse_mla_rkv_fp8_e5m2: ?hal.KernelDesc = null,
     sparse_mla_mqa8_splitk_premat: ?hal.KernelDesc = null,
@@ -1762,6 +1764,8 @@ pub const Ds41Kernels = struct {
                 .sparse_mla_rkv_hi4 = "hix2_ds41_sparse_mla_rkv_hi4",
                 .sparse_mla_rkv_8b_u8rel = "hix2_ds41_sparse_mla_rkv_8b_u8rel",
                 .sparse_mla_rkv_6b_u8rel = "hix2_ds41_sparse_mla_rkv_6b_u8rel",
+                .sparse_mla_rkv_8b_u8rel_pf_sdot4 = "hix2_ds41_sparse_mla_rkv_8b_u8rel_pf_sdot4",
+                .sparse_mla_rkv_6b_u8rel_pf_sdot4 = "hix2_ds41_sparse_mla_rkv_6b_u8rel_pf_sdot4",
                 .sparse_mla_rkv_fp8_e4m3 = "hix2_ds41_sparse_mla_rkv_fp8_e4m3",
                 .sparse_mla_rkv_fp8_e5m2 = "hix2_ds41_sparse_mla_rkv_fp8_e5m2",
             }, .allow_missing);
@@ -8937,7 +8941,7 @@ pub const Runner = struct {
                     .hi2_8b_u8rel, .hi2_6b_u8rel => rk.k.kv_quant_rkv_u8rel,
                     else => if (use_rkv_8b_vec) rk.k.kv_quant_rkv_8b else rk.k.kv_quant_rkv,
                 } orelse return error.MissingRkvKernel;
-                const grid_x: u32 = if (is_u8rel) (new_rows + 3) / 4 else new_rows;
+                const grid_x: u32 = new_rows;
                 const grid_y: u32 = if (kv_pager.isFp8Kv(rkv.kv_mode) or use_rkv_8b_vec or is_u8rel) 1 else ((head_dim + 31) / 32 + 7) / 8;
                 const blk_x: u32 = if (use_rkv_8b_vec or is_u8rel) 128 else 256;
                 try self.sub(rk, rkv_k, .{ grid_x, grid_y, 1 }, .{ blk_x, 1, 1 }, abi.Hix2Ds41KvQuantRkvArgs{
@@ -9686,7 +9690,12 @@ pub const Runner = struct {
         var did_ring_spotlight: bool = false;
 
         if (rkv.main_kv_is_rkv and (self.is_metal or head_dim <= 512)) {
-            const use_pf_sdot4 = (rkv.kv_mode == .hi2_8b and head_dim == 512 and mc.qk_rope_head_dim == 64 and slot_m > 8 and rk.k.sparse_mla_rkv_8b_pf_sdot4 != null);
+            const use_pf_sdot4 = (head_dim == 512 and mc.qk_rope_head_dim == 64 and slot_m > 8 and switch (rkv.kv_mode) {
+                .hi2_8b => rk.k.sparse_mla_rkv_8b_pf_sdot4 != null,
+                .hi2_8b_u8rel => rk.k.sparse_mla_rkv_8b_u8rel_pf_sdot4 != null,
+                .hi2_6b_u8rel => rk.k.sparse_mla_rkv_6b_u8rel_pf_sdot4 != null,
+                else => false,
+            });
             const rkv_mla_k = (switch (rkv.kv_mode) {
                 .hi2_8b => if (head_dim == 512 and mc.qk_rope_head_dim == 64)
                     (if (use_pf_sdot4) rk.k.sparse_mla_rkv_8b_pf_sdot4 else rk.k.sparse_mla_rkv_8b)
@@ -9696,8 +9705,8 @@ pub const Runner = struct {
                 .hi2_5b => rk.k.sparse_mla_rkv_5b,
                 .hi2_4b => rk.k.sparse_mla_rkv_4b,
                 .hi4_kv => rk.k.sparse_mla_rkv_hi4,
-                .hi2_8b_u8rel => rk.k.sparse_mla_rkv_8b_u8rel,
-                .hi2_6b_u8rel => rk.k.sparse_mla_rkv_6b_u8rel,
+                .hi2_8b_u8rel => if (use_pf_sdot4) rk.k.sparse_mla_rkv_8b_u8rel_pf_sdot4 else rk.k.sparse_mla_rkv_8b_u8rel,
+                .hi2_6b_u8rel => if (use_pf_sdot4) rk.k.sparse_mla_rkv_6b_u8rel_pf_sdot4 else rk.k.sparse_mla_rkv_6b_u8rel,
                 .fp8_e4m3 => rk.k.sparse_mla_rkv_fp8_e4m3,
                 .fp8_e5m2 => rk.k.sparse_mla_rkv_fp8_e5m2,
                 else => null,
