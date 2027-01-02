@@ -1493,17 +1493,6 @@ pub const rkv_oracle = struct {
         };
     }
 
-    fn waveSumAsc(v_in: [32]f32) f32 {
-        var v = v_in;
-        var stride: usize = 1;
-        while (stride < 32) : (stride <<= 1) {
-            var next: [32]f32 = undefined;
-            for (0..32) |l| next[l] = v[l] + v[l ^ stride];
-            v = next;
-        }
-        return v[0];
-    }
-
     pub fn encodeGroup32(y: [32]f32, g: usize, head_dim: usize, mode: KvCacheMode, row: []u8) void {
         const bits = modeBits(mode);
         if (bits == 8) {
@@ -1526,34 +1515,10 @@ pub const rkv_oracle = struct {
         const smax = 65504.0 / half_top;
         var am: f32 = 0;
         for (y) |val| am = @max(am, @abs(val));
-        const mults: [4]f32 = switch (bits) {
-            4 => .{ 1.00, 0.90, 0.80, 0.72 },
-            5 => .{ 1.00, 0.94, 0.88, 0.82 },
-            else => .{ 1.00, 0.96, 0.92, 0.88 },
-        };
-        var best_e: f32 = 0;
-        var best_s: f32 = 0;
-        var best_h: u16 = 0;
-        for (mults, 0..) |m, c| {
-            const sf = @min(am * (m / half_top), smax);
-            const sh: u16 = @bitCast(@as(f16, @floatCast(sf)));
-            const s: f32 = @floatCast(@as(f16, @bitCast(sh)));
-            const inv: f32 = if (s > 0.0) 1.0 / s else 0.0;
-            var sq: [32]f32 = undefined;
-            for (0..32) |l| {
-                const d: f32 = if (s > 0.0) blk: {
-                    const q = @min(@max(@floor(y[l] * inv), cmin), cmax);
-                    break :blk @mulAdd(f32, q + 0.5, s, -y[l]);
-                } else -y[l];
-                sq[l] = d * d;
-            }
-            const e = waveSumAsc(sq);
-            if (c == 0 or e < best_e) {
-                best_e = e;
-                best_s = s;
-                best_h = sh;
-            }
-        }
+        // 1-pass analytic amax scale replaces the 4-iter MSE search (matches HIP/Metal).
+        const sf = @min(am * (1.0 / half_top), smax);
+        const best_h: u16 = @bitCast(@as(f16, @floatCast(sf)));
+        const best_s: f32 = @floatCast(@as(f16, @bitCast(best_h)));
         const inv: f32 = if (best_s > 0.0) 1.0 / best_s else 0.0;
         const lo_bytes = head_dim / 2;
         var scale_off = lo_bytes;
