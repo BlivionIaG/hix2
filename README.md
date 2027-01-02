@@ -1,6 +1,6 @@
 # hix2
 
-Bare-metal Zig 0.17.1 inference engine for AMD RDNA1/2/3 GPUs (`gfx1011`, `gfx1030`, `gfx1100`), Apple Silicon Metal 4 / NAX (`hix2-kir-metal`), and CPU SIMD (`AVX-512` / `AVX2` / `NEON`), with no ROCm runtime required on Linux.
+Bare-metal Zig 0.17.1 inference engine for AMD RDNA1/2 GPUs (`gfx1011`, `gfx1030`), experimental RDNA3 (`gfx1100`), Apple Silicon Metal 4 / NAX (`hix2-kir-metal`), and CPU SIMD (`AVX-512` / `AVX2` / `NEON`), with no ROCm runtime required on Linux.
 Serves text, vision, video, audio, speech, context-pruning, and decision models over OpenAI, Anthropic, Spotlight (`/v1/spotlight`), and System One Decision (`/v1/decisions`, `/v1/systemone`, `/alpha/decisions`) HTTP/SSE APIs for coding and agentic harnesses.
 
 ## Highlights
@@ -24,19 +24,19 @@ Component layout, execution flow, caches, speculators, and media pipelines are d
 
 | Model | Quant | GPU | Notes |
 |---|---|---|---|
-| **DeepSeek-V4.1** | `FITQ 2.0`, `HI2 v6.x`, `TrellisMX`, native `MXFP4` / `MXFP8` | RDNA2/3 (`TP=1, 2, 4, 8`), Metal (`M5 Ultra`) | Text, NVMe Engrams, `DSpine2`, `DSpark`, Wave32 MLA Spotlight; CPU `pack`/tests |
+| **DeepSeek-V4.1** | `FITQ 2.0`, `HI2 v6.x`, `TrellisMX`, native `MXFP4` / `MXFP8` | RDNA2, RDNA3 (exp.) (`TP=1, 2, 4, 8`), Metal (`M5 Ultra`) | Text, NVMe Engrams, `DSpine2`, `DSpark`, Wave32 MLA Spotlight; CPU `pack`/tests |
 | **Hy4.1-Flash-INT4** | `INT4` g128 + `FP8` E4M3 (`compressed-tensors`) | RDNA2 (`TP=1, 2, 4, 8`; `TP=4`/`EP=4` primary) | Text, disk-Engram (`0 GiB` VRAM), `DFly2.1` |
-| **Mistral-5-Nano** (`95B-A7B`) | `FITQ 2.0`, `HI2 v6.2`, `MXFP4` | RDNA2/3 (`TP=1, 2, 4`, `PP=N`), Metal (`M5 Ultra`) | Text, Image (Pixtral), `MTP`, `KirKvO1`, Spotlight |
-| **Muse-Glimmer-1.5** (`30B`) | `HI2 v7.0`, `FITQ 2.0` (`FITQ 1.x` compat) | RDNA1/2/3 (`TP=1..N`, `PP=N`, `TP×PP`), Metal (`M5 Ultra`) | Text, `DFlash-2`, `SoloSpec`, `KirKvO1`, Spotlight |
-| **Qwen4** | `HI2 v7.0`, `FITQ 2.0` (`FITQ 1.x` compat), `GGUF IQ4` (legacy `HI2 v5/v6`) | RDNA1/2/3 (`TP=1, 2, 4`, `PP=N`, `--pd-local`), Metal (`M5 Ultra`) | Text, Image, MJPEG; `MTP` / `DFlash-2` / `SoloSpec` + `LiteTree`, Spotlight *(Metal: text + MTP + `HI2-KV`, no vision/Spotlight)* |
-| **Inkling-2-Mini** | `HI2 v7.0`, `FITQ 2.0`, legacy `HI2 v4.1` | RDNA1/2/3 (`TP=1, 2, 4`, `PP=N`), Metal (`M5 Ultra`) | Text, Image, MJPEG, `DSpark`, Spotlight |
-| **LFM3-Omni / LFM3-2B** | `FP16`, `HI2 v7.0`, `FITQ 2.0`, canonical `HI4` | RDNA1/2/3 (incl. `gfx1036` APU), Metal (1 GPU) | Text, Image, Video, Audio, Speech; `256K` SWA, `SoloSpec`, Spotlight; CPU `serve`/test |
-| **LiquidAI `d1-Omni-2B` / `d1-2B`** | `FP16` | RDNA1/2/3, Metal (1 GPU) | Text, Image, Video, Audio (`d1-Omni-2B`); `/v1/decisions`; CPU `serve`/test |
+| **Mistral-5-Nano** (`95B-A7B`) | `FITQ 2.0`, `HI2 v6.2`, `MXFP4` | RDNA2, RDNA3 (exp.) (`TP=1, 2, 4`, `PP=N`), Metal (`M5 Ultra`) | Text, Image (Pixtral), `MTP`, `KirKvO1`, Spotlight |
+| **Muse-Glimmer-1.5** (`30B`) | `HI2 v7.0`, `FITQ 2.0` (`FITQ 1.x` compat) | RDNA1/2, RDNA3 (exp.) (`TP=1..N`, `PP=N`, `TP×PP`), Metal (`M5 Ultra`) | Text, `DFlash-2`, `SoloSpec`, `KirKvO1`, Spotlight |
+| **Qwen4** | `HI2 v7.0`, `FITQ 2.0` (`FITQ 1.x` compat), `GGUF IQ4` (legacy `HI2 v5/v6`) | RDNA1/2, RDNA3 (exp.) (`TP=1, 2, 4`, `PP=N`, `--pd-local`), Metal (`M5 Ultra`) | Text, Image, MJPEG; `MTP` / `DFlash-2` / `SoloSpec` + `LiteTree`, Spotlight *(Metal: text + MTP + `HI2-KV`, no vision/Spotlight)* |
+| **Inkling-2-Mini** | `HI2 v7.0`, `FITQ 2.0`, legacy `HI2 v4.1` | RDNA1/2, RDNA3 (exp.) (`TP=1, 2, 4`, `PP=N`), Metal (`M5 Ultra`) | Text, Image, MJPEG, `DSpark`, Spotlight |
+| **LFM3-Omni / LFM3-2B** | `FP16`, `HI2 v7.0`, `FITQ 2.0`, canonical `HI4` | RDNA1/2 (incl. `gfx1036` APU), RDNA3 (exp.), Metal (1 GPU) | Text, Image, Video, Audio, Speech; `256K` SWA, `SoloSpec`, Spotlight; CPU `serve`/test |
+| **LiquidAI `d1-Omni-2B` / `d1-2B`** | `FP16` | RDNA1/2, RDNA3 (exp.), Metal (1 GPU) | Text, Image, Video, Audio (`d1-Omni-2B`); `/v1/decisions`; CPU `serve`/test |
 | **`ctxprune-small`** (ModernBERT) | Unquantized | CPU SIMD (auto) | Text; `/v1/spotlight`; CPU `serve`/test |
 
-- **RDNA2 (`gfx1030`–`gfx1036`, qualified):** Radeon PRO V620 (`TP=1, 2, 4, 8`, L3 RAST, VCN 3.0) and unified-GTT RDNA APUs (`gfx1036`).
-- **RDNA3 (`gfx1100`–`gfx1103`, qualified):** RX 7900 XTX (WMMA prefill/ViT, L3 RAST, VCN 4.0).
-- **RDNA1 (`gfx1011`, experimental):** `4×` / `2×` V520/BC-160 — `Qwen4` (`TP=4`/`TP=2`/`--pd-local` `262K`), `Inkling-2-Mini` (`TP=4`/`TP=2` `262K`), `Muse-Glimmer-1.5` (`TP=4`/`PP=N`), `LFM3`, `d1`, plus `GGUF`/`FITQ` MoE offload.
+- **RDNA1 (`gfx1011`, supported):** `4×` / `2×` V520/BC-160 — `Qwen4` (`TP=4`/`TP=2`/`--pd-local` `262K`), `Inkling-2-Mini` (`TP=4`/`TP=2` `262K`), `Muse-Glimmer-1.5` (`TP=4`/`PP=N`), `LFM3`, `d1`, plus `GGUF`/`FITQ` MoE offload.
+- **RDNA2 (`gfx1030`–`gfx1036`, supported):** Radeon PRO V620 (`TP=1, 2, 4, 8`, L3 RAST, VCN 3.0) and unified-GTT RDNA APUs (`gfx1036`).
+- **RDNA3 (`gfx1100`–`gfx1103`, experimental):** RX 7900 XTX / W7800 (WMMA prefill/ViT, L3 RAST, VCN 4.0); offline `gfx1100` ISA gates run in CI, and live hardware validation is tracked in [#980](https://github.com/BlivionIaG/hix2/issues/980).
 - **Apple Silicon & CPU:** Metal 4 / NAX (`M4 Pro`, `M5 Ultra`) with `HI2-KV` parity and `VideoToolbox` / `ImageIO` / `IOSurface` vision; `--backend cpu` SIMD (`AVX-512` / `AVX2` / `NEON`) on Linux and macOS.
 - **Formats & runtime modules:** `FITQ 2.0` + `HI2 v7.0` (`HI2BLOB7`) are the primary quant formats (`FITQ 1.x` compat lives inside unified `hix2_kir_fitq2.h`; legacy `HI2 v4.1/v5/v6` checkpoints remain loadable where supported). `EXLR8 v5` ships isolated HIP/Metal kernels, loader, and CPU oracle tests (`src/loader/exlr8.zig`, `kernels/{hip,metal}/quant/exlr8_*`) with no model runner wiring yet. All 6 chat families support native tool calling & reasoning round-trips with unified JSON tool-call recovery.
 
@@ -49,7 +49,7 @@ brew tap BlivionIaG/hix2
 brew install hix2
 ```
 
-Installs prebuilt `v0.6.16` binaries for Linux `x86_64` AMD RDNA1/2/3 (zero ROCm runtime) and Apple Silicon macOS `arm64` Metal 4 (`--hsaco-dir` / `metallib` injected automatically).
+Installs prebuilt `v0.6.16` binaries for Linux `x86_64` AMD RDNA1/2 (experimental RDNA3, zero ROCm runtime) and Apple Silicon macOS `arm64` Metal 4 (`--hsaco-dir` / `metallib` injected automatically).
 
 ### Container
 
