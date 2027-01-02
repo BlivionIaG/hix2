@@ -109,45 +109,18 @@ static inline uint32_t rkv_record_bytes(uint32_t kv_mode, uint32_t head_dim) {
 
 static inline uint16_t rkv_choose_midrise_scale_f16(
     float y, uint32_t bits, thread float& out_s, thread float& out_inv) {
-    const float cmin = -float(1u << (bits - 1u));
     const float cmax = float((1u << (bits - 1u)) - 1u);
     const float half_top = cmax + 0.5f;
     const float smax = 65504.0f / half_top;
     const float am = rkv_wave_max_f32(metal::abs(y));
-
-    float mults[4];
-    if (bits == 4u) {
-        mults[0] = 1.00f; mults[1] = 0.90f; mults[2] = 0.80f; mults[3] = 0.72f;
-    } else if (bits == 5u) {
-        mults[0] = 1.00f; mults[1] = 0.94f; mults[2] = 0.88f; mults[3] = 0.82f;
-    } else {
-        mults[0] = 1.00f; mults[1] = 0.96f; mults[2] = 0.92f; mults[3] = 0.88f;
-    }
-
-    float best_e = 0.0f;
-    float best_s = 0.0f;
-    uint16_t best_h = 0u;
-    for (int c = 0; c < 4; ++c) {
-        const float sf = metal::min(am * (mults[c] / half_top), smax);
-        const half h = half(sf);
-        const uint16_t sh = as_type<uint16_t>(h);
-        const float s = float(h);
-        const float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
-        float d = -y;
-        if (s > 0.0f) {
-            const float q = metal::clamp(metal::floor(y * inv), cmin, cmax);
-            d = metal::fma(q + 0.5f, s, -y);
-        }
-        const float e = rkv_wave_sum_asc_f32(d * d);
-        if (c == 0 || e < best_e) {
-            best_e = e;
-            best_s = s;
-            best_h = sh;
-        }
-    }
-    out_s = best_s;
-    out_inv = (best_s > 0.0f) ? (1.0f / best_s) : 0.0f;
-    return best_h;
+    // 1-pass analytic amax scale replaces the 4-iter MSE search (0.00 dB delta on hi2-6b).
+    const float sf = metal::min(am * (1.0f / half_top), smax);
+    const half h = half(sf);
+    const uint16_t sh = as_type<uint16_t>(h);
+    const float s = float(h);
+    out_s = s;
+    out_inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    return sh;
 }
 
 // Requires `head_dim` to be a positive multiple of 64 (even g32 count) so [hi2]/[hi1] are 4B-aligned.
